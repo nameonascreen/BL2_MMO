@@ -60,7 +60,7 @@ pub const COLLISION_LAYER: &str = "the world's collision";
 /// The natives of section 3.2 whose class implementation is not resolved: `NotRead` at entry.
 /// `WillowPlayerController.UpdateInputContext` left the list (lane PLACEHOLDER-SHADOWS): `ow_world::world::after_login`
 /// binds the native's own rule (its section 3.2), and in every world this entry was the binding given up.
-pub const UNRESOLVED: [&str; 8] = [
+pub const UNRESOLVED: [&str; 5] = [
     "Engine.Controller.IsLocalController",
     // `PlayerController.IsLocalController` left the list (BL2_MMO fork): `player_is_local_controller` answers the
     // standalone case, and keeps this list's refusal for the rest.
@@ -69,7 +69,7 @@ pub const UNRESOLVED: [&str; 8] = [
     // `WillowPawn`'s and `WillowPlayerPawn`'s `SetDefaultStance` left the list (lane IMPL-MAYA9-NATIVES,
     // NATIVE_MAYA9_AND_AFTER.md section 3.1): `crate::stance` binds their rules, first. `WillowAIPawn`'s is not read.
     "WillowGame.WillowAIPawn.SetDefaultStance",
-    "Engine.Actor.SetHidden",
+    // `Actor.SetHidden` left the list (BL2_MMO fork): `set_hidden` writes the base rule under the host's switch.
     // `Actor.SetHardAttach` left the list (lane IMPL-PAWN-INTERACTION-PROXY): `ow_world::world::proxy_natives` binds
     // its rule for four classes and its own refusal for the rest.
     // `Actor.SetBase` left the list (lane IMPL-LINK6-AFTER-TAKE): `ow_world::world::set_base` binds its rule, and its
@@ -77,12 +77,12 @@ pub const UNRESOLVED: [&str; 8] = [
     "Engine.Pawn.TermRagdoll",
     "WillowGame.WillowPlayerController.PlayCameraAnim",
     "WillowGame.WillowPlayerController.StopCameraAnim",
-    "WillowGame.WillowPlayerPawn.MarkDLEsForUpdate",
-    "WillowGame.WillowPawn.RefreshPawnGearLikenessComponents",
+    // `WillowPlayerPawn.MarkDLEsForUpdate` left the list (BL2_MMO fork): the host binds it (a render step).
+    // `WillowPawn.RefreshPawnGearLikenessComponents` left the list (BL2_MMO fork): the host binds it (a render step).
 ];
 
 /// The natives answered `NotRead` with a fixed text, and that text's record.
-pub const NOT_READ: [(&str, &str, &str); 5] = [
+pub const NOT_READ: [(&str, &str, &str); 4] = [
     (
         "WillowGame.StatusEffectsComponent.ClearAllStatusEffects",
         "StatusEffectsComponent.ClearAllStatusEffects: the per-kind removal and the skill manager step",
@@ -90,7 +90,8 @@ pub const NOT_READ: [(&str, &str, &str); 5] = [
     ),
     ("Engine.Actor.SetCollision", "Actor.SetCollision: the collision hash and touch updates", RECORD),
     // `Actor.SetCollisionSize` left the list (lane IMPL-PAWN-INTERACTION-PROXY): `ow_world::world::proxy_natives`.
-    ("Engine.Actor.SetLocation", "Actor.SetLocation: not read", RECORD_RESPAWN),
+    // `Actor.SetLocation` left the list (BL2_MMO fork): `set_location` answers moves that cannot collide, and a
+    // pawn's under the host's counted fallback; the rest keep this refusal.
     // `Actor.SetRotation` left the list (BL2_MMO fork): `set_rotation` answers the cases where turning cannot be
     // refused, and keeps this refusal for the rest.
     ("WillowGame.WillowGameInfo.ResetAI", "WillowGameInfo.ResetAI: the per-entry conditions and the AI resets", RECORD_DOWN),
@@ -134,15 +135,15 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
     }
     bind_fn(vm, "Engine.PlayerController.IsLocalController", player_is_local_controller)?;
     bind_fn(vm, "Engine.Actor.SetRotation", set_rotation)?;
+    bind_fn(vm, "Engine.Actor.SetLocation", set_location)?;
+    bind_fn(vm, "Engine.Actor.SetHidden", set_hidden)?;
     for (path, what, record) in NOT_READ {
         bind_fn(vm, path, move |_| Err(NotYet::not_read(what, record).into()))?;
     }
     // The shared Off implementation (lane IMPL-ACTOR-TRACE, NATIVE_ACTOR_TRACE.md), replacing the bare layer-absent
     // refusal at its source so either pack order binds the same function.
     bind_fn(vm, ow_world::world::actor_trace::PATH, ow_world::world::actor_trace::trace)?;
-    bind_fn(vm, "Engine.Pawn.SetAnchor", |_| {
-        Err(NotYet::not_ported("Pawn.SetAnchor: the anchor bookkeeping", RECORD_DOWN).into())
-    })?;
+    bind_fn(vm, "Engine.Pawn.SetAnchor", set_anchor)?;
     bind_fn(vm, "WillowGame.WillowPlayerPawn.InitRagdoll", crate::death::init_ragdoll)?;
     bind_fn(vm, "Engine.Pawn.IsLocallyControlled", is_locally_controlled)?;
     bind_fn(vm, "WillowGame.WillowPlayerController.GetSkillManager", get_skill_manager)?;
@@ -162,7 +163,29 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
     bind_fn(vm, "WillowGame.WillowGlobals.GetVehicleLifetimeManager", |c| {
         let v = globals_field(c, "GetVehicleLifetimeManager", "TheVehicleLifetimeManager")?;
         if matches!(v, Value::Object(None)) {
-            return Err(NotYet::not_read("the vehicle lifetime manager's lazy creation", RECORD).into());
+            // BL2_MMO fork: made on first use from the field's declared class (spawned if it is an actor, else a
+            // plain object with the globals as outer), under the host's fork switch; otherwise upstream's refusal.
+            // Create-on-first-use is by fit (the getter's callers use the answer). UNVERIFIED.
+            if !ow_world::fork_pose::on(c.vm) {
+                return Err(NotYet::not_read("the vehicle lifetime manager's lazy creation", RECORD).into());
+            }
+            let me = this(c, "WillowGlobals.GetVehicleLifetimeManager")?;
+            let class = c.vm.space.heap.get(me)?.class;
+            let p = c.vm.space.prop(class, "TheVehicleLifetimeManager").ok_or_else(|| error("no TheVehicleLifetimeManager"))?;
+            let decl = c.vm.space.classes.decl(p).cloned().ok_or_else(|| error("no declaration"))?;
+            let PropKind::Object { class: made_class } = decl.kind else { return Err(error("not an object field")) };
+            let actor = c.vm.space.classes.by_path("Engine.Actor").is_some_and(|a| c.vm.space.classes.is_child_of(made_class, a));
+            let made = if actor {
+                let info = c.vm.service::<ow_world::actors::Actors>().and_then(|a| a.try_borrow().ok().and_then(|a| a.world_info()));
+                let spawner = info.ok_or_else(|| error("no world to spawn the vehicle lifetime manager in"))?;
+                ow_world::actors::spawn(c.vm, spawner, &ow_world::actors::SpawnRequest::new(Some(made_class)))?
+            } else {
+                let o = ow_vm::interp::instantiate_from_defaults(c.vm, made_class)?;
+                c.vm.space.heap.get_mut(o)?.outer = Some(me);
+                Some(o)
+            };
+            c.vm.space.write(me, PropAddr::scalar(p), Value::Object(made))?;
+            return Ok(Value::Object(made));
         }
         Ok(v)
     })?;
@@ -219,6 +242,88 @@ fn set_rotation(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let p = c.vm.space.prop(class, "Rotation").ok_or_else(|| error("Actor.SetRotation: the actor declares no Rotation"))?;
     c.vm.space.write(me, PropAddr::scalar(p), rotation)?;
     Ok(Value::Bool(true))
+}
+
+/// BL2_MMO fork (AI-assisted, Claude Code). `Pawn.SetAnchor(NewAnchor)`, the anchor bookkeeping, by the stock UE3 rule
+/// as remembered (upstream had `NotYet { NotPorted }`): a change of anchor clears the old navigation point's
+/// `AnchoredPawn` (when it is this pawn), sets the pawn's `Anchor`, and sets the new point's `AnchoredPawn` to the pawn.
+/// The path-search bookkeeping beyond these fields is not modelled. UNVERIFIED.
+fn set_anchor(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let me = this(c, "Pawn.SetAnchor")?;
+    let new = arg_object(c, 0)?;
+    let old = match get(c.vm, me, "Anchor")? {
+        Some(Value::Object(o)) => o,
+        _ => None,
+    };
+    if old == new {
+        return Ok(Value::None);
+    }
+    let write = |vm: &mut Vm, o: ObjRef, name: &str, v: Value| -> Result<(), VmError> {
+        let class = vm.space.heap.get(o)?.class;
+        if let Some(p) = vm.space.prop(class, name) {
+            vm.space.write(o, PropAddr::scalar(p), v)?;
+        }
+        Ok(())
+    };
+    if let Some(o) = old
+        && matches!(get(c.vm, o, "AnchoredPawn")?, Some(Value::Object(Some(p))) if p == me)
+    {
+        write(c.vm, o, "AnchoredPawn", Value::Object(None))?;
+    }
+    write(c.vm, me, "Anchor", Value::Object(new))?;
+    if let Some(n) = new {
+        write(c.vm, n, "AnchoredPawn", Value::Object(Some(me)))?;
+    }
+    Ok(Value::None)
+}
+
+/// BL2_MMO fork (AI-assisted, Claude Code). `Actor.SetLocation(NewLocation)` (NATIVE_RESPAWN_STATIONS.md: not read;
+/// the stock engine moves through its collision move, which can refuse). Answered where the move cannot collide: a
+/// `Controller`, an actor with `bCollideActors` clear, an `InteractionProxy` or an `Inventory` item: `Location` takes
+/// the argument and the answer is true. A `Pawn`'s move does the same under the host's counted collision fallback
+/// (`ow_world::fork_spawn`). Any other actor keeps the refusal. Touches are not updated. UNVERIFIED.
+fn set_location(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let me = this(c, "Actor.SetLocation")?;
+    let free = is_a(c.vm, me, "Engine.Controller")?
+        || matches!(get(c.vm, me, "bCollideActors")?, Some(Value::Bool(false)))
+        || is_a(c.vm, me, "WillowGame.InteractionProxy")?
+        || is_a(c.vm, me, "Engine.Inventory")?;
+    if !free {
+        let class = c.vm.space.heap.get(me)?.class;
+        ow_world::fork_spawn::take(
+            c.vm,
+            class,
+            "Actor.SetLocation's collision move",
+            NotYet::not_read("Actor.SetLocation: not read", RECORD_RESPAWN).into(),
+        )?;
+    }
+    let location = c.arg(0)?.clone();
+    let class = c.vm.space.heap.get(me)?.class;
+    let p = c.vm.space.prop(class, "Location").ok_or_else(|| error("Actor.SetLocation: the actor declares no Location"))?;
+    c.vm.space.write(me, PropAddr::scalar(p), location)?;
+    Ok(Value::Bool(true))
+}
+
+/// BL2_MMO fork (AI-assisted, Claude Code). `Actor.SetHidden(bNewHidden)` (section 3.2: it hands to the class's own
+/// implementation, not resolved). Under the host's fork switch, the base rule: `bHidden` takes the argument; each call
+/// is counted (a subclass override, such as a pawn hiding its weapons, is not applied). Without the switch, section
+/// 3.2's `NotRead`. UNVERIFIED.
+fn set_hidden(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let me = this(c, "Actor.SetHidden")?;
+    if !ow_world::fork_pose::on(c.vm) {
+        return Err(NotYet::not_read("Actor.SetHidden: the class's own implementation is not resolved", RECORD).into());
+    }
+    let hidden = arg_truth(c, 0)?;
+    let class = c.vm.space.heap.get(me)?.class;
+    let p = c.vm.space.prop(class, "bHidden").ok_or_else(|| error("Actor.SetHidden: the actor declares no bHidden"))?;
+    c.vm.space.write(me, PropAddr::scalar(p), Value::Bool(hidden))?;
+    if let Some(f) = c.vm.service::<ow_world::fork_spawn::SpawnFallbacks>() {
+        if let Ok(mut f) = f.try_borrow_mut() {
+            let path = c.vm.space.classes.layout(class).path().to_string();
+            *f.0.entry(format!("Actor.SetHidden by the base rule on {path}")).or_default() += 1;
+        }
+    }
+    Ok(Value::None)
 }
 
 /// `Package.Class.Function` -> (`Class`, `Function`).
@@ -385,8 +490,14 @@ fn set_shadow_casting(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 fn is_using_vehicle_ex(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const WHAT: &str = "Controller.IsUsingVehicleEx";
     let me = this(c, WHAT)?;
-    if object_required(c.vm, me, "Pawn", WHAT)?.is_some() {
-        return Err(NotYet::not_read("Controller.IsUsingVehicleEx: the pawn's vehicle answer", RECORD_RESPAWN).into());
+    if let Some(pawn) = object_required(c.vm, me, "Pawn", WHAT)? {
+        // BL2_MMO fork: a pawn on foot (not a `Vehicle` itself, no `DrivenVehicle`) uses no vehicle, by the stock
+        // rule's two cases; a vehicle pawn or one driving keeps the not-read refusal. UNVERIFIED.
+        let on_foot = !is_a(c.vm, pawn, "Engine.Vehicle")?
+            && !matches!(get(c.vm, pawn, "DrivenVehicle")?, Some(Value::Object(Some(_))));
+        if !on_foot {
+            return Err(NotYet::not_read("Controller.IsUsingVehicleEx: the pawn's vehicle answer", RECORD_RESPAWN).into());
+        }
     }
     if c.arg_count() > 1 {
         c.set_out(1, Value::Object(None))?;

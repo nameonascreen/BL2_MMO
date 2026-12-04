@@ -103,5 +103,29 @@ and counted (`state code not run ...`). `New` builds a missing class default on 
   `GetHUDMovie`, the black market manager, `IsMenuLevel`, `IsInPersistentLevel`, registry data store reads,
   `SetRotation` where a turn cannot encroach, view target and view point with no camera.
 
-**Next:** a spawn collision service for the loaded map (the world's `SpawnCollision`, BSP only, with the actor walk's
-rules for placed primitives) so the script player's pawn spawns and possesses; then the pawn's own natives.
+### The script player's pawn (later on 2026-12-04)
+
+The game's own `RestartPlayer` now runs to the end: `FindPlayerStart` picks `WillowCoopPlayerStart_0`,
+`SpawnDefaultPawnFor` spawns a `WillowPlayerPawn` (Axton, the default class), `Possess` runs, and the startup
+teleporter step moves it (two `SetLocation` calls). What it took, each documented where it lives:
+
+- **`Object.Class`, `Outer`, `Name` read from the object's header** (ow-vm `header_field`): they are intrinsic, not
+  stored slots, so `Spawn(Archetype.Class, ...)` had been spawning with no class.
+- **A counted collision fallback** (`ow_world::fork_spawn`, on only in the host): for `Pawn`, `Inventory` and
+  `InteractionProxy` classes, the spot search, base checks, encroachment check, `SetPhysics`' base search and
+  `SetLocation`'s collision move go on as if nothing blocked, each counted (`spawn collision fallback ...`). Upstream's
+  `NothingTouched` harness setting is on too.
+- **The character's data loaded before its pawn** (the at-once pawn-data load loads the package and everything the
+  archetype reaches; `InitializePawnMeshes` loads what the body class reaches), and every loaded class's interface
+  table resolved at set-up.
+- **The host installs the skeletal mesh layer and the aim-offset profiles reader** over the packages (the package half
+  of `ow-cli`'s sources), and a no-missions-started answer for the behavior kernel's mission conditions.
+- **SetBase's relative pose on a turned base** (`ow_world::fork_pose`): the inverse of the stock actor-to-world
+  transform, under the fork switch.
+- **Actor failure isolation** (`World::isolate_actor_failures`, on in the host): a failing actor tick stops that actor,
+  counted (`actor tick stopped ...`), not the world.
+- About 40 more natives (component setters, anchor, view target and view point, vehicles on foot, pause ticker,
+  targetable registry, telemetry as counted no-ops, and so on).
+
+**Next:** drive the script player's pawn from the host's input and camera (today the host still walks its own stand-in),
+which needs `PHYS_Walking` movement for a moving pawn; then choosing Maya instead of the default class.

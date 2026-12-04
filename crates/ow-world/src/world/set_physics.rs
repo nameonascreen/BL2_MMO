@@ -349,8 +349,11 @@ fn preflight(vm: &Vm, actor: ObjRef, mode: u8) -> Result<Option<Plan>, VmError> 
     }
     // Step 3: the base search, decided here (module documentation).
     let base_search = matches!(mode, PHYS_NONE | PHYS_WALKING | PHYS_ROTATING | PHYS_SPIDER);
-    if base_search {
-        search_base(vm, actor)?;
+    if base_search && let Err(e) = search_base(vm, actor) {
+        // BL2_MMO fork: a pawn's base search that cannot be answered for collision takes the counted fallback
+        // (crate::fork_spawn): no floor is found, so the base is left as it is.
+        let class = vm.space.heap.get(actor)?.class;
+        crate::fork_spawn::take(vm, class, "the SetPhysics base search", e)?;
     }
     let force_floor = layers.pawn && mode == PHYS_WALKING && old != PHYS_WALKING;
     if force_floor {

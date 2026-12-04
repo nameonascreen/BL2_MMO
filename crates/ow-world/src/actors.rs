@@ -837,10 +837,16 @@ fn spawn_from(vm: &mut Vm, spawner: ObjRef, req: &SpawnRequest) -> Result<Option
     // partial writes: ", its kind kept, nothing rolled back: a load moves the spawn's counters, which `spawn` turns
     // into the mark for every later error (review r1 of #498, item 2).
     let location = if off && crate::placement::search_runs(space, source, req.no_collision_fail, client)? {
-        crate::placement::load_extent_components(vm, source)?;
-        match crate::placement::spot_search(vm, source, &requested)? {
-            Some(l) => l,
-            None => return Ok(None),
+        // BL2_MMO fork: a pawn's collision refusal here takes the counted fallback (crate::fork_spawn, step 1).
+        let searched = crate::placement::load_extent_components(vm, source)
+            .and_then(|_| crate::placement::spot_search(vm, source, &requested));
+        match searched {
+            Ok(Some(l)) => l,
+            Ok(None) => return Ok(None),
+            Err(e) => {
+                crate::fork_spawn::take(vm, class, "the spot search", e)?;
+                requested
+            }
         }
     } else {
         requested
@@ -849,7 +855,8 @@ fn spawn_from(vm: &mut Vm, spawner: ObjRef, req: &SpawnRequest) -> Result<Option
     // made, so a template that needs both meets the placement refusal first.
     let space = &vm.space;
     if off && begun && (needs_base_search(space, defaults)? || (source != defaults && needs_base_search(space, source)?)) {
-        return Err(collision("the base search after PostBeginPlay"));
+        // BL2_MMO fork: the counted fallback for a pawn (crate::fork_spawn, step 2).
+        crate::fork_spawn::take(vm, class, "the base precheck", collision("the base search after PostBeginPlay"))?;
     }
 
     // The fields written below exist before anything is made (review r2 of #435): a class without one fails here,
@@ -1013,7 +1020,11 @@ fn after_insertion(
         }
         // On the live actor, after the destroyed check (crate::placement): its refusals are unmarked here and marked
         // by the spawn's post-insertion boundary; no encroachment goes on to PostBeginPlay.
-        crate::placement::after_pre_begin_play(vm, actor, req.no_collision_fail, &placed, &rotated)?;
+        // BL2_MMO fork: the counted fallback for a pawn (crate::fork_spawn, step 3).
+        if let Err(e) = crate::placement::after_pre_begin_play(vm, actor, req.no_collision_fail, &placed, &rotated) {
+            let class = vm.space.heap.get(actor)?.class;
+            crate::fork_spawn::take(vm, class, "the encroachment check", e)?;
+        }
     }
     // The world's lists (decision 2026-11-19-92; NATIVE_ACTOR_DESTROY_CONTROLLER.md section 4): a native begin-play
     // step adds a controller (unless it is being deleted) or a pawn at the head. Which step, and so where among the
@@ -1034,9 +1045,14 @@ fn after_insertion(
         return Ok(None);
     }
     if needs_base_search(&vm.space, actor)? {
-        return Err(collision(
-            "the base search of an actor that its begin-play events made need one",
-        ));
+        // BL2_MMO fork: the counted fallback for a pawn (crate::fork_spawn, step 4).
+        let class = vm.space.heap.get(actor)?.class;
+        crate::fork_spawn::take(
+            vm,
+            class,
+            "the base search",
+            collision("the base search of an actor that its begin-play events made need one"),
+        )?;
     }
     Ok(Some(actor))
 }

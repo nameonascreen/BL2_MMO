@@ -352,7 +352,8 @@ fn the_vehicle_test_and_the_dialog_stop() {
     assert_eq!(e.vm.call(ex, Some(c), vec![Value::Bool(true), Value::Object(None)]).unwrap().ret, Value::Bool(false));
     let p = make(&mut e.vm, e.pawn, "Pawn_5");
     set(&mut e.vm, c, "Pawn", Value::Object(Some(p))).unwrap();
-    assert!(not_read(&e.vm.call(ex, Some(c), vec![Value::Bool(true), Value::Object(None)]).unwrap_err()));
+    // BL2_MMO fork: a pawn on foot (not a Vehicle, no DrivenVehicle) uses no vehicle.
+    assert_eq!(e.vm.call(ex, Some(c), vec![Value::Bool(true), Value::Object(None)]).unwrap().ret, Value::Bool(false));
     let d = make(&mut e.vm, e.dialog, "Dialog_0");
     let none = e.vm.space.names.intern("None");
     assert_eq!(e.vm.call(stop, Some(d), vec![Value::Name(none), Value::Bool(false)]).unwrap().ret, Value::None);
@@ -479,8 +480,8 @@ fn the_out_vehicle_the_half_line_and_the_named_kinds() {
         "event data with no live act is no live line"
     );
     let p = make(&mut e.vm, e.player_pawn, "Maya_3");
-    let err = e.vm.call(anchor, Some(p), vec![Value::Object(None)]).unwrap_err();
-    assert!(matches!(kind(&err), Some(Missing::NotPorted)), "SetAnchor: {err:?}");
+    // BL2_MMO fork: SetAnchor is ported (the anchor fields); no anchor to no anchor changes nothing.
+    assert_eq!(e.vm.call(anchor, Some(p), vec![Value::Object(None)]).unwrap().ret, Value::None, "SetAnchor");
     // SetDefaultStance has its rule now (lane IMPL-MAYA9-NATIVES, `crate::stance`): this toy player pawn declares none
     // of the fields the rule reads, so it is the rule's own script error, not the old placeholder's NotRead.
     assert!(

@@ -412,6 +412,12 @@ fn step(world: &mut World, frame: &mut WorldFrame, dt: f32) {
                     frame.kismet.extend(n.lines());
                 }
             }
+            frame.kismet.extend(world.isolation_lines());
+            if let Some(f) = world.vm.service::<ow_world::fork_spawn::SpawnFallbacks>() {
+                if let Ok(f) = f.try_borrow() {
+                    frame.kismet.extend(f.lines());
+                }
+            }
             if let Ok(mut s) = slot.try_borrow_mut() {
                 s.0 = Some(k);
             }
@@ -1083,6 +1089,8 @@ pub fn build_installed(cooked: PathBuf, map: String, mode: ParityMode) -> Result
     }
     if mode == ParityMode::Off {
         host_noops::install_state_step(&mut world)?;
+        // The fork's policy: one actor's failing tick stops that actor, counted, not the world.
+        world.isolate_actor_failures();
     }
     install_physics(&mut world, bindings)?;
     summary.load_time = started.elapsed();
@@ -1095,6 +1103,7 @@ pub mod fov;
 pub mod host_noops;
 pub mod kismet;
 pub mod pause_ticker;
+pub mod skeleton;
 pub mod matinee;
 
 #[cfg(test)]

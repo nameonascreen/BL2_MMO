@@ -128,6 +128,24 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
 /// The rule (module documentation, steps 1 to 5). Writes nothing and loads nothing.
 pub fn initialize_pawn_meshes(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let me = c.this.ok_or_else(|| script("called with no pawn".to_string()))?;
+    // BL2_MMO fork: with the host's fork switch on (`crate::fork_spawn::SpawnFallbacks` installed), everything the
+    // pawn's `BodyClass` reaches (its composition's attachments, their component templates, the animation tree they
+    // name) is loaded first, as the game has the character's packages resident before the pawn is made. The checks
+    // below then read loaded objects; nothing about them changes. UNVERIFIED as to when the game loads them.
+    if c.vm.service::<crate::fork_spawn::SpawnFallbacks>().is_some() {
+        let class = c.vm.space.heap.get(me)?.class;
+        if let Some(p) = c.vm.space.prop(class, "BodyClass") {
+            if let Value::Object(Some(body)) = c.vm.space.read(me, PropAddr::scalar(p))?.clone() {
+                crate::world::class_route::load_reachable(c.vm, body);
+                // The interface tables of the classes those loads brought in, resolved now (a set-up step).
+                let (code, store) = c.vm.defs.code_mut();
+                let keys: Vec<_> = code.classes().map(|(k, _)| k).collect();
+                for k in keys {
+                    code.resolve_interfaces(store, k);
+                }
+            }
+        }
+    }
     let vm: &Vm = c.vm;
     let class = vm.space.heap.get(me)?.class;
     let is_pawn = vm.space.classes.by_path(WILLOW_PAWN).is_some_and(|p| vm.space.classes.is_child_of(class, p));
@@ -187,6 +205,20 @@ pub fn initialize_pawn_meshes(c: &mut NativeCall<'_>) -> Result<Value, VmError> 
         replicated: read(crate::world::body_composition::REPLICATED)?,
         mode: 0,
     };
+    // BL2_MMO fork: under the host's fork switch, a second call for a pawn whose composition was built from this same
+    // BodyClass is a counted no-op (`crate::fork_spawn::BuiltBodies`), not upstream's rebuild refusal: the same
+    // composition again changes nothing to rebuild. A different body class still meets the refusal. UNVERIFIED.
+    if let Some(built) = c.vm.service::<crate::fork_spawn::BuiltBodies>() {
+        let same = built.try_borrow().map_err(|_| VmError::ServiceBorrowed("BuiltBodies"))?.0.get(&me) == Some(&body);
+        if same {
+            if let Some(f) = c.vm.service::<crate::fork_spawn::SpawnFallbacks>() {
+                if let Ok(mut f) = f.try_borrow_mut() {
+                    *f.0.entry(format!("InitializePawnMeshes again with the same BodyClass on {}", class_path_of(c.vm, me)?)).or_default() += 1;
+                }
+            }
+            return Ok(Value::None);
+        }
+    }
     // The root-motion check runs after the build's preflight succeeds, still before any write (review r1 of #542,
     // item 7).
     crate::world::body_composition::build_then(c.vm, inputs, |vm| {
@@ -199,6 +231,9 @@ pub fn initialize_pawn_meshes(c: &mut NativeCall<'_>) -> Result<Value, VmError> 
         }
         Ok(())
     })?;
+    if let Some(built) = c.vm.service::<crate::fork_spawn::BuiltBodies>() {
+        built.try_borrow_mut().map_err(|_| VmError::ServiceBorrowed("BuiltBodies"))?.0.insert(me, body);
+    }
     Ok(Value::None)
 }
 

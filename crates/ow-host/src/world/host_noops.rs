@@ -19,6 +19,48 @@ use ow_object::value::Value;
 use ow_vm::api::Vm;
 use ow_vm::error::VmError;
 
+/// The Leviathan telemetry service's event natives: each a no-op, counted, as upstream's telemetry ruling R3 answers its
+/// own telemetry events with nothing (the host has no telemetry service). The binder skips a name the packages lack.
+pub const LEVIATHAN: &[&str] = &[
+    "RecordBlackMarketUpgradePurchasedEventForPlayer",
+    "RecordCharacterCreatedEventForPlayer",
+    "RecordCharacterDeletedEventForPlayer",
+    "RecordCharacterDownEventForPlayer",
+    "RecordCharacterKilledEventForPlayer",
+    "RecordCharacterLoadedEventForPlayer",
+    "RecordCharacterRevivedEventForPlayer",
+    "RecordCustomizeCharacterEventForPlayer",
+    "RecordDeclinedDuelEventForPlayer",
+    "RecordDestroyVehicleEventForPlayer",
+    "RecordDiagnosticEventForPlayer",
+    "RecordDiscoverLocationEventForPlayer",
+    "RecordDuelEndedEventForPlayer",
+    "RecordItemFromInventoryEventForPlayer",
+    "RecordItemMovedInInventoryEventForPlayer",
+    "RecordItemSpawnedEventForAllPlayers",
+    "RecordItemSpawnedEventForPlayer",
+    "RecordItemToInventoryEventForPlayer",
+    "RecordLocationPulseEventForPlayer",
+    "RecordMinorActionEventForPlayer",
+    "RecordMissionFastForwardEventForPlayer",
+    "RecordMissionObjectiveChangedEventForPlayer",
+    "RecordMissionObjectiveSetActivatedEventForPlayer",
+    "RecordMissionStatusChangedEventForPlayer",
+    "RecordPartnerJoinedGameEventForAllPlayers",
+    "RecordPartnerJoinedGameEventForPlayer",
+    "RecordPartnerLeftGameEventForAllPlayers",
+    "RecordPartnerLeftGameEventForPlayer",
+    "RecordPlayerCharacterGainedLevelEventForPlayer",
+    "RecordPointsEarnedEventForPlayer",
+    "RecordPointsResetEventForPlayer",
+    "RecordPointsSpentEventForPlayer",
+    "RecordSpawnVehicleEventForPlayer",
+    "RecordTeleportedToVehicleEventForPlayer",
+    "RecordWieldedWeaponChangedEventForPlayer",
+    "NewPlaySession",
+    "EndPlaySession",
+];
+
 /// When an entry is a no-op.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Guard {
@@ -75,26 +117,6 @@ pub const NOOPS: &[(&str, Guard, &str)] = &[
         "spawns a network channel for a connection (by name, as the stats channel); a local player passes none",
     ),
     (
-        "WillowGame.WillowLeviathanService.RecordPartnerJoinedGameEventForAllPlayers",
-        Guard::Always,
-        "a Leviathan telemetry event; the host has no telemetry service (as upstream's telemetry ruling R3)",
-    ),
-    (
-        "WillowGame.WillowLeviathanService.RecordPartnerJoinedGameEventForPlayer",
-        Guard::Always,
-        "a Leviathan telemetry event; the host has no telemetry service (as upstream's telemetry ruling R3)",
-    ),
-    (
-        "WillowGame.WillowLeviathanService.RecordPartnerLeftGameEventForAllPlayers",
-        Guard::Always,
-        "a Leviathan telemetry event; the host has no telemetry service (as upstream's telemetry ruling R3)",
-    ),
-    (
-        "WillowGame.WillowLeviathanService.RecordPartnerLeftGameEventForPlayer",
-        Guard::Always,
-        "a Leviathan telemetry event; the host has no telemetry service (as upstream's telemetry ruling R3)",
-    ),
-    (
         "Engine.WorldSoundManager.StaticSetState",
         Guard::Always,
         "sets a Wwise sound state (by name); the host plays no Wwise audio yet",
@@ -122,6 +144,45 @@ pub const NOOPS: &[(&str, Guard, &str)] = &[
         "writes the script call stack to the engine log (stock UE3); the host keeps no engine log",
     ),
     (
+        "Engine.Pawn.ClearPathStep",
+        Guard::Always,
+        "clears the pawn's native path-step state (by name, not script-visible); the host keeps none for it",
+    ),
+    (
+        "WillowGame.WillowPawn.RefreshPawnGearLikenessComponents",
+        Guard::Always,
+        "refreshes the pawn's gear-likeness components (its visible gear meshes, by name); the host draws the pawn from \
+         its own data",
+    ),
+    (
+        "Engine.PlayerController.ResetTimeMargin",
+        Guard::Standalone,
+        "resets the network movement time margin (the speed-hack check for a remote client); a standalone world has none",
+    ),
+    (
+        "WillowGame.WillowPlayerController.ReloadDefaultSaveGame",
+        Guard::Always,
+        "the new-character branch of LoadCachedSaveGame (no cached save); the controller is fresh, at its defaults, and \
+         the host has no save system yet (D9); applying the default save is not read",
+    ),
+    (
+        "GearboxFramework.GearboxPlayerController.GenerateNewSessionGuid",
+        Guard::Always,
+        "makes a new play-session id (telemetry; its one script use is a bare call in StartNewPlaySession); the host has \
+         no telemetry",
+    ),
+    (
+        "WillowGame.WillowPlayerPawn.MarkDLEsForUpdate",
+        Guard::Always,
+        "marks the pawn's dynamic light environments for an update (by name, a render step); the host lights the pawn \
+         its own way",
+    ),
+    (
+        "WillowGame.VehicleLifetimeManager.NotifySetCinematicMode",
+        Guard::Always,
+        "tells the vehicle lifetime manager about cinematic mode (by name); no vehicle exists in this world yet",
+    ),
+    (
         "WillowGame.WillowPlayerController.CreateSaveGameReplicationChannel",
         Guard::Standalone,
         "the co-op save transport (NATIVE_SAVE_LOAD.md: no channel in standalone or on the host; not read)",
@@ -132,6 +193,13 @@ pub const NOOPS: &[(&str, Guard, &str)] = &[
 /// each answers the value given and every call is counted, like the no-ops. The reason says why the value cannot
 /// change what the host does.
 pub const HOST_ANSWERS: &[(&str, Answer, Guard, &str)] = &[
+    (
+        "WillowGame.WillowGFxUIManager.GetPlayingMovie",
+        Answer::NoObject,
+        Guard::Always,
+        "the UI manager's current screen movie; SpawnPlayerMovie makes none in this host (no Scaleform player), so none \
+         is playing",
+    ),
     (
         "WillowGame.WillowGlobals.GetWillowSaveGameManager",
         Answer::NoObject,
@@ -253,10 +321,19 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
             Ok(answer.value())
         })?;
     }
-    for &(path, guard, _) in NOOPS {
+    let leviathan: Vec<(String, Guard)> =
+        LEVIATHAN.iter().map(|n| (format!("WillowGame.WillowLeviathanService.{n}"), Guard::Always)).collect();
+    let all: Vec<(String, Guard)> =
+        NOOPS.iter().map(|&(p, g, _)| (p.to_string(), g)).chain(leviathan).collect();
+    for (path, guard) in all {
+        let path = path.as_str();
         let Ok(id) = vm.find_function(path) else { continue };
         let Some(decl) = vm.function(id) else { continue };
         if decl.result.is_some() || decl.params.iter().any(|p| p.is_out()) {
+            // A bulk Leviathan entry that is not void and input-only is left unbound (its callers meet the native).
+            if path.contains("WillowLeviathanService.") {
+                continue;
+            }
             return Err(VmError::Script {
                 function: path.into(),
                 message: "a host no-op must be void and take inputs only".into(),

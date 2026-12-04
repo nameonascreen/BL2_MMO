@@ -9,6 +9,8 @@
 //! own files and never edit this `lib.rs` (architecture section 2.3).
 
 pub mod actors;
+pub mod fork_pose;
+pub mod fork_spawn;
 pub mod levelup;
 pub mod placement;
 pub mod pools;

@@ -93,6 +93,25 @@ pub fn join_lists(world: &mut World, levels: &[LevelReport], report: &mut BringU
 /// The native packs and engine set-up the CLI's combat world registers beyond the host's (Off only).
 pub fn register_packs(world: &mut World) -> Result<(), VmError> {
     use ow_vm::api::NativePack;
+    // The skeletal mesh data layer, over the meshes' own package exports (`super::skeleton`).
+    if world.vm.service::<ow_world::world::skeletal::SkeletalMeshes>().is_none() {
+        ow_world::world::skeletal::SkeletalMeshes::install(&mut world.vm, Box::new(super::skeleton::PackageSkeletons))?;
+    }
+    if world.vm.service::<ow_world::world::aim_profiles::AimProfiles>().is_none() {
+        ow_world::world::aim_profiles::AimProfiles::install(&mut world.vm, Box::new(super::skeleton::AssetProfiles))?;
+    }
+    // No mission started yet: the behavior kernel's mission conditions answer from that (`ow_mission::conditions`).
+    ow_mission::conditions::install_no_missions(&mut world.vm)?;
+    // Upstream's harness setting for a world with no collision service: no touch begins or ends (hub ruling on
+    // review of #802), logged as a harness input.
+    if world.vm.service::<ow_world::world::proxy_natives::NothingTouched>().is_none() {
+        ow_world::world::proxy_natives::enable_nothing_touched(&mut world.vm)?;
+    }
+    // The fork's counted pawn spawn fallback (`ow_world::fork_spawn`): on in the host.
+    if world.vm.service::<ow_world::fork_spawn::SpawnFallbacks>().is_none() {
+        world.vm.add_service(ow_world::fork_spawn::SpawnFallbacks::default())?;
+        world.vm.add_service(ow_world::fork_spawn::BuiltBodies::default())?;
+    }
     ow_combat::hit::Pack.register(&mut world.vm)?;
     ow_skills::action_skill::manager::Pack.register(&mut world.vm)?;
     ow_world::world::pawn_data::Pack.register(&mut world.vm)?;
@@ -138,6 +157,17 @@ pub fn set_up_before_load(world: &mut World, report: &mut BringUpReport) -> Opti
     if let Err(e) = register_packs(world) {
         report.lines.push(format!("bring-up: native packs: {e}"));
     }
+    // The code of interfaces the begin-play natives read tables of, loaded up front (a code load is a store write,
+    // which those natives may not make): `AnimNodeSpecialMoveBlend`'s owner check reads SpecialMoveInterface's.
+    for path in ["GearboxFramework.SpecialMoveInterface", "WillowGame.IGearLikenessConsumer"] {
+        if let Err(e) = world.vm.find_class(path) {
+            report.lines.push(format!("bring-up: the code of {path} not loaded: {e}"));
+        }
+        let keyed = world.vm.space.classes.by_path(path).and_then(|c| world.vm.defs.code().key_of(c)).is_some();
+        if !keyed {
+            report.lines.push(format!("bring-up: {path} has no code key after its load"));
+        }
+    }
     if let Err(e) = set_up_globals(world) {
         report.lines.push(format!("bring-up: globals set-up refused: {e}"));
     }
@@ -180,6 +210,17 @@ pub fn bring_up(
         Err(e) => report.lines.push(format!("bring-up: WorldInfo not set on the placed actors: {e}")),
     }
     join_lists(world, levels, report);
+    // Every loaded class's interface table resolved now (a set-up step; `CodeIndex::resolve_interfaces` is a load,
+    // which the natives that read the tables may not make). The player's classes are loaded first so theirs are too.
+    for path in ["WillowGame.WillowPlayerPawn", "WillowGame.WillowPlayerController", "WillowGame.WillowAIPawn"] {
+        let _ = world.vm.find_class(path);
+    }
+    {
+        let (code, store) = world.vm.defs.code_mut();
+        let keys: Vec<_> = code.classes().map(|(k, _)| k).collect();
+        let resolved: usize = keys.into_iter().map(|k| code.resolve_interfaces(store, k)).sum();
+        report.lines.push(format!("bring-up: {resolved} interface table entries resolved"));
+    }
     if let Ok(name) = ow_core::PackageName::parse(map) {
         let found = super::controller::find_game_sequence(&mut world.vm, &name);
         if let Err(why) = &found {

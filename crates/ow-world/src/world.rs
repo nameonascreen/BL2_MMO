@@ -155,6 +155,15 @@ pub struct World {
     balance: Rc<RefCell<BalanceState>>,
     state_step: Option<ActorStep>,
     physics_step: Option<ActorStep>,
+    /// BL2_MMO fork: the per-actor failure isolation ([`World::isolate_actor_failures`]); None keeps upstream's halt.
+    isolation: Option<Isolation>,
+}
+
+/// BL2_MMO fork: the actors whose tick failed, which no longer tick, and the failures by class and first line.
+#[derive(Debug, Default)]
+pub struct Isolation {
+    pub stopped: std::collections::BTreeSet<ObjRef>,
+    pub failures: ow_core::DetMap<String, usize>,
 }
 
 impl fmt::Debug for World {
@@ -218,6 +227,7 @@ impl World {
             timers,
             balance,
             state_step: None,
+            isolation: None,
             physics_step: None,
         })
     }
@@ -249,6 +259,22 @@ impl World {
     }
 
     /// One world tick of `real_dt` seconds (module documentation). Returns the clock's step.
+    /// BL2_MMO fork (AI-assisted, Claude Code): from now on a failing actor tick stops that actor's ticks, is counted by
+    /// its class and the error's first line ([`World::isolation_lines`]), and the tick goes on to the other actors,
+    /// instead of halting the world. The failed actor stays in the world, its partial writes kept. Off-policy only; a
+    /// host turns it on. Errors outside an actor's tick (the clock, the plan) still halt.
+    pub fn isolate_actor_failures(&mut self) {
+        self.isolation.get_or_insert_with(Isolation::default);
+    }
+
+    /// The isolation's failures, one line each (empty when it is off or nothing failed).
+    pub fn isolation_lines(&self) -> Vec<String> {
+        self.isolation
+            .as_ref()
+            .map(|i| i.failures.iter().map(|(k, n)| format!("actor tick stopped x{n}: {k}")).collect())
+            .unwrap_or_default()
+    }
+
     pub fn tick(&mut self, real_dt: f32) -> Result<Step, WorldError> {
         if !(real_dt.is_finite() && real_dt >= 0.0) {
             return Err(WorldError::BadDelta(real_dt));
@@ -291,7 +317,21 @@ impl World {
         while let Some(group) = TickGroup::from_index(index) {
             for &(actor, g) in &plan {
                 if g == group.index() && !is_destroyed(&self.vm.space, actor)? {
-                    self.tick_actor(actor, step.dt)?;
+                    if self.isolation.as_ref().is_some_and(|i| i.stopped.contains(&actor)) {
+                        continue;
+                    }
+                    match self.tick_actor(actor, step.dt) {
+                        Ok(()) => {}
+                        Err(e) if self.isolation.is_some() => {
+                            let class = ow_attr::eval::class_path(&self.vm.space, actor);
+                            let text: String = e.to_string().lines().next().unwrap_or_default().chars().take(200).collect();
+                            if let Some(i) = self.isolation.as_mut() {
+                                i.stopped.insert(actor);
+                                *i.failures.entry(format!("{class}: {text}")).or_default() += 1;
+                            }
+                        }
+                        Err(e) => return Err(e),
+                    }
                 }
             }
             index += 1;

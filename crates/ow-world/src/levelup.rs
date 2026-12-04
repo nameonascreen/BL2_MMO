@@ -98,7 +98,21 @@ pub fn recalculate_attribute_initialized_state(
         // The refusals up front: the controller part's class-level step (its plan), then the mind's own part.
         let class_part = if skipped { None } else { plan_class_part(vm, controller)? };
         if !skipped {
-            refuse_class_parts(&vm.space, controller)?;
+            // BL2_MMO fork: under the host's switch, the resistances step is skipped and counted (the resistances
+            // keep their current values; crate::fork_spawn) instead of stopping the recalculation.
+            if let Err(e) = refuse_class_parts(&vm.space, controller) {
+                let class = vm.space.heap.get(controller)?.class;
+                if crate::fork_pose::on(vm) && matches!(e, VmError::NotYet(_)) {
+                    if let Some(f) = vm.service::<crate::fork_spawn::SpawnFallbacks>() {
+                        if let Ok(mut f) = f.try_borrow_mut() {
+                            let path = vm.space.classes.layout(class).path().to_string();
+                            *f.0.entry(format!("the status-effect resistances not re-initialised on {path}")).or_default() += 1;
+                        }
+                    }
+                } else {
+                    return Err(e);
+                }
+            }
         }
         let part = if mind { plan_mind_part(vm, controller)? } else { None };
         if mind {

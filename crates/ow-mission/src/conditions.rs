@@ -150,3 +150,47 @@ pub fn install(vm: &mut Vm, mission: &MissionSystem) -> Result<(), VmError> {
         }),
     )
 }
+
+/// BL2_MMO fork (AI-assisted, Claude Code): the answers of a world with **no mission started** (a new character, before
+/// any mission system is wired), by [`verdict`]'s own rule with no own mission: every mission NotStarted, every
+/// objective NotStarted, and an `ObjectiveSetRestrictions` list never met (no own mission has an active set). No
+/// mission is Complete. UNVERIFIED in game, as the verdict is. A world with a mission bridge installs its own answers
+/// over these ([`install`] replaces them).
+pub struct NoMissionsStarted;
+
+impl MissionConditionAnswers for NoMissionsStarted {
+    fn verdict(&self, vm: &Vm, condition: ObjRef) -> Result<bool, VmError> {
+        let truth = |v: Option<&Value>| v.is_some_and(|v| v.truth(&vm.space.names));
+        let specific = truth(prop(&vm.space, condition, "bIsObjectiveSpecific").map_err(to_vm)?.as_ref());
+        let value = if !specific {
+            let states = prop(&vm.space, condition, "MissionStatesToLinkTo").map_err(to_vm)?;
+            truth(states.as_ref().and_then(|v| field(&vm.space, v, "bNotStarted")))
+        } else {
+            let objective = ref_path(vm, prop(&vm.space, condition, "LinkedObjective").map_err(to_vm)?.as_ref()).map_err(to_vm)?;
+            if objective.is_empty() {
+                return Ok(false);
+            }
+            let states = prop(&vm.space, condition, "ObjectiveStatesToLinkTo").map_err(to_vm)?;
+            truth(states.as_ref().and_then(|v| field(&vm.space, v, "bNotStarted")))
+        };
+        if value
+            && let Some(Value::Array(list)) = prop(&vm.space, condition, "ObjectiveSetRestrictions").map_err(to_vm)?
+            && !list.is_empty()
+        {
+            return Ok(false);
+        }
+        Ok(value)
+    }
+
+    fn mission_complete(&self, _vm: &Vm, _mission: ObjRef) -> Result<bool, VmError> {
+        Ok(false)
+    }
+}
+
+/// Installs [`NoMissionsStarted`] as the VM's mission-condition service unless one is installed.
+pub fn install_no_missions(vm: &mut Vm) -> Result<(), VmError> {
+    if ow_vm::mission_conditions::answers(vm)?.is_some() {
+        return Ok(());
+    }
+    ow_vm::mission_conditions::install(vm, Rc::new(NoMissionsStarted))
+}

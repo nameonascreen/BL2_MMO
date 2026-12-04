@@ -260,11 +260,14 @@ fn check_pose(vm: &Vm, receiver: ObjRef, new: Option<ObjRef>) -> Result<bool, Vm
     // The identity case (NATIVE_PAWN_INTERACTION_PROXY.md section 5): a hard-attached receiver that is not a simulated
     // proxy, sitting exactly on an unturned, unscaled, unpivoted base, gets a zero relative pose; any other is the full
     // inverse's `NotRead`.
-    if hard && !simulated && !identity(vm, receiver, new)? {
+    // BL2_MMO fork: under the host's switch, an unscaled, unpivoted base takes `crate::fork_pose`'s rigid maths for
+    // both the hard-attach inverse and the turned-base rotation (the commit computes it).
+    let fork = crate::fork_pose::on(vm) && unscaled(vm, new)?;
+    if hard && !simulated && !fork && !identity(vm, receiver, new)? {
         return Err(NotYet::not_read(HARD_ATTACH, RECORD).into());
     }
     let pose = !hard || !simulated;
-    if pose {
+    if pose && !fork {
         let base_rotation = structure(vm, new, "Rotation")?;
         let rotation = structure(vm, receiver, "Rotation")?;
         if !is_zero_rotation(vm, &base_rotation)? || !is_normalised(vm, &rotation) {
@@ -289,6 +292,28 @@ fn vector_is(vm: &Vm, v: &Value, want: f32, what: &str) -> Result<bool, VmError>
 /// Section 5's identity case (module documentation): the receiver's `Location` and `Rotation` equal the base's, the
 /// base's `Rotation` zero, `DrawScale` 1, `DrawScale3D` (1, 1, 1) and `PrePivot` zero. The base's three scale fields
 /// must be declared (a float and two structs), else `VmError::Script`. Reads only.
+/// BL2_MMO fork: the base's scale (`DrawScale x DrawScale3D`) and `PrePivot`, when the scale is finite and non-zero on
+/// every axis (the fork pose's condition); None otherwise.
+fn base_scale(vm: &Vm, new: ObjRef) -> Result<Option<([f64; 3], [f64; 3])>, VmError> {
+    let scale = match field(vm, new, "DrawScale")? {
+        (PropKind::Float, Value::Float(f)) => f64::from(f),
+        _ => return Ok(None),
+    };
+    let (Some(s3), Some(pivot)) = (
+        crate::fork_pose::vector(&structure(vm, new, "DrawScale3D")?),
+        crate::fork_pose::vector(&structure(vm, new, "PrePivot")?),
+    ) else {
+        return Ok(None);
+    };
+    let s = [scale * s3[0], scale * s3[1], scale * s3[2]];
+    let ok = s.iter().chain(pivot.iter()).all(|x| x.is_finite()) && s.iter().all(|x| *x != 0.0);
+    Ok(ok.then_some((s, pivot)))
+}
+
+fn unscaled(vm: &Vm, new: ObjRef) -> Result<bool, VmError> {
+    Ok(base_scale(vm, new)?.is_some())
+}
+
 fn identity(vm: &Vm, receiver: ObjRef, new: ObjRef) -> Result<bool, VmError> {
     let scale = match field(vm, new, "DrawScale")? {
         (PropKind::Float, Value::Float(f)) => f,
@@ -427,7 +452,31 @@ fn commit(vm: &mut Vm, receiver: ObjRef, plan: &Plan) -> Result<(), VmError> {
         && !flag(vm, new, "bWorldGeometry")?
     {
         // Step 8.
-        if pose {
+        if pose && crate::fork_pose::on(vm) && unscaled(vm, new)? {
+            // BL2_MMO fork (crate::fork_pose): the rotation in the base's frame; the location as the note's first
+            // computation (location minus the base's), then for a hard-attached receiver that is not a simulated proxy
+            // the full inverse, which overwrites it.
+            use crate::fork_pose as fp;
+            let (loc_v, base_loc_v) = (structure(vm, receiver, "Location")?, structure(vm, new, "Location")?);
+            let (rot_v, base_rot_v) = (structure(vm, receiver, "Rotation")?, structure(vm, new, "Rotation")?);
+            let (Some(loc), Some(base_loc), Some(rot), Some(base_rot)) =
+                (fp::vector(&loc_v), fp::vector(&base_loc_v), fp::rotation(&rot_v), fp::rotation(&base_rot_v))
+            else {
+                return Err(script("the relative pose: a Location or Rotation of another shape".into()));
+            };
+            let hard = flag(vm, receiver, "bHardAttach")?;
+            let simulated = role_is(vm, receiver, "ROLE_SimulatedProxy")?;
+            let (scale, pivot) = base_scale(vm, new)?.unwrap_or(([1.0; 3], [0.0; 3]));
+            let local = if hard && !simulated {
+                fp::local_location(base_rot, base_loc, loc, scale, pivot)
+            } else {
+                [loc[0] - base_loc[0], loc[1] - base_loc[1], loc[2] - base_loc[2]]
+            };
+            let old_rel = structure(vm, receiver, "RelativeLocation")?;
+            write(vm, receiver, "RelativeLocation", fp::with_vector(&old_rel, local))?;
+            let old_rot = structure(vm, receiver, "RelativeRotation")?;
+            write(vm, receiver, "RelativeRotation", fp::with_rotation(&old_rot, fp::local_rotation(base_rot, rot)))?;
+        } else if pose {
             let relative = minus(vm, &structure(vm, receiver, "Location")?, &structure(vm, new, "Location")?);
             write(vm, receiver, "RelativeLocation", relative)?;
             let rotation = structure(vm, receiver, "Rotation")?;

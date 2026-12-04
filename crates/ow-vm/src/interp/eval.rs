@@ -696,7 +696,36 @@ fn instance_place(vm: &mut Vm, f: &mut Frame, reference: i32, ctx: Ctx) -> Resul
     if !loaded_for_read(vm, object, f.path())? {
         return Ok(Place::Temp(Value::None));
     }
+    if let Some(v) = header_field(vm, object, decl.name)? {
+        return Ok(Place::Temp(v));
+    }
     property_place(vm, object, decl.name)
+}
+
+/// BL2_MMO fork: `Core.Object`'s `Class`, `Outer` and `Name` are the object's own header (stock UE3: every object's
+/// intrinsic fields), not stored slots, so a script read answers them from the heap object: its class, its outer, its
+/// name. `Spawn(Archetype.Class, ..., Archetype)` (the player pawn's spawn) reads `Class` this way. Off only; a write
+/// to one goes to a temporary and is dropped (they are `const` in script). UNVERIFIED only in that no live read was
+/// compared; the fields' meaning is the engine's own.
+fn header_field(vm: &Vm, object: ObjRef, name: ow_object::ids::NameId) -> Result<Option<Value>, VmError> {
+    if vm.parity != ParityMode::Off {
+        return Ok(None);
+    }
+    let text = vm.space.names.text(name);
+    if !matches!(&*text, "Class" | "Outer" | "Name") {
+        return Ok(None);
+    }
+    // Only the field `Core.Object` declares (a subclass's own field of that name is an ordinary property).
+    let Some(core) = vm.space.classes.by_path("Core.Object") else { return Ok(None) };
+    let x = vm.space.heap.get(object)?;
+    if vm.space.classes.prop(x.class, name) != vm.space.classes.prop(core, name) {
+        return Ok(None);
+    }
+    Ok(Some(match &*text {
+        "Class" => Value::Class(Some(x.class)),
+        "Outer" => Value::Object(x.outer),
+        _ => Value::Name(x.name),
+    }))
 }
 
 fn property_place(vm: &Vm, object: ObjRef, name: ow_object::ids::NameId) -> Result<Place, VmError> {

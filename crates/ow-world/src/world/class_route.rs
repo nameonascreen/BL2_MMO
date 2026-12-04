@@ -252,7 +252,64 @@ fn load_now(vm: &mut Vm, path: &str) -> Result<Option<ObjRef>, VmError> {
     let loaded = vm.defs.ensure_loaded(&mut vm.space, o);
     vm.log.extend(vm.defs.take_log());
     loaded.map_err(|e| bad(LOAD_ASYNC, e.to_string()))?;
+    load_whole_package(vm, o);
     Ok(Some(o))
+}
+
+/// BL2_MMO fork: every export of the package holding `o`, loaded through the store, as the game loads a streamed
+/// character package whole before its pawn is made (the pawn's body composition reads its tree and components
+/// without loading). An export the store refuses is left as it is (its own readers meet the refusal). UNVERIFIED as
+/// to the order of the loads.
+pub fn load_whole_package(vm: &mut Vm, o: ObjRef) {
+    let Ok(x) = vm.space.heap.get(o) else { return };
+    let package = match x.origin {
+        ow_object::heap::Origin::Export { package, .. } | ow_object::heap::Origin::Resource { package, .. } => package,
+        _ => return,
+    };
+    let count = vm.defs.packages().get(package).exports.len();
+    for k in 1..=count {
+        let Ok(r) = i32::try_from(k) else { break };
+        let Ok(Some(handle)) = vm.defs.resolve_ref(&mut vm.space, package, r) else { continue };
+        let _ = vm.defs.load(&mut vm.space, handle);
+    }
+    vm.log.extend(vm.defs.take_log());
+    load_reachable(vm, o);
+}
+
+/// The most objects [`load_reachable`] loads (a Rust-only bound).
+const MAX_REACHABLE: usize = 50_000;
+
+/// BL2_MMO fork: every definition reachable from `root` through object references (in slots, arrays and structs),
+/// loaded through the store, breadth first, at most [`MAX_REACHABLE`]: what the game has resident once a character's
+/// packages are loaded. A refused load is left as it is.
+pub fn load_reachable(vm: &mut Vm, root: ObjRef) {
+    fn refs(v: &Value, out: &mut Vec<ObjRef>) {
+        match v {
+            Value::Object(Some(o)) | Value::Interface(Some(o)) => out.push(*o),
+            Value::Array(items) => items.iter().for_each(|i| refs(i, out)),
+            Value::Struct(s) => s.fields.iter().for_each(|i| refs(i, out)),
+            _ => {}
+        }
+    }
+    let mut seen = std::collections::BTreeSet::from([root]);
+    let mut queue = std::collections::VecDeque::from([root]);
+    while let Some(o) = queue.pop_front() {
+        if seen.len() > MAX_REACHABLE {
+            break;
+        }
+        if vm.defs.is_unloaded(&vm.space, o) {
+            let _ = vm.defs.ensure_loaded(&mut vm.space, o);
+        }
+        let Ok(x) = vm.space.heap.get(o) else { continue };
+        let mut next = Vec::new();
+        x.slots.iter().for_each(|v| refs(v, &mut next));
+        for n in next {
+            if seen.insert(n) {
+                queue.push_back(n);
+            }
+        }
+    }
+    vm.log.extend(vm.defs.take_log());
 }
 
 // WillowPlayerPawnDataManager.LoadPlayerPawnDataAsync(...) (module documentation).
