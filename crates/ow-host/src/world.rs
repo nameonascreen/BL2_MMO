@@ -386,9 +386,26 @@ fn step(world: &mut World, frame: &mut WorldFrame, dt: f32) {
         if let Some(mut k) = taken {
             k.run(&mut world.vm, dt_dilated);
             frame.kismet = k.report.lines();
+            // The fork's pending class switch (`controller::apply_pending_class_switch`).
+            let switched = controller::apply_pending_class_switch(&mut world.vm);
+            if !matches!(switched, Ok(0)) {
+                let key = match switched {
+                    Ok(_) => "class switch applied".to_string(),
+                    Err(e) => format!("class switch stopped: {}", e.to_string().lines().next().unwrap_or_default()),
+                };
+                if let Some(n) = world.vm.service::<host_noops::HostNoops>() {
+                    if let Ok(mut n) = n.try_borrow_mut() {
+                        *n.calls.entry(key).or_default() += 1;
+                    }
+                }
+            }
             // The fork's WillowPauseTicker timers, on the real (undilated) delta (`pause_ticker`).
             if let Err(e) = pause_ticker::tick(&mut world.vm, if dt.is_finite() { dt } else { 0.0 }) {
-                frame.kismet.push(format!("pause ticker stopped: {e}"));
+                if let Some(n) = world.vm.service::<host_noops::HostNoops>() {
+                    if let Ok(mut n) = n.try_borrow_mut() {
+                        *n.calls.entry(format!("pause ticker stopped: {}", e.to_string().lines().next().unwrap_or_default())).or_default() += 1;
+                    }
+                }
             }
             if let Some(n) = world.vm.service::<host_noops::HostNoops>() {
                 if let Ok(n) = n.try_borrow() {

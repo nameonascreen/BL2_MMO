@@ -243,6 +243,18 @@ fn in_memory(vm: &mut Vm, path: &str, class: ClassId) -> Result<Option<ObjRef>, 
     Ok(None)
 }
 
+/// BL2_MMO fork: the object at `path`, loaded through the definition store, or None when no package holds it.
+fn load_now(vm: &mut Vm, path: &str) -> Result<Option<ObjRef>, VmError> {
+    let Ok(parsed) = ObjectPath::parse(path) else { return Ok(None) };
+    let found = vm.defs.find(&mut vm.space, &parsed);
+    vm.log.extend(vm.defs.take_log());
+    let Some(o) = found.map_err(|e| bad(LOAD_ASYNC, e.to_string()))? else { return Ok(None) };
+    let loaded = vm.defs.ensure_loaded(&mut vm.space, o);
+    vm.log.extend(vm.defs.take_log());
+    loaded.map_err(|e| bad(LOAD_ASYNC, e.to_string()))?;
+    Ok(Some(o))
+}
+
 // WillowPlayerPawnDataManager.LoadPlayerPawnDataAsync(...) (module documentation).
 fn load_async(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let path = text_arg(c, 0, LOAD_ASYNC)?;
@@ -293,10 +305,17 @@ fn load_async(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         Err(VmError::NotYet(_)) => None,
         Err(e) => return Err(e),
     };
+    // BL2_MMO fork: a miss takes the note's "loads at once" branch (section 3 step 4 names an engine flag for it, beside
+    // the queued load): the path is loaded through the definition store now and the report goes out at once below.
+    // Which branch the game takes, and so when the report comes, is not read: UNVERIFIED (docs/fork/FORK_NOTES.md).
+    let found = match found {
+        Some(f) => Some(f),
+        None => load_now(c.vm, &path)?,
+    };
     let Some(found) = found else {
         return Err(not_read(format!(
-            "LoadPlayerPawnDataAsync of {path}, not in memory (the engine flag that loads at once, and the queued \
-             asynchronous load and its report; NATIVE_PLAYER_CLASS.md section 3 step 4)"
+            "LoadPlayerPawnDataAsync of {path}: no installed package holds it (the note's retry is not read; \
+             NATIVE_PLAYER_CLASS.md section 3 step 4)"
         )));
     };
     // 3. Found: the report at once, to a context that implements IStreamingDataEvent.

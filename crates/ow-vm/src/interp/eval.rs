@@ -509,7 +509,8 @@ fn run(vm: &mut Vm, f: &mut Frame, script: &Code) -> Result<(), VmError> {
                     pc = target(f, script, s.words[0])?;
                 }
             }
-            op::SWITCH => {
+            // 0x03 (`op::SWITCH_SIZED`, BL2_MMO fork): the switched value is its first child too.
+            op::SWITCH | op::SWITCH_SIZED => {
                 f.switch_value = eval(vm, f, &s.kids[0], f.this)?;
                 pc += 1;
             }

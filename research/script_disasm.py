@@ -64,7 +64,7 @@ class DecodeError(Exception):
 # Anything needing logic (strings, label table, conditionals) is handled in Decoder.expression().
 SIMPLE = {
     0x00: ("LocalVariable", "r"), 0x01: ("InstanceVariable", "r"), 0x02: ("DefaultVariable", "r"),
-    0x03: ("StateVariable", "r"), 0x48: ("LocalOutVariable", "r"),
+    0x03: ("SwitchSized", "Ei"), 0x48: ("LocalOutVariable", "r"),
     0x04: ("Return", "E"), 0x05: ("Switch", "rbE"),  # property reference of the switched value, u8, then the value (trial-fitted)
     0x06: ("Jump", "w"), 0x07: ("JumpIfNot", "wE"), 0x08: ("Stop", ""), 0x09: ("Assert", "wbE"),
     0x0B: ("Nothing", ""), 0x0D: ("GotoLabel", "E"), 0x0E: ("EatReturnValue", "r"),
@@ -86,7 +86,7 @@ SIMPLE = {
     0x49: ("DefaultParmValue", "wE"), 0x4A: ("EmptyParmValue", ""), 0x4B: ("InstanceDelegate", "n"),
     0x51: ("InterfaceContext", "E"), 0x52: ("InterfaceCast", "rE"), 0x53: ("EndOfScript", ""),
     0x54: ("DynArrayAdd", "EP"), 0x55: ("DynArrayAddItem", "EwP"), 0x56: ("DynArrayRemoveItem", "EwP"),
-    0x57: ("DynArrayInsertItem", "EP"), 0x58: ("DynArrayIterator", "EEbEw"), 0x59: ("DynArraySort", "EP"),
+    0x57: ("DynArrayInsertItem", "EwP"), 0x58: ("DynArrayIterator", "EEbEw"), 0x59: ("DynArraySort", "EP"),
     0x5A: ("FilterEditorOnly", "w"),
     # Not in the set the format's public descriptions list; present in this build. Each carries one i32 that is
     # NOT an object reference (a least-squares fit of the header's in-memory size against reference counts,

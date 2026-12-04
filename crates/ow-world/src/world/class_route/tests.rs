@@ -389,13 +389,7 @@ fn load_async_without_a_package_part_and_the_rest_is_not_yet() {
         None
     )));
     assert_eq!(x.got(context), empty);
-    // Held by a package but not loaded, and held by nothing: the load and its report are not read.
-    assert!(not_read(&x.load_async(
-        manager,
-        "GearboxFramework.ToyOther",
-        Some(context),
-        None
-    )));
+    // Held by nothing: the retry is not read, and no report.
     assert!(not_read(&x.load_async(
         manager,
         "GearboxFramework.Missing",
@@ -403,6 +397,9 @@ fn load_async_without_a_package_part_and_the_rest_is_not_yet() {
         None
     )));
     assert_eq!(x.got(context), empty, "no report");
+    // BL2_MMO fork: held by a package but not loaded takes the "loads at once" branch: loaded, and reported at once.
+    x.load_async(manager, "GearboxFramework.ToyOther", Some(context), None).unwrap();
+    assert_ne!(x.got(context), empty, "reported at once");
     // In memory, but the context does not implement the interface: a "no" is not proven here.
     x.load("GearboxFramework.ToyPawn");
     let bystander = x.make("ToyBystander");

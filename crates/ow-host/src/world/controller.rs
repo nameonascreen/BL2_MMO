@@ -10,7 +10,10 @@
 //!   BL2): the stock rule's no-camera case only. With no `PlayerCamera`, `ViewTarget` becomes the argument, or the
 //!   controller itself for None. With a `PlayerCamera` set, the camera's own view-target change (its blend by the
 //!   transition parameters) is `NotYet { NotRead }`. Any other part of BL2's native (a notification, a replicated
-//!   call) is not done.
+//!   call) is not done. `PlayerController.GetViewTarget()`: the same no-camera case, `ViewTarget`, or the controller for
+//!   None; with a `PlayerCamera`, `NotYet { NotRead }`. `WillowPlayerController.GetPlayerViewPoint(out Location, out
+//!   Rotation, ...)`: with no camera, the view target's `Location` and the controller's `Rotation` (a placeholder for
+//!   the stock no-camera view; the pawn's eye height is not added); with a camera, `NotYet { NotRead }`.
 //! - `GearboxGlobals.GetPlatform()`: the entry `GBXPlatform_PC` of the return value's own enum (`EGBXPlatform`), found
 //!   by name: this engine runs on the player's PC install. A return type without that entry is a typed error.
 //! - `GameInfo.GetNextPlayerID()`: stock UE3's rule as remembered (no record here): 256, or one past the highest
@@ -34,6 +37,48 @@
 //! - The `GearboxGlobals` manager getters of [`GEARBOX_GLOBALS_GETTERS`]: the globals object's field of the same name
 //!   (`GetGFxManager` gives `TheGFxManager`), as upstream's `WillowGlobals` getters answer theirs (`ow_combat::go_down`).
 //!   Whether a native creates its manager when the field is None is not read.
+//! - `WillowHUD.GetHUDMovie()` and `WillowPlayerController.GetHUDMovie()`: the HUD's `HUDMovie` field (the controller's
+//!   through its `myHUD`), or None with no HUD. By name and field (UNVERIFIED); most script callers null-check it.
+//! - `Actor.IsInPersistentLevel(bIncludeLevelStreamingPersistent)`: whether the actor's level is the persistent one. A
+//!   placed actor's outer is its level file's level and the persistent level is the world info's outer; an actor with
+//!   no outer was spawned, which puts it in the persistent level (stock UE3). With the argument set and the answer
+//!   false, `NotYet { NotRead }` (which streamed levels count as persistent is not read).
+//! - `WillowGameInfo.SetRestartPlayerAfterLogin(PlayerIndex, bRestart)` and `ShouldRestartPlayerAfterLogin(PlayerIndex)`:
+//!   a per-player flag kept across map loads ([`RestartAfterLogin`]). The front end sets it when it opens a level for
+//!   play (`WillowPlayerController.openlArg`); the host's launch straight into a map stands for that open, so player 0
+//!   starts with it set (a harness input, UNVERIFIED). Other players start clear.
+//! - `WillowPlayerPawnDataManager.LoadPlayerPawnData(Path, ...)`: the object at the full path `Path`, found in the
+//!   installed packages and loaded through the store, or None when no package holds it. The family's natives are not
+//!   read (NATIVE_PAWN_DATA.md); this is the synchronous load its name and its one caller (`RestartAfterLogin`, which
+//!   passes the player class's pawn archetype path) describe. UNVERIFIED.
+//! - `WorldInfo.IsMenuLevel(MapName)`: whether the map (the current one for an empty name) is the install's front-end
+//!   map, `Menumap` (compared without case). By the installed file's name; UNVERIFIED.
+//! - `MissionTracker.IsDataValid()`: the tracker's `bDataValidated`, nothing else (NATIVE_CONTROLLER_HELPERS.md, "who sets
+//!   it" still open: `ValidateData` is its only writer). Keep-existing: `ow_mission`'s bridge wins where it is registered.
+//! - `UIRoot.GetDataStoreFieldValue(Markup, out FieldValue, Owner)`: for a `<Registry:...>` markup, false with the out
+//!   value untouched: the registry data store starts empty in a fresh run and nothing here writes it (the front end
+//!   writes keys such as `HardcoreMode` when the player picks them). Any other data store is `NotYet { NotRead }`.
+//! - `UIInteraction.GetPlayerCount()`: the engine's local players: the world's list, or 1 before login (the map route
+//!   makes the one local player first). More than one is not modelled.
+//! - **The engine's player objects** ([`set_up_engine_players`], before the map load): NATIVE_MAP_LOAD.md 6.1 reads the
+//!   start-up script: `GameViewportClient.Init` ends with `CreateInitialPlayer`, which makes the local player, sets its
+//!   `ViewportClient` and appends it to `Engine.GamePlayers`. Here: a viewport client (the engine's
+//!   `GameViewportClientClass`, else the class its `GameViewportClientClassName` names, else `Engine.GameViewportClient`)
+//!   with the engine as outer, in `GameEngine.GameViewport`; the local player's `ViewportClient`; `GamePlayers` =
+//!   [the local player]; and the viewport's UI controller (its `UIControllerClass`, the viewport as outer, in
+//!   `UIController`), the stock UE3 viewport's creation (a placeholder). `UIRoot.GetCurrentUIController()` answers
+//!   that controller.
+//! - `WillowGameInfo.GetBlackMarketUpgradeManager()`: the game info's `GlobalBlackMarketUpgradeManager`, spawned (an
+//!   actor of the field's declared class, owned by the game info) and stored when it is None: its one script caller
+//!   (`WillowGameInfo.PostBeginPlay`) calls through the answer without a None check. Create-on-first-use is by fit.
+//! - `GameViewportClient.GetViewportSize(out Size)`: the host window's size ([`ViewportSize`], the default window until
+//!   the app sets it).
+//! - **The pending class switch** ([`apply_pending_class_switch`], once per host frame): `RestartAfterLogin`'s report
+//!   (`RunStreamingDataEvent`) only records `PendingClassSwitchDefinition` and `PendingClassSwitchPawnArchetype`; no
+//!   script reads the first, so a native (by fit, the controller's tick) acts on it. The script that applies a switch is
+//!   `SwitchPlayerClass` (it restarts the player and clears the pending archetype on success). Here, for each local
+//!   controller with both set: `SwitchPlayerClass(PendingClassSwitchDefinition)`, then the definition is cleared. An
+//!   inference, UNVERIFIED; each call is counted in the report.
 //! - `PlayerController.IsPrimaryPlayer()`: with at most one local player (single player, no split screen) the
 //!   controller is the primary one: true. With more, `NotYet { NotRead }` (the split-screen index rule is not read).
 //! - `PlayerController.IsSplitscreenPlayer(out SplitscreenPlayerIndex)`: with at most one local player, false, and the
@@ -97,6 +142,105 @@ fn set_view_target(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     }
     vm.space.write(me, PropAddr::scalar(view), Value::Object(Some(target)))?;
     Ok(Value::None)
+}
+
+/// One host frame of the pending class switch (module notes). Returns how many switches ran.
+pub fn apply_pending_class_switch(vm: &mut Vm) -> Result<usize, VmError> {
+    let players: Vec<ObjRef> = vm
+        .service::<ow_world::actors::Actors>()
+        .and_then(|a| a.try_borrow().ok().map(|a| a.local_players().to_vec()))
+        .unwrap_or_default();
+    let mut n = 0;
+    for pc in players {
+        let def = object_field(vm, pc, "PendingClassSwitchDefinition")?;
+        let arch = object_field(vm, pc, "PendingClassSwitchPawnArchetype")?;
+        let (Some(def), Some(_)) = (def, arch) else { continue };
+        write_field(vm, pc, "PendingClassSwitchDefinition", Value::Object(None))?;
+        ow_world::actors::send_event(vm, pc, "SwitchPlayerClass", vec![Value::Object(Some(def))])?;
+        n += 1;
+    }
+    Ok(n)
+}
+
+/// The host's render size for `GetViewportSize`, in pixels.
+#[derive(Debug)]
+pub struct ViewportSize(pub u32, pub u32);
+
+/// The UI controller [`set_up_engine_players`] made, for `UIRoot.GetCurrentUIController`.
+#[derive(Debug, Default)]
+pub struct UiController(pub Option<ObjRef>);
+
+fn class_value(vm: &Vm, o: ObjRef, name: &str) -> Option<ow_object::ids::ClassId> {
+    let class = vm.space.heap.get(o).ok()?.class;
+    let p = vm.space.prop(class, name)?;
+    match vm.space.read(o, PropAddr::scalar(p)).ok()? {
+        Value::Class(c) => *c,
+        _ => None,
+    }
+}
+
+fn write_field(vm: &mut Vm, o: ObjRef, name: &str, v: Value) -> Result<(), VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    let p = vm
+        .space
+        .prop(class, name)
+        .ok_or_else(|| VmError::Script { function: "the engine's player objects".into(), message: format!("no {name}") })?;
+    vm.space.write(o, PropAddr::scalar(p), v)?;
+    Ok(())
+}
+
+/// The engine's player objects (module notes): the viewport client, `GamePlayers` and the UI controller.
+pub fn set_up_engine_players(vm: &mut Vm, player: ObjRef) -> Result<(), VmError> {
+    let Some(engine) = vm.service::<ow_world::world::online::EngineObject>().and_then(|e| e.try_borrow().ok().map(|e| e.0)) else {
+        return Err(ow_core::NotYet::not_read("the engine's player objects with no engine object", "docs/fork/FORK_NOTES.md").into());
+    };
+    let viewport_class = match class_value(vm, engine, "GameViewportClientClass") {
+        Some(c) => c,
+        None => {
+            let named = {
+                let class = vm.space.heap.get(engine)?.class;
+                vm.space.prop(class, "GameViewportClientClassName").and_then(|p| match vm.space.read(engine, PropAddr::scalar(p)).ok()? {
+                    Value::Str(s) if !s.is_empty() => Some(s.to_string()),
+                    _ => None,
+                })
+            };
+            match named.and_then(|n| vm.find_class(&n).ok()) {
+                Some(c) => c,
+                None => vm.find_class("Engine.GameViewportClient")?,
+            }
+        }
+    };
+    let viewport = ow_vm::interp::instantiate_from_defaults(vm, viewport_class)?;
+    vm.space.heap.get_mut(viewport)?.outer = Some(engine);
+    write_field(vm, engine, "GameViewport", Value::Object(Some(viewport)))?;
+    write_field(vm, player, "ViewportClient", Value::Object(Some(viewport)))?;
+    write_field(vm, engine, "GamePlayers", Value::Array(std::rc::Rc::new(vec![Value::Object(Some(player))])))?;
+    if let Some(ui_class) = class_value(vm, viewport, "UIControllerClass") {
+        let ui = ow_vm::interp::instantiate_from_defaults(vm, ui_class)?;
+        vm.space.heap.get_mut(ui)?.outer = Some(viewport);
+        write_field(vm, viewport, "UIController", Value::Object(Some(ui)))?;
+        if let Some(s) = vm.service::<UiController>() {
+            s.try_borrow_mut().map_err(|_| VmError::ServiceBorrowed("UiController"))?.0 = Some(ui);
+        }
+    }
+    vm.space.heap.note_write();
+    Ok(())
+}
+
+/// The startup-teleporter flag (`WillowGameInfo.Should/SetStartupTeleporterAttributeInitialization`): the front end's
+/// `LaunchSaveGameEx` sets it when it launches a game and `WillowGameInfo.PostBeginPlay` clears it after use; the host's
+/// launch stands for that launch, so it starts set (a harness input, UNVERIFIED).
+#[derive(Debug)]
+pub struct StartupTeleporter(pub bool);
+
+/// The restart-after-login flags by player index (module notes).
+#[derive(Debug)]
+pub struct RestartAfterLogin(pub std::collections::BTreeMap<i32, bool>);
+
+impl Default for RestartAfterLogin {
+    fn default() -> Self {
+        RestartAfterLogin(std::collections::BTreeMap::from([(0, true)]))
+    }
 }
 
 /// `GearboxGlobals` getters and the field each returns (module notes).
@@ -261,8 +405,175 @@ fn find_seq_objects_by_class(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     Ok(Value::None)
 }
 
+fn object_field(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    match vm.space.prop(class, name) {
+        Some(p) => match vm.space.read(o, PropAddr::scalar(p))? {
+            Value::Object(x) => Ok(*x),
+            other => Err(VmError::Script { function: name.into(), message: format!("{name} holds {}", other.kind_name()) }),
+        },
+        None => Ok(None),
+    }
+}
+
 pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     use ow_combat::hit::bind_fn;
+    if vm.service::<ViewportSize>().is_none() {
+        vm.add_service(ViewportSize(crate::app::WINDOW_SIZE.0, crate::app::WINDOW_SIZE.1))?;
+    }
+    bind_fn(vm, "Engine.GameViewportClient.GetViewportSize", |c| {
+        let (w, h) = c.vm.service::<ViewportSize>().and_then(|v| v.try_borrow().ok().map(|v| (v.0, v.1))).unwrap_or(crate::app::WINDOW_SIZE);
+        let mut v = c.arg(0)?.clone();
+        let Value::Struct(sv) = &mut v else {
+            return Err(VmError::Script { function: "GetViewportSize".into(), message: "the size is not a struct".into() });
+        };
+        let ty = sv.ty;
+        let layout = c.vm.space.classes.struct_layout(ty).cloned();
+        let x = c.vm.space.names.find("X");
+        let y = c.vm.space.names.find("Y");
+        if let (Some(l), Some(x), Some(y)) = (layout, x, y) {
+            let m = std::rc::Rc::make_mut(sv);
+            if let Some((i, _)) = l.field(x) {
+                m.fields[i as usize] = Value::Float(w as f32);
+            }
+            if let Some((i, _)) = l.field(y) {
+                m.fields[i as usize] = Value::Float(h as f32);
+            }
+        }
+        c.set_out(0, v)?;
+        Ok(Value::None)
+    })?;
+    bind_fn(vm, "WillowGame.WillowGameInfo.GetBlackMarketUpgradeManager", |c| {
+        let err = |m: &str| VmError::Script { function: "GetBlackMarketUpgradeManager".into(), message: m.into() };
+        let me = c.this.ok_or_else(|| err("no game info"))?;
+        let class = c.vm.space.heap.get(me)?.class;
+        let p = c.vm.space.prop(class, "GlobalBlackMarketUpgradeManager").ok_or_else(|| err("no GlobalBlackMarketUpgradeManager"))?;
+        if let Value::Object(Some(m)) = c.vm.space.read(me, PropAddr::scalar(p))? {
+            return Ok(Value::Object(Some(*m)));
+        }
+        let decl = c.vm.space.classes.decl(p).cloned().ok_or_else(|| err("no declaration"))?;
+        let ow_object::layout::PropKind::Object { class: made_class } = decl.kind else { return Err(err("not an object field")) };
+        let mut req = ow_world::actors::SpawnRequest::new(Some(made_class));
+        req.owner = Some(me);
+        let made = ow_world::actors::spawn(c.vm, me, &req)?;
+        c.vm.space.write(me, PropAddr::scalar(p), Value::Object(made))?;
+        Ok(Value::Object(made))
+    })?;
+    if vm.service::<UiController>().is_none() {
+        vm.add_service(UiController::default())?;
+    }
+    bind_fn(vm, "Engine.UIRoot.GetCurrentUIController", |c| {
+        Ok(Value::Object(c.vm.service::<UiController>().and_then(|u| u.try_borrow().ok().and_then(|u| u.0))))
+    })?;
+    if vm.service::<StartupTeleporter>().is_none() {
+        vm.add_service(StartupTeleporter(true))?;
+    }
+    bind_fn(vm, "WillowGame.WillowGameInfo.ShouldInitializeStartupTeleporterAttribute", |c| {
+        Ok(Value::Bool(c.vm.service::<StartupTeleporter>().and_then(|f| f.try_borrow().ok().map(|f| f.0)).unwrap_or(false)))
+    })?;
+    bind_fn(vm, "WillowGame.WillowGameInfo.SetStartupTeleporterAttributeInitialization", |c| {
+        let b = ow_combat::hit::arg_truth(c, 0)?;
+        if let Some(f) = c.vm.service::<StartupTeleporter>() {
+            f.try_borrow_mut().map_err(|_| VmError::ServiceBorrowed("StartupTeleporter"))?.0 = b;
+        }
+        Ok(Value::None)
+    })?;
+    if vm.service::<RestartAfterLogin>().is_none() {
+        vm.add_service(RestartAfterLogin::default())?;
+    }
+    bind_fn(vm, "WillowGame.WillowGameInfo.ShouldRestartPlayerAfterLogin", |c| {
+        let i = ow_combat::hit::arg_number(c, 0)? as i32;
+        let flags = c.vm.service::<RestartAfterLogin>();
+        Ok(Value::Bool(flags.and_then(|f| f.try_borrow().ok().and_then(|f| f.0.get(&i).copied())).unwrap_or(false)))
+    })?;
+    bind_fn(vm, "WillowGame.WillowGameInfo.SetRestartPlayerAfterLogin", |c| {
+        let i = ow_combat::hit::arg_number(c, 0)? as i32;
+        let b = ow_combat::hit::arg_truth(c, 1)?;
+        if let Some(f) = c.vm.service::<RestartAfterLogin>() {
+            f.try_borrow_mut().map_err(|_| VmError::ServiceBorrowed("RestartAfterLogin"))?.0.insert(i, b);
+        }
+        Ok(Value::None)
+    })?;
+    bind_fn(vm, "WillowGame.WillowPlayerPawnDataManager.LoadPlayerPawnData", |c| {
+        let path = match c.arg(0)? {
+            Value::Str(s) => s.to_string(),
+            other => return Err(VmError::Script { function: "LoadPlayerPawnData".into(), message: format!("the path holds {}", other.kind_name()) }),
+        };
+        let Ok(parsed) = ow_core::ObjectPath::parse(&path) else { return Ok(Value::Object(None)) };
+        let vm = &mut *c.vm;
+        let found = vm.defs.find(&mut vm.space, &parsed);
+        vm.log.extend(vm.defs.take_log());
+        let Some(o) = found.map_err(|e| VmError::Script { function: "LoadPlayerPawnData".into(), message: e.to_string() })? else {
+            return Ok(Value::Object(None));
+        };
+        let loaded = vm.defs.ensure_loaded(&mut vm.space, o);
+        vm.log.extend(vm.defs.take_log());
+        loaded.map_err(|e| VmError::Script { function: "LoadPlayerPawnData".into(), message: e.to_string() })?;
+        Ok(Value::Object(Some(o)))
+    })?;
+    bind_fn(vm, "Engine.WorldInfo.IsMenuLevel", |c| {
+        let given = match c.arg(0)? {
+            Value::Str(s) => s.to_string(),
+            _ => String::new(),
+        };
+        let name = if given.is_empty() {
+            let info = c.vm.service::<ow_world::actors::Actors>().and_then(|a| a.try_borrow().ok().and_then(|a| a.world_info()));
+            info.map(|w| ow_attr::eval::object_path(&c.vm.space, w)).unwrap_or_default().split('.').next().unwrap_or_default().to_string()
+        } else {
+            given
+        };
+        Ok(Value::Bool(name.eq_ignore_ascii_case("Menumap")))
+    })?;
+    bind_fn(vm, "WillowGame.MissionTracker.IsDataValid", |c| {
+        let me = c.this.ok_or_else(|| VmError::Script { function: "MissionTracker.IsDataValid".into(), message: "no tracker".into() })?;
+        let class = c.vm.space.heap.get(me)?.class;
+        let p = c.vm.space.prop(class, "bDataValidated").ok_or_else(|| VmError::Script {
+            function: "MissionTracker.IsDataValid".into(),
+            message: "the tracker declares no bDataValidated".into(),
+        })?;
+        Ok(c.vm.space.read(me, PropAddr::scalar(p))?.clone())
+    })?;
+    bind_fn(vm, "Engine.UIRoot.GetDataStoreFieldValue", |c| {
+        let markup = match c.arg(0)? {
+            Value::Str(s) => s.to_string(),
+            _ => String::new(),
+        };
+        if markup.to_ascii_lowercase().starts_with("<registry:") {
+            return Ok(Value::Bool(false));
+        }
+        Err(ow_core::NotYet::not_read(format!("UIRoot.GetDataStoreFieldValue of {markup}"), "docs/fork/FORK_NOTES.md").into())
+    })?;
+    bind_fn(vm, "Engine.UIInteraction.GetPlayerCount", |c| {
+        let n = c.vm.service::<ow_world::actors::Actors>().and_then(|a| a.try_borrow().ok().map(|a| a.local_players().len())).unwrap_or(0);
+        Ok(Value::Int(i32::try_from(n.max(1)).unwrap_or(1)))
+    })?;
+    bind_fn(vm, "Engine.Actor.IsInPersistentLevel", |c| {
+        let me = c.this.ok_or_else(|| VmError::Script { function: "Actor.IsInPersistentLevel".into(), message: "no actor".into() })?;
+        let info = c.vm.service::<ow_world::actors::Actors>().and_then(|a| a.try_borrow().ok().and_then(|a| a.world_info()));
+        let Some(info) = info else {
+            return Err(ow_core::NotYet::not_read("Actor.IsInPersistentLevel with no world", "docs/fork/FORK_NOTES.md").into());
+        };
+        let outer = c.vm.space.heap.get(me)?.outer;
+        let persistent = c.vm.space.heap.get(info)?.outer;
+        let answer = outer.is_none() || outer == persistent;
+        if !answer && ow_combat::hit::arg_truth(c, 0)? {
+            return Err(ow_core::NotYet::not_read(
+                "Actor.IsInPersistentLevel counting streamed levels as persistent",
+                "docs/fork/FORK_NOTES.md",
+            )
+            .into());
+        }
+        Ok(Value::Bool(answer))
+    })?;
+    bind_fn(vm, "WillowGame.WillowHUD.GetHUDMovie", |c| {
+        let Some(me) = c.this else { return Ok(Value::Object(None)) };
+        Ok(Value::Object(object_field(c.vm, me, "HUDMovie")?))
+    })?;
+    bind_fn(vm, "WillowGame.WillowPlayerController.GetHUDMovie", |c| {
+        let Some(me) = c.this else { return Ok(Value::Object(None)) };
+        let Some(hud) = object_field(c.vm, me, "myHUD")? else { return Ok(Value::Object(None)) };
+        Ok(Value::Object(object_field(c.vm, hud, "HUDMovie")?))
+    })?;
     bind_fn(vm, "Engine.Sequence.FindSeqObjectsByClass", find_seq_objects_by_class)?;
     for &(getter, field) in GEARBOX_GLOBALS_GETTERS {
         bind_fn(vm, &format!("GearboxFramework.GearboxGlobals.{getter}"), move |c| {
@@ -338,5 +649,33 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     bind_fn(vm, "GearboxFramework.GearboxGlobals.GetPlatform", get_platform)?;
     bind_fn(vm, "Engine.Controller.InitNavigationHandle", init_navigation_handle)?;
     bind_fn(vm, "Engine.PlayerController.SetViewTarget", set_view_target)?;
+    bind_fn(vm, "WillowGame.WillowPlayerController.GetPlayerViewPoint", |c| {
+        let me = c.this.ok_or_else(|| VmError::Script { function: "GetPlayerViewPoint".into(), message: "no controller".into() })?;
+        if object_field(c.vm, me, "PlayerCamera")?.is_some() {
+            return Err(ow_core::NotYet::not_read("GetPlayerViewPoint with a PlayerCamera", "docs/fork/FORK_NOTES.md").into());
+        }
+        let target = object_field(c.vm, me, "ViewTarget")?.unwrap_or(me);
+        let read = |vm: &Vm, o: ObjRef, n: &str| -> Result<Value, VmError> {
+            let class = vm.space.heap.get(o)?.class;
+            let p = vm.space.prop(class, n).ok_or_else(|| VmError::Script { function: "GetPlayerViewPoint".into(), message: format!("no {n}") })?;
+            Ok(vm.space.read(o, PropAddr::scalar(p))?.clone())
+        };
+        let location = read(c.vm, target, "Location")?;
+        let rotation = read(c.vm, me, "Rotation")?;
+        c.set_out(0, location)?;
+        c.set_out(1, rotation)?;
+        Ok(Value::None)
+    })?;
+    bind_fn(vm, "Engine.PlayerController.GetViewTarget", |c| {
+        let me = c.this.ok_or_else(|| VmError::Script { function: "PlayerController.GetViewTarget".into(), message: "no controller".into() })?;
+        if object_field(c.vm, me, "PlayerCamera")?.is_some() {
+            return Err(ow_core::NotYet::not_read(
+                "PlayerController.GetViewTarget with a PlayerCamera (the camera's view target)",
+                "docs/fork/FORK_NOTES.md",
+            )
+            .into());
+        }
+        Ok(Value::Object(Some(object_field(c.vm, me, "ViewTarget")?.unwrap_or(me))))
+    })?;
     bind_fn(vm, "WillowGame.WillowPlayerController.SetViewTarget", set_view_target)
 }

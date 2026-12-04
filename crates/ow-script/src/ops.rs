@@ -37,6 +37,10 @@ pub mod op {
     pub const INSTANCE_VARIABLE: u8 = 0x01;
     pub const DEFAULT_VARIABLE: u8 = 0x02;
     pub const STATE_VARIABLE: u8 = 0x03;
+    /// BL2_MMO fork: 0x03 decodes as a switch whose operands are the switched expression, then its size as an int
+    /// (the census: all 8 uses decode exactly with this layout, jumps landing and sizes meeting; none decoded as a
+    /// state variable). Fitted, UNVERIFIED as to its name.
+    pub const SWITCH_SIZED: u8 = 0x03;
     pub const RETURN: u8 = 0x04;
     pub const SWITCH: u8 = 0x05;
     pub const JUMP: u8 = 0x06;
@@ -171,7 +175,7 @@ static LAYOUTS: [Option<Layout>; 256] = {
     t[0x00] = l("LocalVariable", "r");
     t[0x01] = l("InstanceVariable", "r");
     t[0x02] = l("DefaultVariable", "r");
-    t[0x03] = l("StateVariable", "r");
+    t[0x03] = l("SwitchSized", "Ei");
     t[0x48] = l("LocalOutVariable", "r");
     t[0x04] = l("Return", "E");
     t[0x05] = l("Switch", "rbE");
@@ -247,7 +251,8 @@ static LAYOUTS: [Option<Layout>; 256] = {
     // UNVERIFIED: the parameters end at 0x16.
     t[0x55] = l("DynArrayAddItem", "EwP");
     t[0x56] = l("DynArrayRemoveItem", "EwP");
-    t[0x57] = l("DynArrayInsertItem", "EP");
+    // BL2_MMO fork: the skip word like 0x55 and 0x56 (the census: 4 more functions decode exactly, 10 to 6 fail).
+    t[0x57] = l("DynArrayInsertItem", "EwP");
     t[0x58] = l("DynArrayIterator", "EEbEw");
     t[0x59] = l("DynArraySort", "EP");
     t[0x5A] = l("FilterEditorOnly", "w");

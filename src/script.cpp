@@ -23,7 +23,7 @@ const Layout* layoutFor(uint8_t op) {
     if (!ready) {
         auto set = [&](uint8_t code, const char* name, const char* operands) { table[code] = {name, operands}; };
         set(0x00, "LocalVariable", "r"); set(0x01, "InstanceVariable", "r"); set(0x02, "DefaultVariable", "r");
-        set(0x03, "StateVariable", "r"); set(0x48, "LocalOutVariable", "r");
+        set(0x03, "SwitchSized", "Ei"); set(0x48, "LocalOutVariable", "r");
         set(0x04, "Return", "E"); set(0x05, "Switch", "rbE"); set(0x06, "Jump", "w"); set(0x07, "JumpIfNot", "wE");
         set(0x08, "Stop", ""); set(0x09, "Assert", "wbE"); set(0x0B, "Nothing", ""); set(0x0D, "GotoLabel", "E");
         set(0x0E, "EatReturnValue", "r"); set(0x0F, "Let", "EE"); set(0x10, "DynArrayElement", "EE");
@@ -50,7 +50,7 @@ const Layout* layoutFor(uint8_t op) {
         set(0x51, "InterfaceContext", "E"); set(0x52, "InterfaceCast", "rE"); set(0x53, "EndOfScript", "");
         set(0x54, "DynArrayAdd", "EP");
         set(0x55, "DynArrayAddItem", "EwP"); set(0x56, "DynArrayRemoveItem", "EwP");  // UNVERIFIED: P ends at 0x16
-        set(0x57, "DynArrayInsertItem", "EP"); set(0x58, "DynArrayIterator", "EEbEw");
+        set(0x57, "DynArrayInsertItem", "EwP"); set(0x58, "DynArrayIterator", "EEbEw");
         set(0x59, "DynArraySort", "EP"); set(0x5A, "FilterEditorOnly", "w");
         set(0x5E, "Op5E", "r");                             // attribute property reference (shares the 0x01 handler)
         set(0x5F, "Op5F", "EE");                            // let attribute (NATIVE_BYTECODE_OPCODES.md, UNVERIFIED in game)

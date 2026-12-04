@@ -95,6 +95,33 @@ pub const NOOPS: &[(&str, Guard, &str)] = &[
         "a Leviathan telemetry event; the host has no telemetry service (as upstream's telemetry ruling R3)",
     ),
     (
+        "Engine.WorldSoundManager.StaticSetState",
+        Guard::Always,
+        "sets a Wwise sound state (by name); the host plays no Wwise audio yet",
+    ),
+    (
+        "WillowGame.BlackMarketUpgradeManager.InitAllBlackMarketUpgrades",
+        Guard::Always,
+        "sets up the black market upgrades; the manager declares no script-visible field of its own, so its state is \
+         native-only and only unported natives would read it (black market upgrades are not applied yet)",
+    ),
+    (
+        "Engine.WorldInfo.NotifyMatchStarted",
+        Guard::Always,
+        "fires the level-startup Kismet events (stock UE3); the fork's Kismet runtime fires the level-load events itself \
+         on its first tick, so firing them here would fire them twice",
+    ),
+    (
+        "WillowGame.WillowPlayerPawnDataManager.ReferenceHasBeenApplied",
+        Guard::Always,
+        "the pawn data manager's reference bookkeeping for loaded pawn data (by name); the host never unloads it",
+    ),
+    (
+        "Core.Object.ScriptTrace",
+        Guard::Always,
+        "writes the script call stack to the engine log (stock UE3); the host keeps no engine log",
+    ),
+    (
         "WillowGame.WillowPlayerController.CreateSaveGameReplicationChannel",
         Guard::Standalone,
         "the co-op save transport (NATIVE_SAVE_LOAD.md: no channel in standalone or on the host; not read)",
@@ -105,6 +132,13 @@ pub const NOOPS: &[(&str, Guard, &str)] = &[
 /// each answers the value given and every call is counted, like the no-ops. The reason says why the value cannot
 /// change what the host does.
 pub const HOST_ANSWERS: &[(&str, Answer, Guard, &str)] = &[
+    (
+        "WillowGame.WillowGlobals.GetWillowSaveGameManager",
+        Answer::NoObject,
+        Guard::Always,
+        "the save storage layer (NATIVE_SAVE_LOAD.md: the manager fronts platform storage) is not built while the save \
+         format waits on maintainer decision D9; script null-checks it (GetCachedSaveGame), giving a new character",
+    ),
     (
         "GearboxFramework.GFxMovieDefinition.SpawnPlayerMovie",
         Answer::NoObject,
@@ -161,25 +195,28 @@ fn guard_ok(c: &ow_vm::api::NativeCall<'_>, guard: Guard, name: &str) -> Result<
     Ok(())
 }
 
-/// The fork's state-code step (Off): the world's state-code runner is not built (upstream lane W5-STATES), so an actor
-/// in a state with code runs its `Tick` and timers but not its state code, and each such step is counted by class and
-/// state in the report (`host no-op state code ...`). Nothing is written. UNVERIFIED as a whole: state code (latent
-/// `Begin:` labels such as the game info's `PendingMatch` calling `StartMatch`) does run in the game.
+/// The fork's state-code step (Off): upstream's state machine (`ow_vm::states::process_state`, lane W5-STATES, with
+/// labels and latent actions), which upstream's world never wired. A refusal inside an actor's state code is counted
+/// by its first line (`state code stopped ...`) and that actor's state code is not run again, so a partial run is not
+/// repeated every tick; the world goes on (the fork's policy). UNVERIFIED in game, as the state machine is.
 pub fn install_state_step(world: &mut ow_world::world::World) -> Result<(), String> {
     let counts: Rc<RefCell<HostNoops>> = match world.vm.service::<HostNoops>() {
         Some(c) => c,
         None => world.vm.add_service(HostNoops::default()).map_err(|e| e.to_string())?,
     };
+    let stopped: Rc<RefCell<std::collections::BTreeSet<ow_object::ids::ObjRef>>> = Rc::default();
     world
-        .set_state_step(Rc::new(move |vm: &mut Vm, actor, _dt| {
-            let (class, state) = {
-                let x = vm.space.heap.get(actor)?;
-                (x.class, x.state)
-            };
-            let state_name = state.map(|s| format!("{s:?}")).unwrap_or_default();
-            let key = format!("state code not run: {} in {state_name}", vm.space.classes.layout(class).path());
-            if let Ok(mut c) = counts.try_borrow_mut() {
-                *c.calls.entry(key).or_default() += 1;
+        .set_state_step(Rc::new(move |vm: &mut Vm, actor, dt| {
+            if stopped.borrow().contains(&actor) {
+                return Ok(());
+            }
+            if let Err(e) = ow_vm::states::process_state(vm, actor, dt) {
+                let class = vm.space.heap.get(actor).map(|x| vm.space.classes.layout(x.class).path().to_string()).unwrap_or_default();
+                let text: String = e.to_string().lines().next().unwrap_or_default().chars().take(200).collect();
+                if let Ok(mut c) = counts.try_borrow_mut() {
+                    *c.calls.entry(format!("state code stopped on {class}: {text}")).or_default() += 1;
+                }
+                stopped.borrow_mut().insert(actor);
             }
             Ok(())
         }))

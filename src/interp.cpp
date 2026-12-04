@@ -841,6 +841,7 @@ struct Interp {
                 ++pc;
                 continue;
             case script::EX_Switch:
+            case script::EX_StateVariable:  // BL2_MMO fork: 0x03 decodes as a sized switch (census-fitted)
                 f.switchValue = eval(s.kids.at(0), f, f.self);
                 ++pc;
                 continue;

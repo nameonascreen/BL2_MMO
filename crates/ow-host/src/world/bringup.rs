@@ -142,7 +142,12 @@ pub fn set_up_before_load(world: &mut World, report: &mut BringUpReport) -> Opti
         report.lines.push(format!("bring-up: globals set-up refused: {e}"));
     }
     match make_local_player(world, LOCAL_PLAYER_CLASS) {
-        Ok(p) => Some(p),
+        Ok(p) => {
+            if let Err(e) = super::controller::set_up_engine_players(&mut world.vm, p) {
+                report.lines.push(format!("bring-up: the engine's player objects not set up: {e}"));
+            }
+            Some(p)
+        }
         Err(e) => {
             report.lines.push(format!("bring-up: local player not made: {e}"));
             None
@@ -186,15 +191,6 @@ pub fn bring_up(
             }
         }
     }
-    if let Some(cls) = std::env::var("OW_DEBUG_FIELDS").ok() {
-        let (cls, pat) = cls.split_once(':').unwrap_or((cls.as_str(), ""));
-        if let Ok(c) = world.vm.find_class(cls) {
-            if let Ok(ps) = world.vm.space.classes.props(c) {
-                let n: Vec<String> = ps.iter().map(|(_, d)| format!("{} {:?}", world.vm.space.names.text(d.name), d.kind)).filter(|n| n.to_lowercase().contains(&pat.to_lowercase())).collect();
-                eprintln!("DEBUG fields {n:?}");
-            }
-        }
-    }
     let up = match bring_up_map_for_play(world, &input, BringUpOptions { reset_time: true, mode: RouteMode::EveryActor }) {
         Ok(up) => up,
         Err(e) => {
@@ -229,11 +225,11 @@ pub fn bring_up(
         report.lines.push(format!("bring-up failure x{n} (first on {class}): {key}"));
     }
     let Some(player) = player else { return };
-    // The script player's login is opt-in for now: its controller's tick drives the Scaleform HUD, whose natives are
-    // not ported, and stops the world about a second in (docs/fork/FORK_NOTES.md, "Next"). The host's own player
-    // stand-in is used otherwise.
-    if std::env::var_os("OW_SCRIPT_PLAYER").is_none() {
-        report.lines.push("bring-up: the script player's login not run (set OW_SCRIPT_PLAYER=1 to run it)".into());
+    // The script player's login runs by default; `OW_NO_SCRIPT_PLAYER=1` turns it off (a way back if it misbehaves on
+    // a player's machine). Its pawn is not spawned yet (the world's spawn collision is not bridged), so the host's own
+    // player stand-in is what the player walks (docs/fork/FORK_NOTES.md).
+    if std::env::var_os("OW_NO_SCRIPT_PLAYER").is_some() {
+        report.lines.push("bring-up: the script player's login not run (OW_NO_SCRIPT_PLAYER is set)".into());
         return;
     }
     let players = [player];

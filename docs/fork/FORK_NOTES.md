@@ -85,5 +85,23 @@ array), `host_noops.rs` (natives with nothing to do in this host, and answers no
 counted** in the run report as `host no-op ...`). The state-code runner is not built: an actor's state code is skipped
 and counted (`state code not run ...`). `New` builds a missing class default on demand (ow-vm) instead of refusing.
 
-**Next:** the Scaleform HUD natives (`WillowPlayerController.GetHUDMovie` first) so the script player can be on by
-default; the state-code runner; `InnerSetOnlineStatus`'s bytecode-size mismatch (654 vs 638, reported by the ticker).
+### The script player and state code (later on 2026-12-04)
+
+- **State code runs**: upstream's state machine (`ow_vm::states::process_state`, with labels and latent actions) is now
+  the world's state step; a refusal inside one actor's state code is counted and that actor's code stops, the world goes
+  on. With it the game info enters `PendingMatch` and runs `StartMatch`.
+- **The script player is on by default** (`OW_NO_SCRIPT_PLAYER=1` turns it off). It logs in through `Login` and
+  `PostLogin`, waits in `PlayerWaiting`, takes the new-character path (no save manager while the save format waits on
+  D9), loads its class's pawn data at once, and the pending class switch runs `SwitchPlayerClass` (a host step, by
+  fit). `RestartPlayer` finds `WillowCoopPlayerStart_0`, but **the pawn is not spawned**: the world has no spawn
+  collision service, so `Actor.Spawn` of the pawn refuses, and the controller goes to `Dead`. The player still walks the
+  host's stand-in.
+- **Two decoder layouts** fixed by the census (decision 2026-12-04-01): `DynArrayInsertItem`'s skip word and the sized
+  switch `0x03`; 12,977 of 12,978 script functions now decode exactly.
+- More host answers and placeholders (each documented where it is bound): the engine's player objects (viewport client,
+  `GamePlayers`, UI controller), restart-after-login and startup-teleporter flags, `WillowPauseTicker` timers,
+  `GetHUDMovie`, the black market manager, `IsMenuLevel`, `IsInPersistentLevel`, registry data store reads,
+  `SetRotation` where a turn cannot encroach, view target and view point with no camera.
+
+**Next:** a spawn collision service for the loaded map (the world's `SpawnCollision`, BSP only, with the actor walk's
+rules for placed primitives) so the script player's pawn spawns and possesses; then the pawn's own natives.

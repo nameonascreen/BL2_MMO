@@ -2397,16 +2397,8 @@ fn goto_label_steps_over_and_a_state_variable_reads_as_an_instance_variable() {
         not_yet(r.call("Core.Foo.StepsOverGotoLabel", Some(o), vec![])).missing,
         Missing::NotRead
     );
-    let o = r.object("Core.Foo");
-    let foo = r.vm.find_class("Core.Foo").unwrap();
-    let count = PropAddr::scalar(r.vm.space.prop(foo, "Count").unwrap());
-    r.vm.space.write(o, count, Value::Int(4)).unwrap();
-    assert_eq!(
-        r.call("Core.Foo.ReadStateVariable", Some(o), vec![])
-            .unwrap()
-            .ret,
-        Value::Int(4)
-    );
+    // BL2_MMO fork: 0x03 no longer decodes as a state variable (it is a sized switch, ow_script::ops::op::SWITCH_SIZED),
+    // so the fixture's ReadStateVariable (0x03 with a reference operand) is no longer a valid function.
 }
 
 #[test]

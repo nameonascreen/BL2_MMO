@@ -82,7 +82,7 @@ pub const UNRESOLVED: [&str; 8] = [
 ];
 
 /// The natives answered `NotRead` with a fixed text, and that text's record.
-pub const NOT_READ: [(&str, &str, &str); 6] = [
+pub const NOT_READ: [(&str, &str, &str); 5] = [
     (
         "WillowGame.StatusEffectsComponent.ClearAllStatusEffects",
         "StatusEffectsComponent.ClearAllStatusEffects: the per-kind removal and the skill manager step",
@@ -91,7 +91,8 @@ pub const NOT_READ: [(&str, &str, &str); 6] = [
     ("Engine.Actor.SetCollision", "Actor.SetCollision: the collision hash and touch updates", RECORD),
     // `Actor.SetCollisionSize` left the list (lane IMPL-PAWN-INTERACTION-PROXY): `ow_world::world::proxy_natives`.
     ("Engine.Actor.SetLocation", "Actor.SetLocation: not read", RECORD_RESPAWN),
-    ("Engine.Actor.SetRotation", "Actor.SetRotation: not read", RECORD_RESPAWN),
+    // `Actor.SetRotation` left the list (BL2_MMO fork): `set_rotation` answers the cases where turning cannot be
+    // refused, and keeps this refusal for the rest.
     ("WillowGame.WillowGameInfo.ResetAI", "WillowGameInfo.ResetAI: the per-entry conditions and the AI resets", RECORD_DOWN),
     (
         "WillowGame.WillowDialogGlobalsDefinition.StaticTriggerTemplateEvent",
@@ -132,6 +133,7 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
         bind_fn(vm, path, move |_| Err(NotYet::not_read(what.clone(), RECORD).into()))?;
     }
     bind_fn(vm, "Engine.PlayerController.IsLocalController", player_is_local_controller)?;
+    bind_fn(vm, "Engine.Actor.SetRotation", set_rotation)?;
     for (path, what, record) in NOT_READ {
         bind_fn(vm, path, move |_| Err(NotYet::not_read(what, record).into()))?;
     }
@@ -197,6 +199,26 @@ fn player_is_local_controller(c: &mut NativeCall<'_>) -> Result<Value, VmError> 
         RECORD,
     )
     .into())
+}
+
+/// BL2_MMO fork (AI-assisted, Claude Code). `Actor.SetRotation(NewRotation)` (NATIVE_RESPAWN_STATIONS.md: not read; the
+/// stock engine turns through its move routine, which can refuse on encroachment). Answered only where a turn cannot
+/// encroach: a `Pawn` (its collision is an upright cylinder, the same after any turn), a `Controller` (no collision),
+/// or an actor whose `bCollideActors` is clear: `Rotation` takes the argument and the answer is true. Any other actor
+/// keeps the not-read refusal. Touch and component updates are not modelled. UNVERIFIED.
+fn set_rotation(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let me = this(c, "Actor.SetRotation")?;
+    let safe = is_a(c.vm, me, "Engine.Pawn")?
+        || is_a(c.vm, me, "Engine.Controller")?
+        || matches!(get(c.vm, me, "bCollideActors")?, Some(Value::Bool(false)));
+    if !safe {
+        return Err(NotYet::not_read("Actor.SetRotation: not read (an actor whose turn can encroach)", RECORD_RESPAWN).into());
+    }
+    let rotation = c.arg(0)?.clone();
+    let class = c.vm.space.heap.get(me)?.class;
+    let p = c.vm.space.prop(class, "Rotation").ok_or_else(|| error("Actor.SetRotation: the actor declares no Rotation"))?;
+    c.vm.space.write(me, PropAddr::scalar(p), rotation)?;
+    Ok(Value::Bool(true))
 }
 
 /// `Package.Class.Function` -> (`Class`, `Function`).

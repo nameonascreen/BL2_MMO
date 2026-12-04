@@ -1470,14 +1470,15 @@ pub(super) mod tests {
                 })
             });
             stmt(a, |a| {
-                array_call(a, 0x57, local, |a| {
-                    a.int_const(99).int_const(7);
-                })
+                // 0x57: array, skip word, index, item (BL2_MMO fork: the census layout, as 0x55 and 0x56).
+                a.raw(&[0x57]);
+                local(a);
+                a.w(0).int_const(99).int_const(7).raw(&[0x16]);
             });
             stmt(a, |a| {
-                array_call(a, 0x57, local, |a| {
-                    a.int_const(-5).int_const(8);
-                })
+                a.raw(&[0x57]);
+                local(a);
+                a.w(0).int_const(-5).int_const(8).raw(&[0x16]);
             });
             // [8, 1, 0, 0, 2, 3, 7]: Remove(1, 2), RemoveItem(0) removes every 0, Remove at the length or below 0
             // removes nothing.
