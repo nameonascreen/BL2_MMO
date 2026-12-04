@@ -97,6 +97,8 @@ pub struct WorldFrame {
     pub kismet: Vec<String>,
     /// The fork: the local player's pawn after the tick (the game's own, spawned by `RestartPlayer`), when there is one.
     pub player: Option<PlayerPose>,
+    /// The fork: the player controller's `PlayerClass` definition (which Vault Hunter the pawn is).
+    pub player_archetype: Option<String>,
 }
 
 /// BL2_MMO fork: a player pawn's pose in the game's units (uu, Z-up; rotator units).
@@ -380,6 +382,15 @@ fn serve(
         }
         step(&mut world, &mut frame, dt);
         frame.player = read_player_pose(&world.vm);
+        frame.player_archetype = player_pawn(&world.vm).and_then(|(pc, _)| {
+            let vm = &world.vm;
+            let class = vm.space.heap.get(pc).ok()?.class;
+            let p = vm.space.prop(class, "PlayerClass")?;
+            match vm.space.read(pc, ow_object::ids::PropAddr::scalar(p)).ok()? {
+                Value::Object(Some(o)) => ow_vm::path_name::path_name(vm, *o).ok(),
+                _ => None,
+            }
+        });
         if replies.send(frame.clone()).is_err() {
             return;
         }
@@ -1195,6 +1206,7 @@ pub fn build_installed(cooked: PathBuf, map: String, mode: ParityMode) -> Result
 }
 
 pub mod bringup;
+pub mod character;
 pub mod controller;
 pub mod fov;
 pub mod host_noops;

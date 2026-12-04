@@ -276,11 +276,15 @@ pub fn bring_up(
     }
     let Some(player) = player else { return };
     // The script player's login runs by default; `OW_NO_SCRIPT_PLAYER=1` turns it off (a way back if it misbehaves on
-    // a player's machine). Its pawn is not spawned yet (the world's spawn collision is not bridged), so the host's own
-    // player stand-in is what the player walks (docs/fork/FORK_NOTES.md).
+    // a player's machine). Its pawn spawns and the host's mover drives it (docs/fork/FORK_NOTES.md).
     if std::env::var_os("OW_NO_SCRIPT_PLAYER").is_some() {
         report.lines.push("bring-up: the script player's login not run (OW_NO_SCRIPT_PLAYER is set)".into());
         return;
+    }
+    // The character the login starts as (`character`), before the login spawns the controller.
+    match super::character::choose(&mut world.vm, up.game_info.game) {
+        Ok(line) => report.lines.push(format!("bring-up: {line}")),
+        Err(e) => report.lines.push(format!("bring-up: character choice refused: {e}")),
     }
     let players = [player];
     let given = PlayActorInput {

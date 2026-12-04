@@ -796,11 +796,12 @@ pub fn world_text(w: &WorldStats) -> String {
             let f = |x: f64| ow_core::fmt::fmt_f(x, 1);
             let _ = writeln!(
                 out,
-                "play world player pawn at {} {} {} yaw {} (driven by the host)",
+                "play world player pawn at {} {} {} yaw {} (driven by the host), class {}",
                 f(p.location[0]),
                 f(p.location[1]),
                 f(p.location[2]),
-                p.yaw
+                p.yaw,
+                w.last.player_archetype.as_deref().unwrap_or("unknown")
             );
         }
         None => {

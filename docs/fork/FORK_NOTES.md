@@ -159,5 +159,14 @@ and tallies the VM's log each frame instead of letting it grow (`vm log xN: ...`
 2026-12-04-33 (upstream had taken -01). After the merge the scripted walk in Sanctuary gives the same path digest as
 before it (933adeabb9caf562), and a 60 s idle run completes 3,600 of 3,600 ticks with no actor stopped.
 
-**Next:** choosing Maya instead of the default class; then the pawn's mesh drawn from the game's own pawn (today the
+### Maya by default (2026-12-04)
+
+The script player starts as Maya. With no save, the new-character path takes its class from the controller's
+`DefaultPlayerCharacterClassName` (the class default holds Axton's); the host writes the chosen class's path there on
+the play controller class's default object before the login (`crate::world::character`), standing in for the
+character select. `OW_CHARACTER` picks another: `axton`, `salvador`, `zero`, `gaige`, `krieg`, a full class path, or
+`default`. The play report's last world line names the controller's `PlayerClass` (`GD_Siren.Character.CharClass_Siren`
+in Sanctuary). Only Maya's path is used elsewhere in the project; the others are by name, checked at run time.
+
+**Next:** the pawn's mesh drawn from the game's own pawn (today the
 host draws its own stand-in body), and the use key going through the game's own `InteractionProxy` search.
