@@ -173,6 +173,15 @@ fn field_enum(space: &ObjectSpace, v: &Value, name: &str) -> Option<String> {
     names.values().get(usize::from(*b)).map(|n| space.names.text(*n).into_owned())
 }
 
+/// A key value that is a float (`InterpCurveFloat`) or a vector (`InterpCurveVector`), as a vector (a float in X).
+fn vec3_or_float(space: &ObjectSpace, v: &Value, name: &str) -> Result<[f32; 3], String> {
+    match field(space, v, name) {
+        Some(Value::Float(f)) if f.is_finite() => Ok([*f, 0.0, 0.0]),
+        Some(Value::Float(_)) => Err(format!("{name} is not finite")),
+        _ => vec3(space, v, name),
+    }
+}
+
 /// A key's `InterpMode`, by its enum name.
 fn mode_of(name: &str) -> Result<Mode, String> {
     match name {
@@ -202,9 +211,9 @@ fn curve(space: &ObjectSpace, track: ObjRef, name: &str) -> Result<Curve, String
         };
         keys.push(Key {
             time,
-            value: vec3(space, p, "OutVal")?,
-            arrive: vec3(space, p, "ArriveTangent")?,
-            leave: vec3(space, p, "LeaveTangent")?,
+            value: vec3_or_float(space, p, "OutVal")?,
+            arrive: vec3_or_float(space, p, "ArriveTangent")?,
+            leave: vec3_or_float(space, p, "LeaveTangent")?,
             mode,
         });
     }
@@ -220,6 +229,12 @@ fn curve(space: &ObjectSpace, track: ObjRef, name: &str) -> Result<Curve, String
         (Some(_), None) => return Err(format!("{name}.InterpMethod is not an enum byte")),
     };
     Ok(Curve { keys, broken })
+}
+
+/// The float or vector curve in struct property `name` of `track` (a float curve's values are in X). The fork's
+/// property and material-parameter tracks read their curves through this.
+pub fn read_curve(space: &ObjectSpace, track: ObjRef, name: &str) -> Result<Curve, String> {
+    curve(space, track, name)
 }
 
 /// Reads movement track `track` (module notes): `Err` with a `NotYet` for what is not supported, or with a data error

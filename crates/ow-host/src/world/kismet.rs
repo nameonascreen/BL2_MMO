@@ -44,7 +44,7 @@ use ow_object::ids::{ClassId, ObjRef, PropAddr};
 use ow_object::value::Value;
 use ow_vm::api::Vm;
 
-use super::matinee::track::{MoveFrame, MoveTrack, RotMode, read_move};
+use super::matinee::track::{Curve, MoveFrame, MoveTrack, RotMode, read_curve, read_move};
 use super::matinee::{self, KismetGraph};
 use super::{field, read, rotator_of, vector_of};
 
@@ -74,6 +74,13 @@ struct Classes {
     delay: Option<ClassId>,
     move_track: Option<ClassId>,
     event_track: Option<ClassId>,
+    toggle_track: Option<ClassId>,
+    visibility_track: Option<ClassId>,
+    float_prop: Option<ClassId>,
+    vector_prop: Option<ClassId>,
+    color_prop: Option<ClassId>,
+    float_mat: Option<ClassId>,
+    vector_mat: Option<ClassId>,
     director_group: Option<ClassId>,
     float_var: Option<ClassId>,
     action: Option<ClassId>,
@@ -92,6 +99,13 @@ impl Classes {
             delay: c("Engine.SeqAct_Delay"),
             move_track: c("Engine.InterpTrackMove"),
             event_track: c("Engine.InterpTrackEvent"),
+            toggle_track: c("Engine.InterpTrackToggle"),
+            visibility_track: c("Engine.InterpTrackVisibility"),
+            float_prop: c("Engine.InterpTrackFloatProp"),
+            vector_prop: c("Engine.InterpTrackVectorProp"),
+            color_prop: c("Engine.InterpTrackColorProp"),
+            float_mat: c("Engine.InterpTrackFloatMaterialParam"),
+            vector_mat: c("Engine.InterpTrackVectorMaterialParam"),
             director_group: c("Engine.InterpGroupDirector"),
             float_var: c("Engine.SeqVar_Float"),
             action: c("Engine.SequenceAction"),
@@ -262,8 +276,21 @@ struct EventKey {
 enum TrackKind {
     Move { track: Box<MoveTrack>, initial: Option<Mat> },
     Event { keys: Vec<EventKey>, forwards: bool, backwards: bool, jump_forwards: bool, last: f32 },
+    /// A toggle or visibility track: keyed actions (their enum names), fired by the event-track interval rules.
+    Keyed { visibility: bool, keys: Vec<EventKey>, forwards: bool, backwards: bool, jump_forwards: bool, last: f32 },
+    /// A float, vector or colour property track: the curve written to the group actor's `PropertyName` each update.
+    Prop { path: String, curve: Curve, kind: PropKind },
+    /// A float or vector material-parameter track: the curve written to each target material's parameter.
+    MatParam { param: String, materials: Vec<ObjRef>, curve: Curve, vector: bool },
     /// Not played (counted by class in the report).
     Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PropKind {
+    Float,
+    Vector,
+    Color,
 }
 
 #[derive(Debug, Clone)]
@@ -318,6 +345,9 @@ pub struct KismetReport {
     pub based_actor_poses: usize,
     /// Activations cut by [`EXECUTION_LIMIT`].
     pub over_limit: usize,
+    /// Toggle and visibility keys applied, and property or material-parameter values written.
+    pub track_keys: usize,
+    pub prop_writes: usize,
     /// One line per problem met, first occurrence only.
     pub notes: Vec<String>,
 }
@@ -332,12 +362,14 @@ impl KismetReport {
     /// The report as text lines (module notes).
     pub fn lines(&self) -> Vec<String> {
         let mut out = vec![format!(
-            "kismet: {} op runs, {} Matinee started, {} finished, {} poses applied to {} actors, {} script events not sent, {} poses on based actors, {} activations over the limit",
+            "kismet: {} op runs, {} Matinee started, {} finished, {} poses applied to {} actors, {} toggle/visibility keys, {} property writes, {} script events not sent, {} poses on based actors, {} activations over the limit",
             self.ops_run.values().sum::<usize>(),
             self.matinee_started,
             self.matinee_finished,
             self.poses_applied,
             self.actors_moved.len(),
+            self.track_keys,
+            self.prop_writes,
             self.script_events_not_sent,
             self.based_actor_poses,
             self.over_limit
@@ -1255,23 +1287,33 @@ impl Kismet {
                         }
                     }
                     TrackKind::Event { keys, forwards, backwards, jump_forwards, last } => {
-                        let backward = reverse || (jump && !playing && new < *last);
-                        let mut fire = Vec::new();
-                        if !backward {
-                            let to = if new >= length { new + EPS } else { new };
-                            let ok = if jump { *jump_forwards } else { *forwards };
-                            if ok {
-                                fire.extend(keys.iter().filter(|k| *last <= k.time && k.time < to).map(|k| k.name.clone()));
-                            }
-                        } else {
-                            let to = if new <= 0.0 { new - EPS } else { new };
-                            if *backwards && !jump {
-                                fire.extend(keys.iter().filter(|k| to < k.time && k.time <= *last).map(|k| k.name.clone()));
-                            }
-                        }
-                        *last = new;
+                        let fire = crossed(keys, last, new, length, reverse, jump, playing, *forwards, *backwards, *jump_forwards);
                         for name in fire {
                             self.fire_outputs_named(vm, op, &name);
+                        }
+                    }
+                    TrackKind::Keyed { visibility, keys, forwards, backwards, jump_forwards, last } => {
+                        let fire = crossed(keys, last, new, length, reverse, jump, playing, *forwards, *backwards, *jump_forwards);
+                        if let Some(actor) = g.actor {
+                            for action in fire {
+                                if *visibility {
+                                    self.apply_visibility(vm, actor, &action);
+                                } else {
+                                    self.apply_toggle(vm, actor, &action);
+                                }
+                            }
+                        }
+                    }
+                    TrackKind::Prop { path, curve, kind } => {
+                        if let Some(actor) = g.actor {
+                            let v = curve.eval(new);
+                            self.apply_prop(vm, actor, path, v, *kind);
+                        }
+                    }
+                    TrackKind::MatParam { param, materials, curve, vector } => {
+                        let v = curve.eval(new);
+                        for &m in materials.iter() {
+                            self.apply_mat_param(vm, m, param, v, *vector);
                         }
                     }
                     TrackKind::Other => {}
@@ -1319,6 +1361,154 @@ impl Kismet {
         }
         self.report.poses_applied += 1;
         self.report.actors_moved.insert(actor);
+    }
+
+    /// A visibility key's action (`EVTA_Hide`, `EVTA_Show`, `EVTA_Toggle`) on the actor's `bHidden`.
+    fn apply_visibility(&mut self, vm: &mut Vm, actor: ObjRef, action: &str) {
+        let hidden = read_bool(&vm.space, actor, "bHidden").unwrap_or(false);
+        let new = match action {
+            "EVTA_Hide" => true,
+            "EVTA_Show" => false,
+            "EVTA_Toggle" => !hidden,
+            _ => return,
+        };
+        write(&mut vm.space, actor, "bHidden", Value::Bool(new));
+        self.report.track_keys += 1;
+    }
+
+    /// A toggle key's action (`ETTA_On`, `ETTA_Off`, `ETTA_Toggle`, `ETTA_Trigger`): a light's component and
+    /// `bEnabled`, an emitter's `bCurrentlyActive`. Other actors are noted. UNVERIFIED in game; the component is not
+    /// re-registered (the renderer reads the flag).
+    fn apply_toggle(&mut self, vm: &mut Vm, actor: ObjRef, action: &str) {
+        let (flag_owner, flag) = if let Some(Value::Object(Some(c))) = read(&vm.space, actor, "LightComponent") {
+            (Some(c), "bEnabled")
+        } else if read(&vm.space, actor, "bCurrentlyActive").is_some() {
+            (None, "bCurrentlyActive")
+        } else {
+            let class = ow_attr::eval::class_path(&vm.space, actor);
+            self.report.note(format!("a toggle track key on a {class}, which is neither a light nor an emitter"));
+            return;
+        };
+        let target = flag_owner.unwrap_or(actor);
+        let _ = vm.defs.ensure_loaded(&mut vm.space, target);
+        let cur = read_bool(&vm.space, target, flag).unwrap_or(false);
+        let new = match action {
+            "ETTA_On" | "ETTA_Trigger" => true,
+            "ETTA_Off" => false,
+            "ETTA_Toggle" => !cur,
+            _ => return,
+        };
+        write(&mut vm.space, target, flag, Value::Bool(new));
+        if flag_owner.is_some() {
+            write(&mut vm.space, actor, "bEnabled", Value::Bool(new));
+        }
+        self.report.track_keys += 1;
+    }
+
+    /// Writes a property track's value to `PropertyName` on the actor; a dotted name walks object properties first
+    /// (`LightComponent.Brightness`). A colour is converted from linear 0..1 to bytes with the 2.2 gamma of stock UE3's
+    /// `ToFColor(true)` as the fork reads it (UNVERIFIED).
+    fn apply_prop(&mut self, vm: &mut Vm, actor: ObjRef, path: &str, v: [f32; 3], kind: PropKind) {
+        let Some((target, last)) = resolve_prop_path(vm, actor, path) else {
+            let class = ow_attr::eval::class_path(&vm.space, actor);
+            // Name the first component that does not load, the usual cause.
+            let objs: Vec<ObjRef> = vm.space.heap.get(actor).map(|o| o.slots.iter().filter_map(|v| match v {
+                Value::Object(Some(c)) => Some(*c),
+                _ => None,
+            }).collect()).unwrap_or_default();
+            let why = objs.into_iter().find_map(|c| vm.defs.ensure_loaded(&mut vm.space, c).err().map(|e| first_line(&e.to_string())));
+            match why {
+                Some(e) => self.report.note(format!("a property track names {path} on a {class}, whose component does not load: {e}")),
+                None => self.report.note(format!("a property track names {path} on a {class}, which does not resolve")),
+            }
+            return;
+        };
+        let last = last.as_str();
+        let Some(cur) = read(&vm.space, target, last) else { return };
+        let new = match (kind, &cur) {
+            (PropKind::Float, Value::Float(_)) => Some(Value::Float(v[0])),
+            (PropKind::Vector, Value::Struct(_)) => {
+                with_fields(&vm.space, &cur, &["X", "Y", "Z"], &[Value::Float(v[0]), Value::Float(v[1]), Value::Float(v[2])])
+            }
+            (PropKind::Color, Value::Struct(_)) => {
+                let byte = |c: f32| {
+                    let g = num::pow_f64(f64::from(c.clamp(0.0, 1.0)), 1.0 / 2.2);
+                    Value::Byte(num::trunc_i32_f64(num::round_half_even(g * 255.0)).clamp(0, 255) as u8)
+                };
+                with_fields(&vm.space, &cur, &["R", "G", "B"], &[byte(v[0]), byte(v[1]), byte(v[2])])
+            }
+            _ => None,
+        };
+        match new {
+            Some(n) => {
+                write(&mut vm.space, target, last, n);
+                self.report.prop_writes += 1;
+            }
+            None => self.report.note(format!("a property track's {path} is not of the track's kind")),
+        }
+    }
+
+    /// Writes a material-parameter track's value to a constant material instance's parameter entry of that name.
+    fn apply_mat_param(&mut self, vm: &mut Vm, mat: ObjRef, param: &str, v: [f32; 3], vector: bool) {
+        let _ = vm.defs.ensure_loaded(&mut vm.space, mat);
+        let list = if vector { "VectorParameterValues" } else { "ScalarParameterValues" };
+        let Some(Value::Array(entries)) = read(&vm.space, mat, list) else {
+            let class = ow_attr::eval::class_path(&vm.space, mat);
+            self.report.note(format!("a material parameter track targets a {class}, which has no {list}"));
+            return;
+        };
+        let mut changed = (*entries).clone();
+        let mut found = false;
+        for e in changed.iter_mut() {
+            let name = field(&vm.space, e, "ParameterName").and_then(|n| text(vm, n));
+            if name.as_deref() != Some(param) {
+                continue;
+            }
+            let value = if vector {
+                field(&vm.space, e, "ParameterValue").and_then(|c| {
+                    with_fields(&vm.space, c, &["R", "G", "B"], &[Value::Float(v[0]), Value::Float(v[1]), Value::Float(v[2])])
+                })
+            } else {
+                Some(Value::Float(v[0]))
+            };
+            if let Some(value) = value
+                && let Some(n) = with_fields(&vm.space, e, &["ParameterValue"], &[value])
+            {
+                *e = n;
+                found = true;
+            }
+        }
+        if !found {
+            // Stock UE3's Set*ParameterValue adds the entry when the instance has none of that name; the new entry
+            // is built from an existing one's shape, so an instance with no entry of that kind at all is noted.
+            let model = changed.first().cloned().or_else(|| {
+                let class = vm.space.heap.get(mat).ok()?.class;
+                let p = vm.space.prop(class, list)?;
+                match &vm.space.classes.decl(p)?.kind {
+                    ow_object::layout::PropKind::Array(inner) => Some(vm.space.classes.zero_value(inner)),
+                    _ => None,
+                }
+            });
+            let Some(model) = model else {
+                self.report.note(format!("a material parameter track's {param}: its material has no {list}"));
+                return;
+            };
+            let Some(name) = vm.space.names.find(param) else { return };
+            let value = if vector {
+                field(&vm.space, &model, "ParameterValue").and_then(|c| {
+                    with_fields(&vm.space, c, &["R", "G", "B", "A"], &[Value::Float(v[0]), Value::Float(v[1]), Value::Float(v[2]), Value::Float(1.0)])
+                })
+            } else {
+                Some(Value::Float(v[0]))
+            };
+            let Some(value) = value else { return };
+            let Some(entry) = with_fields(&vm.space, &model, &["ParameterName", "ParameterValue"], &[Value::Name(name), value]) else {
+                return;
+            };
+            changed.push(entry);
+        }
+        write(&mut vm.space, mat, list, Value::array(changed));
+        self.report.prop_writes += 1;
     }
 
     fn write_state(&self, vm: &mut Vm, op: ObjRef, st: &Interp) {
@@ -1425,6 +1615,71 @@ impl Kismet {
                 jump_forwards: read_bool(space, track, "bFireEventsWhenJumpingForwards").unwrap_or(false),
                 last: position,
             }
+        } else if is(space, track, self.classes.toggle_track) || is(space, track, self.classes.visibility_track) {
+            let visibility = is(space, track, self.classes.visibility_track);
+            let (array, action) = if visibility { ("VisibilityTrack", "Action") } else { ("ToggleTrack", "ToggleAction") };
+            let mut keys = Vec::new();
+            if let Some(Value::Array(a)) = read(space, track, array) {
+                for k in a.iter() {
+                    let Some(Value::Float(time)) = field(space, k, "Time").cloned() else { continue };
+                    let Some(name) = struct_enum(space, k, action) else { continue };
+                    keys.push(EventKey { time, name });
+                }
+            }
+            TrackKind::Keyed {
+                visibility,
+                keys,
+                forwards: read_bool(space, track, "bFireEventsWhenForwards").unwrap_or(true),
+                backwards: read_bool(space, track, "bFireEventsWhenBackwards").unwrap_or(true),
+                jump_forwards: read_bool(space, track, "bFireEventsWhenJumpingForwards").unwrap_or(false),
+                last: position,
+            }
+        } else if let Some(kind) = [
+            (self.classes.float_prop, PropKind::Float, "FloatTrack"),
+            (self.classes.vector_prop, PropKind::Vector, "VectorTrack"),
+            (self.classes.color_prop, PropKind::Color, "VectorTrack"),
+        ]
+        .into_iter()
+        .find(|(c, _, _)| is(space, track, *c))
+        .map(|(_, k, curve_name)| (k, curve_name))
+        {
+            let path = read_name(vm, track, "PropertyName").unwrap_or_default();
+            match read_curve(&vm.space, track, kind.1) {
+                Ok(curve) if !path.is_empty() && path != "None" => TrackKind::Prop { path, curve, kind: kind.0 },
+                Ok(_) => {
+                    *self.report.tracks_not_played.entry(format!("{class} (no PropertyName)")).or_default() += 1;
+                    TrackKind::Other
+                }
+                Err(e) => {
+                    self.report.note(format!("{class}: {e}"));
+                    *self.report.tracks_not_played.entry(format!("{class} (curve not read)")).or_default() += 1;
+                    TrackKind::Other
+                }
+            }
+        } else if is(space, track, self.classes.float_mat) || is(space, track, self.classes.vector_mat) {
+            let vector = is(space, track, self.classes.vector_mat);
+            let param = read_name(vm, track, "ParamName").unwrap_or_default();
+            let mut materials = Vec::new();
+            if let Some(Value::Object(Some(m))) = read(&vm.space, track, "Material") {
+                materials.push(m);
+            }
+            if let Some(Value::Array(a)) = read(&vm.space, track, "Materials") {
+                for e in a.iter() {
+                    if let Some(Value::Object(Some(m))) = field(&vm.space, e, "TargetMaterial") {
+                        materials.push(*m);
+                    }
+                }
+            }
+            materials.sort_unstable();
+            materials.dedup();
+            match read_curve(&vm.space, track, if vector { "VectorTrack" } else { "FloatTrack" }) {
+                Ok(curve) => TrackKind::MatParam { param, materials, curve, vector },
+                Err(e) => {
+                    self.report.note(format!("{class}: {e}"));
+                    *self.report.tracks_not_played.entry(format!("{class} (curve not read)")).or_default() += 1;
+                    TrackKind::Other
+                }
+            }
         } else {
             *self.report.tracks_not_played.entry(class.clone()).or_default() += 1;
             TrackKind::Other
@@ -1443,6 +1698,101 @@ fn capture_initial(space: &ObjectSpace, actor: Option<ObjRef>, track: &MoveTrack
     let rot = read(space, actor, "Rotation").and_then(|v| rotator_of(space, &v))?;
     let (kl, kr) = track.key_pose(t0);
     Some(mul(&inverse_rigid(&matrix(kl, kr)), &matrix(loc, rot)))
+}
+
+/// The keys an update from `last` to `new` crosses, by the record's event-track rules (half-open intervals, the end
+/// nudged by `EPS` so a key at the end or at 0 fires, direction and jump gating); `last` becomes `new`.
+#[allow(clippy::too_many_arguments)]
+fn crossed(
+    keys: &[EventKey],
+    last: &mut f32,
+    new: f32,
+    length: f32,
+    reverse: bool,
+    jump: bool,
+    playing: bool,
+    forwards: bool,
+    backwards: bool,
+    jump_forwards: bool,
+) -> Vec<String> {
+    let backward = reverse || (jump && !playing && new < *last);
+    let mut fire = Vec::new();
+    if !backward {
+        let to = if new >= length { new + EPS } else { new };
+        let ok = if jump { jump_forwards } else { forwards };
+        if ok {
+            fire.extend(keys.iter().filter(|k| *last <= k.time && k.time < to).map(|k| k.name.clone()));
+        }
+    } else {
+        let to = if new <= 0.0 { new - EPS } else { new };
+        if backwards && !jump {
+            fire.extend(keys.iter().filter(|k| to < k.time && k.time <= *last).map(|k| k.name.clone()));
+        }
+    }
+    *last = new;
+    fire
+}
+
+/// Stock UE3's property-track lookup as the fork reads it: a dotted path's leading parts name object properties or,
+/// failing that, one of the actor's components by object name; a bare name is the actor's property, or failing that
+/// the first component's that has it. Returns the object and the property name.
+fn resolve_prop_path(vm: &mut Vm, actor: ObjRef, path: &str) -> Option<(ObjRef, String)> {
+    let mut parts: Vec<&str> = path.split('.').collect();
+    let last = parts.pop()?.to_string();
+    // The actor's components: its Components array, then every object its slots hold whose class is a component
+    // (each loaded first, so its class and properties read).
+    let component_class = vm.find_class("Engine.ActorComponent").ok();
+    let components = |vm: &mut Vm, o: ObjRef| -> Vec<ObjRef> {
+        let mut cands = objects(read(&vm.space, o, "Components").as_ref());
+        if let Ok(obj) = vm.space.heap.get(o) {
+            for v in &obj.slots {
+                if let Value::Object(Some(c)) = v {
+                    cands.push(*c);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for c in cands {
+            let _ = vm.defs.ensure_loaded(&mut vm.space, c);
+            if is(&vm.space, c, component_class) && !out.contains(&c) {
+                out.push(c);
+            }
+        }
+        out
+    };
+    let mut target = actor;
+    for p in parts {
+        let next = match read(&vm.space, target, p) {
+            Some(Value::Object(Some(o))) => Some(o),
+            _ => {
+                let cs = components(vm, target);
+                cs.into_iter().find(|c| {
+                    vm.space.heap.get(*c).is_ok_and(|obj| vm.space.names.text(obj.name).eq_ignore_ascii_case(p))
+                })
+            }
+        }?;
+        let _ = vm.defs.ensure_loaded(&mut vm.space, next);
+        target = next;
+    }
+    if read(&vm.space, target, &last).is_some() {
+        return Some((target, last));
+    }
+    for c in components(vm, target) {
+        if read(&vm.space, c, &last).is_some() {
+            return Some((c, last));
+        }
+    }
+    None
+}
+
+/// Struct field `name` of `v` as its byte enum's value name.
+fn struct_enum(space: &ObjectSpace, v: &Value, name: &str) -> Option<String> {
+    let s = v.as_struct()?;
+    let layout = space.classes.struct_layout(s.ty)?;
+    let (entry, decl) = layout.field(space.names.find(name)?)?;
+    let ow_object::layout::PropKind::Byte { enum_: Some(e) } = decl.kind else { return None };
+    let Value::Byte(b) = s.fields.get(usize::try_from(entry).ok()?)? else { return None };
+    space.classes.enum_layout(e)?.values().get(usize::from(*b)).map(|n| space.names.text(*n).into_owned())
 }
 
 fn first_line(s: &str) -> String {
@@ -1588,6 +1938,32 @@ mod tests {
         for r in [Rotator::new(0, 0, 0), Rotator::new(4000, -12000, 2500), Rotator::new(-8000, 30000, -16000)] {
             assert_eq!(rotator_of_matrix(&matrix([0.0; 3], r)), r);
         }
+    }
+
+    fn keys(times: &[f32]) -> Vec<EventKey> {
+        times.iter().map(|t| EventKey { time: *t, name: format!("k{t}") }).collect()
+    }
+
+    #[test]
+    fn a_forward_step_fires_the_half_open_interval_and_the_end_key() {
+        let k = keys(&[0.0, 1.0, 2.0]);
+        let mut last = 0.0;
+        // 0 <= t < 0.5: the key at 0 fires on the first step of a run from 0.
+        assert_eq!(crossed(&k, &mut last, 0.5, 2.0, false, false, true, true, true, false), ["k0"]);
+        assert_eq!(crossed(&k, &mut last, 1.0, 2.0, false, false, true, true, true, false), Vec::<String>::new());
+        // Reaching the length nudges the end so the last key fires.
+        assert_eq!(crossed(&k, &mut last, 2.0, 2.0, false, false, true, true, true, false), ["k1", "k2"]);
+    }
+
+    #[test]
+    fn a_reverse_step_to_zero_fires_the_key_at_zero_and_a_jump_needs_its_flag() {
+        let k = keys(&[0.0, 1.5]);
+        let mut last = 2.0;
+        assert_eq!(crossed(&k, &mut last, 0.0, 2.0, true, false, true, true, true, false), ["k0", "k1.5"]);
+        let mut last = 0.0;
+        assert!(crossed(&k, &mut last, 2.0, 2.0, false, true, false, true, true, false).is_empty());
+        let mut last = 0.0;
+        assert_eq!(crossed(&k, &mut last, 2.0, 2.0, false, true, false, true, true, true), ["k0", "k1.5"]);
     }
 
     #[test]
