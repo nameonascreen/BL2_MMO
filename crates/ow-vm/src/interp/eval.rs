@@ -1152,7 +1152,18 @@ fn new_object(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> Result<Value, V
         return copy_template(vm, class, template, slots, outer).map(|o| Value::Object(Some(o)));
     }
     if let Some(flags) = flags.filter(|f| f & (CLASS_HAS_COMPONENTS | CLASS_PER_OBJECT_CONFIG) != 0) {
-        let default = built_default(vm, class).ok_or_else(|| NotYet::not_read(NEW_DEFAULT_NOT_BUILT, RECORD_NEW))?;
+        // BL2_MMO fork: the class default is built on demand (a store load) instead of refused. The game has every
+        // loaded class's default object; building it here changes no value script can see, only the port's "no load
+        // before the preflight" ordering (docs/fork/FORK_NOTES.md). The flags preflight below still runs on it.
+        let default = match built_default(vm, class) {
+            Some(d) => d,
+            None => {
+                class_default(vm, class)?;
+                built_default(vm, class).ok_or_else(|| {
+                    NotYet::not_read(format!("{NEW_DEFAULT_NOT_BUILT}: {}", class_label(vm, class)), RECORD_NEW)
+                })?
+            }
+        };
         let slots = vm.space.heap.get(default)?.slots.clone();
         flags_preflight(vm, class, flags, &slots)?;
     }

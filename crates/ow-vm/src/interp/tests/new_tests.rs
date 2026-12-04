@@ -588,8 +588,7 @@ fn without_bit_23_a_component_reference_is_copied() {
 #[test]
 fn the_no_template_path_checks_the_class_default_s_values() {
     let mut r = run(ParityMode::Off);
-    r.refused_bare("MakeHoldsBare", NEW_DEFAULT_NOT_BUILT);
-    r.built("Core.Holds");
+    // BL2_MMO fork: a class default the store has not built is built on demand, not refused (FORK_NOTES.md).
     let made = object_of(&r.make("MakeHoldsBare", vec![]).unwrap());
     let holds = r.class("Core.Holds");
     assert_eq!(r.vm.space.heap.get(made).unwrap().class, holds);
@@ -598,6 +597,7 @@ fn the_no_template_path_checks_the_class_default_s_values() {
     let g = r.vm.instantiate(gadget, "G").unwrap();
     r.set(default, "Part", Value::Object(Some(g)));
     r.refused_bare("MakeHoldsBare", NEW_COMPONENT_INSTANCING);
+    // Built first, so the refusal itself is shown write-free (an on-demand build is a store load).
     r.built("Core.Config");
     r.refused_bare("MakeConfigBare", NEW_CONFIG);
 }

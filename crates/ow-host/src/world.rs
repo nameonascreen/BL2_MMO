@@ -129,6 +129,8 @@ pub struct LoadSummary {
     pub missing_levels: Vec<String>,
     /// The `NotYet`s the map load leaves (W5-MAPLOAD's three).
     pub pending: Vec<String>,
+    /// The fork's bring-up report (`bringup`), one line each; empty when it did not run.
+    pub bringup: Vec<String>,
     /// The pawns as placed, before any tick.
     pub pawns: Vec<PawnActor>,
     /// Placed pawns left out because their transform cannot be read: path and reason.
@@ -190,6 +192,9 @@ impl LoadSummary {
         }
         for p in &self.pending {
             let _ = writeln!(out, "world pending: {p}");
+        }
+        for b in &self.bringup {
+            let _ = writeln!(out, "world {b}");
         }
         for p in &self.pawns {
             let _ = writeln!(out, "world pawn {}", pawn_text(p));
@@ -381,6 +386,15 @@ fn step(world: &mut World, frame: &mut WorldFrame, dt: f32) {
         if let Some(mut k) = taken {
             k.run(&mut world.vm, dt_dilated);
             frame.kismet = k.report.lines();
+            // The fork's WillowPauseTicker timers, on the real (undilated) delta (`pause_ticker`).
+            if let Err(e) = pause_ticker::tick(&mut world.vm, if dt.is_finite() { dt } else { 0.0 }) {
+                frame.kismet.push(format!("pause ticker stopped: {e}"));
+            }
+            if let Some(n) = world.vm.service::<host_noops::HostNoops>() {
+                if let Ok(n) = n.try_borrow() {
+                    frame.kismet.extend(n.lines());
+                }
+            }
             if let Ok(mut s) = slot.try_borrow_mut() {
                 s.0 = Some(k);
             }
@@ -1032,10 +1046,17 @@ pub fn build_installed(cooked: PathBuf, map: String, mode: ParityMode) -> Result
         vm.add_service(backend).map_err(|e| e.to_string())?;
     }
     let mut world = World::new(vm, play_balance()?, &[]).map_err(|e| e.to_string())?;
+    // The fork: the CLI map route's set-up before the load (Off only; `bringup`).
+    let mut bring = bringup::BringUpReport::default();
+    let player = if mode == ParityMode::Off { bringup::set_up_before_load(&mut world, &mut bring) } else { None };
     let name = PackageName::parse(&map).map_err(|e| format!("{map}: {e}"))?;
     let report = load_map(&mut world, &name).map_err(|e| format!("loading {map} into the world: {e}"))?;
+    if mode == ParityMode::Off {
+        bringup::bring_up(&mut world, &cooked, &map, player, &report.levels, &mut bring);
+    }
     let actors = world.actors().borrow().list().len();
     let mut summary = LoadSummary::from_report(&map, mode, &report, actors);
+    summary.bringup = bring.lines;
     let packages = level_packages(&mut world.vm, &summary)?;
     let (bindings, graph) = scan_matinee_graph(&mut world.vm, &packages).map_err(|e| format!("{map}: {e}"))?;
     if mode == ParityMode::Off {
@@ -1043,12 +1064,20 @@ pub fn build_installed(cooked: PathBuf, map: String, mode: ParityMode) -> Result
         let k = kismet::Kismet::new(&mut world.vm, &graph, &packages, bindings.bound.clone());
         world.vm.add_service(kismet::KismetSlot(Some(k))).map_err(|e| e.to_string())?;
     }
+    if mode == ParityMode::Off {
+        host_noops::install_state_step(&mut world)?;
+    }
     install_physics(&mut world, bindings)?;
     summary.load_time = started.elapsed();
     Ok((world, summary))
 }
 
+pub mod bringup;
+pub mod controller;
+pub mod fov;
+pub mod host_noops;
 pub mod kismet;
+pub mod pause_ticker;
 pub mod matinee;
 
 #[cfg(test)]

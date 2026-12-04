@@ -145,6 +145,35 @@ pub struct LevelList {
     pub level: i32,
     /// The references in list order; 0 for a null entry.
     pub actors: Vec<i32>,
+    /// The BL2_MMO fork: windows of the tail after the URL that could be the level's navigation, cover and pylon
+    /// pairs (six references), by shape alone ([`list_pair_candidates`]). Fitted, not decoded: UNVERIFIED.
+    pub pair_candidates: Vec<(usize, [i32; 6])>,
+}
+
+/// The BL2_MMO fork (AI-assisted, Claude Code). Every byte offset of `tail` from `from` where six little-endian words
+/// have the shape NATIVE_MAP_LOAD.md section 5.1 records for a level's list pairs: a navigation start and end that are
+/// both non-null entries of the level's own actor list, then a cover pair and a pylon pair that are each either both
+/// null or both non-null entries of that list. **A search, not a decoder** (the note: "evidence for the shape, not a
+/// decoder"); the caller checks each candidate with the structural oracles (the entries' classes, the chain walk) and
+/// accepts only a unique survivor. A level whose navigation pair is null has no candidate. Each candidate carries its
+/// offset in the tail. UNVERIFIED.
+pub fn list_pair_candidates(tail: &[u8], from: usize, actors: &[i32]) -> Vec<(usize, [i32; 6])> {
+    let listed: std::collections::BTreeSet<i32> = actors.iter().copied().filter(|&r| r > 0).collect();
+    let mut out = Vec::new();
+    let mut at = from;
+    while at + 24 <= tail.len() {
+        let w = |k: usize| {
+            i32::from_le_bytes([tail[at + 4 * k], tail[at + 4 * k + 1], tail[at + 4 * k + 2], tail[at + 4 * k + 3]])
+        };
+        let words = [w(0), w(1), w(2), w(3), w(4), w(5)];
+        let pair = |a: i32, b: i32| (a == 0 && b == 0) || (listed.contains(&a) && listed.contains(&b));
+        if listed.contains(&words[0]) && listed.contains(&words[1]) && pair(words[2], words[3]) && pair(words[4], words[5])
+        {
+            out.push((at, words));
+        }
+        at += 1;
+    }
+    out
 }
 
 /// Reads level export `level`'s actor list from `pkg` (module documentation), refusing a tail that does not meet the
@@ -203,7 +232,8 @@ pub fn read_level_list(pkg: &Package, level: i32) -> Result<LevelList, String> {
         })
         .ok_or("the list is not followed by the level URL's protocol string")?;
     let _ = text;
-    Ok(LevelList { level, actors })
+    let pair_candidates = list_pair_candidates(tail, at + 4 + length, &actors);
+    Ok(LevelList { level, actors, pair_candidates })
 }
 
 /// Why actors of one class were not placed.
@@ -231,6 +261,10 @@ pub struct LevelReport {
     pub placed_total: usize,
     /// Refused actors by class path.
     pub refused: DetMap<String, Refusal>,
+    /// The BL2_MMO fork: the level's navigation, cover and pylon pairs, located by [`locate_list_pairs`], or why
+    /// they were not (UNVERIFIED either way).
+    pub list_pairs: Option<crate::world::nav_join::LevelLists>,
+    pub list_pairs_note: String,
 }
 
 /// What [`load_map`] did.
@@ -303,6 +337,7 @@ pub fn load_map(world: &mut World, map: &PackageName) -> Result<MapReport, MapEr
         actor_class,
         &mut report,
     )?;
+    record_list_pairs(vm, package, &list, &mut report);
     levels.push(report);
 
     // The streaming levels the persistent WorldInfo names, in order; each from its index 1.
@@ -340,6 +375,7 @@ pub fn load_map(world: &mut World, map: &PackageName) -> Result<MapReport, MapEr
             actor_class,
             &mut report,
         )?;
+        record_list_pairs(vm, package, &list, &mut report);
         levels.push(report);
     }
     Ok(MapReport {
@@ -348,6 +384,130 @@ pub fn load_map(world: &mut World, map: &PackageName) -> Result<MapReport, MapEr
         missing_levels,
         pending: pending(),
     })
+}
+
+fn record_list_pairs(vm: &mut ow_vm::api::Vm, package: PackageId, list: &LevelList, report: &mut LevelReport) {
+    match locate_list_pairs(vm, package, list) {
+        Ok(found) => {
+            report.list_pairs = Some(found);
+            report.list_pairs_note =
+                format!("located (one distinct answer from {} candidates passed the oracles)", list.pair_candidates.len());
+        }
+        Err(why) => report.list_pairs_note = why,
+    }
+}
+
+/// The BL2_MMO fork (AI-assisted, Claude Code): the level's list pairs from [`LevelList::pair_candidates`], each
+/// candidate checked with the structural oracles of NATIVE_MAP_LOAD.md 5.1 and 5.3: every non-null end loads as a
+/// placed object of its kind's class (`NavigationPoint`, `CoverLink`, `Pylon`), and the walk from each set start along
+/// its kind's link reaches its end and finds None after it, revisiting nothing; no entry of the level links to a start. Exactly one distinct survivor is the
+/// answer (a window that is another's pylon pair read 16 bytes on is set aside first); none or several is the reason
+/// as text. UNVERIFIED (a fitted search, not a decoder).
+pub fn locate_list_pairs(
+    vm: &mut ow_vm::api::Vm,
+    package: PackageId,
+    list: &LevelList,
+) -> Result<crate::world::nav_join::LevelLists, String> {
+    use crate::world::nav_join::{LevelLists, ListKind, ListPair};
+    if list.pair_candidates.is_empty() {
+        return Err("no candidate in the tail (an empty navigation list, or one this search does not find)".into());
+    }
+    // Every link target of each kind among the level's own entries: a list's start has no predecessor in its level.
+    let mut linked: [std::collections::BTreeSet<ObjRef>; 3] = Default::default();
+    for &r in list.actors.iter().skip(1).filter(|&&r| r != 0) {
+        let Ok(o) = load_actor(vm, package, r) else { continue };
+        let Ok(class) = vm.space.heap.get(o).map(|x| x.class) else { continue };
+        for (k, kind) in ListKind::ALL.into_iter().enumerate() {
+            if let Some(p) = vm.space.prop(class, kind.link()) {
+                if let Ok(Value::Object(Some(n))) = vm.space.read(o, p.into()) {
+                    linked[k].insert(*n);
+                }
+            }
+        }
+    }
+    // A window 16 bytes after another, whose navigation pair repeats that one's pylon pair, is that window's pylon
+    // pair read as a navigation pair (zeros after): it is set aside.
+    let shadowed = |at: usize, w: &[i32; 6]| {
+        list.pair_candidates.iter().any(|(b, v)| b + 16 == at && v[4] != 0 && v[4] == w[0] && v[5] == w[1])
+    };
+    let mut passed: Vec<LevelLists> = Vec::new();
+    'cand: for (at, c) in &list.pair_candidates {
+        if shadowed(*at, c) {
+            continue;
+        }
+        let mut pairs = [ListPair::default(); 3];
+        for (k, kind) in ListKind::ALL.into_iter().enumerate() {
+            let (a, b) = (c[2 * k], c[2 * k + 1]);
+            if a == 0 {
+                continue;
+            }
+            let Some(kind_class) = vm.space.classes.by_path(kind.class_path()) else { continue 'cand };
+            let mut ends = [None, None];
+            for (e, r) in [a, b].into_iter().enumerate() {
+                let Ok(o) = load_actor(vm, package, r) else { continue 'cand };
+                let Ok(x) = vm.space.heap.get(o) else { continue 'cand };
+                if !vm.space.classes.is_child_of(x.class, kind_class) {
+                    continue 'cand;
+                }
+                ends[e] = Some(o);
+            }
+            let (Some(start), Some(end)) = (ends[0], ends[1]) else { continue 'cand };
+            if linked[k].contains(&start) {
+                continue 'cand;
+            }
+            // The chain walk: from the start to the end, None after it, nothing revisited.
+            let mut seen = std::collections::BTreeSet::new();
+            let mut at = start;
+            loop {
+                if !seen.insert(at) || seen.len() > MAX_LEVEL_ACTORS {
+                    continue 'cand;
+                }
+                let Ok(x) = vm.space.heap.get(at) else { continue 'cand };
+                let Some(p) = vm.space.prop(x.class, kind.link()) else { continue 'cand };
+                let next = match vm.space.read(at, p.into()) {
+                    Ok(Value::Object(n)) => *n,
+                    _ => continue 'cand,
+                };
+                if at == end {
+                    if next.is_some() {
+                        continue 'cand;
+                    }
+                    break;
+                }
+                match next {
+                    Some(n) => at = n,
+                    None => continue 'cand,
+                }
+            }
+            pairs[k] = ListPair { start: Some(start), end: Some(end) };
+        }
+        let found = LevelLists { navigation: pairs[0], cover: pairs[1], pylon: pairs[2] };
+        if !passed.contains(&found) {
+            passed.push(found);
+        }
+    }
+    match passed.len() {
+        1 => Ok(passed[0]),
+        0 => Err(format!("none of {} candidates passed the oracles", list.pair_candidates.len())),
+        n => {
+            let name = |o: Option<ObjRef>| o.map_or("None".to_string(), |o| vm.space.heap.get(o).map(|x| vm.space.names.text(x.name).to_string()).unwrap_or_default());
+            let each: Vec<String> = passed
+                .iter()
+                .map(|l| {
+                    format!(
+                        "nav {}..{}, cover {}..{}, pylon {}..{}",
+                        name(l.navigation.start),
+                        name(l.navigation.end),
+                        name(l.cover.start),
+                        name(l.cover.end),
+                        name(l.pylon.start),
+                        name(l.pylon.end)
+                    )
+                })
+                .collect();
+            Err(format!("{n} distinct candidates passed the oracles (ambiguous, not joined): {}", each.join("; ")))
+        }
+    }
 }
 
 /// The map file named `map`, loaded into the store, and its persistent level's list.

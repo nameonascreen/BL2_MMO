@@ -60,9 +60,10 @@ pub const COLLISION_LAYER: &str = "the world's collision";
 /// The natives of section 3.2 whose class implementation is not resolved: `NotRead` at entry.
 /// `WillowPlayerController.UpdateInputContext` left the list (lane PLACEHOLDER-SHADOWS): `ow_world::world::after_login`
 /// binds the native's own rule (its section 3.2), and in every world this entry was the binding given up.
-pub const UNRESOLVED: [&str; 9] = [
+pub const UNRESOLVED: [&str; 8] = [
     "Engine.Controller.IsLocalController",
-    "Engine.PlayerController.IsLocalController",
+    // `PlayerController.IsLocalController` left the list (BL2_MMO fork): `player_is_local_controller` answers the
+    // standalone case, and keeps this list's refusal for the rest.
     // `WillowPawn`'s and `WillowAIPawn`'s `GetParent` left the list (lane IMPL-BOUNDING-CYLINDER-AND-AFTER,
     // NATIVE_BOUNDING_CYLINDER_AND_AFTER.md section 5): `crate::bcyl_tail` binds their rule.
     // `WillowPawn`'s and `WillowPlayerPawn`'s `SetDefaultStance` left the list (lane IMPL-MAYA9-NATIVES,
@@ -130,6 +131,7 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
         let what = format!("{class}.{function}: the class's own implementation is not resolved");
         bind_fn(vm, path, move |_| Err(NotYet::not_read(what.clone(), RECORD).into()))?;
     }
+    bind_fn(vm, "Engine.PlayerController.IsLocalController", player_is_local_controller)?;
     for (path, what, record) in NOT_READ {
         bind_fn(vm, path, move |_| Err(NotYet::not_read(what, record).into()))?;
     }
@@ -149,6 +151,9 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
     bind_fn(vm, "WillowGame.WillowGlobals.GetCustomizationManager", |c| {
         globals_field(c, "GetCustomizationManager", "TheCustomizationManager")
     })?;
+    // BL2_MMO fork: the same field getter shape as its siblings here, for `TheLCDHelper` (UNVERIFIED: by name and by
+    // the siblings' reading; every script caller null-checks the answer).
+    bind_fn(vm, "WillowGame.WillowGlobals.GetTheLCDHelper", |c| globals_field(c, "GetTheLCDHelper", "TheLCDHelper"))?;
     bind_fn(vm, "WillowGame.WillowGlobals.GetEffectCoordinator", |c| {
         globals_field(c, "GetEffectCoordinator", "TheEffectsCoordinator")
     })?;
@@ -168,6 +173,30 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
         bind_fn(vm, path, |_| Ok(Value::None))?;
     }
     bind_fn(vm, "GearboxFramework.GearboxDialogComponent.StopTalking", stop_talking)
+}
+
+/// BL2_MMO fork (AI-assisted, Claude Code). `PlayerController.IsLocalController()` (section 3.2: it hands to the class's
+/// own implementation, not resolved). In a standalone world (`WorldInfo.NetMode` 0) every player controller is a local
+/// one, so a controller that is not destroyed answers true; `WillowPlayerController.PostBeginPlay` asks during `Login`,
+/// before the local player is attached, so the answer cannot wait for `Player`. Any other net mode keeps section 3.2's
+/// `NotRead`. UNVERIFIED in game (a port answer from the standalone case, not a reading of the implementation).
+fn player_is_local_controller(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let Some(me) = c.this else {
+        return Err(error("PlayerController.IsLocalController called without an object"));
+    };
+    let info = c.vm.service::<ow_world::actors::Actors>().and_then(|a| a.try_borrow().ok().and_then(|a| a.world_info()));
+    let standalone = match info {
+        Some(w) => matches!(get(c.vm, w, "NetMode")?, Some(Value::Byte(0))),
+        None => false,
+    };
+    if standalone {
+        return Ok(Value::Bool(!ow_world::actors::is_destroyed(&c.vm.space, me)?));
+    }
+    Err(NotYet::not_read(
+        "PlayerController.IsLocalController outside a standalone world: the class's own implementation is not resolved",
+        RECORD,
+    )
+    .into())
 }
 
 /// `Package.Class.Function` -> (`Class`, `Function`).

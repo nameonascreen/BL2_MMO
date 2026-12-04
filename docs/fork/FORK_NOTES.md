@@ -60,3 +60,30 @@ test machine, so the world tick needs to get faster before it is played in real 
 
 Still pending before any of this is a game, from upstream's own list: the begin-play pass, the game info, the local
 player (NATIVE_MAP_LOAD.md sections 2 to 4), AI controllers, and the slice gate's links in `ow-host --play`.
+
+### Map bring-up in the host (`crates/ow-host/src/world/bringup.rs`, 2026-12-04)
+
+Off only, before and after the map load, as `ow-cli`'s combat map route:
+
+- the CLI's native packs, the globals (`GD_Globals.General.Globals`) and an `Engine.LocalPlayer`;
+- **each placed actor's `WorldInfo`** (a `const transient` field no level file carries; NATIVE_ENGINE_CORE.md records it
+  is the world's world info). Without it every placed actor failed `GameInfo.CheckRelevance` through an Accessed None
+  and shut itself down in `PreBeginPlay` (281 destroyed); with it none is;
+- the levels' navigation, cover and pylon lists, located by a **fitted search** of each level's tail
+  (`mapload::locate_list_pairs`) and checked by structural oracles (entry classes, the chain walk to the end with None
+  after it, no predecessor of a start, a shifted window set aside). Sanctuary_P and Sanctuary_Dynamic are located and
+  match NATIVE_MAP_LOAD.md 5.1's two recorded samples; eight levels are not located (reported). UNVERIFIED;
+- upstream's `bring_up_map_for_play` (game info `WillowCoopGameInfo`, `InitGame`, the begin-play passes), failures counted
+  by step in the report;
+- the script player's login (`spawn_play_actor`): reaches `Login` and `PostLogin` and returns a `WillowPlayerController`,
+  **opt-in with `OW_SCRIPT_PLAYER=1`** because its tick then stops the world on the Scaleform HUD natives.
+
+New Off natives, all UNVERIFIED, each module documenting its source: `fov.rs` (NATIVE_PLAYER_MOVEMENT.md 18),
+`controller.rs` (stock-UE3 placeholders and host facts: PC platform, standalone answers, the root Kismet sequence,
+`FindSeqObjectsByClass`, the `GearboxGlobals` getters), `pause_ticker.rs` (`WillowPauseTicker` timers on its script
+array), `host_noops.rs` (natives with nothing to do in this host, and answers no script use depends on; **every call is
+counted** in the run report as `host no-op ...`). The state-code runner is not built: an actor's state code is skipped
+and counted (`state code not run ...`). `New` builds a missing class default on demand (ow-vm) instead of refusing.
+
+**Next:** the Scaleform HUD natives (`WillowPlayerController.GetHUDMovie` first) so the script player can be on by
+default; the state-code runner; `InnerSetOnlineStatus`'s bytecode-size mismatch (654 vs 638, reported by the ticker).

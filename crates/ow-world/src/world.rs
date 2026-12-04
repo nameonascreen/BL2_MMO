@@ -631,7 +631,15 @@ pub fn is_local_player(vm: &Vm, this: ObjRef) -> Result<bool, VmError> {
     if players.contains(&this) {
         return Ok(!is_destroyed(&vm.space, this)?);
     }
-    if object(&vm.space, this, "Player")?.is_some() {
+    if let Some(player) = object(&vm.space, this, "Player")? {
+        // BL2_MMO fork: a `Player` that is an `Engine.LocalPlayer` (the map route's, attached before `PostLogin` and
+        // before the list holds the controller) is the stock rule's local case: true. Any other `Player` keeps the
+        // refusal below. UNVERIFIED in game.
+        let local = vm.space.classes.by_path("Engine.LocalPlayer");
+        let class = vm.space.heap.get(player)?.class;
+        if local.is_some_and(|l| vm.space.classes.is_child_of(class, l)) {
+            return Ok(!is_destroyed(&vm.space, this)?);
+        }
         return Err(NotYet::not_ported(
             "PlayerController.IsLocalPlayerController on a controller outside the world's local-player list whose \
              Player is set (the world does not model Player objects)",

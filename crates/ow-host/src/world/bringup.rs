@@ -1,0 +1,254 @@
+//! Owner: BL2_MMO fork. Bringing the play world up for play in the host, as `ow-cli`'s combat map route does: the
+//! world's globals, the engine's local player, the game info, the begin-play pass and the local player's play actor
+//! (`ow_world::world::mapload::{bringup, game_info, player}`, upstream's own rules from NATIVE_MAP_LOAD.md).
+//!
+//! AI-assisted (Claude Code, BL2_MMO fork).
+//!
+//! **What the fork adds** is the call site only: upstream wrote and tested the routines, and its play world never
+//! called them, so the map stayed "not begun". Here, in `ParityMode::Off`, [`set_up_before_load`] runs before the map
+//! load and [`bring_up`] after it. Every failure the bring-up records (an event that hits an unwritten native, per
+//! actor) is counted and gone past, as upstream's routine already does; the counts go into the load summary
+//! ([`BringUpReport::lines`]). A refusal of the whole bring-up, or of the play-actor spawn, is reported too and leaves
+//! the world as the map load placed it: the world still ticks.
+//!
+//! **Harness inputs** (as the CLI's map route; UNVERIFIED in game): the globals object from class defaults with
+//! `TheGlobalsDefinition` set to [`GLOBALS_DEFINITION`]; one [`LOCAL_PLAYER_CLASS`] made from class defaults; the game
+//! info class from the install's configured default; the play-actor spawn with the map's name as URL, the empty net id
+//! and the simulated-proxy remote role.
+
+use std::path::Path;
+
+use ow_core::ObjectPath;
+use ow_object::ids::{ObjRef, PropAddr};
+use ow_object::value::Value;
+use ow_vm::error::VmError;
+use ow_world::actors::ROLE_SIMULATED_PROXY;
+use ow_world::world::World;
+use ow_world::world::mapload::LevelReport;
+use ow_world::world::mapload::bringup::{BringUpOptions, RouteMode, bring_up_map_for_play};
+use ow_world::world::mapload::game_info::{GameInfoInput, installed_default_game};
+use ow_world::world::mapload::player::{NetIdAnswer, PlayActorInput, PlayActorOutcome, make_local_player, spawn_play_actor};
+
+/// The globals definition the map route installs (as `ow-cli`'s).
+pub const GLOBALS_DEFINITION: &str = "GD_Globals.General.Globals";
+/// The engine's local-player class.
+pub const LOCAL_PLAYER_CLASS: &str = "Engine.LocalPlayer";
+
+/// What the bring-up did, as plain data for the load summary.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BringUpReport {
+    pub lines: Vec<String>,
+}
+
+fn script(message: String) -> VmError {
+    VmError::Script { function: "the host's map route".into(), message }
+}
+
+/// Each placed actor's `WorldInfo` field: the world's one world info (the persistent level's, index 0), on every actor
+/// in the world's list whose field holds None. Returns how many were set.
+///
+/// `Actor.WorldInfo` is declared `const transient`, so no level file carries it and the engine sets it natively.
+/// NATIVE_ENGINE_CORE.md ("Lookups") records that the field is the same object as the world's world info, which
+/// fixes the value. **When** the engine writes it for a loaded actor (at load, or as the level is initialized before
+/// begin play) is not read; here it is written before the begin-play pass, which is the first reader (UNVERIFIED).
+pub fn set_world_info(world: &mut World) -> Result<usize, VmError> {
+    let list: Vec<ObjRef> = world.actors().borrow().list().to_vec();
+    let Some(&info) = list.first() else { return Ok(0) };
+    let space = &mut world.vm.space;
+    let mut n = 0;
+    for o in list {
+        let class = space.heap.get(o)?.class;
+        let Some(p) = space.prop(class, "WorldInfo") else { continue };
+        if matches!(space.read(o, PropAddr::scalar(p))?, Value::Object(None)) {
+            space.write(o, PropAddr::scalar(p), Value::Object(Some(info)))?;
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
+/// The levels' navigation, cover and pylon lists joined onto the world's (`ow_world::world::nav_join`, NATIVE_MAP_LOAD.md
+/// section 5), for each level whose pairs the map load located (`mapload::locate_list_pairs`, a fitted search checked
+/// by structural oracles: UNVERIFIED). Before the begin-play pass, as the note's schedule puts the persistent level's
+/// join; the streamed levels join after it in `StreamingLevels` order, each in front (the note leaves the order at load
+/// open: UNVERIFIED). A level not located is reported and not joined.
+pub fn join_lists(world: &mut World, levels: &[LevelReport], report: &mut BringUpReport) {
+    let Some(&info) = world.actors().borrow().list().first() else { return };
+    let (mut joined, mut empty) = (0, 0);
+    for level in levels {
+        match &level.list_pairs {
+            Some(lists) => match ow_world::world::nav_join::join_level_lists(&mut world.vm, info, lists) {
+                Ok(_) => joined += 1,
+                Err(e) => report.lines.push(format!("bring-up: level {} lists not joined: {e}", level.name)),
+            },
+            None => {
+                empty += 1;
+                report.lines.push(format!("bring-up: level {} lists: {}", level.name, level.list_pairs_note));
+            }
+        }
+    }
+    report.lines.push(format!("bring-up: navigation lists joined for {joined} levels, {empty} not located"));
+}
+
+/// The native packs and engine set-up the CLI's combat world registers beyond the host's (Off only).
+pub fn register_packs(world: &mut World) -> Result<(), VmError> {
+    use ow_vm::api::NativePack;
+    ow_combat::hit::Pack.register(&mut world.vm)?;
+    ow_skills::action_skill::manager::Pack.register(&mut world.vm)?;
+    ow_world::world::pawn_data::Pack.register(&mut world.vm)?;
+    ow_skills::tree::init::Pack.register(&mut world.vm)?;
+    ow_world::world::online::register_offline_engine(&mut world.vm)?;
+    ow_world::world::physx_level::set_physx_level(&mut world.vm, ow_world::world::physx_level::HARNESS_PHYSX_LEVEL)?;
+    ow_inventory::equip::material_instances::register(&mut world.vm)?;
+    ow_inventory::attach_mesh::bind_engine_attach(&mut world.vm)?;
+    ow_inventory::globals::register(&mut world.vm)?;
+    ow_behavior::kernel::natives::register_kernel_getter(&mut world.vm)?;
+    super::fov::register(&mut world.vm)?;
+    super::host_noops::register(&mut world.vm)?;
+    super::controller::register(&mut world.vm)?;
+    super::pause_ticker::register(&mut world.vm)?;
+    Ok(())
+}
+
+fn set_up_globals(world: &mut World) -> Result<(), VmError> {
+    let vm = &mut world.vm;
+    let class = vm.find_class("WillowGame.WillowGlobals")?;
+    let globals = ow_vm::interp::instantiate_from_defaults(vm, class)?;
+    let path = ObjectPath::parse(GLOBALS_DEFINITION).map_err(|e| script(format!("{GLOBALS_DEFINITION}: {e}")))?;
+    let found = vm.defs.find(&mut vm.space, &path);
+    vm.log.extend(vm.defs.take_log());
+    let definition = found?.ok_or_else(|| script(format!("{GLOBALS_DEFINITION}: no package holds it")))?;
+    let loaded = vm.defs.ensure_loaded(&mut vm.space, definition);
+    vm.log.extend(vm.defs.take_log());
+    loaded?;
+    ow_inventory::globals::globals_schemas(vm, globals, "the host's globals set-up")?;
+    let p = vm
+        .space
+        .prop(class, "TheGlobalsDefinition")
+        .ok_or_else(|| script("WillowGlobals declares no TheGlobalsDefinition".into()))?;
+    vm.space.write(globals, PropAddr::scalar(p), Value::Object(Some(definition)))?;
+    world.query().try_borrow_mut().map_err(|_| VmError::ServiceBorrowed("WorldQuery"))?.set_globals(globals);
+    ow_world::world::pawn_data::set_up(&mut world.vm, globals)?;
+    Ok(())
+}
+
+/// Before the map load: the packs, the globals and the local player. Returns the local player, or why there is none
+/// (the bring-up then runs without the play-actor step).
+pub fn set_up_before_load(world: &mut World, report: &mut BringUpReport) -> Option<ObjRef> {
+    if let Err(e) = register_packs(world) {
+        report.lines.push(format!("bring-up: native packs: {e}"));
+    }
+    if let Err(e) = set_up_globals(world) {
+        report.lines.push(format!("bring-up: globals set-up refused: {e}"));
+    }
+    match make_local_player(world, LOCAL_PLAYER_CLASS) {
+        Ok(p) => Some(p),
+        Err(e) => {
+            report.lines.push(format!("bring-up: local player not made: {e}"));
+            None
+        }
+    }
+}
+
+/// After the map load: the game info, the begin-play pass and the play actor (module notes).
+pub fn bring_up(
+    world: &mut World,
+    cooked: &Path,
+    map: &str,
+    player: Option<ObjRef>,
+    levels: &[LevelReport],
+    report: &mut BringUpReport,
+) {
+    let default_game = cooked
+        .parent()
+        .and_then(Path::parent)
+        .map(installed_default_game)
+        .transpose()
+        .unwrap_or_else(|e| {
+            report.lines.push(format!("bring-up: the configured default game does not read: {e}"));
+            None
+        })
+        .flatten();
+    let input = GameInfoInput { options: "", default_game: default_game.as_deref() };
+    match set_world_info(world) {
+        Ok(n) => report.lines.push(format!("bring-up: WorldInfo set on {n} placed actors (a const transient field)")),
+        Err(e) => report.lines.push(format!("bring-up: WorldInfo not set on the placed actors: {e}")),
+    }
+    join_lists(world, levels, report);
+    if let Ok(name) = ow_core::PackageName::parse(map) {
+        let found = super::controller::find_game_sequence(&mut world.vm, &name);
+        if let Err(why) = &found {
+            report.lines.push(format!("bring-up: the root Kismet sequence not found: {why}"));
+        }
+        if let Some(g) = world.vm.service::<super::controller::GameSequence>() {
+            if let Ok(mut g) = g.try_borrow_mut() {
+                g.0 = found;
+            }
+        }
+    }
+    if let Some(cls) = std::env::var("OW_DEBUG_FIELDS").ok() {
+        let (cls, pat) = cls.split_once(':').unwrap_or((cls.as_str(), ""));
+        if let Ok(c) = world.vm.find_class(cls) {
+            if let Ok(ps) = world.vm.space.classes.props(c) {
+                let n: Vec<String> = ps.iter().map(|(_, d)| format!("{} {:?}", world.vm.space.names.text(d.name), d.kind)).filter(|n| n.to_lowercase().contains(&pat.to_lowercase())).collect();
+                eprintln!("DEBUG fields {n:?}");
+            }
+        }
+    }
+    let up = match bring_up_map_for_play(world, &input, BringUpOptions { reset_time: true, mode: RouteMode::EveryActor }) {
+        Ok(up) => up,
+        Err(e) => {
+            report.lines.push(format!("bring-up refused: {e}"));
+            return;
+        }
+    };
+    let r = &up.bring_up.routed;
+    report.lines.push(format!(
+        "bring-up: game info {}; InitGame {}; init pass {}, PreBeginPlay {}, PostBeginPlay {}, SetInitialState {}, \
+         static marked {}, destroyed {}; failures {}",
+        up.game_info.class,
+        if r.init_game { "ran" } else { "not run" },
+        r.init_pass,
+        r.pre_begin_play,
+        r.post_begin_play,
+        r.set_initial_state,
+        r.marked_static,
+        r.destroyed,
+        up.bring_up.failures.len()
+    ));
+    // Failures by step and first line, with counts, so a run shows what to write next.
+    let mut by: ow_core::DetMap<String, (usize, String)> = ow_core::DetMap::new();
+    for f in &up.bring_up.failures {
+        let text: String = f.text.lines().next().unwrap_or_default().chars().take(220).collect();
+        let key = format!("{} {}", f.step, text);
+        by.entry(key).or_insert((0, f.class.clone())).0 += 1;
+    }
+    let mut rows: Vec<_> = by.into_iter().collect();
+    rows.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(&b.0)));
+    for (key, (n, class)) in rows.iter().take(40) {
+        report.lines.push(format!("bring-up failure x{n} (first on {class}): {key}"));
+    }
+    let Some(player) = player else { return };
+    // The script player's login is opt-in for now: its controller's tick drives the Scaleform HUD, whose natives are
+    // not ported, and stops the world about a second in (docs/fork/FORK_NOTES.md, "Next"). The host's own player
+    // stand-in is used otherwise.
+    if std::env::var_os("OW_SCRIPT_PLAYER").is_none() {
+        report.lines.push("bring-up: the script player's login not run (set OW_SCRIPT_PLAYER=1 to run it)".into());
+        return;
+    }
+    let players = [player];
+    let given = PlayActorInput {
+        url: map,
+        game_players: &players,
+        net_id: NetIdAnswer::Empty,
+        remote_role: Some(ROLE_SIMULATED_PROXY),
+    };
+    match spawn_play_actor(world, player, &given) {
+        Ok(PlayActorOutcome::Spawned(c)) => {
+            let class = ow_attr::eval::class_path(&world.vm.space, c.controller);
+            report.lines.push(format!("bring-up: local player logged in, play actor {class}"));
+        }
+        Ok(other) => report.lines.push(format!("bring-up: the local-player spawn answered {other:?}")),
+        Err(e) => report.lines.push(format!("bring-up: the local-player spawn refused: {e}")),
+    }
+}
