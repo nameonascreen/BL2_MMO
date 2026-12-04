@@ -97,12 +97,7 @@ fn readable(vm: &Vm, o: ObjRef) -> bool {
 
 /// `o`, refused unless readable.
 fn need(vm: &Vm, o: ObjRef) -> Result<ObjRef, VmError> {
-    if readable(vm, o) { Ok(o) } else {
-        if std::env::var_os("OW_DEBUG_ANIM").is_some() {
-            eprintln!("DEBUG anim need {} unloaded {} failed {}", ow_vm::path_name::path_name(vm, o).unwrap_or_default(), vm.defs.is_unloaded(&vm.space, o), vm.defs.is_failed(&vm.space, o));
-        }
-        Err(refusal())
-    }
+    if readable(vm, o) { Ok(o) } else { Err(refusal()) }
 }
 
 /// Property `name` of `o` as it stands; its class must declare it.
@@ -186,9 +181,6 @@ pub fn check(vm: &Vm, template: ObjRef, body: Option<ObjRef>, plan: Option<&Plan
         return Ok(Settled::default());
     }
     let Some(plan) = plan else {
-        if std::env::var_os("OW_DEBUG_ANIM").is_some() {
-            eprintln!("DEBUG anim check: no planned copy for {}", ow_vm::path_name::path_name(vm, template).unwrap_or_default());
-        }
         return Err(refusal());
     };
     lookups(vm, plan, body)

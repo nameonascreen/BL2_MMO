@@ -113,9 +113,6 @@ fn script(message: String) -> VmError {
 
 fn readable(vm: &Vm, o: ObjRef) -> Result<ObjRef, VmError> {
     if vm.defs.is_unloaded(&vm.space, o) || vm.defs.is_failed(&vm.space, o) {
-        if std::env::var_os("OW_DEBUG_ANIM").is_some() {
-            eprintln!("DEBUG anim {} {} unloaded {} failed {}", file!(), ow_vm::path_name::path_name(vm, o).unwrap_or_default(), vm.defs.is_unloaded(&vm.space, o), vm.defs.is_failed(&vm.space, o));
-        }
         return Err(crate::world::anim_node_lookup::refusal());
     }
     Ok(o)

@@ -95,6 +95,17 @@ pub struct WorldFrame {
     pub halted: Option<Halt>,
     /// The fork's Kismet report after the tick (`kismet::KismetReport::lines`); empty without the runtime.
     pub kismet: Vec<String>,
+    /// The fork: the local player's pawn after the tick (the game's own, spawned by `RestartPlayer`), when there is one.
+    pub player: Option<PlayerPose>,
+}
+
+/// BL2_MMO fork: a player pawn's pose in the game's units (uu, Z-up; rotator units).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlayerPose {
+    /// The collision cylinder's centre (the pawn's `Location`).
+    pub location: [f64; 3],
+    pub yaw: i32,
+    pub pitch: i32,
 }
 
 /// Why the world stopped ticking (module notes).
@@ -225,17 +236,22 @@ pub fn pawn_text(p: &PawnActor) -> String {
 pub trait WorldTick {
     /// Ticks the world by `dt` seconds (once halted: does nothing) and returns what it left.
     fn tick(&mut self, dt: f32) -> WorldFrame;
+    /// BL2_MMO fork: the host player's pose, written into the game's player pawn before the next tick (module notes of
+    /// [`apply_player_pose`]). The default ignores it.
+    fn set_player(&mut self, _pose: PlayerPose) {}
 }
 
 /// What builds the world on its thread: the world with its map loaded, and the load's summary.
 pub type Builder = Box<dyn FnOnce() -> Result<(World, LoadSummary), String> + Send>;
 
 enum Request {
-    Tick(f32),
+    Tick(f32, Option<PlayerPose>),
 }
 
 /// The world on its own thread (module notes).
 pub struct WorldLink {
+    /// The host player's pose for the next tick (the fork's bridge).
+    pose: Option<PlayerPose>,
     requests: Option<Sender<Request>>,
     replies: Receiver<WorldFrame>,
     thread: Option<JoinHandle<()>>,
@@ -278,16 +294,21 @@ impl WorldLink {
             unplaced: summary.unplaced.clone(),
             ..WorldFrame::default()
         };
-        Ok((WorldLink { requests: Some(request_tx), replies: reply_rx, thread: Some(thread), last }, summary))
+        Ok((WorldLink { pose: None, requests: Some(request_tx), replies: reply_rx, thread: Some(thread), last }, summary))
     }
 }
 
 impl WorldTick for WorldLink {
+    fn set_player(&mut self, pose: PlayerPose) {
+        self.pose = Some(pose);
+    }
+
     fn tick(&mut self, dt: f32) -> WorldFrame {
         if self.last.halted.is_some() {
             return self.last.clone();
         }
-        let sent = self.requests.as_ref().is_some_and(|tx| tx.send(Request::Tick(dt)).is_ok());
+        let pose = self.pose.take();
+        let sent = self.requests.as_ref().is_some_and(|tx| tx.send(Request::Tick(dt, pose)).is_ok());
         match sent.then(|| self.replies.recv().ok()).flatten() {
             Some(frame) => self.last = frame,
             None => {
@@ -353,12 +374,65 @@ fn serve(
     if load.send(Ok(summary)).is_err() {
         return;
     }
-    while let Ok(Request::Tick(dt)) = requests.recv() {
+    while let Ok(Request::Tick(dt, pose)) = requests.recv() {
+        if let Some(pose) = pose {
+            apply_player_pose(&mut world.vm, pose);
+        }
         step(&mut world, &mut frame, dt);
+        frame.player = read_player_pose(&world.vm);
         if replies.send(frame.clone()).is_err() {
             return;
         }
     }
+}
+
+/// BL2_MMO fork: the local player's pawn (the first local controller's `Pawn`), if any.
+fn player_pawn(vm: &ow_vm::api::Vm) -> Option<(ObjRef, ObjRef)> {
+    let pc = vm.service::<ow_world::actors::Actors>()?.try_borrow().ok()?.local_players().first().copied()?;
+    let class = vm.space.heap.get(pc).ok()?.class;
+    let p = vm.space.prop(class, "Pawn")?;
+    match vm.space.read(pc, ow_object::ids::PropAddr::scalar(p)).ok()? {
+        Value::Object(Some(pawn)) if !ow_world::actors::is_destroyed(&vm.space, *pawn).unwrap_or(true) => Some((pc, *pawn)),
+        _ => None,
+    }
+}
+
+/// BL2_MMO fork: the host drives the game's player pawn. The host's mover (`ow_assets::movement`, the recorded
+/// movement rules over the host's collision) moves the player; before each world tick its result is written into the
+/// game's pawn: `Location` (the cylinder's centre), `Rotation` (the view's yaw, pitch 0, as a walking pawn turns) and
+/// the controller's `Rotation` (the view's pitch and yaw). So the game's scripts see the player where the host has
+/// them (the use key's search, triggers by distance, AI awareness). The game's own walking step is not run for this
+/// pawn. A stand-in for the engine's player movement, UNVERIFIED.
+pub fn apply_player_pose(vm: &mut ow_vm::api::Vm, pose: PlayerPose) {
+    let Some((pc, pawn)) = player_pawn(vm) else { return };
+    let field = |vm: &ow_vm::api::Vm, o: ObjRef, n: &str| -> Option<(ow_object::ids::PropId, Value)> {
+        let class = vm.space.heap.get(o).ok()?.class;
+        let p = vm.space.prop(class, n)?;
+        Some((p, vm.space.read(o, ow_object::ids::PropAddr::scalar(p)).ok()?.clone()))
+    };
+    use ow_world::fork_pose::{with_rotation, with_vector};
+    if let Some((p, old)) = field(vm, pawn, "Location") {
+        let _ = vm.space.write(pawn, ow_object::ids::PropAddr::scalar(p), with_vector(&old, pose.location));
+    }
+    if let Some((p, old)) = field(vm, pawn, "Rotation") {
+        let _ = vm.space.write(pawn, ow_object::ids::PropAddr::scalar(p), with_rotation(&old, (0, pose.yaw, 0)));
+    }
+    if let Some((p, old)) = field(vm, pc, "Rotation") {
+        let _ = vm.space.write(pc, ow_object::ids::PropAddr::scalar(p), with_rotation(&old, (pose.pitch, pose.yaw, 0)));
+    }
+}
+
+/// BL2_MMO fork: the local player's pawn's pose, read after a tick.
+fn read_player_pose(vm: &ow_vm::api::Vm) -> Option<PlayerPose> {
+    let (_, pawn) = player_pawn(vm)?;
+    let class = vm.space.heap.get(pawn).ok()?.class;
+    let read = |n: &str| -> Option<Value> {
+        let p = vm.space.prop(class, n)?;
+        vm.space.read(pawn, ow_object::ids::PropAddr::scalar(p)).ok().cloned()
+    };
+    let location = ow_world::fork_pose::vector(&read("Location")?)?;
+    let (pitch, yaw, _) = ow_world::fork_pose::rotation(&read("Rotation")?)?;
+    Some(PlayerPose { location, yaw, pitch })
 }
 
 /// One tick and the read-back (module notes); on a halted frame, nothing: a halt is terminal. The read-back runs after

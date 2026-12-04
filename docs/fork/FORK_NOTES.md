@@ -127,5 +127,15 @@ teleporter step moves it (two `SetLocation` calls). What it took, each documente
 - About 40 more natives (component setters, anchor, view target and view point, vehicles on foot, pause ticker,
   targetable registry, telemetry as counted no-ops, and so on).
 
-**Next:** drive the script player's pawn from the host's input and camera (today the host still walks its own stand-in),
-which needs `PHYS_Walking` movement for a moving pawn; then choosing Maya instead of the default class.
+### The host drives the script player's pawn (later on 2026-12-04)
+
+Once the game's player pawn exists, the host's mover starts where the game put it (the play report says so: "the
+mover was moved to the game's player pawn at ..."), and before every world tick the mover's result is written into
+that pawn: its `Location` (the cylinder's centre; both sides use it), its `Rotation` (the view's yaw) and the
+controller's `Rotation` (pitch and yaw). `crate::world::apply_player_pose` holds the rule; the play report's last
+world line gives the pawn's pose after the run. The movement itself is the host's mover (the recorded walking rules
+over the host's collision), not the game's `PHYS_Walking`, which is not ported; so this is a stand-in, UNVERIFIED as
+engine behaviour. In Sanctuary the pawn starts at about (-2428, -9873, 2706) and stands there.
+
+**Next:** choosing Maya instead of the default class; then the pawn's mesh drawn from the game's own pawn (today the
+host draws its own stand-in body), and the use key going through the game's own `InteractionProxy` search.

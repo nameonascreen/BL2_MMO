@@ -277,6 +277,8 @@ pub struct PlayStats {
     pub shot_digest: PathDigest,
     /// The loaded world's side of the run, when there is one (lane H-WORLD).
     pub world: Option<WorldStats>,
+    /// The fork: where the mover was moved to when the game's player pawn first appeared.
+    pub player_moved_to: Option<V3>,
 }
 
 /// What the loaded world did over a play run (lane H-WORLD).
@@ -342,6 +344,8 @@ pub struct PlayWorld {
     echo: bool,
     /// The loaded world, ticked once per step (lane H-WORLD).
     loaded: Option<Box<dyn WorldTick>>,
+    /// The fork: whether the mover has been moved to the game's player pawn (then it drives it).
+    player_synced: bool,
 }
 
 impl PlayWorld {
@@ -370,6 +374,7 @@ impl PlayWorld {
             labels: Vec::new(),
             echo: false,
             loaded: None,
+            player_synced: false,
         }
     }
 
@@ -529,7 +534,23 @@ impl Simulation for PlayWorld {
             let step = stats.steps;
             drop(stats);
             if let Some(world) = self.loaded.as_mut() {
+                // The fork's bridge (`crate::world::apply_player_pose`): once the game's own player pawn exists, the
+                // mover starts where it was placed, then drives it every step.
+                if self.player_synced {
+                    world.set_player(crate::world::PlayerPose {
+                        location: self.mover.location,
+                        yaw: self.mover.view.yaw,
+                        pitch: self.mover.view.pitch,
+                    });
+                }
                 let frame = world.tick(DEFAULT_STEP_SECONDS);
+                if !self.player_synced && let Some(p) = frame.player {
+                    self.mover.location = p.location;
+                    self.mover.view.yaw = p.yaw;
+                    self.mover.velocity = [0.0; 3];
+                    self.player_synced = true;
+                    self.stats.borrow_mut().player_moved_to = Some(p.location);
+                }
                 if let Some(w) = self.stats.borrow_mut().world.as_mut() {
                     w.record(step, frame);
                 }
@@ -723,6 +744,9 @@ pub fn stats_text(s: &PlayStats) -> String {
         s.digest.0
     );
     let _ = writeln!(out, "play shots: {}, shot digest {:016x}", s.shots.len(), s.shot_digest.0);
+    if let Some(at) = s.player_moved_to {
+        let _ = writeln!(out, "play: the mover was moved to the game's player pawn at {}", p3(at));
+    }
     if let Some(w) = &s.world {
         out.push_str(&world_text(w));
     }
@@ -766,6 +790,22 @@ pub fn world_text(w: &WorldStats) -> String {
     }
     for line in &w.last.kismet {
         let _ = writeln!(out, "play world {line}");
+    }
+    match &w.last.player {
+        Some(p) => {
+            let f = |x: f64| ow_core::fmt::fmt_f(x, 1);
+            let _ = writeln!(
+                out,
+                "play world player pawn at {} {} {} yaw {} (driven by the host)",
+                f(p.location[0]),
+                f(p.location[1]),
+                f(p.location[2]),
+                p.yaw
+            );
+        }
+        None => {
+            let _ = writeln!(out, "play world player pawn: none");
+        }
     }
     out
 }
