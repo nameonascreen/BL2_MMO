@@ -42,7 +42,7 @@ use ow_object::value::Value;
 use ow_vm::api::{NativeCall, Vm};
 use ow_vm::error::VmError;
 
-use crate::hit::access::{error, get, integer, is_a, required, truth};
+use crate::hit::access::{error, get, is_a, required};
 use crate::hit::{arg_object, arg_truth, bind_fn, call_method, this, with_state};
 
 /// Where these rules are written down.
@@ -60,47 +60,26 @@ pub const COLLISION_LAYER: &str = "the world's collision";
 /// The natives of section 3.2 whose class implementation is not resolved: `NotRead` at entry.
 /// `WillowPlayerController.UpdateInputContext` left the list (lane PLACEHOLDER-SHADOWS): `ow_world::world::after_login`
 /// binds the native's own rule (its section 3.2), and in every world this entry was the binding given up.
-pub const UNRESOLVED: [&str; 5] = [
-    "Engine.Controller.IsLocalController",
-    // `PlayerController.IsLocalController` left the list (BL2_MMO fork): `player_is_local_controller` answers the
-    // standalone case, and keeps this list's refusal for the rest.
+/// `IsLocalController`, `SetHidden`, `TermRagdoll`, `PlayCameraAnim`, `StopCameraAnim`, `MarkDLEsForUpdate`, and
+/// `RefreshPawnGearLikenessComponents` left the list (lane IMPL-LINK14-BLEED-NATIVES): `crate::bleed_natives` binds
+/// their rules first.
+pub const UNRESOLVED: [&str; 1] = [
     // `WillowPawn`'s and `WillowAIPawn`'s `GetParent` left the list (lane IMPL-BOUNDING-CYLINDER-AND-AFTER,
     // NATIVE_BOUNDING_CYLINDER_AND_AFTER.md section 5): `crate::bcyl_tail` binds their rule.
     // `WillowPawn`'s and `WillowPlayerPawn`'s `SetDefaultStance` left the list (lane IMPL-MAYA9-NATIVES,
     // NATIVE_MAYA9_AND_AFTER.md section 3.1): `crate::stance` binds their rules, first. `WillowAIPawn`'s is not read.
     "WillowGame.WillowAIPawn.SetDefaultStance",
-    // `Actor.SetHidden` left the list (BL2_MMO fork): `set_hidden` writes the base rule under the host's switch.
     // `Actor.SetHardAttach` left the list (lane IMPL-PAWN-INTERACTION-PROXY): `ow_world::world::proxy_natives` binds
     // its rule for four classes and its own refusal for the rest.
     // `Actor.SetBase` left the list (lane IMPL-LINK6-AFTER-TAKE): `ow_world::world::set_base` binds its rule, and its
     // own refusal for a receiver outside the seven read classes.
-    "Engine.Pawn.TermRagdoll",
-    "WillowGame.WillowPlayerController.PlayCameraAnim",
-    "WillowGame.WillowPlayerController.StopCameraAnim",
-    // `WillowPlayerPawn.MarkDLEsForUpdate` left the list (BL2_MMO fork): the host binds it (a render step).
-    // `WillowPawn.RefreshPawnGearLikenessComponents` left the list (BL2_MMO fork): the host binds it (a render step).
 ];
 
 /// The natives answered `NotRead` with a fixed text, and that text's record.
-pub const NOT_READ: [(&str, &str, &str); 4] = [
-    (
-        "WillowGame.StatusEffectsComponent.ClearAllStatusEffects",
-        "StatusEffectsComponent.ClearAllStatusEffects: the per-kind removal and the skill manager step",
-        RECORD,
-    ),
-    ("Engine.Actor.SetCollision", "Actor.SetCollision: the collision hash and touch updates", RECORD),
-    // `Actor.SetCollisionSize` left the list (lane IMPL-PAWN-INTERACTION-PROXY): `ow_world::world::proxy_natives`.
-    // `Actor.SetLocation` left the list (BL2_MMO fork): `set_location` answers moves that cannot collide, and a
-    // pawn's under the host's counted fallback; the rest keep this refusal.
-    // `Actor.SetRotation` left the list (BL2_MMO fork): `set_rotation` answers the cases where turning cannot be
-    // refused, and keeps this refusal for the rest.
-    ("WillowGame.WillowGameInfo.ResetAI", "WillowGameInfo.ResetAI: the per-entry conditions and the AI resets", RECORD_DOWN),
-    (
-        "WillowGame.WillowDialogGlobalsDefinition.StaticTriggerTemplateEvent",
-        "WillowDialogGlobalsDefinition.StaticTriggerTemplateEvent: the template event's contents",
-        RECORD_DIALOG,
-    ),
-];
+/// `StaticTriggerTemplateEvent` left the list (lane IMPL-STAGE15-AND-DIALOG-TEMPLATES): `crate::dialog_templates`
+/// binds its rule first. `ClearAllStatusEffects`, `SetCollision`, `SetLocation`, `SetRotation`, and `ResetAI` left
+/// the list (lane IMPL-LINK14-BLEED-NATIVES): `crate::bleed_natives` binds their rules first.
+pub const NOT_READ: [(&str, &str, &str); 0] = [];
 
 /// The events that end in the shared statistics submit routine (NATIVE_MISSION_TEXT_LIST.md section 5): answered
 /// nothing in Off under hub ruling R3. `RecordMissionStatusChangedEventForPlayer` shares it too and is bound by the lane
@@ -124,19 +103,30 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
     crate::maya9::register(vm)?;
     crate::default_physics::register(vm)?;
     crate::link34::register(vm)?;
+    crate::links34_tail::register(vm)?;
+    // Lane IMPL-LINKS-5-13-14-TAIL: ClearDenStats, GetBalancedActorTypeIdentifier, the down telemetry call and
+    // NotifySkillEvent (NATIVE_LINKS_5_13_14_TAIL.md sections 4, 7 and 8).
+    crate::links5_13_14::register(vm)?;
+    // Lane IMPL-COMBAT-ADD-MODIFIER-AND-PROT-TIMER: the four protection-timer natives (NATIVE_DOWN_TIMERS.md).
+    crate::protection_timer::register(vm)?;
+    // Lane IMPL-STAGE15-AND-DIALOG-TEMPLATES: dialog template events & pawn loot game stage (#833).
+    crate::dialog_templates::register(vm)?;
+    crate::loot_gamestage::register(vm)?;
     crate::links1314::register(vm)?;
     // The lazy creation of `GetCombatMusicManager` before `bcyl_tail`'s read (lane IMPL-COMBAT-MUSIC-AND-AFTER).
     crate::combat_music::register(vm)?;
     crate::bcyl_tail::register(vm)?;
+    // Lane IMPL-L3-DEATH-TAIL: IsCharmed, IsChampion, PlayTechDeath, ActivateEventRule, CheckInjured,
+    // AIComponent.SetTarget, WillowAIComponent.ClearState, and GetTechDeathIndexForDamageType (#843, #841 §3).
+    crate::l3_death_tail::register(vm)?;
+    // Link 13-14 bleed-out natives (lane IMPL-LINK14-BLEED-NATIVES, NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md §5).
+    crate::bleed_natives::register(vm)?;
+    crate::phaselock_target::register(vm)?;
     for path in UNRESOLVED {
         let (class, function) = class_and_function(path);
         let what = format!("{class}.{function}: the class's own implementation is not resolved");
         bind_fn(vm, path, move |_| Err(NotYet::not_read(what.clone(), RECORD).into()))?;
     }
-    bind_fn(vm, "Engine.PlayerController.IsLocalController", player_is_local_controller)?;
-    bind_fn(vm, "Engine.Actor.SetRotation", set_rotation)?;
-    bind_fn(vm, "Engine.Actor.SetLocation", set_location)?;
-    bind_fn(vm, "Engine.Actor.SetHidden", set_hidden)?;
     for (path, what, record) in NOT_READ {
         bind_fn(vm, path, move |_| Err(NotYet::not_read(what, record).into()))?;
     }
@@ -147,7 +137,7 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
     bind_fn(vm, "WillowGame.WillowPlayerPawn.InitRagdoll", crate::death::init_ragdoll)?;
     bind_fn(vm, "Engine.Pawn.IsLocallyControlled", is_locally_controlled)?;
     bind_fn(vm, "WillowGame.WillowPlayerController.GetSkillManager", get_skill_manager)?;
-    bind_fn(vm, "WillowGame.WillowPawn.GetTechDeathIndexForDamageType", tech_death_index)?;
+    bind_fn(vm, "WillowGame.WillowPawn.GetTechDeathIndexForDamageType", crate::l3_death_tail::tech_death_index)?;
     bind_fn(vm, "Engine.Engine.GetCurrentWorldInfo", |c| Ok(Value::Object(Some(world(c.vm)?))))?;
     bind_fn(vm, "Engine.Engine.IsSplitScreen", |c| Ok(Value::Bool(local_player_count(c.vm)? > 1)))?;
     bind_fn(vm, "WillowGame.InteractionProxy.IsInteractionDebugEnabled", |_| Ok(Value::Bool(false)))?;
@@ -190,7 +180,7 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
         Ok(v)
     })?;
     bind_fn(vm, "WillowGame.WillowPlayerPawn.SetShadowCasting", set_shadow_casting)?;
-    bind_fn(vm, "Engine.Controller.IsUsingVehicleEx", is_using_vehicle_ex)?;
+    // `Controller.IsUsingVehicleEx` moved to `crate::bleed_natives` (lane IMPL-LINK14-BLEED-NATIVES).
     // The events that end in the statistics submit routine (hub ruling R3, review of #504; NATIVE_MISSION_TEXT_LIST.md
     // section 6, step 4): the port has no telemetry service, so in Off each answers nothing, with no write and no
     // `NotYet`, for every player. A port answer, UNVERIFIED.
@@ -198,50 +188,6 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
         bind_fn(vm, path, |_| Ok(Value::None))?;
     }
     bind_fn(vm, "GearboxFramework.GearboxDialogComponent.StopTalking", stop_talking)
-}
-
-/// BL2_MMO fork (AI-assisted, Claude Code). `PlayerController.IsLocalController()` (section 3.2: it hands to the class's
-/// own implementation, not resolved). In a standalone world (`WorldInfo.NetMode` 0) every player controller is a local
-/// one, so a controller that is not destroyed answers true; `WillowPlayerController.PostBeginPlay` asks during `Login`,
-/// before the local player is attached, so the answer cannot wait for `Player`. Any other net mode keeps section 3.2's
-/// `NotRead`. UNVERIFIED in game (a port answer from the standalone case, not a reading of the implementation).
-fn player_is_local_controller(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
-    let Some(me) = c.this else {
-        return Err(error("PlayerController.IsLocalController called without an object"));
-    };
-    let info = c.vm.service::<ow_world::actors::Actors>().and_then(|a| a.try_borrow().ok().and_then(|a| a.world_info()));
-    let standalone = match info {
-        Some(w) => matches!(get(c.vm, w, "NetMode")?, Some(Value::Byte(0))),
-        None => false,
-    };
-    if standalone {
-        return Ok(Value::Bool(!ow_world::actors::is_destroyed(&c.vm.space, me)?));
-    }
-    Err(NotYet::not_read(
-        "PlayerController.IsLocalController outside a standalone world: the class's own implementation is not resolved",
-        RECORD,
-    )
-    .into())
-}
-
-/// BL2_MMO fork (AI-assisted, Claude Code). `Actor.SetRotation(NewRotation)` (NATIVE_RESPAWN_STATIONS.md: not read; the
-/// stock engine turns through its move routine, which can refuse on encroachment). Answered only where a turn cannot
-/// encroach: a `Pawn` (its collision is an upright cylinder, the same after any turn), a `Controller` (no collision),
-/// or an actor whose `bCollideActors` is clear: `Rotation` takes the argument and the answer is true. Any other actor
-/// keeps the not-read refusal. Touch and component updates are not modelled. UNVERIFIED.
-fn set_rotation(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
-    let me = this(c, "Actor.SetRotation")?;
-    let safe = is_a(c.vm, me, "Engine.Pawn")?
-        || is_a(c.vm, me, "Engine.Controller")?
-        || matches!(get(c.vm, me, "bCollideActors")?, Some(Value::Bool(false)));
-    if !safe {
-        return Err(NotYet::not_read("Actor.SetRotation: not read (an actor whose turn can encroach)", RECORD_RESPAWN).into());
-    }
-    let rotation = c.arg(0)?.clone();
-    let class = c.vm.space.heap.get(me)?.class;
-    let p = c.vm.space.prop(class, "Rotation").ok_or_else(|| error("Actor.SetRotation: the actor declares no Rotation"))?;
-    c.vm.space.write(me, PropAddr::scalar(p), rotation)?;
-    Ok(Value::Bool(true))
 }
 
 /// BL2_MMO fork (AI-assisted, Claude Code). `Pawn.SetAnchor(NewAnchor)`, the anchor bookkeeping, by the stock UE3 rule
@@ -273,55 +219,6 @@ fn set_anchor(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     write(c.vm, me, "Anchor", Value::Object(new))?;
     if let Some(n) = new {
         write(c.vm, n, "AnchoredPawn", Value::Object(Some(me)))?;
-    }
-    Ok(Value::None)
-}
-
-/// BL2_MMO fork (AI-assisted, Claude Code). `Actor.SetLocation(NewLocation)` (NATIVE_RESPAWN_STATIONS.md: not read;
-/// the stock engine moves through its collision move, which can refuse). Answered where the move cannot collide: a
-/// `Controller`, an actor with `bCollideActors` clear, an `InteractionProxy` or an `Inventory` item: `Location` takes
-/// the argument and the answer is true. A `Pawn`'s move does the same under the host's counted collision fallback
-/// (`ow_world::fork_spawn`). Any other actor keeps the refusal. Touches are not updated. UNVERIFIED.
-fn set_location(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
-    let me = this(c, "Actor.SetLocation")?;
-    let free = is_a(c.vm, me, "Engine.Controller")?
-        || matches!(get(c.vm, me, "bCollideActors")?, Some(Value::Bool(false)))
-        || is_a(c.vm, me, "WillowGame.InteractionProxy")?
-        || is_a(c.vm, me, "Engine.Inventory")?;
-    if !free {
-        let class = c.vm.space.heap.get(me)?.class;
-        ow_world::fork_spawn::take(
-            c.vm,
-            class,
-            "Actor.SetLocation's collision move",
-            NotYet::not_read("Actor.SetLocation: not read", RECORD_RESPAWN).into(),
-        )?;
-    }
-    let location = c.arg(0)?.clone();
-    let class = c.vm.space.heap.get(me)?.class;
-    let p = c.vm.space.prop(class, "Location").ok_or_else(|| error("Actor.SetLocation: the actor declares no Location"))?;
-    c.vm.space.write(me, PropAddr::scalar(p), location)?;
-    Ok(Value::Bool(true))
-}
-
-/// BL2_MMO fork (AI-assisted, Claude Code). `Actor.SetHidden(bNewHidden)` (section 3.2: it hands to the class's own
-/// implementation, not resolved). Under the host's fork switch, the base rule: `bHidden` takes the argument; each call
-/// is counted (a subclass override, such as a pawn hiding its weapons, is not applied). Without the switch, section
-/// 3.2's `NotRead`. UNVERIFIED.
-fn set_hidden(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
-    let me = this(c, "Actor.SetHidden")?;
-    if !ow_world::fork_pose::on(c.vm) {
-        return Err(NotYet::not_read("Actor.SetHidden: the class's own implementation is not resolved", RECORD).into());
-    }
-    let hidden = arg_truth(c, 0)?;
-    let class = c.vm.space.heap.get(me)?.class;
-    let p = c.vm.space.prop(class, "bHidden").ok_or_else(|| error("Actor.SetHidden: the actor declares no bHidden"))?;
-    c.vm.space.write(me, PropAddr::scalar(p), Value::Bool(hidden))?;
-    if let Some(f) = c.vm.service::<ow_world::fork_spawn::SpawnFallbacks>() {
-        if let Ok(mut f) = f.try_borrow_mut() {
-            let path = c.vm.space.classes.layout(class).path().to_string();
-            *f.0.entry(format!("Actor.SetHidden by the base rule on {path}")).or_default() += 1;
-        }
     }
     Ok(Value::None)
 }
@@ -432,34 +329,6 @@ fn get_skill_manager(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     }
 }
 
-/// `WillowPawn.GetTechDeathIndexForDamageType(DamageType)` (3.4): -1 wherever steps 1 to 3 decide without the
-/// status-effect test, else `NotRead` for that test. Writes nothing.
-fn tech_death_index(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
-    const WHAT: &str = "WillowPawn.GetTechDeathIndexForDamageType";
-    let me = this(c, WHAT)?;
-    let none = Value::Int(-1);
-    let gibbed = required(c.vm, me, "bGibbed", WHAT)?;
-    if truth(c.vm, &gibbed) {
-        return Ok(none);
-    }
-    if object_required(c.vm, me, "MyDeathDef", WHAT)?.is_none()
-        || object_required(c.vm, me, "StatusEffectComp", WHAT)?.is_none()
-    {
-        return Ok(none);
-    }
-    let Some(dt) = arg_object(c, 0)? else {
-        return Ok(none);
-    };
-    if !is_a(c.vm, dt, "WillowGame.WillowDamageTypeDefinition")? {
-        return Ok(none);
-    }
-    let kind = integer(&required(c.vm, dt, "DamageType", WHAT)?);
-    if !TECH_DEATH_KINDS.contains(&kind) {
-        return Ok(none);
-    }
-    Err(NotYet::not_read("GetTechDeathIndexForDamageType: the status-effect test of the damage type's kind", RECORD).into())
-}
-
 /// A `WillowGlobals` getter that answers its field as stored (4.2, NATIVE_RESPAWN_STATIONS.md 3.2).
 fn globals_field(c: &mut NativeCall<'_>, function: &str, field: &str) -> Result<Value, VmError> {
     let what = format!("WillowGlobals.{function}");
@@ -483,26 +352,6 @@ fn set_shadow_casting(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         return Err(error(format!("{WHAT}: InstanceDataState.Data is not an array")));
     }
     Err(NotYet::not_read("SetShadowCasting: which component flags it sets", RECORD).into())
-}
-
-/// `Controller.IsUsingVehicleEx(bCheckDrivenVehicle, out Vehicle)` (NATIVE_RESPAWN_STATIONS.md 3.1): with no `Pawn`,
-/// false and a None vehicle; with one, the pawn's own vehicle answer is not read (`NotRead`).
-fn is_using_vehicle_ex(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
-    const WHAT: &str = "Controller.IsUsingVehicleEx";
-    let me = this(c, WHAT)?;
-    if let Some(pawn) = object_required(c.vm, me, "Pawn", WHAT)? {
-        // BL2_MMO fork: a pawn on foot (not a `Vehicle` itself, no `DrivenVehicle`) uses no vehicle, by the stock
-        // rule's two cases; a vehicle pawn or one driving keeps the not-read refusal. UNVERIFIED.
-        let on_foot = !is_a(c.vm, pawn, "Engine.Vehicle")?
-            && !matches!(get(c.vm, pawn, "DrivenVehicle")?, Some(Value::Object(Some(_))));
-        if !on_foot {
-            return Err(NotYet::not_read("Controller.IsUsingVehicleEx: the pawn's vehicle answer", RECORD_RESPAWN).into());
-        }
-    }
-    if c.arg_count() > 1 {
-        c.set_out(1, Value::Object(None))?;
-    }
-    Ok(Value::Bool(false))
 }
 
 /// `GearboxDialogComponent.StopTalking(optional Tag, optional bool)` (NATIVE_DIALOG.md): with no live line (the

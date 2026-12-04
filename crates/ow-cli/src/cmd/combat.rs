@@ -153,6 +153,22 @@ pub fn world(cooked: &Path, mode: ParityMode) -> Result<World, VmError> {
         // bound as the cast's worlds bind it (Engine's function only, keep-existing); it needs the scene layer the
         // combat run installs. Off only.
         ow_inventory::attach_mesh::bind_engine_attach(&mut world.vm)?;
+        // InventoryManager.InventoryActors and WillowInventoryManager.ItemActors (NATIVE_INVENTORY_ACTORS.md,
+        // UNVERIFIED; lane IMPL-COMBAT-INVENTORY-ITERATORS, decision 2026-12-04-28): death/loot paths iterate the
+        // inventory chain. Off only; idempotent with `ow_inventory::manager::Pack`.
+        ow_inventory::manager::register_iterators(&mut world.vm)?;
+        // The attribute starting values' definitions (NATIVE_SPAWN_SETBASEVALUE.md section 3, lane
+        // IMPL-SPAWN-SETBASEVALUE): preloaded at set-up for every AI archetype the run can spawn, each a logged,
+        // UNVERIFIED harness input, so SetBaseValue's preflight finds them resident. Off only.
+        ow_combat::starting_values::preload_kinds(&mut world.vm)?;
+        // Lane IMPL-LINKS-5-13-14-TAIL (NATIVE_LINKS_5_13_14_TAIL.md sections 3 and 8): the death roll's two engine
+        // queries (the controller list, a player controller's pool; read-only) and `ResolveContext` with its prefix
+        // decided by #518's counters. Off only, first-wins.
+        ow_combat::links5_13_14::install_queries(&mut world.vm)?;
+        ow_combat::links5_13_14::bind_resolve_context(&mut world.vm)?;
+        // Lane IMPL-COMBAT-ADD-MODIFIER-AND-PROT-TIMER (NATIVE_ADD_ATTRIBUTE_MODIFIER.md): bind `AddAttributeModifier`
+        // in the combat world with #518's counter-decided partial-writes prefix. Off only, first-wins.
+        ow_combat::protection_timer::bind_add_modifier(&mut world.vm)?;
     }
     Ok(world)
 }
@@ -294,6 +310,37 @@ fn mission_error(e: BehaviorError) -> VmError {
     }
 }
 
+/// Off: loads the stock `GlobalsDefinition` into the world globals' `TheGlobalsDefinition` when that slot is None,
+/// logged as an UNVERIFIED harness input (shared by `--combat-run` and `--slice-gate`, so second wind does not
+/// silently skip protection when the bridge leaves `TheGlobalsDefinition` unset).
+pub(crate) fn preload_globals_definition(world: &mut World) -> Result<(), VmError> {
+    if world.vm.parity != ParityMode::Off {
+        return Ok(());
+    }
+    let globals = world
+        .query()
+        .try_borrow()
+        .map_err(|_| VmError::ServiceBorrowed("WorldQuery"))?
+        .globals();
+    if let Some(globals) = globals
+        && matches!(
+            ow_inventory::equip::read_prop(&world.vm, globals, "TheGlobalsDefinition"),
+            Some(ow_object::value::Value::Object(None))
+        )
+    {
+        crate::cmd::inventory::equip_run::preload_globals_definition(
+            &mut world.vm,
+            globals,
+            "the combat world's set-up",
+        )?;
+        world.vm.log.push(format!(
+            "harness input: preload {} into the globals' TheGlobalsDefinition (UNVERIFIED stand-in for its first load; no challenge numbering)",
+            crate::cmd::inventory::equip_run::GLOBALS_DEFINITION
+        ));
+    }
+    Ok(())
+}
+
 impl MissionBridge {
     /// Builds the bridge on `world` (which must have no actors yet) over the C++ mission
     /// (`ow_combat::run::BRIDGE_MISSION`).
@@ -306,12 +353,18 @@ impl MissionBridge {
         let mission = MissionSystem::new(&mut world.vm, &package, path).map_err(mission_error)?;
         let script = MissionScript::new(world, &mission).map_err(mission_error)?;
         // Off: the globals set-up step for the pawn data manager, where the bridge made the globals and before the
-        // player's script runs (NATIVE_PAWN_DATA.md; its timing is the note's open question 1, UNVERIFIED).
+        // player's script runs (NATIVE_PAWN_DATA.md; its timing is the note's open question 1, UNVERIFIED), plus the
+        // logged `TheGlobalsDefinition` preload so `--combat-run` does not silently skip second-wind protection.
         if world.vm.parity == ParityMode::Off {
-            let globals = world.query().borrow().globals();
+            let globals = world
+                .query()
+                .try_borrow()
+                .map_err(|_| VmError::ServiceBorrowed("WorldQuery"))?
+                .globals();
             if let Some(globals) = globals {
                 ow_world::world::pawn_data::set_up(&mut world.vm, globals)?;
             }
+            preload_globals_definition(world)?;
         }
         Ok(MissionBridge { script })
     }
@@ -1107,6 +1160,16 @@ pub mod owner_setup;
 /// `ow-combat/src/go_down.rs` and `ow-skills/src/action_skill.rs` both bind through the helper to the one
 /// implementation, `ow_world::world::actor_trace::trace`. Before, both sides were recorded as `hit.rs`, the blind spot
 /// decision 2026-11-26-07 stated. Exactly that key (by its function's native key) between exactly those two files.
+///
+/// **A fourth** (lane IMPL-LINKS-5-13-14-TAIL, NATIVE_LINKS_5_13_14_TAIL.md section 8): the combat world binds
+/// `ResolveContext` itself (`ow-combat/src/links5_13_14.rs`, `bind_resolve_context`), the same shared wrapper with the
+/// partial-writes prefix decided by #518's counters. In a world that also registers the inventory or action skill pack
+/// (only this test and the after-login census do; the slice's cast and equip worlds do not use the combat world), those
+/// packs give the key up to it. Exactly that key between that file and those two.
+/// **A fifth** (lane IMPL-COMBAT-ADD-MODIFIER-AND-PROT-TIMER, NATIVE_ADD_ATTRIBUTE_MODIFIER.md): the combat world
+/// binds `AddAttributeModifier` itself (`ow-combat/src/protection_timer.rs`, `bind_add_modifier`), the same shared
+/// wrapper with the partial-writes prefix decided by #518's counters. In a world that also registers the inventory or
+/// action skill pack, those packs give the key up to it. Exactly that key between that file and those two.
 #[cfg(test)]
 pub(crate) fn shared_wrapper_shadow(s: &ow_vm::api::NativeShadow) -> bool {
     use ow_inventory::equip::natives::{ADD_MODIFIER, RESOLVE_CONTEXT};
@@ -1114,15 +1177,29 @@ pub(crate) fn shared_wrapper_shadow(s: &ow_vm::api::NativeShadow) -> bool {
     let wrappers = (s.key == RESOLVE_CONTEXT || s.key == ADD_MODIFIER)
         && file(s.bound_by, "ow-inventory/src/equip/natives.rs")
         && file(s.checked_by, "ow-skills/src/action_skill.rs");
+    let combat_resolve = s.key == RESOLVE_CONTEXT
+        && file(s.bound_by, "ow-combat/src/links5_13_14.rs")
+        && (file(s.checked_by, "ow-inventory/src/equip/natives.rs") || file(s.checked_by, "ow-skills/src/action_skill.rs"));
+    let combat_add = s.key == ADD_MODIFIER
+        && file(s.bound_by, "ow-combat/src/protection_timer.rs")
+        && (file(s.checked_by, "ow-inventory/src/equip/natives.rs") || file(s.checked_by, "ow-skills/src/action_skill.rs"));
     let trace = s.key == ACTOR_TRACE_KEY
         && file(s.bound_by, "ow-combat/src/go_down.rs")
         && file(s.checked_by, "ow-skills/src/action_skill.rs");
-    wrappers || trace
+    let alive = s.key == PAWN_IS_ALIVE_AND_WELL_KEY
+        && file(s.bound_by, "ow-combat/src/phaselock_target.rs")
+        && file(s.checked_by, "ow-skills/src/action_skill/special_move.rs");
+    wrappers || combat_resolve || combat_add || trace || alive
 }
 
 /// `Actor.Trace`'s native key, as the shadow audit records it.
 #[cfg(test)]
 pub(crate) const ACTOR_TRACE_KEY: &str = "Actor.Trace(vector,vector,vector,vector,bool,vector,tracehitinfo,int,bool,object)";
+
+/// `Pawn.IsAliveAndWell`'s native key, as the shadow audit records it (single implementation in
+/// `ow_combat::phaselock_target::alive_native`, bound by `ow-combat` and shared by `ow-skills`).
+#[cfg(test)]
+pub(crate) const PAWN_IS_ALIVE_AND_WELL_KEY: &str = "Pawn.IsAliveAndWell()";
 
 #[cfg(test)]
 mod tests;

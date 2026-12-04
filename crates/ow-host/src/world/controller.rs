@@ -109,8 +109,6 @@
 //! - `Actor.TouchingActors(BaseClass, out Actor)`: an iterator over the actor's `Touching` list, entries of the class,
 //!   in list order (stock UE3). The world makes no touch updates yet, so the list is as the data left it (usually
 //!   empty). UNVERIFIED.
-//! - `Pawn.IsAliveAndWell()`: `Health` above 0 and none of `bDeleteMe`, `bTearOff`, `bPlayedDeath` set (the stock rule
-//!   as remembered; a flag the class lacks counts as clear). UNVERIFIED.
 //! - `GearboxPlayerController.GetNoTargetPlayers()` / `SetNoTargetPlayers(b)`: the static flag the `NoTarget` console
 //!   cheat toggles (its only writer in script), kept by the host ([`NoTargetPlayers`]); false until the cheat runs.
 //!   `Actor.SetCanTargetCheat(b)`: true (the cheat off, what `Possess` passes in normal play) leaves the actor
@@ -621,17 +619,6 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
             }),
         );
     }
-    bind_fn(vm, "Engine.Pawn.IsAliveAndWell", |c| {
-        let me = c.this.ok_or_else(|| VmError::Script { function: "Pawn.IsAliveAndWell".into(), message: "no pawn".into() })?;
-        let class = c.vm.space.heap.get(me)?.class;
-        let read = |n: &str| c.vm.space.prop(class, n).and_then(|p| c.vm.space.read(me, PropAddr::scalar(p)).ok().cloned());
-        let health = match read("Health") {
-            Some(Value::Int(h)) => h,
-            _ => 0,
-        };
-        let flag = |n: &str| matches!(read(n), Some(Value::Bool(true)));
-        Ok(Value::Bool(health > 0 && !flag("bDeleteMe") && !flag("bTearOff") && !flag("bPlayedDeath")))
-    })?;
     bind_fn(vm, "WillowGame.WillowPawn.GetGameStageForSpawnedInventory", |c| {
         let me = c.this.ok_or_else(|| VmError::Script { function: "GetGameStageForSpawnedInventory".into(), message: "no pawn".into() })?;
         let class = c.vm.space.heap.get(me)?.class;

@@ -124,7 +124,10 @@ This is the same limit NATIVE_CACHE_WEAPON_CARD.md (#484) met for `WillowWeapon`
 **Off answer:** `NotYet`, kind `NotRead`, naming "<Class>.<Function>: the class's own implementation is not
 resolved", record this note: a plain `NotRead` at entry; the caller layer that wrote adds the "stopped after partial
 writes" prefix (section 1). `WillowPlayerPawn.InitRagdoll` is the exception above. Reading them
-needs a way to resolve a class's implementation of an overridable native, or a live trace.
+needs a way to resolve a class's implementation of an overridable native, or a live trace. (Resolved since,
+2026-12-04, NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md sections 5.4, 5.5, 5.9, 5.13, 5.14 and 5.15:
+`IsLocalController`, `PlayCameraAnim` / `StopCameraAnim`, `TermRagdoll`, `MarkDLEsForUpdate`,
+`RefreshPawnGearLikenessComponents`, and `SetHidden`.)
 
 ### 3.3 `StatusEffectsComponent.ClearAllStatusEffects(bool)` (outline, medium-low)
 
@@ -143,7 +146,8 @@ script-visible state in several places through code that was not read.
 
 **Off answer:** `NotRead`, "StatusEffectsComponent.ClearAllStatusEffects: the per-kind removal and the skill manager
 step", record this note: a plain `NotRead` at entry; the caller layer that wrote adds the "stopped after partial writes"
-prefix (section 1).
+prefix (section 1). (Empty-component path read in full since, 2026-12-04: NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md
+section 5.1.)
 
 ### 3.4 `WillowPawn.GetTechDeathIndexForDamageType(DamageType)` (partial, medium)
 
@@ -157,7 +161,10 @@ It answers an index into the pawn's `MyDeathDef.TechDeaths`, or -1.
    `DamageTypeTriggers` holds this damage type. With none, -1.
 
 **The test of step 3 was not read.** Each of the four values maps to one of four status-effect kinds, and the test
-asks something about that kind (most likely whether the pawn is under that effect).
+asks something about that kind (most likely whether the pawn is under that effect). *(Read since, 2026-12-04:
+[NATIVE_STAGE15_ARM_AND_TECH_DEATH.md](NATIVE_STAGE15_ARM_AND_TECH_DEATH.md) section 3 reads
+`StatusEffectComp.IsAffectedWithStatusEffectFromDamageType`, mapping `DamageType` 1 to 1, 2 to 3, 4 to 2, 7 to 4 and
+scanning `ActiveStatusEffects`; current Off code still returns `NotRead` until an implementer lane wires it.)*
 
 **Off answer.** Steps 1, 2 and 4 are pure reads and can be implemented. The answer is -1 whenever steps 1 to 3 say so
 without the test. When the test would decide the answer, it is `NotRead`, "GetTechDeathIndexForDamageType: the
@@ -223,7 +230,8 @@ is `WorldInfo.Game` is an **Off assumption** (UNVERIFIED).
 "Actor.SetCollisionSize: the component's world update", each a plain `NotRead` at entry; the caller layer that wrote
 adds the "stopped after partial writes" prefix (section 1). The flag and cylinder writes
 alone would leave a collision state that no collision layer saw. Once the world models collision, these are a read of
-their own.
+their own. (`SetCollision` read in full since, 2026-12-04: NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md section 5.7; when
+`bCollideActors` is unchanged, touch and component updates are skipped.)
 
 ### 4.2 Small getters
 
@@ -259,7 +267,12 @@ refreshes the component. The two flags fit the shadow-casting flags, but the fie
 declared `CastShadow` and `bCastDynamicShadow` exactly, so their identity is **not proven**. Writes: those flags only.
 
 **Off answer:** with no entry to visit (the headless pawn has no instance data), it does nothing. An entry that would
-be visited answers `NotRead`, "SetShadowCasting: which component flags it sets".
+be visited answers `NotRead`, "SetShadowCasting: which component flags it sets". *(Read since, 2026-12-04:
+[NATIVE_STAGE15_ARM_AND_TECH_DEATH.md](NATIVE_STAGE15_ARM_AND_TECH_DEATH.md) section 4 reads the `PrimitiveComponent`
+cast, shadow-word bits 20 and 22 [fitted as `CastShadow` and `bCastDynamicShadow`, `UNVERIFIED`], and
+`BeginDeferredReattach`. Current Off code still returns `NotRead` on non-empty `InstanceDataState.Data` until an
+implementer lane applies the approved Option A contract in decision `2026-12-04-19`: write those two flags and log
+`BeginDeferredReattach` as a headless presentation stand-in under `2026-12-04-05`, `Reference` unchanged, UNVERIFIED.)*
 
 ### 4.5 `Actor.Trace` and the native iterators (not read)
 

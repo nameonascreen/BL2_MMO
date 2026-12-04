@@ -435,6 +435,9 @@ fn read_player_pose(vm: &ow_vm::api::Vm) -> Option<PlayerPose> {
     Some(PlayerPose { location, yaw, pitch })
 }
 
+/// How many distinct VM log texts the per-frame tally keeps apart (`step`).
+const LOG_KINDS: usize = 200;
+
 /// One tick and the read-back (module notes); on a halted frame, nothing: a halt is terminal. The read-back runs after
 /// a failed tick too: the world advances its clock and writes the `WorldInfo` time fields before its actor pass, so
 /// they show how far the failed tick got (its partial writes, kept as they are).
@@ -478,6 +481,26 @@ fn step(world: &mut World, frame: &mut WorldFrame, dt: f32) {
                 if let Some(n) = world.vm.service::<host_noops::HostNoops>() {
                     if let Ok(mut n) = n.try_borrow_mut() {
                         *n.calls.entry(format!("pause ticker stopped: {}", e.to_string().lines().next().unwrap_or_default())).or_default() += 1;
+                    }
+                }
+            }
+            // The VM's log (harness lines, script `log` statements) tallied by text and cleared, so a long session does
+            // not grow it; past `LOG_KINDS` distinct texts the rest are counted together.
+            let drained = std::mem::take(&mut world.vm.log);
+            if let Some(n) = world.vm.service::<host_noops::HostNoops>() {
+                if let Ok(mut n) = n.try_borrow_mut() {
+                    for line in drained {
+                        let text: String = line.lines().next().unwrap_or_default().chars().take(160).collect();
+                        let key = format!("log: {text}");
+                        let key = if n.calls.contains_key(&key) || n.log_kinds < LOG_KINDS {
+                            if !n.calls.contains_key(&key) {
+                                n.log_kinds += 1;
+                            }
+                            key
+                        } else {
+                            "log: other lines".to_string()
+                        };
+                        *n.calls.entry(key).or_default() += 1;
                     }
                 }
             }

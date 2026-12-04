@@ -172,6 +172,12 @@ pub const NOOPS: &[(&str, Guard, &str)] = &[
          no telemetry",
     ),
     (
+        "Engine.SkeletalMeshComponent.Blink",
+        Guard::Always,
+        "plays an eye blink on the mesh over the two durations it is given (by name and by its one caller, the pawn's \
+         repeating TryBlink timer; a render step); the host does not draw the game pawn's mesh yet",
+    ),
+    (
         "WillowGame.WillowPlayerPawn.MarkDLEsForUpdate",
         Guard::Always,
         "marks the pawn's dynamic light environments for an update (by name, a render step); the host lights the pawn \
@@ -295,11 +301,19 @@ pub fn install_state_step(world: &mut ow_world::world::World) -> Result<(), Stri
 #[derive(Debug, Default)]
 pub struct HostNoops {
     pub calls: DetMap<String, usize>,
+    /// Distinct VM log texts tallied so far (`world::step`).
+    pub log_kinds: usize,
 }
 
 impl HostNoops {
     pub fn lines(&self) -> Vec<String> {
-        self.calls.iter().map(|(n, c)| format!("host no-op {n} x{c}")).collect()
+        self.calls
+            .iter()
+            .map(|(n, c)| match n.strip_prefix("log: ") {
+                Some(text) => format!("vm log x{c}: {text}"),
+                None => format!("host no-op {n} x{c}"),
+            })
+            .collect()
     }
 }
 

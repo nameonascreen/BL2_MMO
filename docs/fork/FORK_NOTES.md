@@ -96,7 +96,7 @@ and counted (`state code not run ...`). `New` builds a missing class default on 
   fit). `RestartPlayer` finds `WillowCoopPlayerStart_0`, but **the pawn is not spawned**: the world has no spawn
   collision service, so `Actor.Spawn` of the pawn refuses, and the controller goes to `Dead`. The player still walks the
   host's stand-in.
-- **Two decoder layouts** fixed by the census (decision 2026-12-04-01): `DynArrayInsertItem`'s skip word and the sized
+- **Two decoder layouts** fixed by the census (decision 2026-12-04-33): `DynArrayInsertItem`'s skip word and the sized
   switch `0x03`; 12,977 of 12,978 script functions now decode exactly.
 - More host answers and placeholders (each documented where it is bound): the engine's player objects (viewport client,
   `GamePlayers`, UI controller), restart-after-login and startup-teleporter flags, `WillowPauseTicker` timers,
@@ -136,6 +136,28 @@ controller's `Rotation` (pitch and yaw). `crate::world::apply_player_pose` holds
 world line gives the pawn's pose after the run. The movement itself is the host's mover (the recorded walking rules
 over the host's collision), not the game's `PHYS_Walking`, which is not ported; so this is a stand-in, UNVERIFIED as
 engine behaviour. In Sanctuary the pawn starts at about (-2428, -9873, 2706) and stands there.
+
+### Upstream merged (2026-12-04)
+
+`upstream/main` at 75ea2cdd merged (84 commits: the damage pipeline's shield stage, hit-region cap, protection timer and
+recent-damage tracking; the bleed-out and death-tail natives; Phaselock targeting and the AI hold types; the
+controller list join). Where upstream ported a native the fork had stood in for, upstream's port is kept and the
+fork's copy removed: `IsLocalController`, `SetLocation`, `SetRotation`, `SetHidden`, `IsUsingVehicleEx`,
+`IsAliveAndWell`. Where upstream's port still refuses a case the fork's script player reaches, the fork's counted
+fallback now sits inside upstream's function, behind the same switch (`ow_combat::bleed_natives::fork_fallback`,
+counted as `spawn collision fallback ...`):
+
+- `SetLocation` on a pawn, inventory or interaction proxy: past the spot search and encroachment check, the unbasing,
+  the attached actors and the touch update (none of which happens).
+- `SetRotation` on such an actor with attached actors or encroacher collision: turned alone.
+- `RefreshPawnGearLikenessComponents` on a pawn with an inventory or meshes: skipped, nothing written (the host does
+  not draw gear-likeness meshes).
+
+The host also turns on upstream's two Off harness settings, `HeadlessPresentation` and `HeadlessNoGeometryTeleport`,
+and tallies the VM's log each frame instead of letting it grow (`vm log xN: ...` lines in the play report).
+`SkeletalMeshComponent.Blink` (the pawn's eye-blink timer) is a counted host no-op. The bytecode decision was renumbered
+2026-12-04-33 (upstream had taken -01). After the merge the scripted walk in Sanctuary gives the same path digest as
+before it (933adeabb9caf562), and a 60 s idle run completes 3,600 of 3,600 ticks with no actor stopped.
 
 **Next:** choosing Maya instead of the default class; then the pawn's mesh drawn from the game's own pawn (today the
 host draws its own stand-in body), and the use key going through the game's own `InteractionProxy` search.

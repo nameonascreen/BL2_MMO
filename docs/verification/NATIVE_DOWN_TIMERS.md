@@ -221,7 +221,9 @@ The player pawn carries a small interface (`IProtectionTimer`, three natives) im
 - **Who calls EnableProtectionTimer (script facts):** the injured `Tick`, right after the second wind has run `GoFromInjuredToHealthy`, the recovered behaviors, the
   statistics and the skill event (so the 2 s protection is the tail of every second wind); and the damage pipeline's stage 15 (the existing note: when
   a hit from an AI would take the player below `ProtectionTimerThreshold` x max health; the call site in the pipeline was not located here, and no script reads
-  `bIsProtectionTimerActive` or the floor, so the pipeline reads them natively).
+  `bIsProtectionTimerActive` or the floor, so the pipeline reads them natively). *(Call site read since, 2026-12-04:
+  [NATIVE_STAGE15_ARM_AND_TECH_DEATH.md](NATIVE_STAGE15_ARM_AND_TECH_DEATH.md) section 2: arms only when `cutoff >
+  1.0`, pre-hit `health >= cutoff`, and `health - working < cutoff`, excluding `Vehicle` AI instigators.)*
 - **Calls other natives:** `Actor.SetTimer` (internal form).
 - **Constants / formulas:** `ProtectionTimerDurationInSeconds` 2 s, `ProtectionTimerMaintainedMaxHealthPct` 0.1, `ProtectionTimerThreshold` 0.5 (data values from the earlier note); random divisor 32767.
 - **Edge cases:** active already: no re-arm and no new floor; max health below 10: the ceiling clamps to 1.0 and the floor is exactly 1.0 (or the lower current health).
@@ -267,6 +269,15 @@ The player pawn carries a small interface (`IProtectionTimer`, three natives) im
   for that pawn as the consumer. The script calls it in `HandlePlayerDeathResurrection` before the resurrection when one player dies. This is the
   least certain section: the per-entry conditions (a registry entry flag, a definition flag, the target-record check) and the exact AI resets were not identified.
   For the slice (Maya respawns, no AI reset needed to observe the respawn itself) a no-op is acceptable; the visible effect is AI dropping targets and replaying "reset" behaviors.
+  *(Superseded, 2026-12-04: hub ruling `2026-12-04-05` declined a slice no-op over non-empty AI lists; no-op applies
+  to an empty `TargetableList` only. Full per-entry rule read in
+  [NATIVE_RESET_AI_AND_SHIELD_DEPLETED.md](NATIVE_RESET_AI_AND_SHIELD_DEPLETED.md) section 2: walks
+  `TargetableList.FullTargetableList`, checks `IHealable`, `bBossesRegenHealthOnReset` / `IsBoss`, and
+  `AIDef.bHealOnReset`, runs `FullyReplenishLife` [refilling `HealthPool`, clearing `HitRegionDamageList` and AI
+  `bInjured`], `FullyReplenishShields` [unless `BodyClass.bHideEmptyShieldBar`], and `RemoveAllStatusEffects`, then
+  fires `AIDefinition.OnReset(ConsumerHandle)` [target clearing comes from behaviors on `OnReset`, not direct C++].
+  Hub ruling `2026-12-04-07` approved Off `Engine.TargetableList` spawn-harness registration so link 14 exercises
+  `ResetAI` over the live adult bullymong.)*
 - **Pawn.SetAnchor(NewAnchor):** if the pawn already has an anchor whose "anchored pawn" back-reference points at this pawn, the back-reference is
   cleared and a "last anchor release time" is written on that old anchor. Then the pawn's anchor is set to the argument. If the argument is not None,
   the pawn records the world time of the change, the "last valid anchor" and, unless its controller (or the controller of the pawn it is driving) has the
@@ -315,7 +326,8 @@ Read from the script so the VM lane does not look for natives that are not there
 
 - `Controller.IsDead`; `PlayLocal`, `Queue`, `Stop`, `StopAny`, `ClearQueue`, `GetSMNode` beyond their shared code with `Play`.
 - `GearboxAnimDefinition.GetAnimLength` (the definition's own length), `SpecialMoveDefinition.GetSMDToPlay` (lists and random lists).
-- The per-entry conditions of `WillowGameInfo.ResetAI` and the AI resets it makes.
+- The per-entry conditions of `WillowGameInfo.ResetAI` and the AI resets it makes (read since in
+  [NATIVE_RESET_AI_AND_SHIELD_DEPLETED.md](NATIVE_RESET_AI_AND_SHIELD_DEPLETED.md) section 2).
 - `WillowPlayerPawn.CheckLowHealthState`'s sibling virtual that runs just before it.
 - The content of `GD_PlayerShared.injured.PlayerInjuredDefinition`'s behavior lists (package data).
 

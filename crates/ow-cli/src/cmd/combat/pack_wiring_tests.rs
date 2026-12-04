@@ -22,6 +22,7 @@ use ow_vm::error::VmError;
 use super::super::{shared_wrapper_shadow, world};
 
 const NATIVE: u32 = 0x400 | 0x20000;
+const NATIVE_ITERATOR: u32 = 0x400 | 0x20000 | 0x4;
 const SCRIPT: u32 = 0x1 | 0x2 | 0x20000;
 static NEXT: AtomicU32 = AtomicU32::new(0);
 
@@ -41,7 +42,7 @@ fn native_function(t: &mut ScriptToy, owner: i32, name: &str) {
 /// `WillowGame`: `WillowPawn` with its native `InitializeBehaviorProviders()`, `WillowPlayerController` with its native
 /// `UpdateInputContext()`, and `WillowWeapon` with the script `CalculateWeaponBaseValues()`.
 fn willow_game() -> Vec<u8> {
-    let mut t = ScriptToy::with_imports(&["Class", "Function"]);
+    let mut t = ScriptToy::with_imports(&["Class", "Function", "BoolProperty", "ObjectProperty", "ClassProperty"]);
     let object = t.class("Object", 0);
     let pawn = t.class("WillowPawn", object);
     native_function(&mut t, pawn, "InitializeBehaviorProviders");
@@ -49,6 +50,15 @@ fn willow_game() -> Vec<u8> {
     native_function(&mut t, controller, "UpdateInputContext");
     let weapon = t.class("WillowWeapon", object);
     script_function(&mut t, weapon, "CalculateWeaponBaseValues");
+    // Lane IMPL-COMBAT-INVENTORY-ITERATORS: ItemActors declared so combat::world() and ow_inventory::manager::Pack
+    // both exercise register_iterators with zero duplicate registration.
+    let inv_mgr = t.class("WillowInventoryManager", object);
+    let item_params = vec![
+        Param { type_ref: object, ..Param::new("Class", "BaseClass") },
+        Param { flags: CPF_OUT, type_ref: object, ..Param::new("Object", "Item") },
+        Param { flags: CPF_OPT, ..Param::new("Bool", "bOnlyReadied") },
+    ];
+    t.function(inv_mgr, "ItemActors", &item_params, None, &[], &FunctionSpec::new(NATIVE_ITERATOR, "ItemActors"), |_| None);
     t.build()
 }
 
@@ -64,7 +74,7 @@ fn native_with(t: &mut ScriptToy, owner: i32, name: &str, params: &[(&str, &str,
 /// `AttributeDefinitionBase.ResolveContext(object)`, `AttributeDefinitionBase.AddAttributeModifier(object,object,bool)`
 /// and `Actor.Trace` with the game's ten parameters (the `Vector` and `TraceHitInfo` structs invented here).
 fn engine() -> Vec<u8> {
-    let mut t = ScriptToy::new(&["Object", "Bool", "Int", "Float", "Struct"]);
+    let mut t = ScriptToy::new(&["Object", "Bool", "Int", "Float", "Struct", "Class"]);
     let object = t.class("Object", 0);
     let vector = toy_struct(&mut t, object, "Vector", None);
     for f in ["X", "Y", "Z"] {
@@ -87,6 +97,8 @@ fn engine() -> Vec<u8> {
     ]);
     // Lane FIX-IS-PLAYER-PAWN-AND-UNBOUND-KEYS: the arms' attach, which the combat world now binds itself.
     native_with(&mut t, actor, "AttachComponent", &[("Object", "NewComponent", 0, object)]);
+    let pawn = t.class("Pawn", actor);
+    native_with(&mut t, pawn, "IsAliveAndWell", &[]);
     let effect = t.class("AttributeEffect", object);
     script_function(&mut t, effect, "ApplyAttributeEffects");
     let attribute = t.class("AttributeDefinitionBase", object);
@@ -96,6 +108,23 @@ fn engine() -> Vec<u8> {
         ("Object", "Modifier", 0, object),
         ("Bool", "bAllowDuplicate", 0, 0),
     ]);
+    // Lane IMPL-COMBAT-INVENTORY-ITERATORS: InventoryActors declared so combat::world() and ow_inventory::manager::Pack
+    // both exercise register_iterators with zero duplicate registration.
+    let inv_mgr = t.class("InventoryManager", object);
+    let inv_params = vec![
+        Param { type_ref: object, ..Param::new("Class", "BaseClass") },
+        Param { flags: CPF_OUT, type_ref: object, ..Param::new("Object", "Inv") },
+        Param { flags: CPF_OPT, ..Param::new("Bool", "bOnlyReadied") },
+    ];
+    t.function(
+        inv_mgr,
+        "InventoryActors",
+        &inv_params,
+        None,
+        &[],
+        &FunctionSpec::new(NATIVE_ITERATOR, "InventoryActors"),
+        |_| None,
+    );
     t.build()
 }
 
@@ -121,16 +150,31 @@ fn the_slice_gate_s_packs_register_together_with_no_duplicate_key() {
     let all = world.vm.native_shadows();
     let shadows: Vec<_> = all.iter().filter(|s| !shared_wrapper_shadow(s)).collect();
     assert!(shadows.is_empty(), "keys one pack bound and another gave up: {shadows:#?}");
-    // Both allowance arms are met here, each key once: the helper's #[track_caller] names the action skill file.
+    // The allowance arms met here: the helper's #[track_caller] names the action skill file. `ResolveContext` (lane
+    // IMPL-LINKS-5-13-14-TAIL) and `AddAttributeModifier` (lane IMPL-COMBAT-ADD-MODIFIER-AND-PROT-TIMER) are the combat
+    // world's own bindings, which both later packs give up, so each shows twice.
     let mut allowed: Vec<&str> = all.iter().filter(|s| shared_wrapper_shadow(s)).map(|s| s.key.as_str()).collect();
     allowed.sort_unstable();
     let mut want = vec![
         ow_inventory::equip::natives::ADD_MODIFIER,
+        ow_inventory::equip::natives::ADD_MODIFIER,
         super::super::ACTOR_TRACE_KEY,
+        super::super::PAWN_IS_ALIVE_AND_WELL_KEY,
+        ow_inventory::equip::natives::RESOLVE_CONTEXT,
         ow_inventory::equip::natives::RESOLVE_CONTEXT,
     ];
     want.sort_unstable();
-    assert_eq!(allowed, want, "the three allowed shadows, met by this test's packs");
+    assert_eq!(allowed, want, "the allowed shadows, met by this test's packs");
+    let combat_bound = all
+        .iter()
+        .filter(|s| s.key == ow_inventory::equip::natives::RESOLVE_CONTEXT)
+        .all(|s| s.bound_by.replace('\\', "/").ends_with("ow-combat/src/links5_13_14.rs"));
+    assert!(combat_bound, "the combat world binds ResolveContext first: {all:#?}");
+    let combat_add_bound = all
+        .iter()
+        .filter(|s| s.key == ow_inventory::equip::natives::ADD_MODIFIER)
+        .all(|s| s.bound_by.replace('\\', "/").ends_with("ow-combat/src/protection_timer.rs"));
+    assert!(combat_add_bound, "the combat world binds AddAttributeModifier first: {all:#?}");
     // The key answers with the kernel pack's rule: its declaration check, not a placeholder's NotRead.
     let class = world.vm.find_class("WillowGame.WillowPawn").unwrap();
     let pawn = world.vm.instantiate(class, "Pawn").unwrap();

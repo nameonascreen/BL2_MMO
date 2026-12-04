@@ -114,7 +114,7 @@ pub struct CombatState {
     /// The pool of pipeline objects (NATIVE_COMBAT_GROUNDWORK.md section 3.1) and whether each is in use.
     pipelines: Vec<(ObjRef, bool)>,
     /// `GD_Globals.General.Globals`, found on first use.
-    globals: Option<ObjRef>,
+    pub(crate) globals: Option<ObjRef>,
     /// Stock objects by path (damage types), loaded once.
     by_path: DetMap<String, ObjRef>,
     /// AI component -> the reasons of its demigod holds (the Reference stand-in; Off keeps `DemigodHolds`).
@@ -784,8 +784,11 @@ fn register_hit(vm: &mut Vm) -> Result<(), VmError> {
     })?;
 
     // DamageTypeDefinition.RecordRecentDamage(out RecentDamage, Damage, DamageInstigator, DamageTypeDefinition,
-    // bWasShieldDamage) (DD section 6): the damage added to the tracker's total and to its shield or health part.
+    // bWasShieldDamage) (DD section 6; Off: NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md section 3.1).
     bind_fn(vm, "Engine.DamageTypeDefinition.RecordRecentDamage", |c| {
+        if c.vm.parity == ParityMode::Off {
+            return crate::recent_damage::record_recent_damage_off(c);
+        }
         let mut tracker = c.arg(0)?.clone();
         let damage = access::to_f32(arg_number(c, 1)?);
         let shield = c.has(4) && arg_truth(c, 4)?;
@@ -1255,10 +1258,14 @@ pub fn spawn_player(vm: &mut Vm, level: i32) -> Result<Player, VmError> {
     let info = instantiate_from_defaults(vm, info_class)?;
     set_required(vm, info, "ExpLevel", Value::Int(level), unit)?;
     let (authority, world) = with_state(vm, |s| (s.authority, s.world))?;
-    for actor in [controller, pawn] {
-        set_required(vm, actor, "Role", Value::Byte(authority), unit)?;
-        set_required(vm, actor, "WorldInfo", Value::Object(world), unit)?;
-    }
+    set_required(vm, controller, "Role", Value::Byte(authority), unit)?;
+    set_required(vm, controller, "WorldInfo", Value::Object(world), unit)?;
+    // Approved Off-only harness join (hub ruling 2026-12-04, decision 2026-12-04-01;
+    // NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md section 4.2): immediately after the controller's WorldInfo write and
+    // before pawn Role/WorldInfo or any write standing for Possess (review r1 of #830).
+    ow_world::actors::harness_join_controller(vm, controller)?;
+    set_required(vm, pawn, "Role", Value::Byte(authority), unit)?;
+    set_required(vm, pawn, "WorldInfo", Value::Object(world), unit)?;
     set_required(
         vm,
         controller,
@@ -1486,6 +1493,10 @@ pub fn adopt(vm: &mut Vm, pawn: ObjRef, level: i32, game_stage: i32) -> Result<E
     let mind = instantiate_from_defaults(vm, mind_class)?;
     set_required(vm, mind, "Role", Value::Byte(authority), unit)?;
     set_required(vm, mind, "WorldInfo", Value::Object(world), unit)?;
+    // Approved Off-only harness join (hub ruling 2026-12-04, decision 2026-12-04-01;
+    // NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md section 4.2): right after the mind's WorldInfo is set and before any
+    // write standing for Possess (Pawn, pawn.Controller).
+    ow_world::actors::harness_join_controller(vm, mind)?;
     set_required(vm, mind, "AIClass", Value::Object(Some(class)), unit)?;
     set_required(vm, mind, "Pawn", Value::Object(Some(pawn)), unit)?;
     if get(vm, mind, "AIComponent")?.is_some()

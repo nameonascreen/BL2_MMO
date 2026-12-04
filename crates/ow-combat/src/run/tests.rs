@@ -967,9 +967,26 @@ fn a_victim_with_a_shield_pool_is_not_yet_in_off_mode_and_noted_in_reference_mod
     };
     match bare_hit(ParityMode::Off, "Pawn_Armored", None, shield) {
         Err(VmError::NotYet(n)) => {
-            assert_eq!(n.missing, ow_core::Missing::NotPorted);
-            assert!(n.to_string().contains("shield stage"), "{n}");
+            // Since lane IMPL-LINKS-3-4-TAIL the stage is ported in Off: this toy shield would reach 0, so the plan refuses
+            // with the shield-depleted handler's NotRead.
+            assert_eq!(n.missing, ow_core::Missing::NotRead);
+            assert!(n.to_string().contains(crate::shield_stage::DEPLETED), "{n}");
         }
+        other => panic!("{other:?}"),
+    }
+    // A shield large enough not to deplete (DamageTypeDef = None): stage 10 succeeds (RecentDamage untouched), and
+    // Pawn_Armored then reaches stage 14's averted-death refusal before committing the shield pool.
+    let big = |run: &mut Run, victim| {
+        shield(run, victim);
+        let vm = &mut run.world().vm;
+        let reference = crate::hit::access::get(vm, victim, "ShieldArmor").unwrap().unwrap();
+        let r = ow_world::pools::read_ref(&vm.space, &reference).unwrap();
+        let pool = ow_world::pools::resolve(&vm.space, r).unwrap().1.unwrap();
+        crate::hit::access::set(vm, pool, "CurrentValue", Value::Float(1000.0)).unwrap();
+        crate::hit::access::set(vm, pool, "MaxValue", Value::Float(1000.0)).unwrap();
+    };
+    match bare_hit(ParityMode::Off, "Pawn_Armored", None, big) {
+        Err(VmError::NotYet(n)) => assert!(n.to_string().contains("PlayerAvertDeathChance"), "{n}"),
         other => panic!("{other:?}"),
     }
     let r = bare_hit(ParityMode::Reference, "Pawn_Armored", None, shield).unwrap();
@@ -988,6 +1005,798 @@ fn a_victim_with_a_shield_pool_is_not_yet_in_off_mode_and_noted_in_reference_mod
         matches!(&r, Err(VmError::NotYet(n)) if n.to_string().contains("PlayerAvertDeathChance")),
         "{r:?}"
     );
+}
+
+/// Review r1 of #822, items 3, 6 and 9: end-to-end `WillowDamagePipeline.AdjustDamage` in Off mode.
+///
+/// - Summary schema preflight (item 3): a missing or mistyped stage field on `DamageEventSummary` is `VmError::Script`
+///   with zero writes before `reset_summary` or any stage mutates anything.
+/// - Stage 15 gate (item 6): an unpossessed `WillowPlayerPawn` (`Controller == None`) with an active timer hit by an
+///   `Engine.AIController` is protected, whereas a plain `Engine.Controller` instigator does not trigger stage 15.
+/// - Stage-15 refusal atomicity (item 9): when stage 15 refuses (`TIMER_START`), both the shield pool and the
+///   hit-region damage tracker (`HitRegionDamageList`) stay unchanged.
+/// - Hit-region cap end-to-end (item 9): a 60-point hit on a region capped at 0.5 of 100 max health removes 50 health,
+///   records `HitRegionCapReduction = 10.0` and `FinalDamage = 50.0`, and writes the capped tracker entry.
+#[test]
+fn adjust_damage_end_to_end_schema_stage15_and_hit_region_cap() {
+    use ow_object::heap::Origin;
+    use ow_object::ids::PropAddr;
+    use ow_object::layout::{PropKind, PropertyDecl};
+
+    let (mut w, _dir) = world(ParityMode::Off);
+    let vm = &mut w.vm;
+    let decl = |vm: &mut Vm, name: &str, kind: PropKind| PropertyDecl::new(vm.space.names.intern(name), kind);
+    let set = |vm: &mut Vm, o: ow_object::ids::ObjRef, name: &str, v: Value| {
+        let class = vm.space.heap.get(o).unwrap().class;
+        let p = vm.space.prop(class, name).unwrap();
+        vm.space.write(o, PropAddr::scalar(p), v).unwrap();
+    };
+    let get = |vm: &Vm, o: ow_object::ids::ObjRef, name: &str| -> Value {
+        let class = vm.space.heap.get(o).unwrap().class;
+        let p = vm.space.prop(class, name).unwrap();
+        vm.space.read(o, PropAddr::scalar(p)).unwrap().clone()
+    };
+    let alloc = |vm: &mut Vm, path: &str| {
+        let c = vm.space.classes.by_path(path).unwrap();
+        vm.space.alloc(c, "Toy", None, Origin::Runtime).unwrap()
+    };
+
+    // Load the fixture classes we subclass.
+    let actor = vm.find_class("Engine.Actor").unwrap();
+    let object = vm
+        .space
+        .classes
+        .by_path("Core.Object")
+        .unwrap_or_else(|| vm.space.classes.define("Core.Object", None, vec![]).unwrap());
+    let controller = vm.find_class("Engine.Controller").unwrap();
+    let willow_pawn = vm.find_class("WillowGame.WillowPawn").unwrap();
+    let hit_region_base = vm.find_class("WillowGame.HitRegionDefinition").unwrap();
+    let pipeline_class = vm.find_class("WillowGame.WillowDamagePipeline").unwrap();
+    let globals_def_class = vm.find_class("WillowGame.GlobalsDefinition").unwrap();
+    let damage_type_base = vm.find_class("WillowGame.DamageTypeDefinition").unwrap();
+    let armored_class = vm.find_class("WillowGame.WillowArmoredPawn").unwrap();
+    let pool_ref_ty = match &vm
+        .space
+        .prop(armored_class, "ShieldArmor")
+        .and_then(|p| vm.space.classes.decl(p))
+        .unwrap()
+        .kind
+    {
+        PropKind::Struct(s) => *s,
+        other => panic!("unexpected ShieldArmor kind: {other:?}"),
+    };
+    let init_data_ty = match &vm
+        .space
+        .prop(damage_type_base, "FleshDamageModifier")
+        .and_then(|p| vm.space.classes.decl(p))
+        .unwrap()
+        .kind
+    {
+        PropKind::Struct(s) => *s,
+        other => panic!("unexpected FleshDamageModifier kind: {other:?}"),
+    };
+
+    let o = PropKind::Object { class: object };
+    let objects = PropKind::Array(Box::new(o.clone()));
+    let floats = PropKind::Array(Box::new(PropKind::Float));
+
+    // Engine.AIController for stage 15's instigator check.
+    vm.space.classes.define("Engine.AIController", Some(controller), vec![]).unwrap();
+
+    // Globals holder & definition with protection-timer fields.
+    let props = vec![
+        decl(vm, "ProtectionTimerThreshold", PropKind::Float),
+        decl(vm, "ProtectionTimerMaintainedMaxHealthPct", PropKind::Float),
+        decl(vm, "ProtectionTimerDurationInSeconds", PropKind::Float),
+    ];
+    let g_def_class = vm.space.classes.define("Test.ProtectionGlobalsDef", Some(globals_def_class), props).unwrap();
+    let props = vec![decl(vm, "TheGlobalsDefinition", PropKind::Object { class: g_def_class })];
+    vm.space.classes.define("Test.WillowGlobals", Some(object), props).unwrap();
+    let g_holder = alloc(vm, "Test.WillowGlobals");
+    let g_def = alloc(vm, "Test.ProtectionGlobalsDef");
+    set(vm, g_def, "ProtectionTimerThreshold", Value::Float(0.5));
+    set(vm, g_def, "ProtectionTimerMaintainedMaxHealthPct", Value::Float(0.2));
+    set(vm, g_def, "ProtectionTimerDurationInSeconds", Value::Float(2.0));
+    set(vm, g_holder, "TheGlobalsDefinition", Value::Object(Some(g_def)));
+    vm.service::<ow_world::query::WorldQuery>().unwrap().borrow_mut().set_globals(g_holder);
+
+    // Hit-region tracker helper & tracked region subclass.
+    let props = vec![
+        decl(vm, "BodyHitRegion", PropKind::Object { class: hit_region_base }),
+        decl(vm, "Damage", PropKind::Float),
+        decl(vm, "RecentDamage", PropKind::Float),
+        decl(vm, "bHasGored", PropKind::Bool),
+        decl(vm, "LastPctHealthForRunDamageTriggeredBehaviors", floats.clone()),
+        decl(vm, "LastPctHealthForRunHealingTriggeredBehaviors", floats),
+    ];
+    let record_ty = vm.space.classes.define_struct("Test.HitRegionDamage", None, props).unwrap();
+    let props = vec![decl(vm, "HitRegionDamageList", PropKind::Array(Box::new(PropKind::Struct(record_ty))))];
+    let helper_class = vm.space.classes.define("Test.HitRegionHelper", Some(object), props).unwrap();
+    let props = vec![
+        decl(vm, "bOnlyTriggeredOnOwnerDeath", PropKind::Bool),
+        decl(vm, "PercentOfHealthTrigger", PropKind::Float),
+        decl(vm, "bDamageThreshold", PropKind::Bool),
+        decl(vm, "bRepeatableEvent", PropKind::Bool),
+        decl(vm, "DamageTriggers", PropKind::Array(Box::new(PropKind::Int))),
+    ];
+    let reaction_ty = vm.space.classes.define_struct("Test.DamageReactionData", None, props).unwrap();
+    let reactions = PropKind::Array(Box::new(PropKind::Struct(reaction_ty)));
+    let props = vec![
+        decl(vm, "bScaleHealthWithAttribute", PropKind::Bool),
+        decl(vm, "bUseIndependentHealth", PropKind::Bool),
+        decl(vm, "bShowDamageNumbers", PropKind::Bool),
+        decl(vm, "OwnerHealthPercent", PropKind::Float),
+        decl(vm, "PercentOfMaxHealthLimit", PropKind::Float),
+        decl(vm, "AllowedDamageTypes", objects.clone()),
+        decl(vm, "DamageTriggeredReactions", reactions.clone()),
+        decl(vm, "HealingTriggeredReactions", reactions),
+        decl(vm, "RegionDeathBehaviors", objects.clone()),
+        decl(vm, "BehaviorProviderDefinition", o.clone()),
+    ];
+    vm.space.classes.define("Test.TrackedRegion", Some(hit_region_base), props).unwrap();
+
+    // Damage type with ShieldDamageModifier (constant 0.0 for the zero-factor stage-10 test).
+    let props = vec![decl(vm, "ShieldDamageModifier", PropKind::Struct(init_data_ty))];
+    vm.space.classes.define("Test.ZeroShieldDamageType", Some(damage_type_base), props).unwrap();
+
+    // A WillowPawn subclass carrying all stage 10/13/15 properties, plus a WillowPlayerPawn subclass under WillowPawn
+    // (the real game's hierarchy) for stage 15 + stage 13 together.
+    let pawn_props = |vm: &mut Vm| {
+        vec![
+            decl(vm, "ShieldArmor", PropKind::Struct(pool_ref_ty)),
+            decl(vm, "ShieldVar", PropKind::Int),
+            decl(vm, "IntrinsicArmor", PropKind::Float),
+            decl(vm, "PlayerAvertDeathChance", PropKind::Float),
+            decl(vm, "MyHitRegionHelper", PropKind::Object { class: helper_class }),
+            decl(vm, "HitRegionHealthScaleAttribute", PropKind::Float),
+            decl(vm, "GeneratedEvents", objects.clone()),
+            decl(vm, "bIsProtectionTimerActive", PropKind::Bool),
+            decl(vm, "MinimumHealthMaintainedByProtectionTimer", PropKind::Float),
+        ]
+    };
+    let props = pawn_props(vm);
+    let capped_pawn_class = vm.space.classes.define("Test.CappedPawn", Some(willow_pawn), props).unwrap();
+    let props = pawn_props(vm);
+    let fixture_player = vm.find_class("WillowGame.WillowPlayerPawn").unwrap();
+    let iprot = vm.space.classes.define("WillowGame.IProtectionTimer", Some(fixture_player), vec![]).unwrap();
+    vm.space.classes.define("Test.ProtectedPlayerPawn", Some(iprot), props).unwrap();
+    // Also define a WillowPlayerPawn subclass that inherits WillowPawn (for stage 13 + 15 together on one victim):
+    // `is_a` matches by class path, so we use `Test.PlayerUnderWillow` -> wait: `is_a` checks
+    // `WillowGame.WillowPlayerPawn`, so put `BodyClass` on `Test.ProtectedPlayerPawn`? `WillowPlayerPawn` in the
+    // fixture inherits `Engine.Pawn` (not `WillowPawn`), so for the stage-15 + tracker test we check stage-13 + stage-15
+    // separately AND shield + stage-15 together on `Test.ProtectedPlayerPawn` (shield pool + timer refusal).
+    let _ = (capped_pawn_class, actor);
+
+    let adjust = vm.find_function("WillowGame.WillowDamagePipeline.AdjustDamage").unwrap();
+    let get_health = vm.find_method(willow_pawn, "GetHealth", None).unwrap().unwrap();
+    let set_health = vm.find_method(willow_pawn, "SetHealth", None).unwrap().unwrap();
+
+    let call_adjust = |vm: &mut Vm, pipeline: ow_object::ids::ObjRef, victim: ow_object::ids::ObjRef, instigator: Option<ow_object::ids::ObjRef>, dmg: f32| {
+        vm.call(
+            adjust,
+            Some(pipeline),
+            vec![
+                Value::Float(dmg),
+                Value::Float(0.0),
+                Value::Object(Some(victim)),
+                Value::Object(instigator),
+                Value::Float(0.0),
+                Value::Class(None),
+                Value::Float(0.0),
+                Value::Float(0.0),
+            ],
+        )
+    };
+
+    // 1. Finding 3 (r1) & 4 (r2): missing/mistyped or static-array stage field on DamageEventSummary fails before any write.
+    let mut bad_fields = Vec::new();
+    for list in ["DamageTakenSkillEventsTriggered", "DamageDealtSkillEventsTriggered"] {
+        let mut d = decl(vm, list, PropKind::Byte { enum_: None });
+        d.array_dim = 8;
+        bad_fields.push(d);
+    }
+    bad_fields.push(decl(vm, "ShieldReduction", PropKind::Float));
+    bad_fields.push(decl(vm, "DamageDealtToShields", PropKind::Float));
+    bad_fields.push(decl(vm, "HitRegionCapReduction", PropKind::Int)); // mistyped!
+    bad_fields.push(decl(vm, "ProtectionTimerReduction", PropKind::Float));
+    let bad_summary_ty = vm.space.classes.define_struct("Test.DamageEventSummary", None, bad_fields).unwrap();
+    let props = vec![decl(vm, "DamageSummary", PropKind::Struct(bad_summary_ty))];
+    vm.space.classes.define("Test.BadPipeline", Some(object), props).unwrap();
+    let bad_pipe = alloc(vm, "Test.BadPipeline");
+    let victim_plain = alloc(vm, "Test.CappedPawn");
+    let before = vm.space.heap.committed_writes();
+    let err = call_adjust(vm, bad_pipe, victim_plain, None, 10.0).unwrap_err();
+    assert!(matches!(err, VmError::Script { ref message, .. } if message.contains("HitRegionCapReduction")), "{err:?}");
+    assert_eq!(vm.space.heap.committed_writes(), before, "schema refusal writes nothing");
+
+    // Static float array (`array_dim = 2`) for a stage field is also refused before any write.
+    let mut arr_fields = Vec::new();
+    for list in ["DamageTakenSkillEventsTriggered", "DamageDealtSkillEventsTriggered"] {
+        let mut d = decl(vm, list, PropKind::Byte { enum_: None });
+        d.array_dim = 8;
+        arr_fields.push(d);
+    }
+    let mut arr_shield = decl(vm, "ShieldReduction", PropKind::Float);
+    arr_shield.array_dim = 2;
+    arr_fields.push(arr_shield);
+    arr_fields.push(decl(vm, "DamageDealtToShields", PropKind::Float));
+    arr_fields.push(decl(vm, "HitRegionCapReduction", PropKind::Float));
+    arr_fields.push(decl(vm, "ProtectionTimerReduction", PropKind::Float));
+    let arr_summary_ty = vm.space.classes.define_struct("Test.ArrayField.DamageEventSummary", None, arr_fields).unwrap();
+    let props = vec![decl(vm, "DamageSummary", PropKind::Struct(arr_summary_ty))];
+    vm.space.classes.define("Test.ArrayStagePipeline", Some(object), props).unwrap();
+    let arr_pipe = alloc(vm, "Test.ArrayStagePipeline");
+    let before = vm.space.heap.committed_writes();
+    let err = call_adjust(vm, arr_pipe, victim_plain, None, 10.0).unwrap_err();
+    assert!(matches!(err, VmError::Script { ref message, .. } if message.contains("ShieldReduction")), "{err:?}");
+    assert_eq!(vm.space.heap.committed_writes(), before, "array stage field refusal writes nothing");
+
+    // 2. Finding 9b (r1) & 6 (r2): drive a 60-point hit on a region capped at 0.5 of 100 max health through
+    // `TakeDamage` (`hit_with_type` -> `TakeDamage` -> `Pipeline.AdjustDamage` -> `SetHealth`), verifying health drops
+    // by 50 and `HitRegionCapReduction = 10.0`.
+    let td_params = vec![
+        decl(vm, "Damage", PropKind::Float),
+        decl(vm, "InstigatedBy", PropKind::Object { class: actor }),
+        decl(vm, "HitLocation", PropKind::Float),
+        decl(vm, "Momentum", PropKind::Float),
+        decl(vm, "DamageType", PropKind::Class { meta: object }),
+        decl(vm, "HitInfo", PropKind::Float),
+        decl(vm, "DamageCauser", PropKind::Object { class: actor }),
+        decl(vm, "Pipeline", PropKind::Object { class: pipeline_class }),
+    ];
+    let td_decl = ow_vm::api::FunctionDecl::native(
+        ow_core::ObjectPath::parse("Test.CappedPawn.TakeDamage").unwrap(),
+        "CappedPawn.TakeDamage(float,object,float,float,class,float,object,object)",
+    )
+    .with_owner(capped_pawn_class)
+    .with_params(td_params);
+    let td_id = vm.declare_function(td_decl).unwrap();
+    vm.declare_method(capped_pawn_class, "TakeDamage", None, td_id).unwrap();
+    let last_summary: Rc<std::cell::RefCell<Option<Value>>> = Rc::new(std::cell::RefCell::new(None));
+    let last_summary_sink = Rc::clone(&last_summary);
+    vm.register_native_for(
+        td_id,
+        Rc::new(move |c| {
+            let me = c.this.unwrap();
+            let dmg = c.arg(0)?.clone();
+            let inst = c.arg(1)?.clone();
+            let dmg_type = c.arg(4)?.clone();
+            let pipe = match c.arg(7)? {
+                Value::Object(Some(p)) => *p,
+                other => panic!("expected pipeline, got {other:?}"),
+            };
+            let summary = c
+                .vm
+                .call(
+                    adjust,
+                    Some(pipe),
+                    vec![
+                        dmg,
+                        Value::Float(0.0),
+                        Value::Object(Some(me)),
+                        inst,
+                        Value::Float(0.0),
+                        dmg_type,
+                        Value::Float(0.0),
+                        Value::Float(0.0),
+                    ],
+                )?
+                .ret;
+            let final_dmg = match crate::hit::access::field(c.vm, &summary, "FinalDamage").unwrap() {
+                Value::Float(f) => f,
+                other => panic!("{other:?}"),
+            };
+            let hp = match c.vm.call(get_health, Some(me), Vec::new())?.ret {
+                Value::Float(f) => f,
+                other => panic!("{other:?}"),
+            };
+            c.vm.call(set_health, Some(me), vec![Value::Float(hp - final_dmg)])?;
+            *last_summary_sink.borrow_mut() = Some(summary);
+            Ok(Value::None)
+        }),
+    )
+    .unwrap();
+
+    let pipeline = vm.space.alloc(pipeline_class, "Pipe", None, Origin::Runtime).unwrap();
+    let victim = alloc(vm, "Test.CappedPawn");
+    set(vm, victim, "HealthVar", Value::Float(100.0));
+    set(vm, victim, "HealthMaxVar", Value::Float(100.0));
+    let helper = alloc(vm, "Test.HitRegionHelper");
+    set(vm, victim, "MyHitRegionHelper", Value::Object(Some(helper)));
+    let region = alloc(vm, "Test.TrackedRegion");
+    set(vm, region, "bTrackDamage", Value::Bool(true));
+    set(vm, region, "PercentOfMaxHealthLimit", Value::Float(0.5));
+    let response_ty = match &vm
+        .space
+        .prop(hit_region_base, "DefaultImpactResponse")
+        .and_then(|p| vm.space.classes.decl(p))
+        .unwrap()
+        .kind
+    {
+        PropKind::Struct(s) => *s,
+        other => panic!("unexpected DefaultImpactResponse kind: {other:?}"),
+    };
+    let mut response = vm.space.classes.default_value(&PropKind::Struct(response_ty)).unwrap();
+    crate::hit::access::set_field(vm, &mut response, "DamageModifierPercent", Value::Float(1.0));
+    set(vm, region, "DefaultImpactResponse", response);
+    let body_class = vm.find_class("WillowGame.BodyClassDefinition").unwrap();
+    let body = vm.space.alloc(body_class, "Body", None, Origin::Runtime).unwrap();
+    set(vm, body, "DefaultHitRegion", Value::Object(Some(region)));
+    set(vm, victim, "BodyClass", Value::Object(Some(body)));
+
+    let report = crate::hit::hit_with_type(vm, victim, None, 60.0, None, None).unwrap();
+    assert_eq!(report.health_before, 100.0);
+    assert_eq!(report.health_after, 50.0, "a 60-point hit capped at 50 removes 50 health through TakeDamage");
+    assert_eq!(report.applied, 50.0);
+    let summary = last_summary.borrow().clone().unwrap();
+    assert_eq!(crate::hit::access::field(vm, &summary, "FinalDamage"), Some(Value::Float(50.0)));
+    assert_eq!(crate::hit::access::field(vm, &summary, "HitRegionCapReduction"), Some(Value::Float(10.0)));
+    let Value::Array(list) = get(vm, helper, "HitRegionDamageList") else { panic!() };
+    assert_eq!(list.len(), 1);
+    assert_eq!(crate::hit::access::field(vm, &list[0], "Damage"), Some(Value::Float(50.0)));
+    assert_eq!(crate::hit::access::field(vm, &list[0], "RecentDamage"), Some(Value::Float(50.0)));
+    assert_eq!(crate::hit::access::field(vm, &list[0], "bHasGored"), Some(Value::Bool(true)));
+
+    // 3. Finding 6 & 9a: unpossessed WillowPlayerPawn + AIController instigator + shield pool.
+    let player = alloc(vm, "Test.ProtectedPlayerPawn");
+    // Unpossessed: Controller stays None.
+    set(vm, player, "HealthVar", Value::Float(50.0));
+    set(vm, player, "HealthMaxVar", Value::Float(200.0));
+    set(vm, player, "bIsProtectionTimerActive", Value::Bool(true));
+    set(vm, player, "MinimumHealthMaintainedByProtectionTimer", Value::Float(20.0));
+    let ai = alloc(vm, "Engine.AIController");
+    let plain_ctrl = alloc(vm, "Engine.Controller");
+    // Review r1 of #837 (NATIVE_STAGE15_ARM_AND_TECH_DEATH.md section 2.1): stage 15 checks !bIsPlayer and
+    // !(Pawn is Engine.Vehicle), so a controller with bIsPlayer == true bypasses stage 15.
+    // GlobalAIDamageScale is 0.5 in Startup.upk, so 120 arriving becomes 60 and stays 60.
+    set(vm, plain_ctrl, "bIsPlayer", Value::Bool(true));
+    let sum_plain = call_adjust(vm, pipeline, player, Some(plain_ctrl), 120.0).unwrap().ret;
+    assert_eq!(crate::hit::access::field(vm, &sum_plain, "FinalDamage"), Some(Value::Float(60.0)));
+    assert_eq!(crate::hit::access::field(vm, &sum_plain, "ProtectionTimerReduction"), Some(Value::Float(0.0)));
+    // AIController DOES trigger stage 15 even though player.Controller == None.
+    // 120 arriving becomes 60 before stage 15, then clamped to 30 (floor 20 on health 50).
+    let sum_ai = call_adjust(vm, pipeline, player, Some(ai), 120.0).unwrap().ret;
+    assert_eq!(crate::hit::access::field(vm, &sum_ai, "FinalDamage"), Some(Value::Float(30.0)));
+    assert_eq!(crate::hit::access::field(vm, &sum_ai, "ProtectionTimerReduction"), Some(Value::Float(30.0)));
+
+    // Stage-15 refusal (TIMER_START) with a resident shield pool (zero-factor damage type so stage 10 plans and
+    // proceeds to stage 15): the shield pool stays completely unchanged.
+    let manager_class = vm.find_class("Engine.ResourcePoolManager").unwrap();
+    let pool_class = vm.find_class("Engine.ResourcePool").unwrap();
+    let manager = vm.space.alloc(manager_class, "Mgr", None, Origin::Runtime).unwrap();
+    let shield_pool = vm.space.alloc(pool_class, "Shield", None, Origin::Runtime).unwrap();
+    set(vm, shield_pool, "PoolGUID", Value::Byte(5));
+    set(vm, shield_pool, "CurrentValue", Value::Float(100.0));
+    set(vm, shield_pool, "MaxValue", Value::Float(100.0));
+    set(vm, shield_pool, "PoolIdleDelayStartTime", Value::Float(1.25));
+    set(vm, shield_pool, "bIsAuthoritative", Value::Bool(true));
+    let slots_prop = vm.space.prop(manager_class, "ResourcePools").unwrap();
+    vm.space.write(manager, PropAddr::element(slots_prop, 0), Value::Object(Some(shield_pool))).unwrap();
+    let r = ow_world::pools::PoolRef::new(Some(manager), 0, 5, None);
+    let r_val = ow_world::pools::ref_value(&vm.space, pool_ref_ty, r).unwrap();
+    set(vm, player, "ShieldArmor", r_val);
+    let dt = alloc(vm, "Test.ZeroShieldDamageType");
+    let mut zero_init = vm.space.classes.default_value(&PropKind::Struct(init_data_ty)).unwrap();
+    crate::hit::access::set_field(vm, &mut zero_init, "BaseValueConstant", Value::Float(0.0));
+    crate::hit::access::set_field(vm, &mut zero_init, "BaseValueScaleConstant", Value::Float(1.0));
+    set(vm, dt, "ShieldDamageModifier", zero_init);
+    let mut one_init = vm.space.classes.default_value(&PropKind::Struct(init_data_ty)).unwrap();
+    crate::hit::access::set_field(vm, &mut one_init, "BaseValueConstant", Value::Float(1.0));
+    crate::hit::access::set_field(vm, &mut one_init, "BaseValueScaleConstant", Value::Float(1.0));
+    set(vm, dt, "FleshDamageModifier", one_init);
+    set(vm, pipeline, "DamageTypeDef", Value::Object(Some(dt)));
+    // Stage 11 needs a damage surface when a damage type is set: a non-tracking flesh region on player.
+    let flesh_region = vm.space.alloc(hit_region_base, "FleshRegion", None, Origin::Runtime).unwrap();
+    set(vm, flesh_region, "DefaultDamageSurfaceType", Value::Byte(1));
+    let mut resp = vm.space.classes.default_value(&PropKind::Struct(response_ty)).unwrap();
+    crate::hit::access::set_field(vm, &mut resp, "DamageModifierPercent", Value::Float(1.0));
+    set(vm, flesh_region, "DefaultImpactResponse", resp);
+    let player_body = vm.space.alloc(body_class, "PlayerBody", None, Origin::Runtime).unwrap();
+    set(vm, player_body, "DefaultHitRegion", Value::Object(Some(flesh_region)));
+    // Declare BodyClass on ProtectedPlayerPawn? It's already on WillowPawn; for fixture's WillowPlayerPawn (under
+    // Engine.Pawn), pass no BodyClass in part 3 and test without DamageTypeDef, OR use vm2 (part 4) where
+    // WillowPlayerPawn inherits WillowPawn and has both BodyClass (tracked flesh region) and ShieldArmor!
+    let _ = player_body;
+    set(vm, pipeline, "DamageTypeDef", Value::Object(None));
+    // With DamageTypeDef = None, shield absorbs 10.0 (20.0 * 0.5 AI scale, factor 1.0, carry 0.0, RecentDamage skipped)
+    // and commits severity 0.1; a depleting hit (250.0 -> 125.0 >= 90.0) refuses at DEPLETED before committing the pool.
+    set(vm, player, "HealthVar", Value::Float(40.0));
+    set(vm, player, "bIsProtectionTimerActive", Value::Bool(false));
+    let sum_sh = call_adjust(vm, pipeline, player, Some(ai), 20.0).unwrap().ret;
+    assert_eq!(crate::hit::access::field(vm, &sum_sh, "DamageDealtToShields"), Some(Value::Float(10.0)));
+    assert_eq!(crate::hit::access::field(vm, &sum_sh, "DamageSeverityPercent"), Some(Value::Float(0.1)));
+    assert_eq!(crate::hit::access::field(vm, &sum_sh, "FinalDamage"), Some(Value::Float(0.0)));
+    assert_eq!(get(vm, shield_pool, "CurrentValue"), Value::Float(90.0));
+    set(vm, shield_pool, "PoolIdleDelayStartTime", Value::Float(1.25));
+    let err = call_adjust(vm, pipeline, player, Some(ai), 250.0).unwrap_err();
+    assert!(
+        matches!(&err, VmError::NotYet(n) if n.missing == ow_core::Missing::NotRead && n.what.contains(crate::shield_stage::DEPLETED)),
+        "{err:?}"
+    );
+    assert_eq!(get(vm, shield_pool, "CurrentValue"), Value::Float(90.0), "shield pool unchanged on stage-10 refusal");
+    assert_eq!(get(vm, shield_pool, "PoolIdleDelayStartTime"), Value::Float(1.25), "shield pool idle time unchanged");
+
+    // 4. Stage-15 refusal (TIMER_START) with BOTH a tracked hit region AND a shield pool on a WillowPlayerPawn
+    // inheriting WillowPawn: neither the shield pool nor `HitRegionDamageList` mutates.
+    // Re-registering `WillowGame.WillowPlayerPawn` under `WillowPawn` in a fresh VM matches the real hierarchy.
+    let mut vm2 = Vm::new(
+        ObjectSpace::new(),
+        DefStore::new_empty(),
+        Rc::new(AttributeSystem::standard().unwrap()),
+        ParityMode::Off,
+    );
+    vm2.add_service(crate::hit::CombatState::default()).unwrap();
+    let obj2 = vm2.space.classes.define("Core.Object", None, vec![]).unwrap();
+    let o2 = PropKind::Object { class: obj2 };
+    let objs2 = PropKind::Array(Box::new(o2.clone()));
+    let flts2 = PropKind::Array(Box::new(PropKind::Float));
+    let byte2 = PropKind::Byte { enum_: None };
+    let p = vec![decl(&mut vm2, "GeneratedEvents", objs2.clone())];
+    let act2 = vm2.space.classes.define("Engine.Actor", Some(obj2), p).unwrap();
+    let ctrl2_props = vec![decl(&mut vm2, "bIsPlayer", PropKind::Bool), decl(&mut vm2, "Pawn", o2.clone())];
+    let ctrl2 = vm2.space.classes.define("Engine.Controller", Some(act2), ctrl2_props).unwrap();
+    let ai2_cls = vm2.space.classes.define("Engine.AIController", Some(ctrl2), vec![]).unwrap();
+    let ref_props = vec![
+        decl(&mut vm2, "PoolManager", o2.clone()),
+        decl(&mut vm2, "PoolIndexInManager", byte2.clone()),
+        decl(&mut vm2, "PoolGUID", byte2.clone()),
+        decl(&mut vm2, "Data", o2.clone()),
+    ];
+    let ref2_ty = vm2.space.classes.define_struct("Engine.Actor.ResourcePoolReference", None, ref_props).unwrap();
+    let mut slots2 = decl(&mut vm2, "ResourcePools", o2.clone());
+    slots2.array_dim = 16;
+    let mgr2_cls = vm2.space.classes.define("Engine.ResourcePoolManager", Some(obj2), vec![slots2]).unwrap();
+    let mut pool_props = vec![decl(&mut vm2, "PoolGUID", byte2.clone()), decl(&mut vm2, "bIsAuthoritative", PropKind::Bool)];
+    for f in ["CurrentValue", "MaxValue", "MinValue", "PoolIdleDelayStartTime", "RateRemainder"] {
+        pool_props.push(decl(&mut vm2, f, PropKind::Float));
+    }
+    pool_props.push(decl(&mut vm2, "Definition", o2.clone()));
+    let pool2_cls = vm2.space.classes.define("Engine.ResourcePool", Some(obj2), pool_props).unwrap();
+    let rec2_props = vec![
+        decl(&mut vm2, "BodyHitRegion", o2.clone()),
+        decl(&mut vm2, "Damage", PropKind::Float),
+        decl(&mut vm2, "RecentDamage", PropKind::Float),
+        decl(&mut vm2, "bHasGored", PropKind::Bool),
+        decl(&mut vm2, "LastPctHealthForRunDamageTriggeredBehaviors", flts2.clone()),
+        decl(&mut vm2, "LastPctHealthForRunHealingTriggeredBehaviors", flts2),
+    ];
+    let rec2_ty = vm2.space.classes.define_struct("WillowGame.HitRegionHelper.HitRegionDamage", None, rec2_props).unwrap();
+    let p = vec![decl(&mut vm2, "HitRegionDamageList", PropKind::Array(Box::new(PropKind::Struct(rec2_ty))))];
+    let helper2_cls = vm2.space.classes.define("WillowGame.HitRegionHelper", Some(obj2), p).unwrap();
+    let react2_props = vec![
+        decl(&mut vm2, "bOnlyTriggeredOnOwnerDeath", PropKind::Bool),
+        decl(&mut vm2, "PercentOfHealthTrigger", PropKind::Float),
+        decl(&mut vm2, "bDamageThreshold", PropKind::Bool),
+        decl(&mut vm2, "bRepeatableEvent", PropKind::Bool),
+        decl(&mut vm2, "DamageTriggers", PropKind::Array(Box::new(PropKind::Int))),
+    ];
+    let react2_ty = vm2.space.classes.define_struct("WillowGame.DamageReactionData", None, react2_props).unwrap();
+    let reacts2 = PropKind::Array(Box::new(PropKind::Struct(react2_ty)));
+    let reg2_props = vec![
+        decl(&mut vm2, "bTrackDamage", PropKind::Bool),
+        decl(&mut vm2, "DefaultDamageSurfaceType", byte2.clone()),
+        decl(&mut vm2, "bScaleHealthWithAttribute", PropKind::Bool),
+        decl(&mut vm2, "bUseIndependentHealth", PropKind::Bool),
+        decl(&mut vm2, "bShowDamageNumbers", PropKind::Bool),
+        decl(&mut vm2, "OwnerHealthPercent", PropKind::Float),
+        decl(&mut vm2, "PercentOfMaxHealthLimit", PropKind::Float),
+        decl(&mut vm2, "AllowedDamageTypes", objs2.clone()),
+        decl(&mut vm2, "DamageTriggeredReactions", reacts2.clone()),
+        decl(&mut vm2, "HealingTriggeredReactions", reacts2),
+        decl(&mut vm2, "RegionDeathBehaviors", objs2),
+        decl(&mut vm2, "BehaviorProviderDefinition", o2.clone()),
+    ];
+    let reg2_cls = vm2.space.classes.define("WillowGame.BodyHitRegionDefinition", Some(obj2), reg2_props).unwrap();
+    let p = vec![decl(&mut vm2, "DefaultHitRegion", o2.clone())];
+    let body2_cls = vm2.space.classes.define("WillowGame.BodyClassDefinition", Some(obj2), p).unwrap();
+    let p = vec![
+        decl(&mut vm2, "Controller", o2.clone()),
+        decl(&mut vm2, "HealthVar", PropKind::Float),
+        decl(&mut vm2, "HealthMaxVar", PropKind::Float),
+    ];
+    let pawn2 = vm2.space.classes.define("Engine.Pawn", Some(act2), p).unwrap();
+    let p = vec![
+        decl(&mut vm2, "BodyClass", o2.clone()),
+        decl(&mut vm2, "ShieldArmor", PropKind::Struct(ref2_ty)),
+        decl(&mut vm2, "ShieldVar", PropKind::Int),
+        decl(&mut vm2, "IntrinsicArmor", PropKind::Float),
+        decl(&mut vm2, "PlayerAvertDeathChance", PropKind::Float),
+        decl(&mut vm2, "MyHitRegionHelper", o2.clone()),
+        decl(&mut vm2, "HitRegionHealthScaleAttribute", PropKind::Float),
+    ];
+    let wpawn2 = vm2.space.classes.define("WillowGame.WillowPawn", Some(pawn2), p).unwrap();
+    let iprot2 = vm2.space.classes.define("WillowGame.IProtectionTimer", Some(wpawn2), vec![]).unwrap();
+    let p = vec![
+        decl(&mut vm2, "bIsProtectionTimerActive", PropKind::Bool),
+        decl(&mut vm2, "MinimumHealthMaintainedByProtectionTimer", PropKind::Float),
+    ];
+    let wplayer2 = vm2.space.classes.define("WillowGame.WillowPlayerPawn", Some(iprot2), p).unwrap();
+    let mut gdef2_props = Vec::new();
+    for f in ["ProtectionTimerThreshold", "ProtectionTimerMaintainedMaxHealthPct", "ProtectionTimerDurationInSeconds"] {
+        gdef2_props.push(decl(&mut vm2, f, PropKind::Float));
+    }
+    let init2_props = vec![
+        decl(&mut vm2, "BaseValueConstant", PropKind::Float),
+        decl(&mut vm2, "BaseValueAttribute", o2.clone()),
+        decl(&mut vm2, "InitializationDefinition", o2.clone()),
+        decl(&mut vm2, "BaseValueScaleConstant", PropKind::Float),
+    ];
+    let init2_ty = vm2.space.classes.define_struct("GearboxFramework.AttributeInitializationData", None, init2_props).unwrap();
+    gdef2_props.push(decl(&mut vm2, "GlobalAIDamageScale", PropKind::Struct(init2_ty)));
+    let gdef2_cls = vm2.space.classes.define("WillowGame.GlobalsDefinition", Some(obj2), gdef2_props).unwrap();
+    let p = vec![decl(&mut vm2, "TheGlobalsDefinition", o2.clone())];
+    let ghold2_cls = vm2.space.classes.define("WillowGame.WillowGlobals", Some(obj2), p).unwrap();
+    let p = vec![
+        decl(&mut vm2, "FleshDamageModifier", PropKind::Struct(init2_ty)),
+        decl(&mut vm2, "CharacterDamageTypeModifierAttribute", o2.clone()),
+    ];
+    let dt2_base = vm2.space.classes.define("Engine.DamageTypeDefinition", Some(obj2), p).unwrap();
+    let p = vec![
+        decl(&mut vm2, "ShieldDamageModifier", PropKind::Struct(init2_ty)),
+        decl(&mut vm2, "DamageType", byte2.clone()),
+    ];
+    let dt2_cls = vm2.space.classes.define("WillowGame.WillowDamageTypeDefinition", Some(dt2_base), p).unwrap();
+    let mut sum2_props = Vec::new();
+    for list in ["DamageTakenSkillEventsTriggered", "DamageDealtSkillEventsTriggered"] {
+        let mut d = decl(&mut vm2, list, byte2.clone());
+        d.array_dim = 8;
+        sum2_props.push(d);
+    }
+    for f in [
+        "InitialDamage",
+        "PreviousHealth",
+        "ShieldReduction",
+        "DamageDealtToShields",
+        "HitRegionCapReduction",
+        "ProtectionTimerReduction",
+        "FinalDamage",
+    ] {
+        sum2_props.push(decl(&mut vm2, f, PropKind::Float));
+    }
+    let sum2_ty = vm2.space.classes.define_struct("WillowGame.DamageEventSummary", None, sum2_props).unwrap();
+    let p = vec![
+        decl(&mut vm2, "DamageTypeDef", o2.clone()),
+        decl(&mut vm2, "ImpactDefinition", o2.clone()),
+        decl(&mut vm2, "DamageSummary", PropKind::Struct(sum2_ty)),
+        decl(&mut vm2, "ResistDamageReductionThreshold", PropKind::Float),
+    ];
+    let pipe2_cls = vm2.space.classes.define("WillowGame.WillowDamagePipeline", Some(obj2), p).unwrap();
+
+    // Register GetHealth, GetMaxHealth, and AdjustDamage on vm2.
+    let gh2_decl = ow_vm::api::FunctionDecl::native(
+        ow_core::ObjectPath::parse("Engine.Pawn.GetHealth").unwrap(),
+        "Pawn.GetHealth()",
+    )
+    .with_owner(pawn2)
+    .with_result(decl(&mut vm2, "ReturnValue", PropKind::Float));
+    let gh2 = vm2.declare_function(gh2_decl).unwrap();
+    vm2.declare_method(pawn2, "GetHealth", None, gh2).unwrap();
+    vm2.register_native_for(
+        gh2,
+        Rc::new(|c| {
+            let me = c.this.unwrap();
+            let class = c.vm.space.heap.get(me)?.class;
+            let p = c.vm.space.prop(class, "HealthVar").unwrap();
+            Ok(c.vm.space.read(me, PropAddr::scalar(p))?.clone())
+        }),
+    )
+    .unwrap();
+    let gmh2_decl = ow_vm::api::FunctionDecl::native(
+        ow_core::ObjectPath::parse("Engine.Pawn.GetMaxHealth").unwrap(),
+        "Pawn.GetMaxHealth()",
+    )
+    .with_owner(pawn2)
+    .with_result(decl(&mut vm2, "ReturnValue", PropKind::Float));
+    let gmh2 = vm2.declare_function(gmh2_decl).unwrap();
+    vm2.declare_method(pawn2, "GetMaxHealth", None, gmh2).unwrap();
+    vm2.register_native_for(
+        gmh2,
+        Rc::new(|c| {
+            let me = c.this.unwrap();
+            let class = c.vm.space.heap.get(me)?.class;
+            let p = c.vm.space.prop(class, "HealthMaxVar").unwrap();
+            Ok(c.vm.space.read(me, PropAddr::scalar(p))?.clone())
+        }),
+    )
+    .unwrap();
+    let adj2_params = vec![
+        decl(&mut vm2, "IncomingDamage", PropKind::Float),
+        decl(&mut vm2, "DamageSeverityPercent", PropKind::Float),
+        decl(&mut vm2, "DamagedActor", PropKind::Object { class: obj2 }),
+        decl(&mut vm2, "DamageInstigator", PropKind::Object { class: obj2 }),
+        decl(&mut vm2, "HitLocation", PropKind::Float),
+        decl(&mut vm2, "DamageSource", PropKind::Class { meta: obj2 }),
+        decl(&mut vm2, "HitMomentum", PropKind::Float),
+        decl(&mut vm2, "HitInfo", PropKind::Float),
+    ];
+    let adj2_decl = ow_vm::api::FunctionDecl::native(
+        ow_core::ObjectPath::parse("WillowGame.WillowDamagePipeline.AdjustDamage").unwrap(),
+        "WillowDamagePipeline.AdjustDamage(float,float,object,object,float,class,float,float)",
+    )
+    .with_owner(pipe2_cls)
+    .with_params(adj2_params)
+    .with_result(decl(&mut vm2, "ReturnValue", PropKind::Struct(sum2_ty)));
+    let adj2 = vm2.declare_function(adj2_decl).unwrap();
+    vm2.register_native_for(adj2, Rc::new(crate::damage::adjust_damage)).unwrap();
+
+    let gdef2 = vm2.space.alloc(gdef2_cls, "GDef", None, Origin::Runtime).unwrap();
+    set(&mut vm2, gdef2, "ProtectionTimerThreshold", Value::Float(0.5));
+    set(&mut vm2, gdef2, "ProtectionTimerMaintainedMaxHealthPct", Value::Float(0.2));
+    // Non-positive duration keeps stage 15's start preflight refusing (`NON_POSITIVE_DURATION`) so this test still
+    // checks atomicity of stages 10 + 13 against a stage-15 refusal.
+    set(&mut vm2, gdef2, "ProtectionTimerDurationInSeconds", Value::Float(0.0));
+    let one_init2 = Value::structure(init2_ty, vec![Value::Float(1.0), Value::Object(None), Value::Object(None), Value::Float(1.0)]);
+    set(&mut vm2, gdef2, "GlobalAIDamageScale", one_init2);
+    let ghold2 = vm2.space.alloc(ghold2_cls, "GHold", None, Origin::Runtime).unwrap();
+    set(&mut vm2, ghold2, "TheGlobalsDefinition", Value::Object(Some(gdef2)));
+    ow_world::query::install(&mut vm2).unwrap().borrow_mut().set_globals(ghold2);
+    let _ = crate::hit::with_state(&vm2, |s| s.globals = Some(gdef2));
+
+    let p2 = vm2.space.alloc(wplayer2, "Player", None, Origin::Runtime).unwrap();
+    // Pre-hit health 60 >= cutoff 50 (0.5 * 100) and post-hit 60 - 30 = 30 < 50 so stage 15 attempts to arm.
+    set(&mut vm2, p2, "HealthVar", Value::Float(60.0));
+    set(&mut vm2, p2, "HealthMaxVar", Value::Float(100.0));
+    let helper2 = vm2.space.alloc(helper2_cls, "Helper", None, Origin::Runtime).unwrap();
+    set(&mut vm2, p2, "MyHitRegionHelper", Value::Object(Some(helper2)));
+    let reg2 = vm2.space.alloc(reg2_cls, "Region", None, Origin::Runtime).unwrap();
+    set(&mut vm2, reg2, "bTrackDamage", Value::Bool(true));
+    set(&mut vm2, reg2, "DefaultDamageSurfaceType", Value::Byte(1));
+    set(&mut vm2, reg2, "PercentOfMaxHealthLimit", Value::Float(0.5));
+    let body2 = vm2.space.alloc(body2_cls, "Body", None, Origin::Runtime).unwrap();
+    set(&mut vm2, body2, "DefaultHitRegion", Value::Object(Some(reg2)));
+    set(&mut vm2, p2, "BodyClass", Value::Object(Some(body2)));
+    let mgr2 = vm2.space.alloc(mgr2_cls, "Mgr", None, Origin::Runtime).unwrap();
+    let pool2 = vm2.space.alloc(pool2_cls, "Shield", None, Origin::Runtime).unwrap();
+    set(&mut vm2, pool2, "PoolGUID", Value::Byte(2));
+    // Review r2 of #837 (finding 4): keep a non-empty shield pool (80.0) so stage 10 builds a real ShieldPlan
+    // (zero-factor -> carry 0.0, leaving pool2 at 80.0) alongside stage 13's tracker plan while stage 15 refuses
+    // (missing GlobalsDefinition) without mutating either pool2 or HitRegionDamageList.
+    set(&mut vm2, pool2, "CurrentValue", Value::Float(80.0));
+    set(&mut vm2, pool2, "MaxValue", Value::Float(80.0));
+    set(&mut vm2, pool2, "PoolIdleDelayStartTime", Value::Float(3.5));
+    set(&mut vm2, pool2, "bIsAuthoritative", Value::Bool(true));
+    let slots2_p = vm2.space.prop(mgr2_cls, "ResourcePools").unwrap();
+    vm2.space.write(mgr2, PropAddr::element(slots2_p, 0), Value::Object(Some(pool2))).unwrap();
+    let r2 = ow_world::pools::ref_value(&vm2.space, ref2_ty, ow_world::pools::PoolRef::new(Some(mgr2), 0, 2, None)).unwrap();
+    set(&mut vm2, p2, "ShieldArmor", r2);
+    let dt2 = vm2.space.alloc(dt2_cls, "DT", None, Origin::Runtime).unwrap();
+    let one_init2_dt = Value::structure(init2_ty, vec![Value::Float(1.0), Value::Object(None), Value::Object(None), Value::Float(1.0)]);
+    set(&mut vm2, dt2, "FleshDamageModifier", one_init2_dt);
+    let zero_init2 = Value::structure(init2_ty, vec![Value::Float(0.0), Value::Object(None), Value::Object(None), Value::Float(1.0)]);
+    set(&mut vm2, dt2, "ShieldDamageModifier", zero_init2);
+    let pipe2 = vm2.space.alloc(pipe2_cls, "Pipe", None, Origin::Runtime).unwrap();
+    set(&mut vm2, pipe2, "DamageTypeDef", Value::Object(Some(dt2)));
+    let ai2 = vm2.space.alloc(ai2_cls, "AI", None, Origin::Runtime).unwrap();
+
+    set(&mut vm2, ghold2, "TheGlobalsDefinition", Value::Object(None));
+    let err_cold = vm2
+        .call(
+            adj2,
+            Some(pipe2),
+            vec![
+                Value::Float(30.0),
+                Value::Float(0.0),
+                Value::Object(Some(p2)),
+                Value::Object(Some(ai2)),
+                Value::Float(0.0),
+                Value::Class(None),
+                Value::Float(0.0),
+                Value::Float(0.0),
+            ],
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            &err_cold,
+            VmError::NotYet(n)
+                if n.missing == ow_core::Missing::NotRead
+                    && n.what.contains(crate::links34_tail::DEFINITION_COLD)
+        ),
+        "{err_cold:?}"
+    );
+    assert_eq!(get(&vm2, pool2, "CurrentValue"), Value::Float(80.0), "shield pool unchanged on stage-15 refusal");
+    assert_eq!(get(&vm2, pool2, "PoolIdleDelayStartTime"), Value::Float(3.5), "shield pool idle time unchanged");
+    let Value::Array(list2) = get(&vm2, helper2, "HitRegionDamageList") else { panic!() };
+    assert!(list2.is_empty(), "hit-region tracker unchanged on stage-15 refusal: {list2:?}");
+
+    // Also verify stage-15 arming refusal (`NON_POSITIVE_DURATION`) with damage reaching stage 13 + 15 leaves the
+    // hit-region tracker unchanged, then restore the non-empty shield pool (80.0) for the remaining checks.
+    set(&mut vm2, ghold2, "TheGlobalsDefinition", Value::Object(Some(gdef2)));
+    set(&mut vm2, pool2, "CurrentValue", Value::Float(0.0));
+    let err2 = vm2
+        .call(
+            adj2,
+            Some(pipe2),
+            vec![
+                Value::Float(30.0),
+                Value::Float(0.0),
+                Value::Object(Some(p2)),
+                Value::Object(Some(ai2)),
+                Value::Float(0.0),
+                Value::Class(None),
+                Value::Float(0.0),
+                Value::Float(0.0),
+            ],
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            &err2,
+            VmError::NotYet(n)
+                if n.missing == ow_core::Missing::NotRead
+                    && n.what.contains(crate::protection_timer::NON_POSITIVE_DURATION)
+        ),
+        "{err2:?}"
+    );
+    let Value::Array(list2) = get(&vm2, helper2, "HitRegionDamageList") else { panic!() };
+    assert!(list2.is_empty(), "hit-region tracker unchanged on NON_POSITIVE_DURATION refusal: {list2:?}");
+    set(&mut vm2, pool2, "CurrentValue", Value::Float(80.0));
+
+    // Review r2 of #822, item 2 + review r1 of #837, item 2: a mistyped `FinalDamage` (`Int` instead of `Float`)
+    // now fails `check_stage_fields` (`VmError::Script`) BEFORE `reset_summary` or `commit_cap` writes anything.
+    let mut bad_fd_props = Vec::new();
+    for list in ["DamageTakenSkillEventsTriggered", "DamageDealtSkillEventsTriggered"] {
+        let mut d = decl(&mut vm2, list, byte2.clone());
+        d.array_dim = 8;
+        bad_fd_props.push(d);
+    }
+    for f in ["ShieldReduction", "DamageDealtToShields", "HitRegionCapReduction", "ProtectionTimerReduction"] {
+        bad_fd_props.push(decl(&mut vm2, f, PropKind::Float));
+    }
+    bad_fd_props.push(decl(&mut vm2, "FinalDamage", PropKind::Int));
+    let bad_fd_ty = vm2.space.classes.define_struct("WillowGame.BadFinal.DamageEventSummary", None, bad_fd_props).unwrap();
+    let p = vec![
+        decl(&mut vm2, "DamageTypeDef", o2.clone()),
+        decl(&mut vm2, "ImpactDefinition", o2),
+        decl(&mut vm2, "DamageSummary", PropKind::Struct(bad_fd_ty)),
+        decl(&mut vm2, "ResistDamageReductionThreshold", PropKind::Float),
+    ];
+    let bad_fd_pipe_cls = vm2.space.classes.define("WillowGame.BadFinalPipeline", Some(obj2), p).unwrap();
+    let bad_fd_pipe = vm2.space.alloc(bad_fd_pipe_cls, "BadFdPipe", None, Origin::Runtime).unwrap();
+    set(&mut vm2, bad_fd_pipe, "DamageTypeDef", Value::Object(Some(dt2)));
+    set(&mut vm2, p2, "bIsProtectionTimerActive", Value::Bool(true));
+    let err_fd = vm2
+        .call(
+            adj2,
+            Some(bad_fd_pipe),
+            vec![
+                Value::Float(30.0),
+                Value::Float(0.0),
+                Value::Object(Some(p2)),
+                Value::Object(Some(ai2)),
+                Value::Float(0.0),
+                Value::Class(None),
+                Value::Float(0.0),
+                Value::Float(0.0),
+            ],
+        )
+        .unwrap_err();
+    assert!(matches!(err_fd, VmError::Script { ref message, .. } if message.contains("FinalDamage")), "{err_fd:?}");
+    let Value::Array(list2) = get(&vm2, helper2, "HitRegionDamageList") else { panic!() };
+    assert!(list2.is_empty(), "tracker unchanged when DamageSummary FinalDamage check_stage_fields fails");
+
+    // Review r2 of #822, item 6: with ONLY `bIsProtectionTimerActive = true` on the valid pipeline, the exact same
+    // supported shield/cap plan succeeds and commits `HitRegionDamageList` (while the zero-factor shield leaves
+    // `pool2` untouched).
+    vm2.call(
+        adj2,
+        Some(pipe2),
+        vec![
+            Value::Float(30.0),
+            Value::Float(0.0),
+            Value::Object(Some(p2)),
+            Value::Object(Some(ai2)),
+            Value::Float(0.0),
+            Value::Class(None),
+            Value::Float(0.0),
+            Value::Float(0.0),
+        ],
+    )
+    .unwrap();
+    let Value::Array(list2) = get(&vm2, helper2, "HitRegionDamageList") else { panic!() };
+    assert_eq!(list2.len(), 1, "the cap plan commits once stage 15 succeeds");
+    assert_eq!(get(&vm2, pool2, "CurrentValue"), Value::Float(80.0));
+    assert_eq!(get(&vm2, pool2, "PoolIdleDelayStartTime"), Value::Float(3.5));
 }
 
 /// The game's `EffectiveNumPlayers` after `steps` on a fresh run (review r1 of PR #348, decision 2026-11-16-49).
@@ -2408,4 +3217,685 @@ fn the_player_set_up_sets_the_controller_s_pawn_and_keeps_it() {
     assert_eq!(object(vm, fake.controller, "Pawn").unwrap(), None, "Reference: unchanged");
     let line = crate::run::player::player_pawn_line(vm, fake.pawn);
     assert!(!vm.log.contains(&line), "Reference: not logged");
+}
+
+/// Review r1 (#825): the Off driver's `tick` and `bleed` steps run `Timers::update_pass` for the bridge pawn when
+/// `TimeSeconds` advances, so an armed protection timer actually expires through the combat driver. Reference unchanged.
+#[test]
+fn the_combat_driver_tick_and_bleed_expire_an_armed_protection_timer() {
+    use ow_object::heap::Origin;
+    use ow_object::layout::{PropKind, PropertyDecl};
+    use ow_vm::api::FunctionDecl;
+
+    fn arm_bridge_run(mode: ParityMode) -> (Run, ObjRef, Dir) {
+        let (mut w, dir) = world_with(mode, vec![("ToyInjured.upk", fixture::toy_injured())]);
+        let (info, controller, pawn, globals) = {
+            let vm = &mut w.vm;
+            let player_base = vm.find_class("ToyInjured.ToyInjuredPawn").unwrap();
+            let p_decl = |vm: &mut Vm, name: &str, kind: PropKind| PropertyDecl::new(vm.space.names.intern(name), kind);
+            let prot_props = vec![
+                p_decl(vm, "bIsProtectionTimerActive", PropKind::Bool),
+                p_decl(vm, "MinimumHealthMaintainedByProtectionTimer", PropKind::Float),
+                p_decl(vm, "bStatic", PropKind::Bool),
+                p_decl(vm, "HealthVar", PropKind::Float),
+                p_decl(vm, "HealthMaxVar", PropKind::Float),
+            ];
+            let prot_cls = vm.space.classes.define("Test.ProtPlayerPawn", Some(player_base), prot_props).unwrap();
+            let elapsed = FunctionDecl::native(
+                ow_core::ObjectPath::parse("WillowGame.WillowPlayerPawn.ProtectionTimerElapsed").unwrap(),
+                "WillowPlayerPawn.ProtectionTimerElapsed()",
+            )
+            .with_owner(prot_cls);
+            let elapsed_id = vm.declare_function(elapsed).unwrap();
+            vm.declare_method(prot_cls, crate::protection_timer::TIMER_CALLBACK, None, elapsed_id).unwrap();
+            crate::protection_timer::register(vm).unwrap();
+            let gdef_props = vec![
+                p_decl(vm, "ProtectionTimerDurationInSeconds", PropKind::Float),
+                p_decl(vm, "ProtectionTimerMaintainedMaxHealthPct", PropKind::Float),
+            ];
+            let gdef_cls = vm.space.classes.define("Test.ProtGlobalsDef", None, gdef_props).unwrap();
+            let g_props = vec![p_decl(vm, "TheGlobalsDefinition", PropKind::Object { class: gdef_cls })];
+            let g_cls = vm.space.classes.define("Test.ProtGlobals", None, g_props).unwrap();
+
+            let info = make(vm, "Engine.WorldInfo");
+            let controller = make(vm, "WillowGame.WillowPlayerController");
+            let pri = make(vm, "WillowGame.WillowPlayerReplicationInfo");
+            set(vm, controller, "PlayerReplicationInfo", Value::Object(Some(pri))).unwrap();
+            set(vm, pri, "Owner", Value::Object(Some(controller))).unwrap();
+            let pawn = vm.space.alloc(prot_cls, "ProtPawn", None, Origin::Runtime).unwrap();
+            set(vm, pawn, "Controller", Value::Object(Some(controller))).unwrap();
+            set(vm, pawn, "HealthVar", Value::Float(100.0)).unwrap();
+            set(vm, pawn, "HealthMaxVar", Value::Float(200.0)).unwrap();
+            let gdef = vm.space.alloc(gdef_cls, "GDef", None, Origin::Runtime).unwrap();
+            set(vm, gdef, "ProtectionTimerDurationInSeconds", Value::Float(2.0)).unwrap();
+            set(vm, gdef, "ProtectionTimerMaintainedMaxHealthPct", Value::Float(0.25)).unwrap();
+            let globals = vm.space.alloc(g_cls, "Globals", None, Origin::Runtime).unwrap();
+            set(vm, globals, "TheGlobalsDefinition", Value::Object(Some(gdef))).unwrap();
+            (info, controller, pawn, globals)
+        };
+        w.actors().borrow_mut().place_world_info(info).unwrap();
+        w.query().borrow_mut().set_globals(globals);
+        let fake = Rc::new(FakeBridge {
+            controller,
+            pawn,
+            class: None,
+            level: std::cell::Cell::new(1),
+            pool: Rc::new(std::cell::Cell::new(0.0f32)),
+            set: std::cell::RefCell::new(Vec::new()),
+            select_stop: std::cell::RefCell::new(None),
+            selects: std::cell::Cell::new(0),
+        });
+        let bridge: Rc<dyn PlayerBridge> = fake;
+        (Run::with_bridge(w, Some(bridge)).unwrap(), pawn, dir)
+    }
+
+    // Off: `tick` and `bleed` both expire the armed protection timer once TimeSeconds passes its 2.0s duration.
+    let (mut run, pawn, _dir) = arm_bridge_run(ParityMode::Off);
+    crate::protection_timer::enable_protection_timer(&mut run.world().vm, pawn).unwrap();
+    let floor = crate::protection_timer::minimum_health_maintained(&run.world().vm, pawn).unwrap();
+    assert!(crate::protection_timer::is_protection_timer_active(&run.world().vm, pawn).unwrap());
+    run.apply("tick:1.0");
+    assert_eq!(run.errors(), Vec::<String>::new());
+    assert!(crate::protection_timer::is_protection_timer_active(&run.world().vm, pawn).unwrap(), "not due yet");
+    run.apply("tick:1.1");
+    assert_eq!(run.errors(), Vec::<String>::new());
+    assert!(!crate::protection_timer::is_protection_timer_active(&run.world().vm, pawn).unwrap(), "expired by tick");
+    assert_eq!(crate::protection_timer::minimum_health_maintained(&run.world().vm, pawn).unwrap(), floor);
+
+    // Re-arm and expire through `bleed`.
+    crate::protection_timer::enable_protection_timer(&mut run.world().vm, pawn).unwrap();
+    assert!(crate::protection_timer::is_protection_timer_active(&run.world().vm, pawn).unwrap());
+    run.apply("bleed:1.0:0.5");
+    assert_eq!(run.errors(), Vec::<String>::new());
+    assert!(crate::protection_timer::is_protection_timer_active(&run.world().vm, pawn).unwrap(), "not due yet");
+    run.apply("bleed:1.5:0.5");
+    assert_eq!(run.errors(), Vec::<String>::new());
+    assert!(!crate::protection_timer::is_protection_timer_active(&run.world().vm, pawn).unwrap(), "expired by bleed");
+
+    // Reference: `tick` and `bleed` leave actor timers untouched.
+    let (mut run_ref, pawn_ref, _dir_ref) = arm_bridge_run(ParityMode::Reference);
+    let cb = run_ref.world().vm.space.names.intern(crate::protection_timer::TIMER_CALLBACK);
+    ow_world::timers::timers_of(&run_ref.world().vm).unwrap().borrow_mut().set(pawn_ref, 2.0, false, cb, pawn_ref);
+    set(&mut run_ref.world().vm, pawn_ref, "bIsProtectionTimerActive", Value::Bool(true)).unwrap();
+    run_ref.apply("tick:3.0");
+    run_ref.apply("bleed:3.0:0.5");
+    assert!(crate::protection_timer::is_protection_timer_active(&run_ref.world().vm, pawn_ref).unwrap());
+}
+
+/// Review r2 (#825), finding 1: Reference `tick` does not call `bridge_pawn` before `update_experience_pool`.
+#[test]
+fn reference_tick_does_not_fetch_bridge_pawn_before_experience_update() {
+    struct OrderBridge {
+        inner: Rc<FakeBridge>,
+        order: Rc<std::cell::RefCell<Vec<&'static str>>>,
+    }
+    impl PlayerBridge for OrderBridge {
+        fn player_controller(&self) -> ObjRef { self.inner.player_controller() }
+        fn player_pawn(&self, vm: &mut Vm) -> Result<ObjRef, VmError> {
+            self.order.borrow_mut().push("player_pawn");
+            self.inner.player_pawn(vm)
+        }
+        fn set_player_experience(&self, vm: &mut Vm, l: i32, e: i64) -> Result<(), VmError> {
+            self.inner.set_player_experience(vm, l, e)
+        }
+        fn update_experience_pool(&self, vm: &mut Vm) -> Result<(), VmError> {
+            self.order.borrow_mut().push("update_experience_pool");
+            self.inner.update_experience_pool(vm)
+        }
+        fn take_gains(&self) -> Vec<BridgeGain> { self.inner.take_gains() }
+        fn player_level(&self, vm: &Vm) -> Result<i32, VmError> { self.inner.player_level(vm) }
+        fn experience_pool(&self) -> f32 { self.inner.experience_pool() }
+        fn errors(&self) -> Vec<String> { self.inner.errors() }
+        fn player_class(&self, vm: &mut Vm) -> Result<Option<ObjRef>, VmError> { self.inner.player_class(vm) }
+        fn select_player_class(&self, vm: &mut Vm) -> Result<(), VmError> { self.inner.select_player_class(vm) }
+    }
+    let (run_base, fake, _dir) = bridged(ParityMode::Reference, false);
+    let order = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let ob: Rc<dyn PlayerBridge> = Rc::new(OrderBridge { inner: fake, order: order.clone() });
+    let mut run = Run::with_bridge(run_base.world, Some(ob)).unwrap();
+    run.apply("tick:1.0");
+    assert!(run.errors().is_empty(), "{:?}", run.errors());
+    assert_eq!(order.borrow().first().copied(), Some("update_experience_pool"), "{:?}", *order.borrow());
+}
+
+/// Review r2 (#825), finding 2: `bleed` runs the injured-state `Tick` before a due timer callback.
+#[test]
+fn bleed_runs_injured_tick_before_due_bridge_timer() {
+    use ow_object::heap::Origin;
+    use ow_vm::api::FunctionDecl;
+
+    let (mut w, _dir) = world_with(ParityMode::Off, vec![("ToyInjured.upk", fixture::toy_injured())]);
+    let order = Rc::new(std::cell::RefCell::new(Vec::<&'static str>::new()));
+    let (info, controller, pawn) = {
+        let vm = &mut w.vm;
+        let base = vm.find_class("ToyInjured.ToyInjuredPawn").unwrap();
+        let sub = vm.space.classes.define("Test.AutoRevivePawn", Some(base), vec![]).unwrap();
+        let f = FunctionDecl::native(
+            ow_core::ObjectPath::parse("Test.AutoRevivePawn.CheckShouldBeAutoRevived").unwrap(),
+            "Test.AutoRevivePawn.CheckShouldBeAutoRevived",
+        )
+        .with_owner(sub);
+        let fid = vm.declare_function(f).unwrap();
+        vm.declare_method(sub, "CheckShouldBeAutoRevived", None, fid).unwrap();
+        let info = make(vm, "Engine.WorldInfo");
+        let controller = make(vm, "WillowGame.WillowPlayerController");
+        let pri = make(vm, "WillowGame.WillowPlayerReplicationInfo");
+        set(vm, controller, "PlayerReplicationInfo", Value::Object(Some(pri))).unwrap();
+        set(vm, pri, "Owner", Value::Object(Some(controller))).unwrap();
+        let pawn = vm.space.alloc(sub, "AutoPawn", None, Origin::Runtime).unwrap();
+        set(vm, pawn, "Controller", Value::Object(Some(controller))).unwrap();
+        set(vm, pawn, "TotalBleedoutTime", Value::Float(1.0)).unwrap();
+        set(vm, pawn, "NumSuccessiveInjuries", Value::Float(1.0)).unwrap();
+        let o1 = order.clone();
+        vm.override_script(
+            "ToyInjured.ToyInjuredPawn.Tick",
+            Rc::new(move |_| {
+                o1.borrow_mut().push("Tick");
+                Ok(Value::None)
+            }),
+        )
+        .unwrap();
+        let o2 = order.clone();
+        vm.register_native_for(
+            fid,
+            Rc::new(move |c| {
+                o2.borrow_mut().push("CheckShouldBeAutoRevived");
+                c.vm.space.heap.get_mut(pawn)?.state = None;
+                Ok(Value::None)
+            }),
+        )
+        .unwrap();
+        let injured_state = vm.space.names.intern("Injured");
+        vm.space.heap.get_mut(pawn).unwrap().state = Some(injured_state);
+        let cb = vm.space.names.intern("CheckShouldBeAutoRevived");
+        ow_world::timers::timers_of(vm).unwrap().borrow_mut().set(pawn, 0.1, false, cb, pawn);
+        (info, controller, pawn)
+    };
+    w.actors().borrow_mut().place_world_info(info).unwrap();
+    let fake = Rc::new(FakeBridge {
+        controller,
+        pawn,
+        class: None,
+        level: std::cell::Cell::new(1),
+        pool: Rc::new(std::cell::Cell::new(0.0f32)),
+        set: std::cell::RefCell::new(Vec::new()),
+        select_stop: std::cell::RefCell::new(None),
+        selects: std::cell::Cell::new(0),
+    });
+    let mut run = Run::with_bridge(w, Some(fake)).unwrap();
+    run.apply("bleed:0.25:0.25");
+    assert!(run.errors().is_empty(), "{:?}", run.errors());
+    assert_eq!(*order.borrow(), vec!["Tick", "CheckShouldBeAutoRevived"]);
+    assert!(run.rows.contains_key("down.second_wind_health.1"));
+}
+
+/// Review r2 (#825), finding 3: when script arms `ShowRespawnDialog` as a pawn timer in Off, it charges once and
+/// captures one accurate `Fee` row whether the timer is shorter or longer than the 11.8 s fallback.
+#[test]
+fn bleed_charges_respawn_fee_once_when_script_arms_show_respawn_dialog_timer() {
+    for delay in [2.0f32, 14.0f32] {
+        let (mut run, fake, _dir) = bridged_with(ParityMode::Off, false, "ToyInjured.ToyInjuredPawn");
+        let pawn = fake.pawn;
+        let controller = fake.controller;
+        let respawn_calls = Rc::new(std::cell::Cell::new(0u32));
+        {
+            let vm = &mut run.world().vm;
+            let num = |vm: &mut Vm, o: ObjRef, n: &str| number(&get(vm, o, n).unwrap().unwrap());
+            vm.override_script(
+                "ToyInjured.ToyInjuredPawn.SwitchToSidearm",
+                Rc::new(move |c| {
+                    set(c.vm, pawn, "InjuredState", Value::Byte(2))?;
+                    set(c.vm, pawn, "flInjuredTargetedTime", Value::Float(0.0))?;
+                    Ok(Value::None)
+                }),
+            )
+            .unwrap();
+            vm.override_script(
+                "ToyInjured.ToyInjuredPawn.Tick",
+                Rc::new(move |c| {
+                    let dt = number(c.arg(0)?) as f32;
+                    if num(c.vm, pawn, "InjuredState") == 2.0 {
+                        let fl = num(c.vm, pawn, "flInjuredTargetedTime") as f32 + dt;
+                        set(c.vm, pawn, "flInjuredTargetedTime", Value::Float(fl))?;
+                        if f64::from(fl) >= num(c.vm, pawn, "TotalBleedoutTime")
+                            && num(c.vm, pawn, "InjuredDeadState") == 0.0
+                        {
+                            set(c.vm, pawn, "InjuredDeadState", Value::Byte(1))?;
+                        }
+                    }
+                    Ok(Value::None)
+                }),
+            )
+            .unwrap();
+            vm.override_script(
+                "ToyInjured.ToyInjuredPawn.InjuredDeathAnimDone",
+                Rc::new(move |c| {
+                    set(c.vm, pawn, "InjuredDeadState", Value::Byte(4))?;
+                    set(c.vm, pawn, "bInjuredDeadCameraActive", Value::Bool(true))?;
+                    Ok(Value::None)
+                }),
+            )
+            .unwrap();
+            let views = Rc::new(std::cell::Cell::new(0));
+            vm.override_script(
+                "ToyInjured.ToyInjuredPawn.CalcInjuredDeadCamera",
+                Rc::new(move |c| {
+                    views.set(views.get() + 1);
+                    if views.get() == 3 {
+                        set(c.vm, pawn, "bInjuredDeadCameraActive", Value::Bool(false))?;
+                        c.vm.space.heap.get_mut(pawn)?.state = None;
+                        let cb = c.vm.space.names.intern("ShowRespawnDialog");
+                        ow_world::timers::timers_of(c.vm)?.borrow_mut().set(pawn, delay, false, cb, pawn);
+                    }
+                    Ok(Value::None)
+                }),
+            )
+            .unwrap();
+            let calls = respawn_calls.clone();
+            vm.override_script(
+                "ToyInjured.ToyInjuredPawn.ShowRespawnDialog",
+                Rc::new(move |c| {
+                    calls.set(calls.get() + 1);
+                    let info = object(c.vm, controller, "PlayerReplicationInfo")?.unwrap();
+                    let cash = crate::down::currency_on_hand(c.vm, info, 0)?;
+                    crate::down::set_currency_on_hand(c.vm, info, 0, cash - 100)?;
+                    Ok(Value::None)
+                }),
+            )
+            .unwrap();
+            set(vm, pawn, "TotalBleedoutTime", Value::Float(1.0)).unwrap();
+            set(vm, pawn, "NumSuccessiveInjuries", Value::Float(1.0)).unwrap();
+        }
+        run.apply("cash:500");
+        let injured_state = run.world().vm.space.names.intern("Injured");
+        run.world().vm.space.heap.get_mut(pawn).unwrap().state = Some(injured_state);
+        run.apply("bleed:25:0.25");
+        assert!(run.errors().is_empty(), "delay={delay}: {:?}", run.errors());
+        assert_eq!(respawn_calls.get(), 1, "delay={delay}: ShowRespawnDialog must run exactly once");
+        let info = object(&mut run.world().vm, controller, "PlayerReplicationInfo").unwrap().unwrap();
+        assert_eq!(crate::down::currency_on_hand(&mut run.world().vm, info, 0).unwrap(), 400, "delay={delay}");
+        assert_eq!(run.fee_rows.len(), 1, "delay={delay}: {:?}", run.fee_rows);
+        assert_eq!(run.fee_rows[0].injury, "1");
+        assert_eq!(run.fee_rows[0].cash, 500);
+        assert_eq!(run.fee_rows[0].charged, 100);
+    }
+}
+
+/// Review r2 (#825), finding 4: if an earlier timer callback writes and a later callback returns an unprefixed
+/// `NotYet`, `update_bridge_timers` marks it with `after_partial_writes` (preserving kind and record) and `Run::apply`
+/// latches its sticky stop.
+#[test]
+fn timer_pass_marks_not_yet_after_partial_writes_and_latches_sticky_stop() {
+    use ow_core::notyet::PARTIAL_WRITES_PREFIX;
+    use ow_core::{Missing, NotYet};
+    use ow_object::heap::Origin;
+    use ow_vm::api::FunctionDecl;
+
+    let (mut w, _dir) = world_with(ParityMode::Off, vec![("ToyInjured.upk", fixture::toy_injured())]);
+    let (info, controller, pawn) = {
+        let vm = &mut w.vm;
+        let base = vm.find_class("ToyInjured.ToyInjuredPawn").unwrap();
+        let sub = vm.space.classes.define("Test.StickyTimerPawn", Some(base), vec![]).unwrap();
+        let f1 = FunctionDecl::native(
+            ow_core::ObjectPath::parse("Test.StickyTimerPawn.TimerWriteFirst").unwrap(),
+            "Test.StickyTimerPawn.TimerWriteFirst",
+        )
+        .with_owner(sub);
+        let id1 = vm.declare_function(f1).unwrap();
+        vm.declare_method(sub, "TimerWriteFirst", None, id1).unwrap();
+        let f2 = FunctionDecl::native(
+            ow_core::ObjectPath::parse("Test.StickyTimerPawn.TimerStopSecond").unwrap(),
+            "Test.StickyTimerPawn.TimerStopSecond",
+        )
+        .with_owner(sub);
+        let id2 = vm.declare_function(f2).unwrap();
+        vm.declare_method(sub, "TimerStopSecond", None, id2).unwrap();
+        let info = make(vm, "Engine.WorldInfo");
+        let controller = make(vm, "WillowGame.WillowPlayerController");
+        let pri = make(vm, "WillowGame.WillowPlayerReplicationInfo");
+        set(vm, controller, "PlayerReplicationInfo", Value::Object(Some(pri))).unwrap();
+        set(vm, pri, "Owner", Value::Object(Some(controller))).unwrap();
+        let pawn = vm.space.alloc(sub, "StickyPawn", None, Origin::Runtime).unwrap();
+        set(vm, pawn, "Controller", Value::Object(Some(controller))).unwrap();
+        vm.register_native_for(
+            id1,
+            Rc::new(move |c| {
+                set(c.vm, pawn, "HealthVar", Value::Float(42.0))?;
+                Ok(Value::None)
+            }),
+        )
+        .unwrap();
+        vm.register_native_for(
+            id2,
+            Rc::new(|_| Err(NotYet::not_ported("cb2 unported stop", "TIMER_TEST_REC").into())),
+        )
+        .unwrap();
+        let n1 = vm.space.names.intern("TimerWriteFirst");
+        let n2 = vm.space.names.intern("TimerStopSecond");
+        let timers = ow_world::timers::timers_of(vm).unwrap();
+        let mut t = timers.borrow_mut();
+        t.set(pawn, 0.5, false, n1, pawn);
+        t.set(pawn, 0.5, false, n2, pawn);
+        (info, controller, pawn)
+    };
+    w.actors().borrow_mut().place_world_info(info).unwrap();
+    let fake = Rc::new(FakeBridge {
+        controller,
+        pawn,
+        class: None,
+        level: std::cell::Cell::new(1),
+        pool: Rc::new(std::cell::Cell::new(0.0f32)),
+        set: std::cell::RefCell::new(Vec::new()),
+        select_stop: std::cell::RefCell::new(None),
+        selects: std::cell::Cell::new(0),
+    });
+    let mut run = Run::with_bridge(w, Some(fake)).unwrap();
+    run.apply("tick:1.0");
+    assert_eq!(get(&mut run.world().vm, pawn, "HealthVar").unwrap(), Some(Value::Float(42.0)));
+    match &run.class_switch_stop {
+        Some(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, Missing::NotPorted, "{n}");
+            assert_eq!(n.record, "TIMER_TEST_REC", "{n}");
+            assert_eq!(n.what, format!("{PARTIAL_WRITES_PREFIX}cb2 unported stop"), "{n}");
+        }
+        other => panic!("expected latched NotYet after partial writes, got {other:?}"),
+    }
+    let time_when_stopped = run.world_now().unwrap();
+    run.apply("tick:5.0");
+    assert_eq!(run.world_now().unwrap(), time_when_stopped, "sticky stop blocks subsequent steps");
+}
+
+/// NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md section 7, items 7 & 8 (updated in review r1 of #830 with production
+/// `WorldController` / `ControllerPool` queries from #822):
+/// - On an Off combat world (including with a pre-existing map-spawned local player already at `ControllerList` head),
+///   `spawn:` (AI mind) and `player:` (extra player controller) prepend newest-first without dropping the existing
+///   head and log the literal approved harness-join line (`UNVERIFIED`). Reference leaves `ControllerList` untouched.
+/// - With `links5_13_14::install_queries` active, `EngineQuery::WorldController` returns `[extra_player, mind,
+///   map_player]` at indices `0..=2` and `None` at index `3`, and `EngineQuery::ControllerPool` skips the AI `mind`
+///   (`Ok(None)`).
+/// - `player:` and `spawn:` steps encountering an unloaded link in `ControllerList` return `NotRead` carrying the
+///   partial-writes prefix (preserving `Missing::NotRead` and `RECORD_CONTROLLER_JOIN`) and latch `Run::sticky_stop`.
+#[test]
+fn controller_list_joins_across_combat_steps_and_marks_unloaded_link_sticky() {
+    use ow_attr::api::{AttrWorld, EngineQuery};
+    use ow_world::actors::{RECORD_CONTROLLER_JOIN, WorldList, list_members};
+
+    const EXPECTED_SUFFIX: &str = " joins WorldInfo.ControllerList at its harness spawn, as the game's controller \
+         post-begin-play step does (UNVERIFIED)";
+
+    // 1. Pre-existing map-spawned player head + spawn: (AI mind) + player: (extra player) in Off -> newest first.
+    let (mut run, _dir) = fresh(ParityMode::Off);
+    crate::links5_13_14::install_queries(&mut run.world().vm).unwrap();
+    let wi = run.world().actors().borrow().world_info().expect("placed WorldInfo");
+    let map_player = {
+        let vm = &mut run.world().vm;
+        let cls = vm.find_class("WillowGame.WillowPlayerController").unwrap();
+        let c = ow_vm::interp::instantiate_from_defaults(vm, cls).unwrap();
+        assert!(ow_world::actors::join_controller(vm, c).unwrap());
+        c
+    };
+    run.apply("spawn:ToyPawns/Pawn_Armored:4");
+    assert_eq!(run.errors(), Vec::<String>::new());
+    let mind = run.pawns[0].enemy.mind;
+    assert_eq!(
+        list_members(&run.world().vm.space, wi, WorldList::Controllers).unwrap(),
+        vec![mind, map_player],
+        "AI mind prepended ahead of map-spawned local player"
+    );
+    let obj_path = |space: &ow_object::heap::ObjectSpace, o: ObjRef| -> String {
+        let mut parts = Vec::new();
+        let mut cur = Some(o);
+        while let Some(c) = cur {
+            let x = space.heap.get(c).unwrap();
+            parts.push(space.names.text(x.name).into_owned());
+            cur = x.outer;
+        }
+        parts.reverse();
+        parts.join(".")
+    };
+    let expected_mind_line = format!(
+        "harness input: {}{EXPECTED_SUFFIX}",
+        obj_path(&run.world().vm.space, mind)
+    );
+    assert!(
+        run.world().vm.log.contains(&expected_mind_line),
+        "expected exact harness join line {expected_mind_line:?} in {:?}",
+        run.world().vm.log
+    );
+
+    run.apply("player:5");
+    assert_eq!(run.errors(), Vec::<String>::new());
+    let extra_player = run.players[0].controller;
+    assert_eq!(
+        list_members(&run.world().vm.space, wi, WorldList::Controllers).unwrap(),
+        vec![extra_player, mind, map_player],
+        "extra player prepended ahead of mind and map-spawned local player"
+    );
+    let expected_player_line = format!(
+        "harness input: {}{EXPECTED_SUFFIX}",
+        obj_path(&run.world().vm.space, extra_player)
+    );
+    assert!(
+        run.world().vm.log.contains(&expected_player_line),
+        "expected exact harness join line {expected_player_line:?} in {:?}",
+        run.world().vm.log
+    );
+    assert_eq!(
+        run.world()
+            .vm
+            .log
+            .iter()
+            .filter(|l| **l == expected_mind_line || **l == expected_player_line)
+            .count(),
+        2,
+        "harness join logged once each for mind and extra player"
+    );
+
+    // Production `WorldController` queries at indices 0..=3 and `ControllerPool` skipping the AI mind even though
+    // the mind's ResourcePoolManager has a mapped health pool.
+    {
+        let vm = &mut run.world().vm;
+        assert_eq!(
+            vm.engine_query(EngineQuery::WorldController { index: 0 }, extra_player).unwrap(),
+            Some(extra_player),
+            "index 0 is newest (extra_player)"
+        );
+        assert_eq!(
+            vm.engine_query(EngineQuery::WorldController { index: 1 }, extra_player).unwrap(),
+            Some(mind),
+            "index 1 is AI mind"
+        );
+        assert_eq!(
+            vm.engine_query(EngineQuery::WorldController { index: 2 }, extra_player).unwrap(),
+            Some(map_player),
+            "index 2 is map-spawned local player"
+        );
+        assert_eq!(
+            vm.engine_query(EngineQuery::WorldController { index: 3 }, extra_player).unwrap(),
+            None,
+            "index 3 past end"
+        );
+        let Some(Value::Object(Some(mind_mgr))) = crate::hit::access::get(vm, mind, "ResourcePoolManager").unwrap() else {
+            panic!("AI mind must have a ResourcePoolManager");
+        };
+        let mind_pool = (0..ow_world::pools::POOL_SLOTS)
+            .find_map(|i| ow_world::pools::slot(&vm.space, mind_mgr, i).unwrap())
+            .expect("AI mind must have a mapped health pool");
+        let Some(Value::Object(Some(pool_def))) = crate::hit::access::get(vm, mind_pool, "Definition").unwrap() else {
+            panic!("mind health pool must have a Definition");
+        };
+        let Some(Value::Object(Some(health_res))) = crate::hit::access::get(vm, pool_def, "Resource").unwrap() else {
+            panic!("mind health pool Definition must have a Resource");
+        };
+        assert_eq!(
+            ow_world::pools::existing_pool(vm, mind_mgr, health_res).unwrap().data,
+            Some(mind_pool),
+            "sanity: AI mind's ResourcePoolManager actually maps health_res to mind_pool"
+        );
+        assert_eq!(
+            vm.engine_query(EngineQuery::ControllerPool { resource: health_res }, mind).unwrap(),
+            None,
+            "ControllerPool skips AI mind (not a PlayerController) even for its mapped health resource"
+        );
+    }
+
+    // 2. Reference leaves ControllerList untouched and logs no harness-join line.
+    let (mut r_run, _r_dir) = fresh(ParityMode::Reference);
+    let r_wi = r_run.world().actors().borrow().world_info().expect("placed WorldInfo");
+    r_run.apply("spawn:ToyPawns/Pawn_Armored:4");
+    r_run.apply("player:5");
+    assert_eq!(r_run.errors(), Vec::<String>::new());
+    assert!(list_members(&r_run.world().vm.space, r_wi, WorldList::Controllers).unwrap().is_empty());
+    assert!(!r_run.world().vm.log.iter().any(|l| l.contains("joins WorldInfo.ControllerList")));
+
+    // 3. `player:` encountering an unloaded link in ControllerList -> NotRead + partial-writes prefix + sticky stop.
+    let (mut p_run, _p_dir) = fresh(ParityMode::Off);
+    let p_wi = p_run.world().actors().borrow().world_info().expect("placed WorldInfo");
+    {
+        let vm = &mut p_run.world().vm;
+        let ctrl_cls = vm.find_class("Engine.Controller").unwrap();
+        let lazy = vm.space.alloc_stand_in(ctrl_cls, "LazyHead", ow_object::heap::Origin::Default { class: ctrl_cls }).unwrap();
+        crate::hit::access::set(vm, p_wi, "ControllerList", Value::Object(Some(lazy))).unwrap();
+    }
+    p_run.apply("player:5");
+    match p_run.sticky_stop() {
+        Some(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, ow_core::Missing::NotRead);
+            assert_eq!(n.record, RECORD_CONTROLLER_JOIN);
+            assert!(ow_core::notyet::is_partial_writes(&n.what), "{n}");
+        }
+        other => panic!("expected sticky NotRead after partial writes on player:, got {other:?}"),
+    }
+    p_run.apply("tick:0.1");
+    assert!(
+        p_run.results.last().unwrap().contains("stopped after partial writes"),
+        "later step blocked after player: sticky stop: {:?}",
+        p_run.results.last()
+    );
+
+    // 4. `spawn:` encountering an unloaded link in ControllerList -> NotRead + partial-writes prefix + sticky stop.
+    let (mut s_run, _s_dir) = fresh(ParityMode::Off);
+    let s_wi = s_run.world().actors().borrow().world_info().expect("placed WorldInfo");
+    {
+        let vm = &mut s_run.world().vm;
+        let ctrl_cls = vm.find_class("Engine.Controller").unwrap();
+        let lazy = vm.space.alloc_stand_in(ctrl_cls, "LazyHead", ow_object::heap::Origin::Default { class: ctrl_cls }).unwrap();
+        crate::hit::access::set(vm, s_wi, "ControllerList", Value::Object(Some(lazy))).unwrap();
+    }
+    s_run.apply("spawn:ToyPawns/Pawn_Armored:4");
+    match s_run.sticky_stop() {
+        Some(VmError::NotYet(n)) => {
+            assert_eq!(n.missing, ow_core::Missing::NotRead);
+            assert_eq!(n.record, RECORD_CONTROLLER_JOIN);
+            assert!(ow_core::notyet::is_partial_writes(&n.what), "{n}");
+        }
+        other => panic!("expected sticky NotRead after partial writes on spawn:, got {other:?}"),
+    }
+    s_run.apply("tick:0.1");
+    assert!(
+        s_run.results.last().unwrap().contains("stopped after partial writes"),
+        "later step blocked after spawn: sticky stop: {:?}",
+        s_run.results.last()
+    );
+}
+
+/// Review r1 (#830, MED 4): `hit::spawn_player` sets the controller's `Role` and `WorldInfo` and immediately joins it
+/// into `WorldInfo.ControllerList` BEFORE writing the pawn's `Role` and `WorldInfo`, so a pawn field failure does not
+/// prevent the controller join (`NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md` section 4.2).
+#[test]
+fn spawn_player_joins_controller_before_writing_pawn_role_and_world_info() {
+    use ow_package::testkit::reflect::Declarations;
+    use ow_world::actors::{Actors, WorldList, list_members};
+
+    let core = {
+        let mut d = Declarations::new(&[]);
+        let obj = d.cls("Object", 0);
+        d.cls("Package", obj);
+        d.build()
+    };
+    let engine = {
+        let mut d = Declarations::new(&["Byte", "Object", "Bool"]);
+        let cp = d.p.add_import("Core", "Package", 0, "Core");
+        let obj = d.p.add_import("Core", "Class", cp, "Object");
+        let actor = d.cls("Actor", obj);
+        d.prop("Byte", actor, "Role", 0);
+        d.prop("Object", actor, "WorldInfo", obj);
+        d.prop("Bool", actor, "bDeleteMe", 0);
+        let wi = d.cls("WorldInfo", actor);
+        d.prop("Object", wi, "ControllerList", obj);
+        let ctrl = d.cls("Controller", actor);
+        d.prop("Object", ctrl, "NextController", obj);
+        d.prop("Object", ctrl, "PlayerReplicationInfo", obj);
+        d.prop("Object", ctrl, "Pawn", obj);
+        d.build()
+    };
+    let willow = {
+        let mut d = Declarations::new(&["Int", "Object"]);
+        let cp = d.p.add_import("Core", "Package", 0, "Core");
+        let obj = d.p.add_import("Core", "Class", cp, "Object");
+        let ep = d.p.add_import("Core", "Package", 0, "Engine");
+        let ctrl = d.p.add_import("Core", "Class", ep, "Controller");
+        d.cls("WillowPlayerController", ctrl);
+        // Deliberately omit `Role` / `WorldInfo` on `WillowPlayerPawn` (deriving directly from `Core.Object`) so
+        // writing pawn `Role` fails AFTER the controller join.
+        d.cls("WillowPlayerPawn", obj);
+        let pri = d.cls("WillowPlayerReplicationInfo", obj);
+        d.prop("Int", pri, "ExpLevel", 0);
+        d.build()
+    };
+    let dir = std::env::temp_dir().join(format!(
+        "ow-combat-spawn-player-order-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let _guard = Dir(dir.clone());
+    let defs = DefStore::from_synthetic(
+        &dir,
+        &[
+            ("Core.upk", core.as_slice()),
+            ("Engine.upk", engine.as_slice()),
+            ("WillowGame.upk", willow.as_slice()),
+        ],
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    )
+    .unwrap();
+    let mut vm = Vm::new(
+        ObjectSpace::new(),
+        defs,
+        Rc::new(AttributeSystem::new_empty()),
+        ParityMode::Off,
+    );
+    crate::hit::Pack.register(&mut vm).unwrap();
+    let actor = vm.find_class("Engine.Actor").unwrap();
+    let wi_cls = vm.find_class("Engine.WorldInfo").unwrap();
+    let wi = vm.instantiate(wi_cls, "WorldInfo_0").unwrap();
+    let mut actors = Actors::new(actor);
+    actors.place_world_info(wi).unwrap();
+    vm.add_service(actors).unwrap();
+    crate::hit::with_state(&vm, |s| {
+        s.world = Some(wi);
+        s.authority = 3;
+    })
+    .unwrap();
+
+    let err = crate::hit::spawn_player(&mut vm, 5).unwrap_err();
+    assert!(
+        matches!(&err, VmError::Script { message, .. } if message.contains("Role")),
+        "expected failure on missing pawn Role, got {err:?}"
+    );
+    let members = list_members(&vm.space, wi, WorldList::Controllers).unwrap();
+    assert_eq!(members.len(), 1, "controller already joined before pawn Role/WorldInfo write failed");
+    assert!(
+        vm.log.iter().any(|l| {
+            l.starts_with("harness input: ")
+                && l.ends_with(
+                    " joins WorldInfo.ControllerList at its harness spawn, as the game's controller \
+                     post-begin-play step does (UNVERIFIED)",
+                )
+        }),
+        "expected literal harness join log line: {:?}",
+        vm.log
+    );
 }

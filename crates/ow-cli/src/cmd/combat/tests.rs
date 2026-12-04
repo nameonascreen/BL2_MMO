@@ -768,3 +768,138 @@ fn the_map_option_is_parsed_after_cooked() {
     let bare = args(&["P.upk", "--combat-run", "--cooked", "dir", "--map", "Sanctuary_P"]);
     assert!(matches!(map_option(&bare, ParityMode::Off), Ok(Some(("Sanctuary_P", [])))));
 }
+
+/// Review r1 (#830, MED 5): through the production Off combat world (`cmd/combat.rs`, which registers
+/// `ow_combat::links5_13_14::install_queries`), a pre-existing map-spawned local player, an AI mind (`spawn:`), and
+/// an extra player (`player:`) populate `WorldInfo.ControllerList` newest-first so `EngineQuery::WorldController`
+/// answers indices 0..=2 with `[extra_player, mind, map_player]` and `None` at index 3, while
+/// `EngineQuery::ControllerPool` skips the AI `mind` (`Ok(None)`).
+#[test]
+fn combat_world_queries_walk_controller_list_and_skip_ai_mind() {
+    use ow_attr::api::{AttrWorld, EngineQuery};
+    use ow_combat::run::Run;
+    use ow_world::actors::{WorldList, list_members};
+
+    let install = Install::new();
+    let w = world(&install.0, ParityMode::Off).unwrap();
+    let mut run = Run::new(w).unwrap();
+    let wi = run.world().actors().borrow().world_info().expect("placed WorldInfo");
+    let map_player = {
+        let vm = &mut run.world().vm;
+        let cls = vm.find_class("WillowGame.WillowPlayerController").unwrap();
+        let c = ow_vm::interp::instantiate_from_defaults(vm, cls).unwrap();
+        assert!(ow_world::actors::join_controller(vm, c).unwrap());
+        c
+    };
+    run.apply("spawn:ToyPawns/Pawn_Armored:4");
+    assert!(run.errors().is_empty(), "spawn errors: {:?}", run.errors());
+    let after_spawn = list_members(&run.world().vm.space, wi, WorldList::Controllers).unwrap();
+    assert_eq!(after_spawn.len(), 2, "mind prepended ahead of map_player");
+    let mind = after_spawn[0];
+    assert_eq!(after_spawn[1], map_player);
+
+    run.apply("player:5");
+    assert!(run.errors().is_empty(), "player errors: {:?}", run.errors());
+    let after_player = list_members(&run.world().vm.space, wi, WorldList::Controllers).unwrap();
+    assert_eq!(after_player.len(), 3, "extra_player prepended ahead of mind and map_player");
+    let extra_player = after_player[0];
+    assert_eq!(after_player[1], mind);
+    assert_eq!(after_player[2], map_player);
+
+    let vm = &mut run.world().vm;
+    assert_eq!(
+        vm.engine_query(EngineQuery::WorldController { index: 0 }, extra_player).unwrap(),
+        Some(extra_player),
+        "index 0 is extra_player"
+    );
+    assert_eq!(
+        vm.engine_query(EngineQuery::WorldController { index: 1 }, extra_player).unwrap(),
+        Some(mind),
+        "index 1 is AI mind"
+    );
+    assert_eq!(
+        vm.engine_query(EngineQuery::WorldController { index: 2 }, extra_player).unwrap(),
+        Some(map_player),
+        "index 2 is map_player"
+    );
+    assert_eq!(
+        vm.engine_query(EngineQuery::WorldController { index: 3 }, extra_player).unwrap(),
+        None,
+        "index 3 is past end"
+    );
+    let read_obj = |vm: &ow_vm::api::Vm, o: ow_object::ids::ObjRef, name: &str| {
+        let cls = vm.space.heap.get(o).unwrap().class;
+        let prop = vm.space.prop(cls, name).unwrap();
+        match vm.space.read(o, ow_object::ids::PropAddr::scalar(prop)).unwrap() {
+            ow_object::value::Value::Object(Some(r)) => *r,
+            other => panic!("expected Some object for {name}, got {other:?}"),
+        }
+    };
+    let mind_mgr = read_obj(vm, mind, "ResourcePoolManager");
+    let mind_pool = (0..ow_world::pools::POOL_SLOTS)
+        .find_map(|i| ow_world::pools::slot(&vm.space, mind_mgr, i).unwrap())
+        .expect("AI mind must have a mapped health pool");
+    let pool_def = read_obj(vm, mind_pool, "Definition");
+    let health_res = read_obj(vm, pool_def, "Resource");
+    assert_eq!(
+        ow_world::pools::existing_pool(vm, mind_mgr, health_res).unwrap().data,
+        Some(mind_pool),
+        "sanity: AI mind's ResourcePoolManager actually maps health_res to mind_pool"
+    );
+    assert_eq!(
+        vm.engine_query(EngineQuery::ControllerPool { resource: health_res }, mind).unwrap(),
+        None,
+        "ControllerPool skips AI mind (not a PlayerController) even for its mapped health resource"
+    );
+}
+
+/// Lane IMPL-COMBAT-INVENTORY-ITERATORS (decision 2026-12-04-28): the Off combat world binds both
+/// `Engine.InventoryManager.InventoryActors` and `WillowGame.WillowInventoryManager.ItemActors` (and stays idempotent
+/// when `ow_inventory::manager::register_iterators` runs again), while `ParityMode::Reference` leaves both unbound.
+#[test]
+fn combat_world_binds_inventory_iterators_in_off_only() {
+    use ow_package::testkit::script::{CPF_OPT, CPF_OUT, FunctionSpec, Param, ScriptToy};
+    const NATIVE_ITERATOR: u32 = 0x400 | 0x20000 | 0x4;
+
+    let build_pkg = |with_actor: bool, class_name: &str, fn_name: &str, out_name: &str| -> Vec<u8> {
+        let mut t = ScriptToy::with_imports(&["Class", "Function", "BoolProperty", "ObjectProperty", "ClassProperty"]);
+        let object = t.class("Object", 0);
+        if with_actor {
+            t.class("Actor", object);
+        }
+        let mgr = t.class(class_name, object);
+        let params = vec![
+            Param { type_ref: object, ..Param::new("Class", "BaseClass") },
+            Param { flags: CPF_OUT, type_ref: object, ..Param::new("Object", out_name) },
+            Param { flags: CPF_OPT, ..Param::new("Bool", "bOnlyReadied") },
+        ];
+        t.function(mgr, fn_name, &params, None, &[], &FunctionSpec::new(NATIVE_ITERATOR, fn_name), |_| None);
+        t.build()
+    };
+
+    for mode in [ParityMode::Off, ParityMode::Reference] {
+        let dir = std::env::temp_dir().join(format!(
+            "ow-cli-combat-inv-iter-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Engine.upk"), build_pkg(true, "InventoryManager", "InventoryActors", "Inv")).unwrap();
+        std::fs::write(dir.join("WillowGame.upk"), build_pkg(false, "WillowInventoryManager", "ItemActors", "Item"))
+            .unwrap();
+
+        let mut w = world(&dir, mode).expect("combat world");
+        let off = mode == ParityMode::Off;
+        let inv_fn = w.vm.find_function(ow_inventory::manager::inventory_actors::INVENTORY_ACTORS).unwrap();
+        let item_fn = w.vm.find_function(ow_inventory::manager::ITEM_ACTORS).unwrap();
+        assert_eq!(w.vm.iterator_for(inv_fn).is_some(), off, "InventoryActors in {mode:?}");
+        assert_eq!(w.vm.iterator_for(item_fn).is_some(), off, "ItemActors in {mode:?}");
+        // Re-running register_iterators (as ow_inventory::manager::Pack does) succeeds cleanly in both modes.
+        ow_inventory::manager::register_iterators(&mut w.vm).unwrap();
+        assert_eq!(w.vm.iterator_for(inv_fn).is_some(), off, "InventoryActors after re-register in {mode:?}");
+        assert_eq!(w.vm.iterator_for(item_fn).is_some(), off, "ItemActors after re-register in {mode:?}");
+        drop(w);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -60,6 +60,148 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**ANALYST-L5-LOOT-TOSS-AND-PICKUP-SPAWN (2026-12-04, pc-hummer, docs only, on
+docs/native-l5-loot-toss-and-pickup-spawn from main 98e8f38a, rebased onto ee2fe65c):** AI-assisted (Antigravity /
+Gemini 4 Neon). NATIVE_L5_LOOT_TOSS_AND_PICKUP_SPAWN.md closes `NATIVE_LOOT_SPAWN.md` open question 3
+(`WillowPawn.GetItemTossVelocity` reads `IWorldBody.GetWorldBodyRotation()`: `Actor.Rotation` on
+`Actor`/`Pawn`/`WillowPawn`/`WillowAIPawn`, horizontal `Controller.Rotation.Yaw` or `RemoteViewYaw * 256` on
+`WillowPlayerPawn`; `WillowAIPawn.GetItemTossVelocity` reads `ItemTossSpeed` (identified by layout fit, UNVERIFIED
+(fitted)) and returns the read-only zero vector `(0, 0, 0)` when flight time is below `0.0001`), traces the full L5
+`DropLootOnDeath` -> `DropFrom` -> `CreatePickup` -> `WillowPickup` setup path, reads 13 newly reached natives
+(`RecordItemSpawnedEventForAllPlayers`/`ForPlayer`, `GetUniqueID`, `RecentDropList.Add`/`Contains`,
+`GetSocketWorldLocationAndRotation`, `SetCylinderSize`, `Actor.DetachComponent`, `ActorComponent.DetachFromAny`,
+`SkeletalMeshComponent.DetachComponent`, `PreRemoveNotify`, `NotifyWeaponBoneControl`,
+`SetViewDistanceScaleWeaponZoomFactor`, `WillowPickup.InitializeRBPhysics`, `DestroyPickupParticles`), and records
+approved Hub rulings R1-R3 (extending `2026-12-04-05`, Off only). No code changed, so no measured number moved.
+UNVERIFIED in game. Decision 2026-12-04-32.
+
+**ANALYST-STATUS-EFFECTS-APPLY-AND-PHASELOCK-GAPS (2026-12-04, pc-hummer, docs only, on
+docs/native-status-effects-apply-and-phaselock-gaps from main 8bda5b94, rebased onto 0c70b77e):** AI-assisted
+(Antigravity / Gemini 4 Neon). NATIVE_STATUS_EFFECTS_APPLY_AND_PHASELOCK.md supplies evidence for future implementation
+of (1) `StatusEffectsComponent` application, stacking, ticking, and expiration (`RollChanceForStatusEffect`,
+`IsAffectedWithStatusEffectType`, `IsRegionAffectedWithStatusEffect`, script `ApplyStatusEffect` + `UpdateRegionData`,
+and native `StatusEffectsComponent::Tick` including `OngoingEffects`, natural-expiration event 41, and tail-entry
+`LastPrimaryStatusEffect`); (2) Phaselock targeting unread items (`Pawn.IsAliveAndWell` shared across `Pawn` through
+`WillowAIPawn`, plus `ITargetable` `IsAutoAimTarget`, `IsTargetable`, auto-aim center, radius, and LOS aim point); and
+(3) `WillowAIComponent` subclass hold virtuals (read from native analysis: `WillowAIBlackboardComponent`,
+`WillowAIDenComponent`, and script-only `WillowAIEncounterComponent` inherit every hold virtual unchanged). No code
+changed, so no measured number moved. UNVERIFIED in game. Decision 2026-12-04-17.
+
+**ANALYST-SKILL-EFFECTS-AND-CONSTRAINTS (2026-12-04, pc-hummer, docs only, on docs/native-skill-effects-and-constraints
+from main 8bda5b94, rebased onto 418bc967):** AI-assisted (Antigravity / Gemini 4 Neon).
+NATIVE_SKILL_EFFECTS_AND_CONSTRAINTS.md supplies evidence for future implementation of (1) `Skill.Refresh` non-empty
+`SkillEffects` context-refresh tail (`#844`: `AdjustModifiers(2, true)`, `GetEffectInstigator`,
+`SkillAttributeContextResolver` shortcut and `GatherEffectTargets`, in-place `Modifier.Value` recompute,
+`AdjustModifiers(1, false)`); (2) `Skill.CalculateStateBasedOnConstraints` precedence and
+`CompoundExpressionEvaluator` (`Or = 0`, `And = 1` short-circuit); (3) `Skill` and `SkillEffectManager` script/native
+lifecycle order; and (4) Maya's Motion/Harmony/Cataclysm skill-tree class-name and count census (31 tree skills, 50
+effect rows, 34 constraints, 12 resolver classes, 51 `BehaviorBase` subclasses). No code changed, so no measured number
+moved. UNVERIFIED in game. Decision 2026-12-04-24.
+
+**ANALYST-RESET-AI-AND-SHIELD-DEPLETED (2026-12-04, pc-hummer, docs only, on docs/native-reset-ai-and-shield-depleted
+from main fe092ee4, rebased onto 4995de80):** AI-assisted (Antigravity / Gemini 4 Neon).
+NATIVE_RESET_AI_AND_SHIELD_DEPLETED.md supplies the evidence for future Off implementations of (1)
+`WillowGameInfo.ResetAI`'s per-entry loop over `TargetableList.FullTargetableList` (`IHealable`,
+`bBossesRegenHealthOnReset`/`IsBoss`, `AIDef.bHealOnReset`,
+`FullyReplenishLife`/`FullyReplenishShields`/`RemoveAllStatusEffects`, `AIDefinition.OnReset`); (2) stage 10 shield
+depletion (`SetShieldStrength`, `ShieldResourcePool` `WillowShield.bPrimed` update, `WillowPawn.OnShieldDepleted` /
+`WillowAIPawn.OnShieldDepleted`: skill events 10 and 31, combat-music shield-down threat, `CanCloak`/`Uncloak`, AI
+`LostShieldAnim`), supplying the evidence to clear `#822`'s `DEPLETED` refusal; and (3)
+`StatusEffectsComponent.ClearDenStats`'s per-type `RemoveDenStat` path through `WillowAIPawn` and
+`PopulationOpportunityDen.RemoveStat`. No code changed, so no measured number moved. UNVERIFIED in game. Decision
+2026-12-04-07.
+
+**ANALYST-STAGE15-ARM-AND-TECH-DEATH (2026-12-04, pc-hummer, docs only, on docs/native-stage15-arm-and-tech-death from
+main 8bda5b94):** AI-assisted (Antigravity / Gemini 4 Neon). NATIVE_STAGE15_ARM_AND_TECH_DEATH.md supplies evidence for
+future implementation of (1) `WillowDamagePipeline.AdjustDamage` stage 15 protection-timer exact arming (`cutoff > 1.0`,
+pre-hit `health >= cutoff`, `health - working < cutoff`, `Vehicle` AI bypass) and clamping (unblocking PR #837's
+post-expiry re-arm fix); (2) `WillowPawn.GetTechDeathIndexForDamageType` status-effect branch
+(`IsAffectedWithStatusEffectFromDamageType`, mapping `DamageType` 1 to 1, 2 to 3, 4 to 2, 7 to 4); (3)
+`WillowPlayerPawn.SetShadowCasting` (`PrimitiveComponent` cast, `CastShadow` bit 20, `bCastDynamicShadow` bit 22,
+`BeginDeferredReattach`); and (4) `WillowAIPawn.SetDefaultStance` override (priority `bIsCrouched`, `bIsCharging`,
+`bInjured`, `bIsPatrolling`, else `RunStance`, calling `WillowAIPawn`'s overridden `SetStance`). No code changed, so
+no measured number moved. UNVERIFIED in game. Decision 2026-12-04-19.
+
+**ANALYST-RECENT-DAMAGE-AND-LINK14-BLEED (2026-12-04, pc-hummer, docs only, on docs/native-recent-damage-and-link14 from
+main 665e14e5):** AI-assisted (Antigravity / Gemini 4 Neon). NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md settles (1)
+`Engine.DamageTypeDefinition.RecordRecentDamage` and `RecentDamageTracker` (`TotalDamage`, `HealthDamage`,
+`ShieldDamage` floats; direct shield-stage call on `DamagedPawn.RecentDamage` when `WillowDamageTypeDef` is non-None;
+`Controller.NotifyRecentDamage` across `Controller`, `WillowMind`, `WillowPlayerController`), supplying the evidence
+for a future implementation to replace `#822`'s shield-absorption `TRACKER` refusal in Off; and (2) the remaining
+unread/unresolved natives of link 13's tail and link 14 (`ClearAllStatusEffects` empty path, `NotifySkillEvent` events
+30/34/38/39, `ClearPostProcessOverlayQueue`, `PlayCameraAnim`/`StopCameraAnim`, `IsLocalController`, `StopSounds`,
+`SetCollision`, `IsUsingVehicleEx`, `TermRagdoll`, `SetLocation`/`NoFailSetPawnLocation`, `SetRotation`, `ResetAI`,
+`MarkDLEsForUpdate`, `RefreshPawnGearLikenessComponents`, `SetHidden`). No code changed, so no measured number moved.
+UNVERIFIED in game. Decision 2026-12-04-05.
+
+**IMPL-LINKS-5-13-14-TAIL (2026-12-04, pc-hummer, on fix/rust-links-5-13-14-tail, branched from
+origin/fix/rust-links-3-4-tail cbadaac6):** AI-assisted (Antigravity / Claude Opus 5.5 and Gemini 4 Neon). #821's
+sections 3, 4, 6, 7 and 8 in Off (section 5's `MountDeathNotify` tripwire left untouched for lane D): read-only
+`WorldController` and `ControllerPool` engine queries in the combat world (`pools::existing_pool_in`, never writing
+`ResourcePoolManager`), `StatusEffectsComponent.ClearDenStats()`, `AdjustDamage` stage 3 instigator factors gated on
+resident `DamageInstigatorWPC` (`FloatAttribute`/`Float`), `WillowMind` interface-table resolution at combat set-up
+(19 entries resolved, 0 left unresolved, logged), `GetBalancedActorTypeIdentifier()` (dispatched by receiver class),
+`WillowLeviathanService.RecordCharacterDownEventForPlayer` as an Off-only logged no-op stand-in (hub ruling
+2026-12-04), `SkillEffectManager.NotifySkillEvent` preflight before the dirty-bit write, and combat-world
+`AttributeDefinitionBase.ResolveContext` with #518's counter-decided partial-writes prefix. `cargo build --workspace`
+ok; `cargo test --workspace` 4,132 passed / 0 failed / 59 ignored; `crate_edges_test.py` 19/19 OK. Installed Off
+strict `--slice-gate` (release build, under the machine lock, on 8a3c12eb): **9 ok / 5 notyet / 0 error,
+10.250/14 = 73.2%** (base cbadaac6: 8 ok / 6 notyet / 0 error, 9.000/14 = 64.3%). **Link 3 (`kill_enemy`) moves past
+the death roll's engine queries and `ClearDenStats()`** and stops at section 5's `MountDeathNotify` order tripwire
+(1/2); **link 4 (`enemy_attacks_maya`) now passes (2/2, ok)**; link 5 is blocked by 3; **link 13 (`go_down`) passes
+`cash:3000` (1/4) and moves past `AdjustDamage` stage 3 on its first melee swing**, stopping at #822's stage 15
+`EnableProtectionTimer` `NotRead` before Maya goes down; link 14 is blocked by 13; link 7 stays at the decoy line
+check (branch is based on #822 before #818); 1, 2, 4, 6 and 8 to 12 ok. UNVERIFIED in game. Decision 2026-12-04-02.
+
+**IMPL-LINKS-3-4-TAIL (2026-11-26, pc-hummer, on fix/rust-links-3-4-tail, stacked on #815, rebased onto its landing head
+7b50b95):** AI-assisted
+(Claude Code, Opus 5.5). #812's rows for links 3 and 4, Off: the plain reads, `IsFriendlyFire`'s interface argument by
+option (B) (pending the hub's ruling), `AdjustDamage`'s hit-region cap with `HitRegionCapReduction` fed back,
+`GetDisplayNameAtGrade`, `NotifyKilledEnemy`'s gates, `IsActionSkillRunning`, the dialog globals' `Get` with a logged
+set-up preload of `Dialog`, the shield stage and protection timer as a plan, and `DoForceFeedbackWaveform`'s waveform
+residency past the gates (row 6). `cargo test --workspace` 4,118 passed / 0 failed / 59 ignored; `crate_edges_test.py` OK. Installed Off strict `--slice-gate` (release build, under the
+machine lock, on 5606844d): 8 ok / 6 not ok, 9.000/14 = 64.3% (#815: 67.9%). **Link 3 runs through the hit-region cap,
+`GetDisplayNameAtGrade`, `NotifyKilledEnemy`, `IsActionSkillRunning` and the dialog globals** and stops later in its hit
+at "engine query WorldController { index: 0 }" (an attribute context resolver needs the world's controller list; by fit
+`AddKillStreakScore`'s attribute reads, which #812 did not read), a `NotYet` after partial writes. That sticky stop of
+the shared combat run also stops link 4 at its spawn step (0/2; on #815 the unbound-native error left that step ok),
+which is the half step lost; link 4's own next stop (the shield stage's plan) is not measured. Link 5 is blocked by 3;
+13 and 14 behind 4; link 7 at the decoy line check; 1, 2, 6 and 8 to 12 ok. UNVERIFIED in game. Decision 2026-11-26-77.
+
+**IMPL-SPAWN-SETBASEVALUE (2026-11-26, pc-hummer, on fix/rust-spawn-setbasevalue, rebased onto main f80b68e, which has
+#808 and #810):** AI-assisted (Claude Code, Opus 5.5). The combat world's set-up preload of the attribute starting
+values' definitions, Off, in the note's three phases (#811 as landed): discovery (each spawn kind's archetype copied
+once, logged, freed; its AI class chain loaded before its fields are read; a looping chain stops), the closure
+`SetBaseValue`'s preflight walks (one walk shared with the preflight, `ow-attr` `walk_set_base_value`), and the loads
+(logged; a failed one left). `cargo test --workspace` 4,090 passed / 0 failed / 59 ignored; `crate_edges_test.py` OK.
+Installed Off strict `--slice-gate` (release build, under the machine lock, on 01035e1a): 8 ok / 6 not ok, 9.500/14 =
+67.9% (main: 60.7%). The set-up made 4 copies and loaded 16 objects, none failed, each logged. **Links 3, 4, 5, 13 and
+14 move past `SetBaseValue`, and both spawns now complete**: link 3 (`kill_enemy`) passes its spawn step (1/2) and
+stops at its hit, link 4 (`enemy_attacks_maya`) passes its spawn step (1/2) and stops at its first swing, both at the
+unbound `DamagePipeline.GetBarrelSourceTime()` (the note's section 5, first item). Link 5 is blocked by link 3; link 13
+is blocked by link 4's stop in strict mode (0/4 steps; it does not reach the native itself), and link 14 by 13. Link 7
+is at the line check's decoy `NotRead` (ruling 4); 1, 2, 6 and 8 to 12 ok, 8 ok as before. UNVERIFIED in game.
+Decision 2026-11-26-72. Review of #815, r1: the walk stops at the depth bound and follows a definition once;
+discovery reads each archetype through the store's own load (logged; its references stay handles), so no copy is made
+or left; data errors are `VmError::Script`; `AttributeStartingValuesNew` must be an array. `cargo test -p ow-attr -p
+ow-combat -p ow-cli` 892 passed / 0 failed / 12 ignored; `crate_edges_test.py` OK. Gate rerun on 867057a0: the same
+rows and 9.500/14 = 67.9%; the set-up logged 4 archetypes and loaded 20 objects (the AI classes the copy used to load
+unlogged now load in the walk, each logged), none failed. Review of #815, r2: each definition is checked once per call
+with its nesting height, by the preload and the native preflight alike (the same answers, linear work); the archetype
+is the named package's own copy (its handle, then `DefStore::load_export_of_file`); a slotless stand-in is skipped,
+logged; a skipped `AttributeStartingValuesNew` tag is a data error. `cargo test -p ow-defs -p ow-attr -p ow-combat -p
+ow-cli -p ow-world` 1,779 passed / 0 failed / 23 ignored; gate rerun on cdd6a70e: the same rows, 9.500/14 = 67.9%, 20 objects preloaded
+from the named packages' copies, none failed.
+
+**ANALYST-LINK3-CONTROLLER-LIST-AND-NSE (2026-12-04, pc-hummer, docs only, on docs/native-link3-controller-list from
+main 3afdfe61):** AI-assisted (Antigravity / Claude Opus 5.5, Gemini 4 Neon). NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md
+closes NATIVE_LINKS_5_13_14_TAIL.md open question 5: every controller class joins the head of `WorldInfo.ControllerList`
+in its shared post-begin-play step after `PostBeginPlay`, `SetInitialState` and the base search unless `bDeleteMe` (the
+combat world's list is empty because its harness makers bypass spawn); and `SkillEffectManager.NotifySkillEvent`'s
+trailing step switches `bAllowSkillActivation` on and drains `DeferredSkillActivationList` through script
+`ActivateSkill` (with an empty delegate), while event 37 fires `OnDownStateBegin`. No code changed, so no measured
+number moved. UNVERIFIED in game. Decision 2026-12-04-01.
+
 **IMPL-LINK7-LINE-CHECK (2026-11-26, pc-hummer, on fix/rust-link7-line-check, stacked on #816, on main c876a397):**
 AI-assisted (Claude Code, Opus 5.5). NATIVE_LINK7_LINE_CHECK.md section 5 in Off (the hub's ruling in decision 2026-11-26-71): the HUD
 targeting's line check from the view point with the HUD as the source, every primitive through the point-line filter,

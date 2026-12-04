@@ -315,12 +315,13 @@ pub const LINKS: [Link; 14] = [
         &[
             "cash:3000",
             "swing:{adult}:melee",
+            "tick:2.1",
             "swing:{adult}:melee",
             "swing:{adult}:melee",
         ],
         &["enemy_attacks_maya"],
         Evidence::Row("down.total."),
-        "three more scripted swings of link 4's adult (S-f, decision 2026-11-16-54)",
+        "three more scripted swings of link 4's adult with a 2.1 s tick past the protection timer (S-f, decision 2026-11-16-54)",
     ),
     link(
         "bleed_out_respawn",
@@ -712,6 +713,9 @@ fn run_combat(cooked: &Path, grading: Grading, ran: &mut [Option<Ran>], map: Opt
                 let mut world = combat::world(cooked, ParityMode::Off)?;
                 // The hub's ruling for lane IMPL-COMBAT-WORLD-COLLISION: the world's collision stand-ins.
                 combat_world_collision(&mut world.vm)?;
+                // Hub ruling 2026-12-04-05 (lane IMPL-LINK14-BLEED-NATIVES): no-geometry teleport stand-in is limited
+                // to the mapless combat world (`NoLevel` holds no collision geometry; UNVERIFIED).
+                ow_combat::bleed_natives::enable_headless_no_geometry_teleport(&mut world.vm)?;
                 let bridge = combat::MissionBridge::new(&mut world)?;
                 (world, bridge)
             }
@@ -728,20 +732,23 @@ fn run_combat(cooked: &Path, grading: Grading, ran: &mut [Option<Ran>], map: Opt
         // The hub's ruling on review of #801 (lane IMPL-COMBAT-MUSIC-AND-AFTER): the combat music threat model past
         // its gates is a logged no-op (UNVERIFIED stand-in; it logs its own set-up line).
         ow_combat::combat_music::enable_threat_model_no_op(&mut world.vm)?;
+        // Hub ruling 2026-12-04-05 (lane IMPL-LINK14-BLEED-NATIVES): headless presentation stand-ins for link 13-14
+        // bleed-out natives (Off only; logs its own set-up line; UNVERIFIED).
+        ow_combat::bleed_natives::enable_headless_presentation(&mut world.vm)?;
         // The manager's inputs (review r2 of #808, item 1): the default route leaves the globals' TheGlobalsDefinition
-        // unset (the mission bridge caches its own), so it is set as the Fire driver sets it; then the definition and
-        // its CombatMusicProperties are loaded when they are handles. Each a logged, UNVERIFIED harness input.
-        let globals = world.query().try_borrow().map_err(|_| ow_vm::error::VmError::ServiceBorrowed("WorldQuery"))?.globals();
-        if let Some(globals) = globals
-            && matches!(ow_inventory::equip::read_prop(&world.vm, globals, "TheGlobalsDefinition"), Some(ow_object::value::Value::Object(None)))
-        {
-            crate::cmd::inventory::equip_run::preload_globals_definition(&mut world.vm, globals, "the combat world's set-up")?;
-            world.vm.log.push(format!(
-                "harness input: preload {} into the globals' TheGlobalsDefinition (UNVERIFIED stand-in for its first load; no challenge numbering)",
-                crate::cmd::inventory::equip_run::GLOBALS_DEFINITION
-            ));
-        }
+        // unset (the mission bridge caches its own), so it is preloaded once (idempotently with `MissionBridge::new`);
+        // then the definition and its CombatMusicProperties are loaded when they are handles. Each a logged,
+        // UNVERIFIED harness input.
+        combat::preload_globals_definition(&mut world)?;
         ow_combat::combat_music::preload_manager_inputs(&mut world.vm)?;
+        // The dialog globals `AddKillStreakScore` reads (lane IMPL-LINKS-3-4-TAIL; a logged UNVERIFIED harness input).
+        ow_combat::links34_tail::preload_dialog_globals(&mut world.vm)?;
+        // Lane IMPL-LINKS-5-13-14-TAIL (NATIVE_LINKS_5_13_14_TAIL.md section 7): the AI mind class chain's interface
+        // tables resolved at set-up, and the hub's ruling of 2026-12-04 on the down telemetry call's no-op stand-in
+        // (each a logged UNVERIFIED harness input).
+        ow_combat::links5_13_14::resolve_mind_tables(&mut world.vm)?;
+        ow_combat::shield_stage::resolve_player_pawn_tables(&mut world.vm)?;
+        ow_combat::links5_13_14::enable_down_telemetry_no_op(&mut world.vm)?;
         // Lane IMPL-PLAYER-PAWN-FLAG: the player set-up's Pawn, deferred until #805's three natives, is on (UNVERIFIED;
         // it logs its own set-up line).
         ow_combat::run::enable_player_pawn_during_set_up(&mut world.vm)?;

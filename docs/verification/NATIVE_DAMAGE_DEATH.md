@@ -168,7 +168,9 @@ self-inflicted damage by `GlobalsDefinition.SelfInflictedDamageMultiplier` (0.5 
          i.e. the unabsorbed remainder in raw damage units. `ShieldReduction` is the difference of the working damage. The
          victim's recent-damage tracker gets the absorbed amount (shield side), the instigator controller gets its damage
          notification, and if the shield reached 0 the victim's shield-depleted handler runs (`OnShieldDepleted` with the
-         instigator and damage type enum).
+         instigator and damage type enum; **read since** 2026-12-04 in
+         [NATIVE_RESET_AI_AND_SHIELD_DEPLETED.md](NATIVE_RESET_AI_AND_SHIELD_DEPLETED.md) section 3, along with
+         `ShieldResourcePool`'s primed-state update on `SetShieldStrength`).
      11. **ProtectionTimerReduction.** If the victim implements the protection-timer interface: damage x
          `1 / (1 + X * 0.01)` where X is the interface's current "damage reduction percent" (0 unless a skill supplies one).
      12. **DamageSurfaceReduction.** The damage surface type (1 flesh, 2 armor, 3 shield; from the hit region's
@@ -186,6 +188,9 @@ self-inflicted damage by `GlobalsDefinition.SelfInflictedDamageMultiplier` (0.5 
          in the data, and the timer is not already running); while it is running, damage cannot take health below the
          pawn's `MinimumHealthMaintainedByProtectionTimer` (`max x ProtectionTimerMaintainedMaxHealthPct`, 0.1 in the data;
          duration `ProtectionTimerDurationInSeconds` 2 in the data). The reduction is written to a summary field.
+         *(Read in full since, 2026-12-04: [NATIVE_STAGE15_ARM_AND_TECH_DEATH.md](NATIVE_STAGE15_ARM_AND_TECH_DEATH.md)
+         section 2: excludes `Vehicle` AI instigators and arms only when `cutoff > 1.0`, pre-hit `health >= cutoff`,
+         and `health - working < cutoff`, preventing re-arm after expiry.)*
   4. *Tail.* The victim's `NotifyDamageTaken` (interface) receives the summary, and the instigator player controller gets a
      "damage dealt" callback. The summary returned has `FinalDamage` = what remains for health, `PreviousHealth` and the
      flags (`bWasCrit`, `bWasInjured`, `bWasMaxShield`, `bWasMaxHealth`, `bWasOneShotKill`; the last three are set from the
@@ -297,7 +302,10 @@ self-inflicted damage by `GlobalsDefinition.SelfInflictedDamageMultiplier` (0.5 
 - `GetPawnDamageTypeModifier(pawn)`: 1 with no pawn, otherwise the value of the pawn's attribute
   `CharacterDamageTypeModifierAttribute` (class default 1 where the attribute has no override).
 - `RecordRecentDamage(tracker, damage, instigator, damageTypeDef, bWasShieldDamage)`: adds the damage to the tracker's total
-  and to either its shield-side or health-side sum.
+  and to either its shield-side or health-side sum. (Read since, 2026-12-04,
+  NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md sections 2 to 3: exact `RecentDamageTracker` fields are `TotalDamage`,
+  `HealthDamage` and `ShieldDamage` floats; `DamageInstigator` and `DamageTypeDefinition` are ignored; the shield
+  stage calls this body directly on `DamagedPawn.RecentDamage` when `WillowDamageTypeDef` is non-None.)
 - `IsHealingDamageType` (read since: NATIVE_LINK34_AFTER_MIND.md section 6): the healing definition is `GD_Healing.DamageType.DmgType_Healing_Impact_NoDoT` (type 6).
 - Class defaults: flesh/armor/shield modifier 1, `UpwardMomentumScale` 0.4, `RigidBodyMomentumScale` 0.1, radius falloff
   `MaxDamageRadius` 0.2, `MinDamageRadius` 0.8, `MinDamagePercent` 0.2.
@@ -355,7 +363,8 @@ effects, `DamagePerSecond` = the causer's `GetStatusEffectBaseDamage(instigator)
 `InstigatedStatusEffectStatusDamageModifier` x the per-element status modifier (`InstigatedIncendiaryStatusDamageModifier`
 for fire) x the target's `TargetStatusEffectDamageModifier` (`IncendiaryStatusEffectDamageModifier` attribute) x any
 region override. The weapon's status damage number is in [NATIVE_WEAPON_RULES.md](NATIVE_WEAPON_RULES.md). Re-application
-refreshes the effect (elapsed and accumulated time reset). Spreading uses `BaseSpreadDistanceFromSource` 48,
+refreshes the effect (elapsed and accumulated time reset) (corrected: see NATIVE_STATUS_EFFECTS_APPLY_AND_PHASELOCK.md
+§2.3 step 6). Spreading uses `BaseSpreadDistanceFromSource` 48,
 `BaseSpreadTimeInterval` 1 and per-surface spread chances (not needed for the slice). `OnApplication` and `OnDurationEnd`
 behaviors run (Incendiary: activate/deactivate the `Skill_IncendiaryEffects` skill, audio, a dialog event).
 
@@ -369,6 +378,12 @@ goes through the same pipeline, the victim sees `OnTakeDamage` with `DamageSourc
 - **Implementer checklist:** chance clamp [0,1], per-surface base chance 20/30/15/15, duration 5 s, tick 0.33 s, damage
   per tick = elapsed x DPS, damage type of ticks = the `_Status` definition, source = status-effect source.
 - **Open:** exact chance factor set; spreading; the effect's own stat/skill hooks.
+- **Read since (2026-12-04):**
+  [NATIVE_STATUS_EFFECTS_APPLY_AND_PHASELOCK.md](NATIVE_STATUS_EFFECTS_APPLY_AND_PHASELOCK.md) section 2 refines the
+  chance factors, query helpers, script `ApplyStatusEffect` + `UpdateRegionData` (correcting re-application: non-DoT
+  does not refresh, DoT spills to adjacent regions, higher DPS replaces in place preserving `AccumulatedSpreadTime`,
+  equal/lower DPS resets `TotalElapsedTime` only), and native `StatusEffectsComponent::Tick` (`OngoingEffects`
+  duration/shield/health accumulation, natural-expiration event 41, and tail-entry `LastPrimaryStatusEffect`).
 
 ## 9. Death of an AI pawn
 

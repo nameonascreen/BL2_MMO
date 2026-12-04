@@ -287,10 +287,16 @@ timers as absolute times from the cast; an early target kill shortens the end to
 
 ## 8. `Skill.NotifySkillEvent` and `SkillEffectManager.NotifySkillEvent` (native)
 
-- **Signature:** `(ESkillEventType event, Controller instigator, ...)` and the skill's own variant without the instigator
-  filter; up to five trailing optional arguments (damage data, an object, an extra object).
+- **Signature:** `(ESkillEventType EventType, Controller EventInstigator, Object EventRecipient, optional
+  class<DamageType> DamageSource, optional DamagePipeline Pipeline, optional Object ContextObject)` on
+  `SkillEffectManager` (six parameters: four trailing after instigator, three optional; `Pipeline` is the damage-data
+  argument), and the skill's own five-parameter variant without `EventInstigator` (corrected 2026-12-04,
+  NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md section 5).
 - **Manager version does:** clear a "dirty" bit, then for every active skill whose instigator is the given controller and whose
   definition exists, call the skill's own `NotifySkillEvent` with the same event; finally a trailing bookkeeping call.
+  (Read since, 2026-12-04, NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md section 5: the "dirty" bit is
+  `bAllowSkillActivation`, and the trailing call switches it on and drains `DeferredSkillActivationList` through script
+  `ActivateSkill`; event 37 is `OnDownStateBegin`.)
 - **Skill version does:** ignore the event unless the skill has a definition and is not Deactivated; **a Paused skill reacts
   only to events 1 (deactivated) and 2 (paused)**. When a damage-data argument accompanies the event it also derives an amount
   (the damage amount minus a second value of the same record, floored at 0) and stores it in a field of the instigator controller (use not read).
@@ -301,7 +307,9 @@ timers as absolute times from the cast; an early target kill shortens the end to
   the definition's `EventResponses` list and fire one event per response of the matching kind that passes its target-criteria
   filter. Events 4 to 9, 10, 12, 13, 15 to 22, 25 to 42 each have their own handler (or are ignored); only the shapes were
   seen, not each name.
-- **Calls into script:** none directly; the behavior kernel runs the linked behaviors.
+- **Calls into script:** none directly from `Skill.NotifySkillEvent` (the behavior kernel runs the linked behaviors);
+  `SkillEffectManager.NotifySkillEvent`'s trailing step calls script `ActivateSkill` directly while draining
+  `DeferredSkillActivationList` (read since, 2026-12-04, NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md section 5).
 - **Constants:** none.
 - **Edge cases:** an unknown number does nothing.
 - **Implementer checklist:** skill-level events 0 and 1 are delivered to that skill's provider with the instigator as the one
@@ -384,6 +392,12 @@ Reload abort and the weapon-busy state are not in this list; they come from the 
   `bWantsDeactivate` and tells the owning client); then every frame call the script function `IsDeactivateBlocked` (returns
   `bBlockDeactivate`, default false). While blocked the skill stays in its current state; when not blocked the state becomes
   Deactivated and the cache is cleared. If there is no action skill actor the skill expires normally.
+  *(Correction, 2026-12-04, [NATIVE_SKILL_EFFECTS_AND_CONSTRAINTS.md](NATIVE_SKILL_EFFECTS_AND_CONSTRAINTS.md) section
+  2.1 step 3: when `ActionSkillArchetype` is set and either `CachedActionSkill` is still None or `IsDeactivateBlocked`
+  returns true, expiry does not force `SKILL_Deactivated` and instead keeps the **constraint-derived target state** from
+  `CalculateStateBasedOnConstraints(false)` rather than freezing `SkillState` or expiring immediately;
+  `CachedActionSkill`, `bWantsToDeactivate`, and `MyActionSkill` match package layouts and remain `UNVERIFIED` in
+  game.)*
 - **Calls into script:** `OnActionSkillWantsToDeactivate`, `IsDeactivateBlocked`, then `Deactivate` / `Resume` / `Pause` per
   the new state (as before).
 - **Constants:** none (Phaselock: Duration 120).
@@ -468,10 +482,18 @@ only when an authority-side target exists (section 10, as read), a cast with no 
 - `Pawn.IsAliveAndWell` body (still), response-filter details of skill damage events.
 
 ## Not read yet
-`SkillEffectManager.DeferActivateSkill` consumer and the `bAllowSkillActivation` switch owner; the HUD tracked-skill update
+`SkillEffectManager.DeferActivateSkill` consumer and the `bAllowSkillActivation` switch owner (both read since in
+NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md section 5, for `NotifySkillEvent`; other switches not read); the HUD
+tracked-skill update
 called from the manager tick; `ActionSkill.HandleTimerEvent` / `ITimerBehavior` timers; `Behavior_AIProvoke`, `Behavior_SetAIFlag`,
 `Behavior_AttributeEffect` (other lanes); `LiftActionSkill.Ruin` and the upgrade paths; the replication of the action skill actor
 (`ReplicatedEvent`, custom event replication) beyond what NATIVE_PHASELOCK_PRESENTATION covers.
+
+Read since (2026-12-04): [NATIVE_SKILL_EFFECTS_AND_CONSTRAINTS.md](NATIVE_SKILL_EFFECTS_AND_CONSTRAINTS.md) documents
+`Skill.Refresh` non-empty `SkillEffects` context refreshes, `Skill.CalculateStateBasedOnConstraints`,
+`CompoundExpressionEvaluator.Evaluate`, and the full `Skill` and `SkillEffectManager` lifecycle methods
+(`Initialize`, `Activate`, `Deactivate`, `Pause`, `Resume`, `ActivateSkill`, `DeactivateSkill`, and the
+`RefreshSkillsForInstigator` / `RefreshSkillsAffectingInstigator` re-entry guards).
 
 ## Corrections to earlier notes
 - **NATIVE_SKILLS 5.2** says `ServerStartActionSkill` "refuses to start while on cooldown (except the special-cased

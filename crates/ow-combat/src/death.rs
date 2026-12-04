@@ -82,6 +82,11 @@ pub(crate) fn bind_presentation_no_ops(vm: &mut Vm) -> Result<(), VmError> {
         if path == SET_RB_CHANNEL_PATH && vm.parity == ow_core::ParityMode::Off {
             continue;
         }
+        // In Off, StopSounds has its own rule (crate::bleed_natives, NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md §5.6;
+        // lane IMPL-LINK14-BLEED-NATIVES); Reference keeps this no-op.
+        if path == crate::bleed_natives::STOP_SOUNDS && vm.parity == ow_core::ParityMode::Off {
+            continue;
+        }
         bind_fn(vm, path, |_| Ok(Value::None))?;
     }
     Ok(())
@@ -453,17 +458,21 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
             get(c.vm, me, "AwesomeLevel")?.map_or(0, |v| crate::hit::access::low_i32(integer(&v))),
         ))
     })?;
-    bind_fn(
-        vm,
-        "WillowGame.WillowAIPawn.GetGameStageForSpawnedInventory",
-        |c| {
-            let me = this(c, "GetGameStageForSpawnedInventory")?;
-            Ok(Value::Int(
-                get(c.vm, me, "GameStageForSpawnedInventory")?
-                    .map_or(0, |v| crate::hit::access::low_i32(integer(&v))),
-            ))
-        },
-    )?;
+    // Off binds all six `Get/SetGameStageForSpawnedInventory` keys in `crate::loot_gamestage` (zero shadow); Reference
+    // keeps its existing `WillowAIPawn` binding unchanged.
+    if vm.parity != ow_core::ParityMode::Off {
+        bind_fn(
+            vm,
+            "WillowGame.WillowAIPawn.GetGameStageForSpawnedInventory",
+            |c| {
+                let me = this(c, "GetGameStageForSpawnedInventory")?;
+                Ok(Value::Int(
+                    get(c.vm, me, "GameStageForSpawnedInventory")?
+                        .map_or(0, |v| crate::hit::access::low_i32(integer(&v))),
+                ))
+            },
+        )?;
+    }
     // GetItemTossVelocity, Off: NotYet before any draw (toss module documentation).
     toss::register(vm)
 }

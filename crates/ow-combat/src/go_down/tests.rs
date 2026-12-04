@@ -218,7 +218,13 @@ fn tech_death_index_is_minus_one_until_the_unread_test() {
     let call = |e: &mut Env, dt: Option<ObjRef>| e.vm.call(f, Some(me), vec![Value::Object(dt)]);
     assert_eq!(call(&mut e, Some(dt)).unwrap().ret, Value::Int(-1), "no death definition");
     let def = make(&mut e.vm, e.object, "Death_1");
-    let comp = make(&mut e.vm, e.object, "Effects_1");
+    let comp_cls = class(
+        &mut e.vm,
+        "WillowGame.StatusEffectsComponent",
+        e.object,
+        &[("ActiveStatusEffects", PropKind::Array(Box::new(PropKind::Int)))],
+    );
+    let comp = make(&mut e.vm, comp_cls, "Effects_1");
     set(&mut e.vm, me, "MyDeathDef", Value::Object(Some(def))).unwrap();
     set(&mut e.vm, me, "StatusEffectComp", Value::Object(Some(comp))).unwrap();
     assert_eq!(call(&mut e, None).unwrap().ret, Value::Int(-1), "a None damage type");
@@ -227,7 +233,7 @@ fn tech_death_index_is_minus_one_until_the_unread_test() {
     set(&mut e.vm, dt, "DamageType", Value::Byte(3)).unwrap();
     assert_eq!(call(&mut e, Some(dt)).unwrap().ret, Value::Int(-1), "a kind with no test");
     set(&mut e.vm, dt, "DamageType", Value::Byte(4)).unwrap();
-    assert!(not_read(&call(&mut e, Some(dt)).unwrap_err()), "the unread status-effect test");
+    assert_eq!(call(&mut e, Some(dt)).unwrap().ret, Value::Int(-1), "no matching active status effect");
     set(&mut e.vm, me, "bGibbed", Value::Bool(true)).unwrap();
     assert_eq!(call(&mut e, Some(dt)).unwrap().ret, Value::Int(-1), "gibbed comes first");
 }
@@ -248,8 +254,9 @@ fn unresolved_natives_refuse_by_kind_and_the_player_ragdoll_is_presented() {
     );
     super::register(&mut e.vm).unwrap();
     let c = make(&mut e.vm, e.controller, "Controller_1");
-    let err = e.vm.call(local, Some(c), vec![]).unwrap_err();
-    assert!(not_read(&err), "{err:?}");
+    // Controller.IsLocalController now has its read rule (lane IMPL-LINK14-BLEED-NATIVES, `crate::bleed_natives`):
+    // non-PlayerController always returns true.
+    assert_eq!(e.vm.call(local, Some(c), vec![]).unwrap().ret, Value::Bool(true));
     let p = make(&mut e.vm, e.player_pawn, "Maya_1");
     // The shared Off implementation (lane IMPL-ACTOR-TRACE), not the bare layer-absent refusal it replaced: this toy
     // declaration has no parameters, so it refuses on the missing TraceEnd before any layer is asked. Its own tests
@@ -257,8 +264,10 @@ fn unresolved_natives_refuse_by_kind_and_the_player_ragdoll_is_presented() {
     let err = e.vm.call(trace, Some(p), vec![]).unwrap_err();
     assert!(kind(&err).is_none(), "not a NotYet: {err:?}");
     assert_eq!(e.vm.call(ragdoll, Some(p), vec![]).unwrap().ret, Value::Bool(true));
+    // ClearAllStatusEffects now has its read rule (lane IMPL-LINK14-BLEED-NATIVES): a bare Object lacks its fields,
+    // so it refuses with the rule's own script error rather than the old placeholder's NotRead.
     let comp = make(&mut e.vm, e.object, "Effects_2");
-    assert!(not_read(&e.vm.call(clear, Some(comp), vec![Value::Bool(false)]).unwrap_err()));
+    assert!(matches!(e.vm.call(clear, Some(comp), vec![Value::Bool(false)]), Err(VmError::Script { .. })));
 }
 
 /// Section 3.5.
@@ -352,8 +361,12 @@ fn the_vehicle_test_and_the_dialog_stop() {
     assert_eq!(e.vm.call(ex, Some(c), vec![Value::Bool(true), Value::Object(None)]).unwrap().ret, Value::Bool(false));
     let p = make(&mut e.vm, e.pawn, "Pawn_5");
     set(&mut e.vm, c, "Pawn", Value::Object(Some(p))).unwrap();
-    // BL2_MMO fork: a pawn on foot (not a Vehicle, no DrivenVehicle) uses no vehicle.
+    // IsUsingVehicleEx now reads Pawn's vehicle virtual (None on Engine.Pawn) and DrivenVehicle (None -> false;
+    // lane IMPL-LINK14-BLEED-NATIVES). Setting DrivenVehicle non-None still refuses NotRead.
     assert_eq!(e.vm.call(ex, Some(c), vec![Value::Bool(true), Value::Object(None)]).unwrap().ret, Value::Bool(false));
+    let veh = make(&mut e.vm, e.pawn, "Veh_5");
+    set(&mut e.vm, p, "DrivenVehicle", Value::Object(Some(veh))).unwrap();
+    assert!(not_read(&e.vm.call(ex, Some(c), vec![Value::Bool(true), Value::Object(None)]).unwrap_err()));
     let d = make(&mut e.vm, e.dialog, "Dialog_0");
     let none = e.vm.space.names.intern("None");
     assert_eq!(e.vm.call(stop, Some(d), vec![Value::Name(none), Value::Bool(false)]).unwrap().ret, Value::None);
@@ -393,8 +406,9 @@ fn is_locally_controlled_reads_the_actor_s_own_world() {
     assert_eq!(e.vm.call(f, Some(other), vec![]).unwrap().ret, Value::Bool(false), "a vehicle with no controller");
 }
 
-/// Section 3.4, review r1 of #500: every kind of the test refuses, any other answers -1, and a missing status-effect
-/// component answers -1 with a death definition set.
+/// Section 3.4, updated by IMPL-L3-DEATH-TAIL (#841 section 3): missing status-effect component or empty
+/// `ActiveStatusEffects` returns -1 for all damage type bytes 0..=8 (full swapped Shock/Corrosive mapping tested in
+/// `l3_death_tail_tests.rs`).
 #[test]
 fn tech_death_kinds_and_the_missing_component() {
     let mut e = env(ParityMode::Off);
@@ -405,6 +419,12 @@ fn tech_death_kinds_and_the_missing_component() {
         &[("DamageType", PropKind::Object { class: e.object }, 0)],
         Some(PropKind::Int),
     );
+    let comp_cls = class(
+        &mut e.vm,
+        "WillowGame.StatusEffectsComponent",
+        e.object,
+        &[("ActiveStatusEffects", PropKind::Array(Box::new(PropKind::Int)))],
+    );
     super::register(&mut e.vm).unwrap();
     let me = make(&mut e.vm, e.willow_pawn, "Enemy_3");
     let dt = make(&mut e.vm, e.damage_type, "DT_Toy2");
@@ -413,16 +433,11 @@ fn tech_death_kinds_and_the_missing_component() {
     set(&mut e.vm, dt, "DamageType", Value::Byte(1)).unwrap();
     let call = |e: &mut Env| e.vm.call(f, Some(me), vec![Value::Object(Some(dt))]);
     assert_eq!(call(&mut e).unwrap().ret, Value::Int(-1), "no status-effect component");
-    let comp = make(&mut e.vm, e.object, "Effects_3");
+    let comp = make(&mut e.vm, comp_cls, "Effects_3");
     set(&mut e.vm, me, "StatusEffectComp", Value::Object(Some(comp))).unwrap();
     for k in 0..=8u8 {
         set(&mut e.vm, dt, "DamageType", Value::Byte(k)).unwrap();
-        // The expected kinds are written out here, not read from the constant the code uses (review r2 of #500).
-        let tested = [1i64, 2, 4, 7].contains(&i64::from(k));
-        match call(&mut e) {
-            Ok(r) => assert!(!tested && r.ret == Value::Int(-1), "kind {k}: {:?}", r.ret),
-            Err(err) => assert!(tested && not_read(&err), "kind {k}: {err:?}"),
-        }
+        assert_eq!(call(&mut e).unwrap().ret, Value::Int(-1), "empty ActiveStatusEffects for kind {k}");
     }
 }
 
@@ -488,7 +503,8 @@ fn the_out_vehicle_the_half_line_and_the_named_kinds() {
         matches!(e.vm.call(stance, Some(p), vec![]), Err(VmError::Script { .. })),
         "SetDefaultStance"
     );
-    assert!(not_read(&e.vm.call(hidden, Some(p), vec![Value::Bool(true)]).unwrap_err()), "SetHidden");
+    // SetHidden now has its rule (`crate::bleed_natives`): this toy pawn lacks bHidden/bNetDirty/Components -> Script.
+    assert!(matches!(e.vm.call(hidden, Some(p), vec![Value::Bool(true)]), Err(VmError::Script { .. })), "SetHidden");
 }
 
 /// Hub ruling R3 (review of #504, NATIVE_MISSION_TEXT_LIST.md section 6): the revived and killed events share the

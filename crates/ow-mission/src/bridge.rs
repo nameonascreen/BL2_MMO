@@ -891,6 +891,10 @@ impl MissionScript {
             .place_world_info(world_info)?;
         let controller = new_object(vm, "WillowGame.WillowPlayerController")?;
         set(&mut vm.space, controller, "WorldInfo", Value::Object(Some(world_info)))?;
+        // Approved Off-only harness join (hub ruling 2026-12-04, decision 2026-12-04-01;
+        // NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md section 4.2): links the bridge's player controller into
+        // WorldInfo.ControllerList right after its WorldInfo is set and before any Possess-like wiring.
+        ow_world::actors::harness_join_controller(vm, controller)?;
         // The one local player (`Actor.LocalPlayerControllers`, decision 2026-11-16-81).
         actors
             .try_borrow_mut()
@@ -2797,13 +2801,12 @@ impl MissionScript {
             bind(vm, path, self.native(path, body))?;
         }
         if self.inner.state.borrow().dialog_component.is_some() {
-            const DIALOG: [(&str, Body); 2] = [
-                ("WillowGame.WillowDialogGlobalsDefinition.Get", MissionScript::n_dialog_globals),
-                ("GearboxFramework.GearboxDialogComponent.TriggerEvent", MissionScript::n_trigger_event),
-            ];
-            for (path, body) in DIALOG {
-                bind(vm, path, self.native(path, body))?;
-            }
+            // `Get` has one owner, ow-combat's (review r1 of #822, item 8): the bridge routes its body there, so a
+            // combat world registered first keeps working and this body answers.
+            let path = "WillowGame.WillowDialogGlobalsDefinition.Get";
+            ow_combat::links34_tail::route_dialog_globals(vm, self.native(path, MissionScript::n_dialog_globals))?;
+            let path = "GearboxFramework.GearboxDialogComponent.TriggerEvent";
+            bind(vm, path, self.native(path, MissionScript::n_trigger_event))?;
         }
         // The client RPC that opens a movie is presentation: not run, reported (the host answers it).
         let path = "WillowGame.WillowPlayerController.ClientGFxPlayMovie";

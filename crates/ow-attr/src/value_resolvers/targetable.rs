@@ -72,8 +72,14 @@ pub const DOES_SPAWN_CHAMPION: &str = "TargetableAttributeValueResolver: DoesSpa
 /// The classes with a native `ITargetable` table (the note's section 1).
 pub const TARGETABLE_CLASSES: [&str; 3] =
     ["Engine.Pawn", "WillowGame.WillowInteractiveObject", "WillowGame.WillowProjectile"];
-/// The first native classes whose `IsChampion` is false.
-const NEVER_CHAMPION: [&str; 3] = ["Engine.Pawn", "WillowGame.WillowPawn", "WillowGame.WillowPlayerPawn"];
+/// The first native classes whose `IsChampion` is false (`NATIVE_TARGETABLE_RESOLVER.md` section 3,
+/// `NATIVE_L3_DEATH_TAIL.md` section 3).
+const NEVER_CHAMPION: [&str; 4] = [
+    "Engine.Pawn",
+    "GearboxFramework.GearboxPawn",
+    "WillowGame.WillowPawn",
+    "WillowGame.WillowPlayerPawn",
+];
 
 pub(crate) struct Targetable;
 
@@ -144,21 +150,71 @@ pub(super) fn targetable(space: &ObjectSpace, class: ClassId) -> Result<bool, At
     Ok(false)
 }
 
-/// `name` of `o` with its declared kind (`BadData` when undeclared).
+/// Scalar `name` of `o` with its declared kind (`BadData` when undeclared or fixed-array).
 fn field(space: &ObjectSpace, o: ObjRef, name: &str) -> Result<(Value, PropKind), AttrError> {
     let class = space.heap.get(o)?.class;
     let p = space.prop(class, name).ok_or_else(|| bad(format!("{} declares no {name}", class_path(space, o))))?;
-    let kind =
-        space.classes.decl(p).map(|d| d.kind.clone()).ok_or_else(|| bad(format!("{name} has no declaration")))?;
-    Ok((space.read(o, PropAddr::scalar(p))?.clone(), kind))
+    let decl = space.classes.decl(p).ok_or_else(|| bad(format!("{name} has no declaration")))?;
+    if decl.array_dim != 1 {
+        return Err(bad(format!("{name} is not a scalar property (array_dim == {})", decl.array_dim)));
+    }
+    Ok((space.read(o, PropAddr::scalar(p))?.clone(), decl.kind.clone()))
 }
 
-/// Field `name` of the struct value `v`, by its layout.
+/// Scalar field `name` of the struct value `v`, by its layout (`None` when missing or fixed-array).
 fn struct_field<'v>(space: &ObjectSpace, v: &'v Value, name: &str) -> Option<&'v Value> {
     let s = v.as_struct()?;
     let id = space.names.find(name)?;
-    let (i, _) = space.classes.struct_layout(s.ty)?.field(id)?;
+    let (i, decl) = space.classes.struct_layout(s.ty)?.field(id)?;
+    if decl.array_dim != 1 {
+        return None;
+    }
     s.fields.get(usize::try_from(i).ok()?)
+}
+
+/// `ITargetable.IsChampion()` in `ParityMode::Off` (`NATIVE_TARGETABLE_RESOLVER.md` section 3,
+/// `NATIVE_L3_DEATH_TAIL.md` section 3; UNVERIFIED in the running game). Pure read: writes, loads, and interns
+/// nothing.
+pub fn is_champion_off(
+    space: &ObjectSpace,
+    defs: Option<&ow_defs::DefStore>,
+    context: ObjRef,
+) -> Result<bool, AttrError> {
+    if not_resident(space, defs, context)? {
+        return Err(NotYet::not_read(CONTEXT_NOT_LOADED, RECORD_OFF).into());
+    }
+    let class = space.heap.get(context)?.class;
+    if !targetable(space, class)? {
+        return Ok(false);
+    }
+    let native = first_native(space, defs, class).unwrap_or_else(|| class_path(space, context));
+    if NEVER_CHAMPION.iter().any(|n| n.eq_ignore_ascii_case(&native)) {
+        return Ok(false);
+    }
+    if !native.eq_ignore_ascii_case("WillowGame.WillowAIPawn") {
+        return Err(NotYet::not_read(format!("{IS_CHAMPION} {native}"), RECORD_OFF).into());
+    }
+    let state = match field(space, context, "BalanceDefinitionState")? {
+        (v, PropKind::Struct(_)) => v,
+        _ => return Err(bad("BalanceDefinitionState is not declared as a struct".into())),
+    };
+    let balance = match struct_field(space, &state, "BalanceDefinition") {
+        Some(Value::Object(b)) => *b,
+        _ => return Err(bad("BalanceDefinitionState declares no object BalanceDefinition".into())),
+    };
+    let Some(balance) = balance else { return Ok(false) };
+    if not_resident(space, defs, balance)? {
+        return Err(NotYet::not_read(BALANCE_NOT_LOADED, RECORD_OFF).into());
+    }
+    let balance_class = space.heap.get(balance)?.class;
+    let balance_native = first_native(space, defs, balance_class).unwrap_or_else(|| class_path(space, balance));
+    if !balance_native.eq_ignore_ascii_case("WillowGame.AIPawnBalanceDefinition") {
+        return Err(NotYet::not_read(format!("{DOES_SPAWN_CHAMPION} {balance_native}"), RECORD_OFF).into());
+    }
+    match field(space, balance, "Champion")? {
+        (Value::Bool(b), PropKind::Bool) => Ok(b),
+        _ => Err(bad("Champion is not declared as a bool".into())),
+    }
 }
 
 /// The Off get (module documentation). Reads only.
@@ -175,41 +231,7 @@ pub(super) fn read_off(cx: &mut EvalCx<'_>, resolver: ObjRef, context: Option<Ob
         _ => return Err(bad("ValueToResolve is not declared as a byte".into())),
     }
     let Some(context) = context else { return Ok(0.0) };
-    if not_resident(space, defs, context)? {
-        return Err(NotYet::not_read(CONTEXT_NOT_LOADED, RECORD_OFF).into());
-    }
-    let class = space.heap.get(context)?.class;
-    if !targetable(space, class)? {
-        return Ok(0.0);
-    }
-    let native = first_native(space, defs, class).unwrap_or_else(|| class_path(space, context));
-    if NEVER_CHAMPION.iter().any(|n| n.eq_ignore_ascii_case(&native)) {
-        return Ok(0.0);
-    }
-    if !native.eq_ignore_ascii_case("WillowGame.WillowAIPawn") {
-        return Err(NotYet::not_read(format!("{IS_CHAMPION} {native}"), RECORD_OFF).into());
-    }
-    let state = match field(space, context, "BalanceDefinitionState")? {
-        (v, PropKind::Struct(_)) => v,
-        _ => return Err(bad("BalanceDefinitionState is not declared as a struct".into())),
-    };
-    let balance = match struct_field(space, &state, "BalanceDefinition") {
-        Some(Value::Object(b)) => *b,
-        _ => return Err(bad("BalanceDefinitionState declares no object BalanceDefinition".into())),
-    };
-    let Some(balance) = balance else { return Ok(0.0) };
-    if not_resident(space, defs, balance)? {
-        return Err(NotYet::not_read(BALANCE_NOT_LOADED, RECORD_OFF).into());
-    }
-    let balance_class = space.heap.get(balance)?.class;
-    let balance_native = first_native(space, defs, balance_class).unwrap_or_else(|| class_path(space, balance));
-    if !balance_native.eq_ignore_ascii_case("WillowGame.AIPawnBalanceDefinition") {
-        return Err(NotYet::not_read(format!("{DOES_SPAWN_CHAMPION} {balance_native}"), RECORD_OFF).into());
-    }
-    match field(space, balance, "Champion")? {
-        (Value::Bool(b), PropKind::Bool) => Ok(if b { 1.0 } else { 0.0 }),
-        _ => Err(bad("Champion is not declared as a bool".into())),
-    }
+    Ok(if is_champion_off(space, defs, context)? { 1.0 } else { 0.0 })
 }
 
 /// The world's parity mode: its store's. A world without a store runs the Rust rules (`Off`).

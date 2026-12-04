@@ -107,6 +107,15 @@ pub fn register_packs(world: &mut World) -> Result<(), VmError> {
     if world.vm.service::<ow_world::world::proxy_natives::NothingTouched>().is_none() {
         ow_world::world::proxy_natives::enable_nothing_touched(&mut world.vm)?;
     }
+    // Upstream's two Off harness settings for a world without the presentation and touch layers (hub ruling
+    // 2026-12-04-05): `SetHidden` on an actor with components and `SetRotation`/`NoFailSetPawnLocation` on a colliding
+    // actor go ahead, each logged (the log is tallied per frame, `world::step`).
+    if world.vm.service::<ow_combat::bleed_natives::HeadlessPresentation>().is_none() {
+        ow_combat::bleed_natives::enable_headless_presentation(&mut world.vm)?;
+    }
+    if world.vm.service::<ow_combat::bleed_natives::HeadlessNoGeometryTeleport>().is_none() {
+        ow_combat::bleed_natives::enable_headless_no_geometry_teleport(&mut world.vm)?;
+    }
     // The fork's counted pawn spawn fallback (`ow_world::fork_spawn`): on in the host.
     if world.vm.service::<ow_world::fork_spawn::SpawnFallbacks>().is_none() {
         world.vm.add_service(ow_world::fork_spawn::SpawnFallbacks::default())?;

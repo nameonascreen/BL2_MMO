@@ -1267,7 +1267,14 @@ impl Run {
                 .ok_or_else(|| error("invalid vector subscript"))
         };
         match verb {
-            "spawn" => self.spawn(parts),
+            "spawn" => {
+                // Review r1 of #823 (NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md section 4.2): mark any escaping NotYet
+                // with the partial-writes prefix when #518's counters moved so `Run::apply` latches its sticky stop.
+                let mark = ow_world::world::mapload::game_info::WriteMark::now(&self.world.vm);
+                let off = self.world.vm.parity == ParityMode::Off;
+                self.spawn(parts)
+                    .map_err(|e| if off { mark.mark(&self.world.vm, e) } else { e })
+            }
             "base" => {
                 let index = self.pawn(at(1)?)?;
                 let (package, pawn, level) = {
@@ -1412,13 +1419,20 @@ impl Run {
                 Ok("{}".to_string())
             }
             "player" => {
-                let level = stoi(at(1)?)?;
-                let player = hit::spawn_player(&mut self.world.vm, level)?;
-                self.players.push(player);
-                if self.players.len() == 1 {
-                    self.one_local_player()?;
-                }
-                Ok(format!("{{\"player\":{}}}", self.players.len() - 1))
+                // Review r1 of #823 (NATIVE_CONTROLLER_LIST_AND_SKILL_EVENT.md section 4.2): mark any escaping NotYet
+                // with the partial-writes prefix when #518's counters moved so `Run::apply` latches its sticky stop.
+                let mark = ow_world::world::mapload::game_info::WriteMark::now(&self.world.vm);
+                let off = self.world.vm.parity == ParityMode::Off;
+                let res = (|| {
+                    let level = stoi(at(1)?)?;
+                    let player = hit::spawn_player(&mut self.world.vm, level)?;
+                    self.players.push(player);
+                    if self.players.len() == 1 {
+                        self.one_local_player()?;
+                    }
+                    Ok(format!("{{\"player\":{}}}", self.players.len() - 1))
+                })();
+                res.map_err(|e| if off { mark.mark(&self.world.vm, e) } else { e })
             }
             "maya" => self.maya(parts),
             "tick" => self.tick(parts),
@@ -2058,7 +2072,11 @@ impl Run {
     fn tick(&mut self, parts: &[&str]) -> Result<String, VmError> {
         let b = self.bridge_or("combat-run: tick needs the mission bridge")?;
         let seconds = stod(parts.get(1).copied().ok_or_else(|| error("invalid vector subscript"))?)?;
-        self.advance_time(seconds)?;
+        let advanced = self.advance_time(seconds)?;
+        if advanced && self.world.vm.parity == ParityMode::Off && seconds > 0.0 && seconds.is_finite() {
+            let pawn = self.bridge_pawn(&*b)?;
+            self.update_bridge_timers(&*b, pawn, seconds)?;
+        }
         b.update_experience_pool(&mut self.world.vm)?;
         let gains: Vec<String> = b
             .take_gains()
@@ -2141,17 +2159,94 @@ impl Run {
         player::number_of(vm, world, "TimeSeconds")
     }
 
-    /// Game time passes (C++ `MissionScript::advanceTime`: the sum in double, stored as the float).
-    fn advance_time(&mut self, seconds: f64) -> Result<(), VmError> {
+    /// Game time passes (C++ `MissionScript::advanceTime`: the sum in double, stored as the float). Returns whether
+    /// `TimeSeconds` was updated.
+    fn advance_time(&mut self, seconds: f64) -> Result<bool, VmError> {
         let vm = &mut self.world.vm;
         let Some(world) = with_state(vm, |s| s.world)? else {
-            return Ok(());
+            return Ok(false);
         };
         if let Some(t) = get(vm, world, "TimeSeconds")? {
             let sum = crate::hit::access::to_f32(number(&t) + seconds);
             set(vm, world, "TimeSeconds", Value::Float(sum))?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
+    }
+
+    /// Whether `pawn` currently has an active, callable `ShowRespawnDialog` timer and whether it is due for `delta`.
+    fn respawn_dialog_timer(vm: &mut Vm, pawn: ObjRef, delta: f32) -> Result<(bool, bool), VmError> {
+        let Some(respawn_name) = vm.space.names.find("ShowRespawnDialog") else {
+            return Ok((false, false));
+        };
+        let entries = {
+            let timers = ow_world::timers::timers_of(vm)?;
+            let borrowed = timers.try_borrow().map_err(|_| VmError::ServiceBorrowed("Timers"))?;
+            borrowed.of(pawn).to_vec()
+        };
+        let mut active = false;
+        let mut due = false;
+        for e in entries {
+            if e.func != respawn_name || e.rate <= 0.0 || ow_world::actors::is_destroyed(&vm.space, e.object)? {
+                continue;
+            }
+            let (class, state) = {
+                let x = vm.space.heap.get(e.object)?;
+                (x.class, x.state)
+            };
+            if vm.find_method(class, "ShowRespawnDialog", state)?.is_none() {
+                continue;
+            }
+            active = true;
+            let count = if e.paused { e.count } else { e.count + e.dilation * delta };
+            if count > e.rate {
+                due = true;
+            }
+        }
+        Ok((active, due))
+    }
+
+    /// Off: runs `Timers::update_pass` for the bridge pawn when `TimeSeconds` moved forward, so armed timers (such as
+    /// the second-wind protection timer) expire through the driver's `tick` and `bleed` steps. Marks any `NotYet`
+    /// returned after committed writes/draws/loads with `after_partial_writes` (preserving kind and record) so
+    /// `Run::apply` latches its sticky stop. When a `ShowRespawnDialog` timer is due, records the respawn `Fee` row
+    /// once and clears `self.respawn_at` so the 11.8 s fallback does not fire a second time. Reference unchanged.
+    fn update_bridge_timers(&mut self, b: &dyn PlayerBridge, pawn: ObjRef, seconds: f64) -> Result<bool, VmError> {
+        if self.world.vm.parity != ParityMode::Off || !(seconds > 0.0 && seconds.is_finite()) {
+            return Ok(false);
+        }
+        let delta = crate::hit::access::to_f32(seconds);
+        let (_, respawn_due) = Self::respawn_dialog_timer(&mut self.world.vm, pawn, delta)?;
+        let respawn_before = if respawn_due {
+            let info = player::replication_info(&mut self.world.vm, b.player_controller())?;
+            let cash = crate::down::currency_on_hand(&mut self.world.vm, info, 0)?;
+            Some((info, cash))
+        } else {
+            None
+        };
+        let before = ow_world::pools::Counters::read(&self.world.vm);
+        let pass = ow_world::timers::update_pass(&mut self.world.vm, pawn, delta);
+        if let Err(e) = pass {
+            return Err(if ow_world::pools::Counters::read(&self.world.vm) != before {
+                match e {
+                    VmError::NotYet(n) => VmError::NotYet(n.after_partial_writes()),
+                    other => other,
+                }
+            } else {
+                e
+            });
+        }
+        if let Some((info, cash)) = respawn_before {
+            self.respawn_at = -1.0;
+            let after = crate::down::currency_on_hand(&mut self.world.vm, info, 0)?;
+            self.fee_rows.push(Fee {
+                injury: self.episode.number.to_string(),
+                cash,
+                charged: cash.checked_sub(after).ok_or_else(|| error("combat-run: the fee is out of range"))?,
+            });
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// The bridge's player as JSON (C++ `playerJson`).
@@ -2213,7 +2308,7 @@ impl Run {
         }
         let frames = player::frames(seconds, dt)?;
         for _ in 0..frames.max(0) {
-            self.advance_time(dt)?;
+            let advanced = self.advance_time(dt)?;
             let now = self.world_now()?;
             self.track_down()?;
             let n = self.episode.number.to_string();
@@ -2223,7 +2318,7 @@ impl Run {
             if saved.is_some() {
                 set(&mut self.world.vm, controller, "Pawn", Value::Object(Some(pawn)))?;
             }
-            let frame = self.bleed_frame(b, pawn, now, dt, &n);
+            let frame = self.bleed_frame(b, pawn, now, dt, advanced, &n);
             if let Some(v) = saved {
                 set(&mut self.world.vm, controller, "Pawn", v)?;
             }
@@ -2238,7 +2333,15 @@ impl Run {
     }
 
     /// One frame's body of [`Run::bleed`], with the controller's `Pawn` set to the player's.
-    fn bleed_frame(&mut self, b: &dyn PlayerBridge, pawn: ObjRef, now: f64, dt: f64, n: &str) -> Result<(), VmError> {
+    fn bleed_frame(
+        &mut self,
+        b: &dyn PlayerBridge,
+        pawn: ObjRef,
+        now: f64,
+        dt: f64,
+        advanced: bool,
+        n: &str,
+    ) -> Result<(), VmError> {
         let injured = |run: &Run| player::is_injured_state(&run.world.vm, pawn);
         if self.episode.active && injured(self)? {
             if !self.episode.targeted && now - self.episode.down_at >= player::SPECIAL_MOVE_END - player::EPSILON {
@@ -2284,6 +2387,12 @@ impl Run {
                 }
             }
         }
+        // Run the bridge pawn's timer pass after the injured-state tick work (matching world tick order).
+        let respawn_fired = if advanced {
+            self.update_bridge_timers(b, pawn, dt)?
+        } else {
+            false
+        };
         if self.episode.active && !injured(self)? {
             // The state ended inside this frame: a second wind, or the respawn.
             self.episode.active = false;
@@ -2296,11 +2405,19 @@ impl Run {
                 "down.second_wind_health."
             };
             self.row(&format!("{key}{n}"), ratio);
-            if self.episode.camera_ended {
+            if self.episode.camera_ended && !respawn_fired {
                 self.respawn_at = now;
             }
         }
-        if self.respawn_at >= 0.0 && now - self.respawn_at >= player::RESPAWN_DIALOG_DELAY - player::EPSILON {
+        let timer_owns_respawn = if self.world.vm.parity == ParityMode::Off {
+            Self::respawn_dialog_timer(&mut self.world.vm, pawn, 0.0)?.0
+        } else {
+            false
+        };
+        if self.respawn_at >= 0.0
+            && !timer_owns_respawn
+            && now - self.respawn_at >= player::RESPAWN_DIALOG_DELAY - player::EPSILON
+        {
             self.respawn_at = -1.0;
             let vm = &mut self.world.vm;
             let info = player::replication_info(vm, b.player_controller())?;
