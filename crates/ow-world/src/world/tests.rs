@@ -2202,7 +2202,7 @@ fn each_actor_ticks_once_per_tick_and_a_spawned_one_waits_for_the_next() {
 }
 
 #[test]
-fn physics_skips_a_simulated_proxy_and_an_actor_with_a_base_is_not_yet() {
+fn physics_skips_a_simulated_proxy_and_runs_for_an_actor_on_a_base_that_is_no_rigid_body() {
     run(|| {
         let mut x = fx();
         let p = x.spawn("Probe");
@@ -2219,14 +2219,13 @@ fn physics_skips_a_simulated_proxy_and_an_actor_with_a_base_is_not_yet() {
             Ok(())
         }))
         .unwrap();
-        assert!(matches!(
-            missing(x.w.tick(0.1).unwrap_err()),
-            Missing::NotRead
-        ));
-        assert_eq!(*seen.borrow(), 0, "the hook is not asked for a based actor");
+        // The fork: no rigid-body step runs in this world, so a base that is not a rigid body cannot be moved by one
+        // and the based actor's physics runs (upstream answered NotYet here).
+        x.tick(0.1);
+        assert_eq!(*seen.borrow(), 1, "the hook is asked for an actor on a base that is no rigid body");
         set_field(&mut x.w.vm.space, p, "Base", Value::Object(None)).unwrap();
         x.tick(0.1);
-        assert_eq!(*seen.borrow(), 1);
+        assert_eq!(*seen.borrow(), 2);
     });
 }
 

@@ -608,13 +608,15 @@ fn an_interpolating_actor_no_matinee_names_ticks_and_stays_put() {
     assert_eq!(frame.pawns, summary.pawns);
 }
 
+/// The fork: in Off an interpolating actor a Matinee op names is the Kismet runtime's to place, so its physics step
+/// moves nothing and the tick goes on.
 #[test]
-fn an_interpolating_actor_a_matinee_names_waits_for_the_playback() {
-    let (mut link, _) = WorldLink::spawn(builder_with(0, Some("PHYS_Interpolating"), true, [0.0; 3], 0)).unwrap();
-    let halt = link.tick(0.25).halted.expect("the bound actor halts the tick");
-    assert!(halt.not_yet, "{}", halt.message);
-    assert!(halt.message.contains("the Matinee playback that moves a bound interpolating Engine.Pawn"), "{}", halt.message);
-    assert!(halt.message.contains(KISMET_RECORD), "{}", halt.message);
+fn an_interpolating_actor_a_matinee_names_ticks_under_the_kismet_runtime() {
+    let at = [5.0, 6.0, 7.0];
+    let (mut link, summary) = WorldLink::spawn(builder_with(0, Some("PHYS_Interpolating"), true, at, 0)).unwrap();
+    let frame = link.tick(0.25);
+    assert_eq!((frame.halted.clone(), frame.ticks), (None, 1));
+    assert_eq!(frame.pawns, summary.pawns);
 }
 
 #[test]
@@ -624,9 +626,22 @@ fn each_physics_mode_s_rule() {
     let off = ParityMode::Off;
     assert_eq!(physics_rule("PHYS_None", c, &Driver::Bound, off), Ok(()));
     assert_eq!(physics_rule("PHYS_Interpolating", c, &Driver::Unbound, off), Ok(()));
+    // The fork: in Off every interpolating actor is the Kismet runtime's, whatever its driver.
+    for driver in [
+        Driver::Bound,
+        Driver::Unknown,
+        Driver::StartupUnknown { touch: true },
+        Driver::Incomplete("a reason (x1)".into()),
+        Driver::AtLoad("Engine.SeqEvent_LevelLoaded".into()),
+        Driver::Outside("Engine.SeqEvent_RemoteEvent".into()),
+    ] {
+        assert_eq!(physics_rule("PHYS_Interpolating", c, &driver, off), Ok(()), "{driver:?}");
+    }
     // R3: the no-op is Off's; the C++ reference has no host physics to stand in.
     let reference = physics_rule("PHYS_Interpolating", c, &Driver::Unbound, ParityMode::Reference).unwrap_err();
     assert!(matches!(reference.missing, Missing::NotPorted), "{reference}");
+    // Reference keeps upstream's answers for the drivers below.
+    let off = ParityMode::Reference;
     // An op the graph does not start at load still answers NotYet (review r1 of #436): the startup paths outside the
     // graph, SetPosition from a script and a touch from a spawn overlap, are not ruled out.
     for touch in [false, true] {
@@ -972,11 +987,13 @@ fn the_delta_graph_rules_are_off_s_and_reference_keeps_the_old_answers() {
         bindings.bound.insert(actor);
         bindings.by_actor.insert(actor, [gated_op].into_iter().collect());
         bindings.starts.insert(gated_op, start.clone());
-        let refusal = physics_rule("PHYS_Interpolating", c, &Driver::of(&bindings, actor), parity).unwrap_err();
+        let answer = physics_rule("PHYS_Interpolating", c, &Driver::of(&bindings, actor), parity);
         if parity == ParityMode::Off {
             assert_eq!(start, Start::StartupUnknown { touch: true });
-            assert!(matches!(refusal.missing, Missing::NotRead), "{refusal}");
+            // The fork: Off's interpolating step leaves the actor to the Kismet runtime.
+            assert_eq!(answer, Ok(()));
         } else {
+            let refusal = answer.unwrap_err();
             assert_eq!(start, Start::AtLoad(vec!["Engine.SeqEvent_LevelLoaded".into()]));
             assert!(matches!(refusal.missing, Missing::LayerAbsent(_)), "{refusal}");
         }
@@ -1012,9 +1029,9 @@ fn a_streamed_level_with_no_placed_actor_changes_the_persistent_level_s_matinee_
 /// tick's writes stay as they were made (the clock and the `WorldInfo` time fields; the actors' state untouched), the
 /// halt says it stopped after partial writes, and the world itself runs no later tick.
 #[test]
-fn a_matinee_refusal_mid_tick_stops_the_world_after_its_partial_writes() {
+fn a_physics_refusal_mid_tick_stops_the_world_after_its_partial_writes() {
     let at = [5.0, 6.0, 7.0];
-    let (mut world, _) = builder_with(0, Some("PHYS_Interpolating"), true, at, 0)().unwrap();
+    let (mut world, _) = builder_with(0, Some("PHYS_Falling"), false, at, 0)().unwrap();
     let pawn = *world.actors().borrow().list().last().unwrap();
     let wi = world.actors().borrow().world_info().unwrap();
     let state = |world: &World| {
@@ -1024,10 +1041,10 @@ fn a_matinee_refusal_mid_tick_stops_the_world_after_its_partial_writes() {
     };
     let mut frame = WorldFrame::default();
     step(&mut world, &mut frame, 0.25);
-    let halt = frame.halted.clone().expect("the bound actor's Matinee refusal halts the tick");
+    let halt = frame.halted.clone().expect("the falling actor's physics refusal halts the tick");
     assert!(halt.not_yet && halt.partial_writes, "{halt:?}");
     assert_eq!(halt.tick, 1);
-    assert!(halt.message.contains("the Matinee playback that moves a bound interpolating Engine.Pawn"), "{halt:?}");
+    assert!(halt.message.contains("the PHYS_Falling physics of a placed Engine.Pawn"), "{halt:?}");
     // The clock ran and the time fields were written before the actor pass reached the refusal.
     assert_eq!((frame.ticks, frame.time_seconds, frame.delta_seconds), (0, Some(0.25), Some(0.25)));
     let at_stop = state(&world);

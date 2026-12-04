@@ -1,0 +1,1441 @@
+//! Owner: BL2_MMO fork. Kismet in the world: the level-load events fired once, impulses carried along the loaded
+//! map's links, and the Matinee ops (`SeqAct_Interp`) played each tick, moving the actors they bind.
+//!
+//! AI-assisted (Claude Code, BL2_MMO fork). Behaviour notes: NATIVE_KISMET_MATINEE.md (own-words record of the op's
+//! activation, update, step, apply and deactivation; the move-track curve rules are `super::matinee::track`'s).
+//!
+//! **Fork policy.** Upstream halts the world on the first `NotYet`. This runtime never halts it: an op or a Matinee
+//! track it does not run is counted and reported ([`Kismet::report`]), its outputs are not fired, and the world
+//! goes on. Nothing is stood in for silently: every op class and track class that did not run is named in the
+//! report, with how often.
+//!
+//! **When it runs.** Once per world tick, before the actor pass, with the tick's dilated delta (`run` in
+//! `super::step`). UNVERIFIED: where the game updates its sequences relative to the actor tick groups.
+//!
+//! **What runs.**
+//! - Level-load events (`Engine.SeqEvent_LevelLoaded` and `Engine.SeqEvent_LevelStartup`): on the first tick, the
+//!   outputs whose `LinkDesc` is "Beginning of Level" or "Loaded and Visible" (a level-reset output never fires
+//!   here). An event whose outputs have no readable description fires output 0. UNVERIFIED in game.
+//! - An event entered through a link (a remote event, a subsequence's activation event): its output 0.
+//! - A sequence entered through input `i`: its `SeqEvent_SequenceActivated` children whose `InputLabel` is input
+//!   `i`'s `LinkDesc`. A `SeqAct_FinishSequence`: the outer sequence's outputs whose `LinkDesc` is its `OutputLabel`.
+//! - `SeqAct_ActivateRemoteEvent`: every `SeqEvent_RemoteEvent` of the loaded map with its `EventName`, then its own
+//!   output 0.
+//! - `SeqAct_Delay` (inputs Start, Stop, Pause; outputs Finished, Aborted) with its `Duration` property, or a linked
+//!   `SeqVar_Float`'s value. A linked variable of any other class leaves the op not run.
+//! - `SeqAct_Interp`: the record's Activated / UpdateOp / StepInterp / UpdateInterp / Deactivated, with move tracks
+//!   (pose applied to the group actor) and event tracks (named op outputs). Other track classes are not played and are
+//!   reported.
+//!
+//! **Links.** An output fires every link whose target input is not disabled, after the output's `ActivateDelay` plus
+//! the target input's. Ops wait on a stack (the last queued runs first; one output's links are pushed last to first),
+//! at most [`EXECUTION_LIMIT`] activations per tick, as `ow-mission`'s executor does.
+//!
+//! **Not done, reported or noted:** the script events `InterpolationStarted` / `InterpolationChanged` /
+//! `InterpolationFinished` on bound actors (counted in the report), attachment ordering between groups, an actor's
+//! `Base` (its pose is applied as if it had none; counted), whole-turn winding of the applied rotation, quaternion
+//! interpolation, director groups, and every op class not listed above.
+
+use ow_core::num;
+use ow_core::units::Rotator;
+use ow_core::{DetMap, DetSet};
+use ow_object::heap::ObjectSpace;
+use ow_object::ids::{ClassId, ObjRef, PropAddr};
+use ow_object::value::Value;
+use ow_vm::api::Vm;
+
+use super::matinee::track::{MoveFrame, MoveTrack, RotMode, read_move};
+use super::matinee::{self, KismetGraph};
+use super::{field, read, rotator_of, vector_of};
+
+/// Activations per tick at most (as `ow-mission`'s executor).
+pub const EXECUTION_LIMIT: usize = 1000;
+
+const EPS: f32 = 0.0001;
+
+/// The output descriptions of a level-load event that fire when the map starts.
+pub const LOAD_OUTPUTS: [&str; 2] = ["Beginning of Level", "Loaded and Visible"];
+
+// SeqAct_Interp inputs (script defaults, NATIVE_KISMET_MATINEE.md).
+const PLAY: usize = 0;
+const REVERSE: usize = 1;
+const STOP: usize = 2;
+const PAUSE: usize = 3;
+const CHANGE_DIR: usize = 4;
+const LAST_FRAME: usize = 5;
+
+#[derive(Debug, Clone, Copy)]
+struct Classes {
+    event: Option<ClassId>,
+    sequence: Option<ClassId>,
+    finish: Option<ClassId>,
+    remote_action: Option<ClassId>,
+    interp: Option<ClassId>,
+    delay: Option<ClassId>,
+    move_track: Option<ClassId>,
+    event_track: Option<ClassId>,
+    director_group: Option<ClassId>,
+    float_var: Option<ClassId>,
+}
+
+impl Classes {
+    fn find(vm: &mut Vm) -> Classes {
+        let mut c = |p: &str| vm.find_class(p).ok();
+        Classes {
+            event: c(matinee::SEQUENCE_EVENT_CLASS),
+            sequence: c(matinee::SEQUENCE_CLASS),
+            finish: c(matinee::FINISH_SEQUENCE),
+            remote_action: c(matinee::REMOTE_ACTION),
+            interp: c(matinee::MATINEE_OP_CLASS),
+            delay: c("Engine.SeqAct_Delay"),
+            move_track: c("Engine.InterpTrackMove"),
+            event_track: c("Engine.InterpTrackEvent"),
+            director_group: c("Engine.InterpGroupDirector"),
+            float_var: c("Engine.SeqVar_Float"),
+        }
+    }
+}
+
+fn is(space: &ObjectSpace, o: ObjRef, c: Option<ClassId>) -> bool {
+    match (c, space.heap.get(o)) {
+        (Some(c), Ok(obj)) => space.classes.is_child_of(obj.class, c),
+        _ => false,
+    }
+}
+
+fn text(vm: &Vm, v: &Value) -> Option<String> {
+    match v {
+        Value::Name(n) => Some(vm.space.names.text(*n).into_owned()),
+        Value::Str(s) => Some(s.to_string()),
+        _ => None,
+    }
+}
+
+fn read_bool(space: &ObjectSpace, o: ObjRef, name: &str) -> Option<bool> {
+    match read(space, o, name) {
+        Some(Value::Bool(b)) => Some(b),
+        _ => None,
+    }
+}
+
+fn read_float(space: &ObjectSpace, o: ObjRef, name: &str) -> Option<f32> {
+    match read(space, o, name) {
+        Some(Value::Float(f)) => Some(f),
+        _ => None,
+    }
+}
+
+fn read_name(vm: &Vm, o: ObjRef, name: &str) -> Option<String> {
+    read(&vm.space, o, name).and_then(|v| text(vm, &v))
+}
+
+fn read_enum(space: &ObjectSpace, o: ObjRef, name: &str) -> Option<String> {
+    let v = match read(space, o, name)? {
+        Value::Byte(b) => b,
+        _ => return None,
+    };
+    let class = space.heap.get(o).ok()?.class;
+    let p = space.prop(class, name)?;
+    match space.classes.decl(p).map(|d| &d.kind) {
+        Some(ow_object::layout::PropKind::Byte { enum_: Some(e) }) => space
+            .classes
+            .enum_layout(*e)
+            .and_then(|l| l.values().get(usize::from(v)).map(|n| space.names.text(*n).into_owned())),
+        _ => None,
+    }
+}
+
+/// Writes property `name` of `o` when its class declares it; a missing property is left alone.
+fn write(space: &mut ObjectSpace, o: ObjRef, name: &str, v: Value) {
+    let Ok(obj) = space.heap.get(o) else { return };
+    let class = obj.class;
+    if let Some(p) = space.prop(class, name) {
+        let _ = space.write(o, PropAddr::scalar(p), v);
+    }
+}
+
+/// `v` with its struct fields `names` set to `values` (each written in the field's own kind: int or float).
+fn with_fields(space: &ObjectSpace, v: &Value, names: &[&str], values: &[Value]) -> Option<Value> {
+    let s = v.as_struct()?;
+    let layout = space.classes.struct_layout(s.ty)?;
+    let mut out = s.clone();
+    for (name, value) in names.iter().zip(values) {
+        let (entry, _) = layout.field(space.names.find(name)?)?;
+        *out.fields.get_mut(usize::try_from(entry).ok()?)? = value.clone();
+    }
+    Some(Value::Struct(std::rc::Rc::new(out)))
+}
+
+fn objects(v: Option<&Value>) -> Vec<ObjRef> {
+    match v {
+        Some(Value::Array(a)) => a
+            .iter()
+            .filter_map(|x| match x {
+                Value::Object(Some(o)) => Some(*o),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Transforms: UE3's rotation-translation matrix, row-vector convention (a point is p * M), in f64.
+
+type Mat = [[f64; 4]; 4];
+
+const UNIT: f64 = std::f64::consts::PI / 32768.0;
+
+fn sin_cos(x: f64) -> (f64, f64) {
+    (num::sin_f64(x), num::cos_f64(x))
+}
+
+fn matrix(loc: [f32; 3], r: Rotator) -> Mat {
+    let (sp, cp) = sin_cos(f64::from(r.pitch) * UNIT);
+    let (sy, cy) = sin_cos(f64::from(r.yaw) * UNIT);
+    let (sr, cr) = sin_cos(f64::from(r.roll) * UNIT);
+    [
+        [cp * cy, cp * sy, sp, 0.0],
+        [sr * sp * cy - cr * sy, sr * sp * sy + cr * cy, -sr * cp, 0.0],
+        [-(cr * sp * cy + sr * sy), cy * sr - cr * sp * sy, cr * cp, 0.0],
+        [f64::from(loc[0]), f64::from(loc[1]), f64::from(loc[2]), 1.0],
+    ]
+}
+
+fn mul(a: &Mat, b: &Mat) -> Mat {
+    let mut m = [[0.0; 4]; 4];
+    for (i, row) in m.iter_mut().enumerate() {
+        for (j, cell) in row.iter_mut().enumerate() {
+            *cell = (0..4).map(|k| a[i][k] * b[k][j]).sum();
+        }
+    }
+    m
+}
+
+/// The inverse of a rotation-translation matrix (the rotation's transpose, the origin carried back).
+fn inverse_rigid(m: &Mat) -> Mat {
+    let mut out = [[0.0; 4]; 4];
+    for i in 0..3 {
+        for j in 0..3 {
+            out[i][j] = m[j][i];
+        }
+    }
+    for j in 0..3 {
+        out[3][j] = -(0..3).map(|k| m[3][k] * out[k][j]).sum::<f64>();
+    }
+    out[3][3] = 1.0;
+    out
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+/// The rotator of a rotation matrix (stock UE3 `FMatrix::Rotator`), rounded to rotator units.
+fn rotator_of_matrix(m: &Mat) -> Rotator {
+    let x = [m[0][0], m[0][1], m[0][2]];
+    let y = [m[1][0], m[1][1], m[1][2]];
+    let z = [m[2][0], m[2][1], m[2][2]];
+    let pitch = num::atan2_f64(x[2], num::sqrt_f64(x[0] * x[0] + x[1] * x[1]));
+    let yaw = num::atan2_f64(x[1], x[0]);
+    let to_units = |rad: f64| num::trunc_i32_f64(num::round_half_even(rad / UNIT));
+    let (p, yw) = (to_units(pitch), to_units(yaw));
+    let s = matrix([0.0; 3], Rotator::new(p, yw, 0));
+    let sy = [s[1][0], s[1][1], s[1][2]];
+    let roll = num::atan2_f64(dot(z, sy), dot(y, sy));
+    Rotator::new(p, yw, to_units(roll))
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct EventKey {
+    time: f32,
+    name: String,
+}
+
+#[derive(Debug, Clone)]
+enum TrackKind {
+    Move { track: Box<MoveTrack>, initial: Option<Mat> },
+    Event { keys: Vec<EventKey>, forwards: bool, backwards: bool, jump_forwards: bool, last: f32 },
+    /// Not played (counted by class in the report).
+    Other,
+}
+
+#[derive(Debug, Clone)]
+struct TrackInst {
+    disabled: bool,
+    /// `TrackPlayDirection`: 0 both, 1 only forward, 2 only reverse.
+    direction: u8,
+    /// `ActiveCondition` allows this track with gore shown (gore is shown: a host choice, the game's default).
+    active: bool,
+    kind: TrackKind,
+}
+
+#[derive(Debug, Clone)]
+struct GroupInst {
+    actor: Option<ObjRef>,
+    tracks: Vec<TrackInst>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct Interp {
+    built: bool,
+    active: bool,
+    impulses: [bool; 6],
+    groups: Vec<GroupInst>,
+    length: f32,
+    position: f32,
+    playing: bool,
+    paused: bool,
+    reverse: bool,
+    skip_next_update: bool,
+    last_frame_fired: bool,
+}
+
+/// Counts and first occurrences for the report.
+#[derive(Debug, Clone, Default)]
+pub struct KismetReport {
+    /// Op classes entered but not run (their outputs not fired), with counts.
+    pub ops_not_run: DetMap<String, usize>,
+    /// Matinee track classes not played, with how many track instances.
+    pub tracks_not_played: DetMap<String, usize>,
+    /// Ops run, by class.
+    pub ops_run: DetMap<String, usize>,
+    /// Matinee ops started, and finished (Completed or Reversed fired).
+    pub matinee_started: usize,
+    pub matinee_finished: usize,
+    /// Move-track poses applied, and actors moved.
+    pub poses_applied: usize,
+    pub actors_moved: DetSet<ObjRef>,
+    /// Script events on bound actors not sent (InterpolationStarted / Changed / Finished).
+    pub script_events_not_sent: usize,
+    /// Poses applied to an actor with a `Base`, as if it had none.
+    pub based_actor_poses: usize,
+    /// Activations cut by [`EXECUTION_LIMIT`].
+    pub over_limit: usize,
+    /// One line per problem met, first occurrence only.
+    pub notes: Vec<String>,
+}
+
+impl KismetReport {
+    fn note(&mut self, line: String) {
+        if !self.notes.contains(&line) {
+            self.notes.push(line);
+        }
+    }
+
+    /// The report as text lines (module notes).
+    pub fn lines(&self) -> Vec<String> {
+        let mut out = vec![format!(
+            "kismet: {} op runs, {} Matinee started, {} finished, {} poses applied to {} actors, {} script events not sent, {} poses on based actors, {} activations over the limit",
+            self.ops_run.values().sum::<usize>(),
+            self.matinee_started,
+            self.matinee_finished,
+            self.poses_applied,
+            self.actors_moved.len(),
+            self.script_events_not_sent,
+            self.based_actor_poses,
+            self.over_limit
+        )];
+        for (c, n) in &self.ops_run {
+            out.push(format!("kismet ran {c}: {n}"));
+        }
+        for (c, n) in &self.ops_not_run {
+            out.push(format!("kismet op not run {c}: {n}"));
+        }
+        for (c, n) in &self.tracks_not_played {
+            out.push(format!("kismet track not played {c}: {n}"));
+        }
+        for n in &self.notes {
+            out.push(format!("kismet note: {n}"));
+        }
+        out
+    }
+}
+
+/// Kismet over the loaded map (module notes).
+#[derive(Debug, Clone)]
+pub struct Kismet {
+    classes: Classes,
+    ops: DetMap<ObjRef, String>,
+    load_events: Vec<ObjRef>,
+    remote_events: DetMap<String, Vec<ObjRef>>,
+    activation_events: DetMap<ObjRef, Vec<ObjRef>>,
+    started: bool,
+    queue: Vec<(ObjRef, usize)>,
+    delayed: Vec<(f32, ObjRef, usize)>,
+    delays: DetMap<ObjRef, (f32, bool)>,
+    interps: DetMap<ObjRef, Interp>,
+    /// Every variable of the loaded map files with a `VarName`, by that name (for `SeqVar_Named`).
+    named: DetMap<String, Vec<ObjRef>>,
+    /// Actors a Matinee op of this map binds (physics leaves their pose to this runtime).
+    pub bound: DetSet<ObjRef>,
+    pub report: KismetReport,
+}
+
+impl Kismet {
+    /// The runtime over `graph` (read by [`matinee::read_graph`] from the loaded map's level files).
+    pub fn new(
+        vm: &mut Vm,
+        graph: &KismetGraph,
+        packages: &DetSet<ow_package::PackageId>,
+        bound: DetSet<ObjRef>,
+    ) -> Kismet {
+        let classes = Classes::find(vm);
+        let mut remote_events: DetMap<String, Vec<ObjRef>> = DetMap::new();
+        let mut activation_events: DetMap<ObjRef, Vec<ObjRef>> = DetMap::new();
+        let remote_class = vm.find_class(matinee::REMOTE_EVENT).ok();
+        for &op in graph.ops.keys() {
+            if is(&vm.space, op, remote_class)
+                && let Some(name) = read_name(vm, op, "EventName")
+            {
+                remote_events.entry(name).or_default().push(op);
+            }
+            if graph.activation_events.contains(&op)
+                && let Some(outer) = vm.space.heap.get(op).ok().and_then(|o| o.outer)
+            {
+                activation_events.entry(outer).or_default().push(op);
+            }
+        }
+        let named = named_variables(vm, packages);
+        Kismet {
+            classes,
+            named,
+            ops: graph.ops.clone(),
+            load_events: graph.load_events.iter().copied().collect(),
+            remote_events,
+            activation_events,
+            started: false,
+            queue: Vec::new(),
+            delayed: Vec::new(),
+            delays: DetMap::new(),
+            interps: DetMap::new(),
+            bound,
+            report: KismetReport::default(),
+        }
+    }
+
+    /// `op`'s variable links, each named variable replaced by the variables it names (none when no variable has its
+    /// `FindVarName`; counted in the report's notes).
+    fn variable_links(&mut self, vm: &mut Vm, op: ObjRef) -> Vec<(Option<String>, Vec<ObjRef>)> {
+        let mut links = raw_variable_links(vm, op);
+        for (_, vars) in &mut links {
+            let mut out = Vec::new();
+            for &var in vars.iter() {
+                let _ = vm.defs.ensure_loaded(&mut vm.space, var);
+                if ow_attr::eval::class_path(&vm.space, var) == NAMED_VARIABLE {
+                    let name = read_name(vm, var, "FindVarName").unwrap_or_default();
+                    match self.named.get(&name) {
+                        Some(found) => out.extend(found.iter().copied()),
+                        None => self.report.note(format!("a named variable finds no variable named {name}")),
+                    }
+                } else {
+                    out.push(var);
+                }
+            }
+            *vars = out;
+        }
+        links
+    }
+
+    fn class_of(&self, vm: &Vm, op: ObjRef) -> String {
+        self.ops.get(&op).cloned().unwrap_or_else(|| ow_attr::eval::class_path(&vm.space, op))
+    }
+
+    /// One tick of Kismet (module notes): the load events on the first, due delayed links, the activations, the
+    /// latent ops' updates, then the activations those raised.
+    pub fn run(&mut self, vm: &mut Vm, dt: f32) {
+        if !self.started {
+            self.started = true;
+            for event in self.load_events.clone() {
+                self.fire_load_event(vm, event);
+            }
+        }
+        let mut due = Vec::new();
+        self.delayed.retain_mut(|(left, op, input)| {
+            *left -= dt;
+            if *left <= 0.0 {
+                due.push((*op, *input));
+                false
+            } else {
+                true
+            }
+        });
+        for d in due.into_iter().rev() {
+            self.queue.push(d);
+        }
+        self.drain(vm);
+        self.update_latent(vm, dt);
+        self.drain(vm);
+    }
+
+    fn drain(&mut self, vm: &mut Vm) {
+        let mut runs = 0;
+        while let Some((op, input)) = self.queue.pop() {
+            if runs == EXECUTION_LIMIT {
+                self.report.over_limit += self.queue.len() + 1;
+                self.queue.clear();
+                break;
+            }
+            runs += 1;
+            self.activate(vm, op, input);
+        }
+    }
+
+    fn fire_load_event(&mut self, vm: &mut Vm, event: ObjRef) {
+        let descs = output_descs(vm, event);
+        let mut fired = false;
+        for (i, d) in descs.iter().enumerate() {
+            if d.as_deref().is_some_and(|d| LOAD_OUTPUTS.contains(&d)) {
+                self.fire_output(vm, event, i);
+                fired = true;
+            }
+        }
+        if !fired && descs.iter().all(Option::is_none) && !descs.is_empty() {
+            self.report.note(format!("{}: no output description reads; output 0 fired", self.class_of(vm, event)));
+            self.fire_output(vm, event, 0);
+        }
+        *self.report.ops_run.entry(self.class_of(vm, event)).or_default() += 1;
+    }
+
+    /// Fires output `index` of `op` (module notes, "Links").
+    fn fire_output(&mut self, vm: &mut Vm, op: ObjRef, index: usize) {
+        let Some(Value::Array(outputs)) = read(&vm.space, op, "OutputLinks") else { return };
+        let Some(output) = outputs.get(index) else { return };
+        if matches!(field(&vm.space, output, "bDisabled"), Some(Value::Bool(true))) {
+            return;
+        }
+        let out_delay = match field(&vm.space, output, "ActivateDelay") {
+            Some(Value::Float(f)) => *f,
+            _ => 0.0,
+        };
+        let Some(Value::Array(links)) = field(&vm.space, output, "Links") else { return };
+        let mut targets = Vec::new();
+        for link in links.iter() {
+            let Some(Value::Object(Some(target))) = field(&vm.space, link, "LinkedOp") else { continue };
+            let input = match field(&vm.space, link, "InputLinkIdx") {
+                Some(Value::Int(i)) => usize::try_from(*i).unwrap_or(0),
+                _ => 0,
+            };
+            targets.push((*target, input));
+        }
+        let mut now = Vec::new();
+        for (target, input) in targets {
+            let _ = vm.defs.ensure_loaded(&mut vm.space, target);
+            let (disabled, in_delay) = match read(&vm.space, target, "InputLinks") {
+                Some(Value::Array(inputs)) => match inputs.get(input) {
+                    Some(i) => (
+                        matches!(field(&vm.space, i, "bDisabled"), Some(Value::Bool(true))),
+                        match field(&vm.space, i, "ActivateDelay") {
+                            Some(Value::Float(f)) => *f,
+                            _ => 0.0,
+                        },
+                    ),
+                    None => (false, 0.0),
+                },
+                _ => (false, 0.0),
+            };
+            if disabled {
+                continue;
+            }
+            let delay = out_delay + in_delay;
+            if delay > 0.0 {
+                self.delayed.push((delay, target, input));
+            } else {
+                now.push((target, input));
+            }
+        }
+        // The first link's target runs next.
+        for t in now.into_iter().rev() {
+            self.queue.push(t);
+        }
+    }
+
+    fn fire_outputs_named(&mut self, vm: &mut Vm, op: ObjRef, name: &str) -> bool {
+        let mut any = false;
+        for (i, d) in output_descs(vm, op).iter().enumerate() {
+            if d.as_deref() == Some(name) {
+                self.fire_output(vm, op, i);
+                any = true;
+            }
+        }
+        any
+    }
+
+    fn ran(&mut self, vm: &Vm, op: ObjRef) {
+        *self.report.ops_run.entry(self.class_of(vm, op)).or_default() += 1;
+    }
+
+    fn activate(&mut self, vm: &mut Vm, op: ObjRef, input: usize) {
+        let _ = vm.defs.ensure_loaded(&mut vm.space, op);
+        let c = self.classes;
+        let space = &vm.space;
+        if is(space, op, c.sequence) {
+            let label = input_descs(vm, op).get(input).cloned().flatten();
+            for event in self.activation_events.get(&op).cloned().unwrap_or_default() {
+                if read_name(vm, event, "InputLabel") == label {
+                    self.queue.push((event, 0));
+                }
+            }
+            self.ran(vm, op);
+        } else if is(space, op, c.event) {
+            self.fire_output(vm, op, 0);
+            self.ran(vm, op);
+        } else if is(space, op, c.finish) {
+            let label = read_name(vm, op, "OutputLabel");
+            let outer = vm.space.heap.get(op).ok().and_then(|o| o.outer);
+            if let (Some(label), Some(outer)) = (label, outer) {
+                self.fire_outputs_named(vm, outer, &label);
+            }
+            self.ran(vm, op);
+        } else if is(space, op, c.remote_action) {
+            if let Some(name) = read_name(vm, op, "EventName") {
+                for event in self.remote_events.get(&name).cloned().unwrap_or_default() {
+                    self.queue.push((event, 0));
+                }
+            }
+            self.fire_output(vm, op, 0);
+            self.ran(vm, op);
+        } else if is(space, op, c.interp) {
+            self.interp_activated(vm, op, input);
+            self.ran(vm, op);
+        } else if is(space, op, c.delay) {
+            self.delay_activated(vm, op, input);
+        } else if let Some(done) = self.logic_op(vm, op, input) {
+            if done {
+                self.ran(vm, op);
+            } else {
+                let class = self.class_of(vm, op);
+                *self.report.ops_not_run.entry(format!("{class} (a variable not read)")).or_default() += 1;
+            }
+        } else {
+            let class = self.class_of(vm, op);
+            *self.report.ops_not_run.entry(class).or_default() += 1;
+        }
+    }
+
+    // --- Pure-logic ops ----------------------------------------------------------------------------------------
+    //
+    // Stock UE3 sequence semantics, as `ow-mission`'s executor implements them where it has them (Gate, SetBool,
+    // CompareBool); the rest the same way. UNVERIFIED in game. `None`: not a logic op this runtime knows; `Some(false)`:
+    // a variable it needs did not read, nothing written and nothing fired.
+
+    fn logic_op(&mut self, vm: &mut Vm, op: ObjRef, input: usize) -> Option<bool> {
+        let class = self.class_of(vm, op);
+        let input_desc = || input_descs(vm, op).get(input).cloned().flatten().unwrap_or_default().to_lowercase();
+        match class.as_str() {
+            "Engine.SeqAct_Gate" => {
+                let desc = input_desc();
+                let open = read_bool(&vm.space, op, "bOpen")?;
+                match desc.as_str() {
+                    "open" => write(&mut vm.space, op, "bOpen", Value::Bool(true)),
+                    "close" => write(&mut vm.space, op, "bOpen", Value::Bool(false)),
+                    "toggle" => write(&mut vm.space, op, "bOpen", Value::Bool(!open)),
+                    "in" if open => {
+                        self.fire_output(vm, op, 0);
+                        let limit = match read(&vm.space, op, "AutoCloseCount") {
+                            Some(Value::Int(n)) => n,
+                            _ => 0,
+                        };
+                        if limit > 0 {
+                            let next = match read(&vm.space, op, "CurrentCloseCount") {
+                                Some(Value::Int(n)) => n.saturating_add(1),
+                                _ => 1,
+                            };
+                            if next >= limit {
+                                write(&mut vm.space, op, "bOpen", Value::Bool(false));
+                                write(&mut vm.space, op, "CurrentCloseCount", Value::Int(0));
+                            } else {
+                                write(&mut vm.space, op, "CurrentCloseCount", Value::Int(next));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                Some(true)
+            }
+            "Engine.SeqAct_SetFloat" | "Engine.SeqAct_SetInt" => {
+                // `Value` is an array property: the linked Value variables when any, else the op's own elements;
+                // the target is their sum (UNVERIFIED: stock UE3's reading of a multi-value set).
+                let links = self.variable_links(vm, op);
+                let linked_values = self.linked_numbers(vm, &links, "Value")?;
+                let values: Vec<f64> = if linked(&links, "Value").is_empty() {
+                    match read(&vm.space, op, "Value") {
+                        Some(Value::Array(a)) => a
+                            .iter()
+                            .filter_map(|v| match v {
+                                Value::Int(n) => Some(f64::from(*n)),
+                                Value::Float(f) => Some(f64::from(*f)),
+                                _ => None,
+                            })
+                            .collect(),
+                        _ => return Some(false),
+                    }
+                } else {
+                    linked_values
+                };
+                let value: f64 = values.iter().sum();
+                let as_int = class.ends_with("SetInt");
+                let v = if as_int { value.trunc() } else { value };
+                write(&mut vm.space, op, "Target", if as_int { Value::Int(v as i32) } else { Value::Float(v as f32) });
+                for var in linked(&links, "Target") {
+                    if !set_var_number(vm, var, v) {
+                        let vc = ow_attr::eval::class_path(&vm.space, var);
+                        self.report.note(format!("{class}: a Target variable of class {vc} holds no number"));
+                        return Some(false);
+                    }
+                }
+                self.fire_output(vm, op, 0);
+                Some(true)
+            }
+            "Engine.SeqAct_SetBool" => {
+                let mut value = match read(&vm.space, op, "DefaultValue") {
+                    Some(Value::Bool(b)) => f64::from(u8::from(b)),
+                    Some(Value::Int(n)) => f64::from(n),
+                    Some(Value::Float(f)) => f64::from(f),
+                    _ => return Some(false),
+                };
+                let links = self.variable_links(vm, op);
+                if let Some(v) = self.linked_numbers(vm, &links, "Value")?.first() {
+                    value = *v;
+                }
+                for var in linked(&links, "Target") {
+                    if !set_var_number(vm, var, value) {
+                        let vc = ow_attr::eval::class_path(&vm.space, var);
+                        self.report.note(format!("{class}: a Target variable of class {vc} holds no number"));
+                        return Some(false);
+                    }
+                }
+                self.fire_output(vm, op, 0);
+                Some(true)
+            }
+            "Engine.SeqCond_CompareBool" => {
+                let links = self.variable_links(vm, op);
+                let values = self.linked_numbers(vm, &links, "Bool")?;
+                if values.is_empty() {
+                    return Some(false);
+                }
+                let result = values.iter().all(|v| *v != 0.0);
+                write(&mut vm.space, op, "bResult", Value::Bool(result));
+                self.fire_outputs_named(vm, op, if result { "True" } else { "False" });
+                Some(true)
+            }
+            "Engine.SeqCond_CompareFloat" | "Engine.SeqCond_CompareInt" => {
+                let links = self.variable_links(vm, op);
+                let a = self.operand(vm, op, &links, "A", "ValueA")?;
+                let b = self.operand(vm, op, &links, "B", "ValueB")?;
+                let tests: [(&str, bool); 5] =
+                    [("A <= B", a <= b), ("A > B", a > b), ("A == B", a == b), ("A < B", a < b), ("A >= B", a >= b)];
+                for (name, holds) in tests {
+                    if holds {
+                        self.fire_outputs_named(vm, op, name);
+                    }
+                }
+                Some(true)
+            }
+            "Engine.SeqAct_AddFloat" | "Engine.SeqAct_SubtractFloat" | "Engine.SeqAct_MultiplyFloat"
+            | "Engine.SeqAct_DivideFloat" | "Engine.SeqAct_AddInt" | "Engine.SeqAct_SubtractInt"
+            | "Engine.SeqAct_MultiplyInt" | "Engine.SeqAct_DivideInt" => {
+                let links = self.variable_links(vm, op);
+                let a = self.operand(vm, op, &links, "A", "ValueA")?;
+                let b = self.operand(vm, op, &links, "B", "ValueB")?;
+                let r = if class.contains("Add") {
+                    a + b
+                } else if class.contains("Subtract") {
+                    a - b
+                } else if class.contains("Multiply") {
+                    a * b
+                } else if b != 0.0 {
+                    a / b
+                } else {
+                    return Some(false);
+                };
+                for var in linked(&links, "FloatResult") {
+                    set_var_number(vm, var, r);
+                }
+                for var in linked(&links, "IntResult") {
+                    set_var_number(vm, var, r.trunc());
+                }
+                self.fire_output(vm, op, 0);
+                Some(true)
+            }
+            "Engine.SeqAct_RandomSwitch" => {
+                let n = output_descs(vm, op).len();
+                let disabled = |vm: &Vm, i: usize| match read(&vm.space, op, "OutputLinks") {
+                    Some(Value::Array(a)) => {
+                        a.get(i).is_some_and(|o| matches!(field(&vm.space, o, "bDisabled"), Some(Value::Bool(true))))
+                    }
+                    _ => true,
+                };
+                let open: Vec<usize> = (0..n).filter(|&i| !disabled(vm, i)).collect();
+                if open.is_empty() {
+                    return Some(true);
+                }
+                // UNVERIFIED: the game's random stream for Kismet is not read; the engine-seeded stream stands in.
+                use ow_core::rand::ScriptRng;
+                let limit = i32::try_from(open.len()).unwrap_or(i32::MAX);
+                let pick = usize::try_from(vm.rng.engine_seeded().rand_limit(limit)).unwrap_or(0);
+                let index = open[pick.min(open.len() - 1)];
+                if read_bool(&vm.space, op, "bAutoDisableLinks").unwrap_or(false) {
+                    self.report.note(format!("{class}: bAutoDisableLinks is not applied"));
+                }
+                self.fire_output(vm, op, index);
+                Some(true)
+            }
+            "Engine.SeqAct_ToggleHidden" => {
+                let desc = input_desc();
+                let links = self.variable_links(vm, op);
+                for var in linked(&links, "Target") {
+                    let _ = vm.defs.ensure_loaded(&mut vm.space, var);
+                    let Some(Value::Object(Some(actor))) = read(&vm.space, var, "ObjValue") else { continue };
+                    let hidden = read_bool(&vm.space, actor, "bHidden").unwrap_or(false);
+                    let new = match desc.as_str() {
+                        "hide" => true,
+                        "unhide" => false,
+                        "toggle" => !hidden,
+                        _ => hidden,
+                    };
+                    write(&mut vm.space, actor, "bHidden", Value::Bool(new));
+                }
+                self.report.note(format!("{class}: bHidden written; components not refreshed"));
+                self.fire_output(vm, op, 0);
+                Some(true)
+            }
+            _ => None,
+        }
+    }
+
+    /// The numbers held by the variables linked under `desc`; `None` if one of them does not read as a number.
+    fn linked_numbers(&mut self, vm: &mut Vm, links: &[(Option<String>, Vec<ObjRef>)], desc: &str) -> Option<Vec<f64>> {
+        let mut out = Vec::new();
+        for var in linked(links, desc) {
+            match var_number(vm, var) {
+                Some(v) => out.push(v),
+                None => {
+                    let class = ow_attr::eval::class_path(&vm.space, var);
+                    self.report.note(format!("a {desc} variable of class {class} does not read as a number"));
+                    return None;
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// The first variable linked under `desc`, else the op's property `prop`.
+    fn operand(&mut self, vm: &mut Vm, op: ObjRef, links: &[(Option<String>, Vec<ObjRef>)], desc: &str, prop: &str) -> Option<f64> {
+        if let Some(v) = self.linked_numbers(vm, links, desc)?.first() {
+            return Some(*v);
+        }
+        match read(&vm.space, op, prop)? {
+            Value::Int(n) => Some(f64::from(n)),
+            Value::Float(f) => Some(f64::from(f)),
+            _ => None,
+        }
+    }
+
+    // --- SeqAct_Delay -------------------------------------------------------------------------------------------
+
+    fn delay_activated(&mut self, vm: &mut Vm, op: ObjRef, input: usize) {
+        match input {
+            0 => {
+                let Some(duration) = self.delay_duration(vm, op) else {
+                    let class = self.class_of(vm, op);
+                    *self.report.ops_not_run.entry(format!("{class} (a linked duration variable not read)")).or_default() += 1;
+                    return;
+                };
+                self.delays.insert(op, (duration, false));
+                self.ran(vm, op);
+            }
+            1 => {
+                if self.delays.remove(&op).is_some() {
+                    self.fire_output(vm, op, 1);
+                }
+                self.ran(vm, op);
+            }
+            2 => {
+                if let Some(d) = self.delays.get_mut(&op) {
+                    d.1 = !d.1;
+                }
+                self.ran(vm, op);
+            }
+            _ => {}
+        }
+    }
+
+    fn delay_duration(&mut self, vm: &mut Vm, op: ObjRef) -> Option<f32> {
+        let mut value = read_float(&vm.space, op, "Duration");
+        for (desc, vars) in self.variable_links(vm, op) {
+            if desc.as_deref() != Some("Duration") {
+                continue;
+            }
+            for var in vars {
+                let _ = vm.defs.ensure_loaded(&mut vm.space, var);
+                if is(&vm.space, var, self.classes.float_var)
+                    && ow_attr::eval::class_path(&vm.space, var) == "Engine.SeqVar_Float"
+                {
+                    value = read_float(&vm.space, var, "FloatValue");
+                } else {
+                    return None;
+                }
+            }
+        }
+        value
+    }
+
+    fn update_latent(&mut self, vm: &mut Vm, dt: f32) {
+        let mut finished = Vec::new();
+        for (&op, (left, paused)) in self.delays.iter_mut() {
+            if !*paused {
+                *left -= dt;
+                if *left <= 0.0 {
+                    finished.push(op);
+                }
+            }
+        }
+        for op in finished {
+            self.delays.remove(&op);
+            self.fire_output(vm, op, 0);
+        }
+        let active: Vec<ObjRef> = self.interps.iter().filter(|(_, i)| i.active).map(|(o, _)| *o).collect();
+        for op in active {
+            self.interp_update_op(vm, op, dt);
+        }
+    }
+
+    // --- SeqAct_Interp ------------------------------------------------------------------------------------------
+
+    fn interp_activated(&mut self, vm: &mut Vm, op: ObjRef, input: usize) {
+        if input > LAST_FRAME {
+            return;
+        }
+        let mut st = self.interps.remove(&op).unwrap_or_default();
+        st.impulses[input] = true;
+        let first = !st.active;
+        st.active = true;
+        if first && !st.playing && matches!(input, PLAY | REVERSE | CHANGE_DIR | LAST_FRAME) {
+            let rewind = read_bool(&vm.space, op, "bRewindOnPlay").unwrap_or(false);
+            if input == PLAY && rewind {
+                st.position = 0.0;
+            }
+            if input == LAST_FRAME {
+                st.last_frame_fired = true;
+                st.skip_next_update = true;
+            }
+            self.init_interp(vm, op, &mut st);
+            match input {
+                PLAY => self.play_action(vm, op, &mut st),
+                REVERSE => {
+                    st.playing = true;
+                    st.reverse = true;
+                    st.paused = false;
+                }
+                CHANGE_DIR => {
+                    st.playing = true;
+                    st.paused = false;
+                    st.reverse = !st.reverse;
+                }
+                _ => {}
+            }
+            self.report.matinee_started += 1;
+            self.report.script_events_not_sent += st.groups.iter().filter(|g| g.actor.is_some()).count();
+            if input == LAST_FRAME {
+                let length = st.length;
+                self.update_interp(vm, op, &mut st, length, true);
+                st.playing = false;
+            }
+        }
+        self.write_state(vm, op, &st);
+        self.interps.insert(op, st);
+    }
+
+    fn play_action(&mut self, vm: &mut Vm, op: ObjRef, st: &mut Interp) {
+        let force = read_bool(&vm.space, op, "bForceStartPos").unwrap_or(false);
+        let rewind = read_bool(&vm.space, op, "bRewindOnPlay").unwrap_or(false);
+        let rewind_playing = read_bool(&vm.space, op, "bRewindIfAlreadyPlaying").unwrap_or(false);
+        if force && !st.playing {
+            let at = read_float(&vm.space, op, "ForceStartPosition").unwrap_or(0.0);
+            self.update_interp(vm, op, st, at, true);
+        } else if rewind && (!st.playing || rewind_playing) {
+            if read_bool(&vm.space, op, "bNoResetOnRewind").unwrap_or(false) {
+                for g in &mut st.groups {
+                    let actor = g.actor;
+                    for t in &mut g.tracks {
+                        if let TrackKind::Move { track, initial } = &mut t.kind {
+                            *initial = capture_initial(&vm.space, actor, track, 0.0);
+                        }
+                    }
+                }
+            }
+            self.update_interp(vm, op, st, 0.0, true);
+        }
+        st.playing = true;
+        st.paused = false;
+        st.reverse = false;
+    }
+
+    /// Returns whether the op is done (it then deactivates).
+    fn interp_update_op(&mut self, vm: &mut Vm, op: ObjRef, dt: f32) {
+        let Some(mut st) = self.interps.remove(&op) else { return };
+        let done = 'update: {
+            if st.skip_next_update {
+                st.skip_next_update = false;
+                break 'update false;
+            }
+            let imp = st.impulses;
+            if st.playing && imp[PAUSE] {
+                st.paused = !st.paused;
+            } else if imp[PLAY] {
+                self.play_action(vm, op, &mut st);
+            } else if imp[REVERSE] {
+                st.playing = true;
+                st.reverse = true;
+                st.paused = false;
+            } else if imp[STOP] {
+                st.playing = false;
+                st.paused = false;
+            } else if imp[CHANGE_DIR] {
+                st.playing = true;
+                st.paused = false;
+                st.reverse = !st.reverse;
+            } else if !st.playing {
+                break 'update true;
+            }
+            for i in 0..=CHANGE_DIR {
+                st.impulses[i] = false;
+            }
+            self.step_interp(vm, op, &mut st, dt);
+            false
+        };
+        if done {
+            self.interp_deactivated(vm, op, &mut st);
+        }
+        self.write_state(vm, op, &st);
+        self.interps.insert(op, st);
+    }
+
+    fn interp_deactivated(&mut self, vm: &mut Vm, op: ObjRef, st: &mut Interp) {
+        if st.built {
+            if st.position >= EPS {
+                if st.position > st.length - EPS {
+                    let suppress = st.last_frame_fired
+                        && !read_bool(&vm.space, op, "bFireCompleteEventWhenJumpToLastFrame").unwrap_or(false);
+                    if !suppress {
+                        self.fire_output(vm, op, 0);
+                        self.report.matinee_finished += 1;
+                    }
+                }
+            } else {
+                self.fire_output(vm, op, 1);
+                self.report.matinee_finished += 1;
+            }
+        }
+        st.last_frame_fired = false;
+        st.skip_next_update = false;
+        st.impulses[LAST_FRAME] = false;
+        st.active = false;
+        self.report.script_events_not_sent += st.groups.iter().filter(|g| g.actor.is_some()).count();
+    }
+
+    fn step_interp(&mut self, vm: &mut Vm, op: ObjRef, st: &mut Interp, dt: f32) {
+        if !st.playing || st.paused || !st.built {
+            return;
+        }
+        let rate = read_float(&vm.space, op, "PlayRate").unwrap_or(1.0);
+        let looping = read_bool(&vm.space, op, "bLooping").unwrap_or(false);
+        let len = st.length;
+        let mut finished = false;
+        if !st.reverse {
+            let mut new = st.position + rate * dt;
+            if new <= len {
+                self.update_interp(vm, op, st, new, false);
+            } else if !looping || len <= 0.0 {
+                self.update_interp(vm, op, st, len, false);
+                finished = true;
+            } else {
+                self.update_interp(vm, op, st, len, false);
+                self.update_interp(vm, op, st, 0.0, true);
+                while new > len {
+                    new -= len;
+                }
+                self.update_interp(vm, op, st, new, false);
+            }
+        } else {
+            let mut new = st.position - rate * dt;
+            if new >= 0.0 {
+                self.update_interp(vm, op, st, new, false);
+            } else if !looping || len <= 0.0 {
+                self.update_interp(vm, op, st, 0.0, false);
+                finished = true;
+            } else {
+                self.update_interp(vm, op, st, 0.0, false);
+                self.update_interp(vm, op, st, len, true);
+                while new < 0.0 {
+                    new += len;
+                }
+                self.update_interp(vm, op, st, new, false);
+            }
+        }
+        if finished {
+            st.playing = false;
+            st.paused = false;
+        }
+    }
+
+    fn update_interp(&mut self, vm: &mut Vm, op: ObjRef, st: &mut Interp, new: f32, jump: bool) {
+        if !st.built {
+            return;
+        }
+        let new = new.clamp(0.0, st.length.max(0.0));
+        let reverse = st.reverse;
+        let playing = st.playing;
+        let length = st.length;
+        let mut groups = std::mem::take(&mut st.groups);
+        groups.retain(|g| g.actor.is_none_or(|a| vm.space.heap.get(a).is_ok_and(|o| !o.destroyed)));
+        for g in &mut groups {
+            for t in &mut g.tracks {
+                if t.disabled {
+                    continue;
+                }
+                let dir_ok = match t.direction {
+                    1 => !reverse,
+                    2 => reverse,
+                    _ => true,
+                };
+                if !(t.active && dir_ok) {
+                    continue;
+                }
+                match &mut t.kind {
+                    TrackKind::Move { track, initial } => {
+                        if let Some(actor) = g.actor {
+                            self.apply_move(vm, actor, track, initial.as_ref(), new);
+                        }
+                    }
+                    TrackKind::Event { keys, forwards, backwards, jump_forwards, last } => {
+                        let backward = reverse || (jump && !playing && new < *last);
+                        let mut fire = Vec::new();
+                        if !backward {
+                            let to = if new >= length { new + EPS } else { new };
+                            let ok = if jump { *jump_forwards } else { *forwards };
+                            if ok {
+                                fire.extend(keys.iter().filter(|k| *last <= k.time && k.time < to).map(|k| k.name.clone()));
+                            }
+                        } else {
+                            let to = if new <= 0.0 { new - EPS } else { new };
+                            if *backwards && !jump {
+                                fire.extend(keys.iter().filter(|k| to < k.time && k.time <= *last).map(|k| k.name.clone()));
+                            }
+                        }
+                        *last = new;
+                        for name in fire {
+                            self.fire_outputs_named(vm, op, &name);
+                        }
+                    }
+                    TrackKind::Other => {}
+                }
+            }
+        }
+        st.groups = groups;
+        st.position = new;
+    }
+
+    fn apply_move(&mut self, vm: &mut Vm, actor: ObjRef, track: &MoveTrack, initial: Option<&Mat>, t: f32) {
+        let (loc, rot) = track.key_pose(t);
+        let key = matrix(loc, rot);
+        let world = match (track.frame, initial) {
+            (MoveFrame::World, _) => key,
+            (MoveFrame::RelativeToInitial, Some(init)) => mul(&key, init),
+            (MoveFrame::RelativeToInitial, None) => return,
+        };
+        if matches!(read(&vm.space, actor, "Base"), Some(Value::Object(Some(_)))) {
+            self.report.based_actor_poses += 1;
+        }
+        let location = [world[3][0] as f32, world[3][1] as f32, world[3][2] as f32];
+        if let Some(cur) = read(&vm.space, actor, "Location")
+            && let Some(v) = with_fields(
+                &vm.space,
+                &cur,
+                &["X", "Y", "Z"],
+                &[Value::Float(location[0]), Value::Float(location[1]), Value::Float(location[2])],
+            )
+        {
+            write(&mut vm.space, actor, "Location", v);
+        }
+        if track.rot_mode == RotMode::Keyframed {
+            let r = rotator_of_matrix(&world);
+            if let Some(cur) = read(&vm.space, actor, "Rotation")
+                && let Some(v) = with_fields(
+                    &vm.space,
+                    &cur,
+                    &["Pitch", "Yaw", "Roll"],
+                    &[Value::Int(r.pitch), Value::Int(r.yaw), Value::Int(r.roll)],
+                )
+            {
+                write(&mut vm.space, actor, "Rotation", v);
+            }
+        }
+        self.report.poses_applied += 1;
+        self.report.actors_moved.insert(actor);
+    }
+
+    fn write_state(&self, vm: &mut Vm, op: ObjRef, st: &Interp) {
+        write(&mut vm.space, op, "Position", Value::Float(st.position));
+        write(&mut vm.space, op, "bIsPlaying", Value::Bool(st.playing));
+        write(&mut vm.space, op, "bPaused", Value::Bool(st.paused));
+        write(&mut vm.space, op, "bReversePlayback", Value::Bool(st.reverse));
+    }
+
+    /// The record's InitInterp: one group instance per group and bound actor (or one with no actor), each track's
+    /// instance, a move track's initial transform captured from the actor's current pose at the op's position.
+    fn init_interp(&mut self, vm: &mut Vm, op: ObjRef, st: &mut Interp) {
+        st.groups.clear();
+        st.built = false;
+        let links = self.variable_links(vm, op);
+        let mut data = None;
+        let mut actors_by_desc: DetMap<String, Vec<ObjRef>> = DetMap::new();
+        for (desc, vars) in &links {
+            for &var in vars {
+                let _ = vm.defs.ensure_loaded(&mut vm.space, var);
+                let class = ow_attr::eval::class_path(&vm.space, var);
+                if class == "Engine.InterpData" {
+                    data = Some(var);
+                } else if let Some(Value::Object(Some(actor))) = read(&vm.space, var, "ObjValue") {
+                    if let Some(d) = desc {
+                        actors_by_desc.entry(d.clone()).or_default().push(actor);
+                    }
+                }
+            }
+        }
+        let Some(data) = data else {
+            self.report.note(format!("{}: no InterpData linked; the op plays nothing", self.class_of(vm, op)));
+            return;
+        };
+        st.length = read_float(&vm.space, data, "InterpLength").unwrap_or(0.0);
+        let groups = objects(read(&vm.space, data, "InterpGroups").as_ref());
+        let mut out = Vec::new();
+        for group in groups {
+            let _ = vm.defs.ensure_loaded(&mut vm.space, group);
+            if read_bool(&vm.space, group, "bIsFolder").unwrap_or(false) {
+                continue;
+            }
+            let director = is(&vm.space, group, self.classes.director_group);
+            let name = read_name(vm, group, "GroupName").unwrap_or_default();
+            let actors: Vec<Option<ObjRef>> = match actors_by_desc.get(&name) {
+                Some(a) if !director && !a.is_empty() => a.iter().copied().map(Some).collect(),
+                _ => vec![None],
+            };
+            let tracks = objects(read(&vm.space, group, "InterpTracks").as_ref());
+            for actor in actors {
+                if let Some(a) = actor {
+                    let _ = vm.defs.ensure_loaded(&mut vm.space, a);
+                }
+                let mut insts = Vec::new();
+                for &track in &tracks {
+                    let _ = vm.defs.ensure_loaded(&mut vm.space, track);
+                    insts.push(self.track_inst(vm, track, actor, st.position));
+                }
+                out.push(GroupInst { actor, tracks: insts });
+            }
+        }
+        st.groups = out;
+        st.built = true;
+    }
+
+    fn track_inst(&mut self, vm: &mut Vm, track: ObjRef, actor: Option<ObjRef>, position: f32) -> TrackInst {
+        let space = &vm.space;
+        let disabled = read_bool(space, track, "bDisableTrack").unwrap_or(false);
+        let direction = match read_enum(space, track, "TrackPlayDirection").as_deref() {
+            Some("ETPD_PlayOnlyForward" | "ETPD_Forward") => 1,
+            Some("ETPD_PlayOnlyReverse" | "ETPD_Reverse") => 2,
+            _ => 0,
+        };
+        let active = !matches!(read_enum(space, track, "ActiveCondition").as_deref(), Some("ETAC_GoreDisabled"));
+        let class = ow_attr::eval::class_path(space, track);
+        let kind = if is(space, track, self.classes.move_track) {
+            match read_move(space, track) {
+                Ok(m) => {
+                    let initial = capture_initial(space, actor, &m, position);
+                    TrackKind::Move { track: Box::new(m), initial }
+                }
+                Err(e) => {
+                    self.report.note(format!("{class}: {e}"));
+                    *self.report.tracks_not_played.entry(format!("{class} (not read)")).or_default() += 1;
+                    TrackKind::Other
+                }
+            }
+        } else if is(space, track, self.classes.event_track) {
+            let mut keys = Vec::new();
+            if let Some(Value::Array(a)) = read(space, track, "EventTrack") {
+                for k in a.iter() {
+                    let time = match field(space, k, "Time") {
+                        Some(Value::Float(f)) => *f,
+                        _ => continue,
+                    };
+                    let Some(name) = field(space, k, "EventName").and_then(|v| text(vm, v)) else { continue };
+                    keys.push(EventKey { time, name });
+                }
+            }
+            TrackKind::Event {
+                keys,
+                forwards: read_bool(space, track, "bFireEventsWhenForwards").unwrap_or(true),
+                backwards: read_bool(space, track, "bFireEventsWhenBackwards").unwrap_or(true),
+                jump_forwards: read_bool(space, track, "bFireEventsWhenJumpingForwards").unwrap_or(false),
+                last: position,
+            }
+        } else {
+            *self.report.tracks_not_played.entry(class.clone()).or_default() += 1;
+            TrackKind::Other
+        };
+        TrackInst { disabled, direction, active, kind }
+    }
+}
+
+/// The record's InitTrackInst for a move track: inverse(KeyTransform(t0)) x ActorTransform (relative frame only).
+fn capture_initial(space: &ObjectSpace, actor: Option<ObjRef>, track: &MoveTrack, t0: f32) -> Option<Mat> {
+    if track.frame != MoveFrame::RelativeToInitial {
+        return None;
+    }
+    let actor = actor?;
+    let loc = read(space, actor, "Location").and_then(|v| vector_of(space, &v))?;
+    let rot = read(space, actor, "Rotation").and_then(|v| rotator_of(space, &v))?;
+    let (kl, kr) = track.key_pose(t0);
+    Some(mul(&inverse_rigid(&matrix(kl, kr)), &matrix(loc, rot)))
+}
+
+fn linked(links: &[(Option<String>, Vec<ObjRef>)], desc: &str) -> Vec<ObjRef> {
+    links.iter().filter(|(d, _)| d.as_deref() == Some(desc)).flat_map(|(_, v)| v.iter().copied()).collect()
+}
+
+/// The class of a named variable (a reference to the map's variables whose `VarName` is its `FindVarName`).
+pub const NAMED_VARIABLE: &str = "Engine.SeqVar_Named";
+
+/// Every `SequenceVariable` export of `packages` with a `VarName` other than `None`, by name; named variables
+/// themselves are left out. Stock UE3 resolves a named variable against the level's whole sequence tree; here, every
+/// loaded map file's variables (UNVERIFIED: across streaming levels).
+fn named_variables(vm: &mut Vm, packages: &DetSet<ow_package::PackageId>) -> DetMap<String, Vec<ObjRef>> {
+    let mut out: DetMap<String, Vec<ObjRef>> = DetMap::new();
+    let Ok(var_class) = vm.find_class("Engine.SequenceVariable") else { return out };
+    for &package in packages {
+        let mut candidates = Vec::new();
+        {
+            let pkg = vm.defs.packages().get(package);
+            for (i, entry) in pkg.exports.iter().enumerate() {
+                if entry.class == 0 {
+                    continue;
+                }
+                if let (Ok(class), Ok(index)) = (pkg.path_of(entry.class), i32::try_from(i + 1)) {
+                    candidates.push((index, class));
+                }
+            }
+        }
+        for (index, class) in candidates {
+            if class == NAMED_VARIABLE {
+                continue;
+            }
+            let Ok(c) = vm.find_class(&class) else { continue };
+            if !vm.space.classes.is_child_of(c, var_class) {
+                continue;
+            }
+            let Ok(Some(o)) = vm.defs.resolve_ref(&mut vm.space, package, index) else { continue };
+            let _ = vm.defs.ensure_loaded(&mut vm.space, o);
+            if let Some(name) = read_name(vm, o, "VarName")
+                && name != "None"
+            {
+                out.entry(name).or_default().push(o);
+            }
+        }
+    }
+    out
+}
+
+/// The number a plain variable holds (`SeqVar_Bool.bValue`, `SeqVar_Int.IntValue`, `SeqVar_Float.FloatValue`).
+fn var_number(vm: &mut Vm, var: ObjRef) -> Option<f64> {
+    let _ = vm.defs.ensure_loaded(&mut vm.space, var);
+    for name in ["bValue", "IntValue", "FloatValue"] {
+        match read(&vm.space, var, name) {
+            Some(Value::Bool(b)) => return Some(f64::from(u8::from(b))),
+            Some(Value::Int(n)) => return Some(f64::from(n)),
+            Some(Value::Float(f)) => return Some(f64::from(f)),
+            Some(_) => return None,
+            None => {}
+        }
+    }
+    None
+}
+
+/// Writes `value` to a plain variable in its own kind; false when the variable holds no number.
+fn set_var_number(vm: &mut Vm, var: ObjRef, value: f64) -> bool {
+    let _ = vm.defs.ensure_loaded(&mut vm.space, var);
+    for name in ["bValue", "IntValue", "FloatValue"] {
+        let v = match read(&vm.space, var, name) {
+            Some(Value::Bool(_)) => Value::Bool(value != 0.0),
+            Some(Value::Int(_)) => Value::Int(value as i32),
+            Some(Value::Float(_)) => Value::Float(value as f32),
+            Some(_) => return false,
+            None => continue,
+        };
+        write(&mut vm.space, var, name, v);
+        return true;
+    }
+    false
+}
+
+fn output_descs(vm: &Vm, op: ObjRef) -> Vec<Option<String>> {
+    match read(&vm.space, op, "OutputLinks") {
+        Some(Value::Array(a)) => a.iter().map(|o| field(&vm.space, o, "LinkDesc").and_then(|v| text(vm, v))).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn input_descs(vm: &Vm, op: ObjRef) -> Vec<Option<String>> {
+    match read(&vm.space, op, "InputLinks") {
+        Some(Value::Array(a)) => a.iter().map(|o| field(&vm.space, o, "LinkDesc").and_then(|v| text(vm, v))).collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn raw_variable_links(vm: &Vm, op: ObjRef) -> Vec<(Option<String>, Vec<ObjRef>)> {
+    match read(&vm.space, op, "VariableLinks") {
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|l| {
+                (
+                    field(&vm.space, l, "LinkDesc").and_then(|v| text(vm, v)),
+                    objects(field(&vm.space, l, "LinkedVariables")),
+                )
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn close(a: &Mat, b: &Mat) -> bool {
+        a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() < 1e-9)
+    }
+
+    #[test]
+    fn a_rigid_inverse_undoes_its_matrix() {
+        let m = matrix([10.0, -20.0, 30.0], Rotator::new(1000, 20000, -3000));
+        let id = mul(&m, &inverse_rigid(&m));
+        let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        assert!(close(&id, &identity), "{id:?}");
+    }
+
+    #[test]
+    fn a_rotator_survives_its_matrix() {
+        for r in [Rotator::new(0, 0, 0), Rotator::new(4000, -12000, 2500), Rotator::new(-8000, 30000, -16000)] {
+            assert_eq!(rotator_of_matrix(&matrix([0.0; 3], r)), r);
+        }
+    }
+
+    #[test]
+    fn yaw_turns_x_towards_y() {
+        // A quarter turn of yaw carries the X axis onto Y (UE3's left-handed, Z-up frame).
+        let m = matrix([0.0; 3], Rotator::new(0, 16384, 0));
+        assert!((m[0][0]).abs() < 1e-9 && (m[0][1] - 1.0).abs() < 1e-9, "{m:?}");
+    }
+}

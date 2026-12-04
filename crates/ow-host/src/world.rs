@@ -93,6 +93,8 @@ pub struct WorldFrame {
     /// Placed pawns left out because their transform cannot be read: path and reason.
     pub unplaced: Vec<String>,
     pub halted: Option<Halt>,
+    /// The fork's Kismet report after the tick (`kismet::KismetReport::lines`); empty without the runtime.
+    pub kismet: Vec<String>,
 }
 
 /// Why the world stopped ticking (module notes).
@@ -364,6 +366,22 @@ fn step(world: &mut World, frame: &mut WorldFrame, dt: f32) {
     let tick = frame.ticks + 1;
     // The clock's advance is the tick's first write (`ow_world::World::tick`): what fails before it wrote nothing. The
     // time dilation it sets first is the WorldInfo's own value, not a world write.
+    if let Some(k) = world.vm.service::<kismet::Kismet>() {
+        // The tick's dilated delta, as the world clock will compute it (UNVERIFIED: where the game runs its
+        // sequences relative to the actor pass; module notes of `kismet`).
+        let dilation = world
+            .actors()
+            .try_borrow()
+            .ok()
+            .and_then(|a| a.world_info())
+            .and_then(|wi| float(&world.vm.space, wi, "TimeDilation"))
+            .unwrap_or(1.0);
+        let dt_dilated = if dt.is_finite() && dilation.is_finite() { dt * dilation } else { 0.0 };
+        if let Ok(mut k) = k.try_borrow_mut() {
+            k.run(&mut world.vm, dt_dilated);
+            frame.kismet = k.report.lines();
+        }
+    }
     let clock_before = world.vm.clock.tick();
     match world.tick(dt) {
         Ok(_) => frame.ticks = tick,
@@ -652,12 +670,20 @@ pub fn read_op_variables(vm: &mut Vm, op: ObjRef, out: &mut MatineeBindings) -> 
 
 /// [`matinee_bound`], then each op's start from the Kismet graph ([`matinee::start_of`]; lane H-MATINEE).
 pub fn scan_matinee(vm: &mut Vm, packages: &ow_core::DetSet<ow_package::PackageId>) -> Result<MatineeBindings, String> {
+    scan_matinee_graph(vm, packages).map(|(b, _)| b)
+}
+
+/// [`scan_matinee`], also returning the Kismet graph it read (the fork's runtime, `kismet`, runs over it).
+pub fn scan_matinee_graph(
+    vm: &mut Vm,
+    packages: &ow_core::DetSet<ow_package::PackageId>,
+) -> Result<(MatineeBindings, matinee::KismetGraph), String> {
     let mut bindings = matinee_bound(vm, packages).map_err(|e| format!("reading the Matinee bindings: {e}"))?;
     let graph = matinee::read_graph(vm, packages).map_err(|e| format!("reading the Kismet graph: {e}"))?;
     for &op in &graph.matinee {
         bindings.starts.insert(op, matinee::start_of(&graph, op));
     }
-    Ok(bindings)
+    Ok((bindings, graph))
 }
 
 /// The packages of the levels the map load placed (review r1 of #436): the loader's own level list
@@ -818,6 +844,9 @@ pub fn physics_rule(mode: &str, class: &str, driver: &Driver, parity: ParityMode
     use ow_core::NotYet;
     match mode {
         "PHYS_None" => Ok(()),
+        // The fork: in Off the Kismet runtime (`kismet`) plays the Matinee ops and places the actors they bind, so
+        // the interpolating step itself moves nothing, whatever drives the actor.
+        "PHYS_Interpolating" if parity == ParityMode::Off => Ok(()),
         "PHYS_Interpolating" => match driver {
             Driver::Unbound if parity == ParityMode::Off => Ok(()),
             Driver::Unbound => Err(NotYet::not_ported(
@@ -886,14 +915,80 @@ pub fn physics_rule(mode: &str, class: &str, driver: &Driver, parity: ParityMode
     }
 }
 
+/// `Velocity` and `Acceleration` both read and are both zero.
+fn at_rest(space: &ObjectSpace, actor: ObjRef) -> bool {
+    let zero = |name| read(space, actor, name).and_then(|v| vector_of(space, &v)).is_some_and(|v| v == [0.0; 3]);
+    zero("Velocity") && zero("Acceleration")
+}
+
+/// The fork's rotating physics (`PHYS_Rotating`), from the documented UE3 behaviour, UNVERIFIED in game: the actor
+/// turns by `RotationRate` x the delta (each axis truncated to whole rotator units); with `bRotateToDesired` each axis
+/// turns towards `DesiredRotation` the short way round and stops there. Collision does not block the turn (not read).
+pub fn rotating_step(vm: &mut Vm, actor: ObjRef, dt: f32) -> Result<(), VmError> {
+    let space = &vm.space;
+    let (Some(rot), Some(rate)) = (
+        read(space, actor, "Rotation").and_then(|v| rotator_of(space, &v)),
+        read(space, actor, "RotationRate").and_then(|v| rotator_of(space, &v)),
+    ) else {
+        return Ok(());
+    };
+    let to_desired = matches!(read(space, actor, "bRotateToDesired"), Some(Value::Bool(true)));
+    let desired = read(space, actor, "DesiredRotation").and_then(|v| rotator_of(space, &v));
+    let step = |r: i32| ow_core::num::trunc_i32_f64(f64::from(r) * f64::from(dt));
+    let turn = |cur: i32, rate: i32, goal: Option<i32>| -> i32 {
+        let d = step(rate);
+        match goal {
+            Some(goal) if to_desired => {
+                // The short way round, in 16-bit rotator space.
+                let diff = i32::from((goal.wrapping_sub(cur) & 0xFFFF) as u16 as i16);
+                let d = d.abs();
+                if diff.abs() <= d { goal } else { cur + d * diff.signum() }
+            }
+            _ => cur.wrapping_add(d),
+        }
+    };
+    let new = Rotator::new(
+        turn(rot.pitch, rate.pitch, desired.map(|r| r.pitch)),
+        turn(rot.yaw, rate.yaw, desired.map(|r| r.yaw)),
+        turn(rot.roll, rate.roll, desired.map(|r| r.roll)),
+    );
+    if new != rot
+        && let Some(cur) = read(&vm.space, actor, "Rotation")
+        && let Some(s) = cur.as_struct()
+        && let Some(layout) = vm.space.classes.struct_layout(s.ty)
+    {
+        let mut out = s.clone();
+        for (axis, v) in [("Pitch", new.pitch), ("Yaw", new.yaw), ("Roll", new.roll)] {
+            if let Some((entry, _)) = vm.space.names.find(axis).and_then(|n| layout.field(n))
+                && let Some(slot) = out.fields.get_mut(entry as usize)
+            {
+                *slot = Value::Int(v);
+            }
+        }
+        let class = vm.space.heap.get(actor)?.class;
+        if let Some(p) = vm.space.prop(class, "Rotation") {
+            vm.space.write(actor, PropAddr::scalar(p), Value::Struct(Rc::new(out)))?;
+        }
+    }
+    Ok(())
+}
+
 /// Installs the host's physics step on `world` (`World::set_physics_step`): [`physics_rule`] for each actor, with
 /// `bindings` from [`matinee_bound`] over the loaded map, in the world VM's parity mode. While the scan is not
 /// complete ([`MatineeBindings::complete`]), every interpolating actor is [`Driver::Unknown`].
 pub fn install_physics(world: &mut World, bindings: MatineeBindings) -> Result<(), String> {
     let bindings = Rc::new(bindings);
     world
-        .set_physics_step(Rc::new(move |vm: &mut Vm, actor: ObjRef, _dt: f32| {
+        .set_physics_step(Rc::new(move |vm: &mut Vm, actor: ObjRef, dt: f32| {
             let mode = physics_name(&vm.space, actor);
+            if mode == "PHYS_Rotating" && vm.parity == ParityMode::Off {
+                return rotating_step(vm, actor, dt);
+            }
+            if matches!(mode.as_str(), "PHYS_Walking" | "PHYS_NavMeshWalking") && vm.parity == ParityMode::Off && at_rest(&vm.space, actor) {
+                // The fork: a walking pawn with no velocity and no acceleration stays where it stands (stock UE3's
+                // walking step moves nothing then). The floor check is not made: a pawn placed off the floor stays.
+                return Ok(());
+            }
             let driver = Driver::of(&bindings, actor);
             let class = ow_attr::eval::class_path(&vm.space, actor);
             physics_rule(&mode, &class, &driver, vm.parity).map_err(VmError::NotYet)
@@ -938,12 +1033,18 @@ pub fn build_installed(cooked: PathBuf, map: String, mode: ParityMode) -> Result
     let actors = world.actors().borrow().list().len();
     let mut summary = LoadSummary::from_report(&map, mode, &report, actors);
     let packages = level_packages(&mut world.vm, &summary)?;
-    let bindings = scan_matinee(&mut world.vm, &packages).map_err(|e| format!("{map}: {e}"))?;
+    let (bindings, graph) = scan_matinee_graph(&mut world.vm, &packages).map_err(|e| format!("{map}: {e}"))?;
+    if mode == ParityMode::Off {
+        // The fork's Kismet runtime (`kismet`): the level-load events, the links, the Matinee playback.
+        let k = kismet::Kismet::new(&mut world.vm, &graph, &packages, bindings.bound.clone());
+        world.vm.add_service(k).map_err(|e| e.to_string())?;
+    }
     install_physics(&mut world, bindings)?;
     summary.load_time = started.elapsed();
     Ok((world, summary))
 }
 
+pub mod kismet;
 pub mod matinee;
 
 #[cfg(test)]

@@ -764,6 +764,9 @@ pub fn world_text(w: &WorldStats) -> String {
             let _ = writeln!(out, "play world halted: no");
         }
     }
+    for line in &w.last.kismet {
+        let _ = writeln!(out, "play world {line}");
+    }
     out
 }
 

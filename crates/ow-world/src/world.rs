@@ -406,7 +406,15 @@ impl World {
         if physics(space, actor)? != "PHYS_None"
             && byte(space, actor, "Role")? != ROLE_SIMULATED_PROXY
         {
-            if object(space, actor, "Base")?.is_some() {
+            let base = object(space, actor, "Base")?;
+            // The fork (BL2_MMO): this world runs no rigid-body step, so a base can only be moved by one if it is
+            // itself a rigid body. Any other base lets the actor's physics run (UNVERIFIED in game).
+            let base_rigid = match base {
+                Some(b) if self.vm.parity == ParityMode::Off => physics(space, b)? == "PHYS_RigidBody",
+                Some(_) => true,
+                None => false,
+            };
+            if base_rigid {
                 return Err(NotYet::not_read(
                     "the physics condition of an actor with a Base (whether its base is being moved by a rigid-body step)",
                     RECORD,
