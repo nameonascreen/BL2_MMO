@@ -366,7 +366,7 @@ fn step(world: &mut World, frame: &mut WorldFrame, dt: f32) {
     let tick = frame.ticks + 1;
     // The clock's advance is the tick's first write (`ow_world::World::tick`): what fails before it wrote nothing. The
     // time dilation it sets first is the WorldInfo's own value, not a world write.
-    if let Some(k) = world.vm.service::<kismet::Kismet>() {
+    if let Some(slot) = world.vm.service::<kismet::KismetSlot>() {
         // The tick's dilated delta, as the world clock will compute it (UNVERIFIED: where the game runs its
         // sequences relative to the actor pass; module notes of `kismet`).
         let dilation = world
@@ -377,9 +377,13 @@ fn step(world: &mut World, frame: &mut WorldFrame, dt: f32) {
             .and_then(|wi| float(&world.vm.space, wi, "TimeDilation"))
             .unwrap_or(1.0);
         let dt_dilated = if dt.is_finite() && dilation.is_finite() { dt * dilation } else { 0.0 };
-        if let Ok(mut k) = k.try_borrow_mut() {
+        let taken = slot.try_borrow_mut().ok().and_then(|mut s| s.0.take());
+        if let Some(mut k) = taken {
             k.run(&mut world.vm, dt_dilated);
             frame.kismet = k.report.lines();
+            if let Ok(mut s) = slot.try_borrow_mut() {
+                s.0 = Some(k);
+            }
         }
     }
     let clock_before = world.vm.clock.tick();
@@ -1037,7 +1041,7 @@ pub fn build_installed(cooked: PathBuf, map: String, mode: ParityMode) -> Result
     if mode == ParityMode::Off {
         // The fork's Kismet runtime (`kismet`): the level-load events, the links, the Matinee playback.
         let k = kismet::Kismet::new(&mut world.vm, &graph, &packages, bindings.bound.clone());
-        world.vm.add_service(k).map_err(|e| e.to_string())?;
+        world.vm.add_service(kismet::KismetSlot(Some(k))).map_err(|e| e.to_string())?;
     }
     install_physics(&mut world, bindings)?;
     summary.load_time = started.elapsed();

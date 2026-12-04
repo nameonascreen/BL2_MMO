@@ -76,6 +76,8 @@ struct Classes {
     event_track: Option<ClassId>,
     director_group: Option<ClassId>,
     float_var: Option<ClassId>,
+    action: Option<ClassId>,
+    object_var: Option<ClassId>,
 }
 
 impl Classes {
@@ -92,6 +94,8 @@ impl Classes {
             event_track: c("Engine.InterpTrackEvent"),
             director_group: c("Engine.InterpGroupDirector"),
             float_var: c("Engine.SeqVar_Float"),
+            action: c("Engine.SequenceAction"),
+            object_var: c("Engine.SeqVar_Object"),
         }
     }
 }
@@ -354,6 +358,11 @@ impl KismetReport {
     }
 }
 
+/// The VM service holding the runtime. The runtime is taken out of the slot for the length of a tick, so script it
+/// calls (an action's handler) does not run while a service is borrowed.
+#[derive(Debug, Default)]
+pub struct KismetSlot(pub Option<Kismet>);
+
 /// Kismet over the loaded map (module notes).
 #[derive(Debug, Clone)]
 pub struct Kismet {
@@ -609,10 +618,144 @@ impl Kismet {
                 let class = self.class_of(vm, op);
                 *self.report.ops_not_run.entry(format!("{class} (a variable not read)")).or_default() += 1;
             }
+        } else if is(&vm.space, op, c.action) {
+            self.generic_action(vm, op, input);
         } else {
             let class = self.class_of(vm, op);
             *self.report.ops_not_run.entry(class).or_default() += 1;
         }
+    }
+
+    // --- Any other action: stock UE3's generic path -------------------------------------------------------------
+    //
+    // The op's linked variables are copied into the properties their links name (`SeqVarLink.PropertyName`), the
+    // input's `bHasImpulse` is set, the op's own script event `Activated` runs if its class has one, then the op's
+    // `HandlerName` function is called on every target (`bCallHandler`) with the op as its argument, the impulse is
+    // cleared, and, unless the op is latent, every enabled output fires (`bAutoActivateOutputLinks`). UNVERIFIED in
+    // game: the order and the output rule are stock UE3's as the fork reads them. A script call that fails (a native
+    // not written yet) is counted in the report by op class and what failed; the op's outputs still follow the rule.
+
+    fn generic_action(&mut self, vm: &mut Vm, op: ObjRef, input: usize) {
+        let class = self.class_of(vm, op);
+        let links = self.variable_links(vm, op);
+        let targets = self.populate(vm, op, &raw_variable_links(vm, op), &links);
+        set_input_impulse(vm, op, input, true);
+        let mut failed = false;
+        let handles_activated = {
+            let obj_class = vm.space.heap.get(op).map(|o| o.class).ok();
+            obj_class.is_some_and(|c| vm.find_method(c, "Activated", None).ok().flatten().is_some())
+        };
+        if handles_activated {
+            if let Err(e) = ow_world::actors::send_event(vm, op, "Activated", vec![]) {
+                failed = true;
+                self.report.note(format!("{class}.Activated: {}", first_line(&e.to_string())));
+            }
+        }
+        let call_handler = read_bool(&vm.space, op, "bCallHandler").unwrap_or(true);
+        let handler = read_name(vm, op, "HandlerName").filter(|h| h != "None");
+        let mut handled = 0usize;
+        if call_handler && let Some(h) = handler.as_deref() {
+            for t in &targets {
+                let _ = vm.defs.ensure_loaded(&mut vm.space, *t);
+                match ow_world::actors::send_event(vm, *t, h, vec![Value::Object(Some(op))]) {
+                    Ok(true) => handled += 1,
+                    Ok(false) => {}
+                    Err(e) => {
+                        failed = true;
+                        let tc = ow_attr::eval::class_path(&vm.space, *t);
+                        self.report.note(format!("{class}: {tc}.{h}: {}", first_line(&e.to_string())));
+                    }
+                }
+            }
+        }
+        set_input_impulse(vm, op, input, false);
+        if failed {
+            *self.report.ops_not_run.entry(format!("{class} (a script call failed)")).or_default() += 1;
+        } else {
+            self.ran(vm, op);
+        }
+        if handled == 0 && !targets.is_empty() && !handles_activated && call_handler {
+            self.report.note(format!("{class}: no target has a {} handler", handler.unwrap_or_default()));
+        }
+        let latent = read_bool(&vm.space, op, "bLatentExecution").unwrap_or(false);
+        if latent {
+            self.report.note(format!("{class}: latent; its completion is not tracked, outputs not fired"));
+        } else if read_bool(&vm.space, op, "bAutoActivateOutputLinks").unwrap_or(true) {
+            for i in 0..output_descs(vm, op).len() {
+                self.fire_output(vm, op, i);
+            }
+        }
+    }
+
+    /// Copies linked variables into the op's properties by `PropertyName` (object variables as objects, an array
+    /// property as the array of every linked value, plain variables as numbers); returns the targets (`Targets`).
+    fn populate(
+        &mut self,
+        vm: &mut Vm,
+        op: ObjRef,
+        raw: &[(Option<String>, Vec<ObjRef>)],
+        resolved: &[(Option<String>, Vec<ObjRef>)],
+    ) -> Vec<ObjRef> {
+        let names: Vec<Option<String>> = match read(&vm.space, op, "VariableLinks") {
+            Some(Value::Array(a)) => {
+                a.iter().map(|l| field(&vm.space, l, "PropertyName").and_then(|v| text(vm, v))).collect()
+            }
+            _ => Vec::new(),
+        };
+        let _ = raw;
+        let mut targets = Vec::new();
+        for (i, (_, vars)) in resolved.iter().enumerate() {
+            let Some(prop) = names.get(i).cloned().flatten().filter(|p| p != "None") else { continue };
+            let mut objs = Vec::new();
+            let mut nums = Vec::new();
+            for &var in vars {
+                let _ = vm.defs.ensure_loaded(&mut vm.space, var);
+                if is(&vm.space, var, self.classes.object_var) {
+                    if let Some(Value::Object(Some(o))) = read(&vm.space, var, "ObjValue") {
+                        objs.push(o);
+                    }
+                } else if let Some(n) = var_number(vm, var) {
+                    nums.push(n);
+                }
+            }
+            if prop == "Targets" {
+                targets.extend(objs.iter().copied());
+                write(
+                    &mut vm.space,
+                    op,
+                    "Targets",
+                    Value::array(objs.iter().map(|o| Value::Object(Some(*o))).collect()),
+                );
+                continue;
+            }
+            match read(&vm.space, op, &prop) {
+                Some(Value::Object(_)) => {
+                    if let Some(o) = objs.first() {
+                        write(&mut vm.space, op, &prop, Value::Object(Some(*o)));
+                    }
+                }
+                Some(Value::Array(_)) if !objs.is_empty() => {
+                    write(&mut vm.space, op, &prop, Value::array(objs.iter().map(|o| Value::Object(Some(*o))).collect()));
+                }
+                Some(Value::Float(_)) => {
+                    if let Some(n) = nums.first() {
+                        write(&mut vm.space, op, &prop, Value::Float(*n as f32));
+                    }
+                }
+                Some(Value::Int(_)) => {
+                    if let Some(n) = nums.first() {
+                        write(&mut vm.space, op, &prop, Value::Int(*n as i32));
+                    }
+                }
+                Some(Value::Bool(_)) => {
+                    if let Some(n) = nums.first() {
+                        write(&mut vm.space, op, &prop, Value::Bool(*n != 0.0));
+                    }
+                }
+                _ => {}
+            }
+        }
+        targets
     }
 
     // --- Pure-logic ops ----------------------------------------------------------------------------------------
@@ -1300,6 +1443,21 @@ fn capture_initial(space: &ObjectSpace, actor: Option<ObjRef>, track: &MoveTrack
     let rot = read(space, actor, "Rotation").and_then(|v| rotator_of(space, &v))?;
     let (kl, kr) = track.key_pose(t0);
     Some(mul(&inverse_rigid(&matrix(kl, kr)), &matrix(loc, rot)))
+}
+
+fn first_line(s: &str) -> String {
+    let line = s.lines().next().unwrap_or_default();
+    line.chars().take(240).collect()
+}
+
+/// Sets `bHasImpulse` of input `input` of `op` (handlers read it to tell which input fired).
+fn set_input_impulse(vm: &mut Vm, op: ObjRef, input: usize, on: bool) {
+    let Some(Value::Array(inputs)) = read(&vm.space, op, "InputLinks") else { return };
+    let Some(link) = inputs.get(input) else { return };
+    let Some(new_link) = with_fields(&vm.space, link, &["bHasImpulse"], &[Value::Bool(on)]) else { return };
+    let mut list = (*inputs).clone();
+    list[input] = new_link;
+    write(&mut vm.space, op, "InputLinks", Value::array(list));
 }
 
 fn linked(links: &[(Option<String>, Vec<ObjRef>)], desc: &str) -> Vec<ObjRef> {
