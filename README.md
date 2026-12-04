@@ -1,3 +1,9 @@
+> **This is BL2_MMO, a fork of [BL2_ReBased](https://github.com/zuhuHix/bl2_rebased) by zuhuHix** (MIT). The goal here
+> is to get Borderlands 2's own files playable on the rebuilt engine first, then co-op, then an MMO. Early prototype, not
+> playable yet. Requires your own copy of the game; no game files ship here. Upstream's legal rules apply unchanged.
+> What the fork has changed and added so far: [docs/fork/FORK_NOTES.md](docs/fork/FORK_NOTES.md). Everything below this
+> note is upstream's README as of the fork.
+
 <div align="center">
 
 <!-- Logo: pending hub decision. The untracked .github/assets/BL2_ReEngine-logo-512.png is the maintainer's file and is not used here. -->
