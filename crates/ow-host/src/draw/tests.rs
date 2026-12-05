@@ -922,3 +922,23 @@ fn sanctuary_plan_on_the_installed_game() {
     std::fs::write(out.join("plan.md"), &r).expect("plan.md");
     print!("{r}");
 }
+
+/// BL2_MMO fork: a terrain mesh has one vertex per sample at its local position, two triangles per existing cell,
+/// split along the cell's diagonal, and no mesh for a field with no cell (invented values).
+#[test]
+fn a_terrain_mesh_has_a_vertex_per_sample_and_two_triangles_per_cell() {
+    let field = ow_assets::terrain::Heightfield {
+        width: 3,
+        height: 2,
+        heights: vec![32768, 32768 + 128, 32768, 32768, 32768, 32768],
+        flags: vec![0, 2, 0, 0, 0, 0],
+    };
+    let m = terrain_mesh("Toy.Terrain_0", &field).expect("a mesh");
+    assert_eq!(m.vertices.len(), 6);
+    assert_eq!(m.vertices[1].position, [1.0, 0.0, 1.0]);
+    // Cell (0, 0) unflipped: a=0, b=1, c=3, d=4; cell (1, 0) flipped: a=1, b=2, c=4, d=5.
+    assert_eq!(m.indices, vec![0, 3, 4, 0, 4, 1, 1, 4, 2, 2, 4, 5]);
+    assert_eq!(m.sections.len(), 1);
+    let holes = ow_assets::terrain::Heightfield { flags: vec![1, 1, 1, 1, 1, 1], ..field };
+    assert!(terrain_mesh("Toy.Terrain_1", &holes).is_none(), "no cell, no mesh");
+}

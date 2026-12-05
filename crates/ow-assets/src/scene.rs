@@ -439,13 +439,16 @@ pub struct LightCount {
     pub in_collections: u32,
 }
 
-/// A terrain actor (any subclass of `Engine.Terrain`), named but not decoded.
+/// A terrain actor (any subclass of `Engine.Terrain`): its pose, and its height field when it reads
+/// ([`crate::terrain`], BL2_MMO fork).
 #[derive(Debug, Clone, PartialEq)]
 pub struct TerrainActor {
     pub path: String,
     pub pose: ActorPose,
     /// How many `Engine.TerrainComponent` exports its file holds inside it.
     pub components: u32,
+    /// The height field, or why it did not read.
+    pub field: Result<crate::terrain::Heightfield, String>,
 }
 
 /// A level's BSP: its model exports, named but not decoded.
@@ -1240,9 +1243,11 @@ impl Loader<'_> {
                 }
             }
         }
+        let field = crate::terrain::read_terrain(pkg, key.export).map_err(|e| e.to_string());
         self.scene.terrains.insert(
             key,
             TerrainActor {
+                field,
                 path: path.to_string(),
                 pose,
                 components,

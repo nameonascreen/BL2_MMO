@@ -429,6 +429,8 @@ pub struct Batch {
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PlanStats {
+    /// Terrain actors drawn as one untextured mesh each (BL2_MMO fork, [`terrain_mesh`]).
+    pub terrain_meshes: usize,
     pub placements: usize,
     /// Hidden by their serialized flags.
     pub hidden: usize,
@@ -580,6 +582,58 @@ pub struct DrawPlan {
     /// Sorted by [`BatchKey`].
     pub batches: Vec<Batch>,
     pub stats: PlanStats,
+}
+
+/// A terrain's height field as one mesh in its actor's local space (BL2_MMO fork): one vertex per sample at
+/// [`ow_assets::terrain::Heightfield::local`], its normal from the neighbouring samples (central differences, one-sided
+/// at the edges, as `tools/prepare_terrain.py` writes them), the sample's grid position as both UV sets; two triangles
+/// per cell that exists, split along the cell's diagonal and wound to face +Z (`prepare_terrain.py` `cell_faces`).
+/// `None` for a field with no cell or more vertices than an index can name.
+pub fn terrain_mesh(path: &str, field: &ow_assets::terrain::Heightfield) -> Option<MeshData> {
+    let (w, h) = (field.width, field.height);
+    if w < 2 || h < 2 || w.checked_mul(h)? > u32::MAX as usize {
+        return None;
+    }
+    let raw = |x: usize, y: usize| f64::from(field.heights[y * w + x]);
+    let mut vertices = Vec::with_capacity(w * h);
+    for y in 0..h {
+        for x in 0..w {
+            let (xl, xr) = (x.saturating_sub(1), (x + 1).min(w - 1));
+            let (yl, yr) = (y.saturating_sub(1), (y + 1).min(h - 1));
+            let dx = (raw(xr, y) - raw(xl, y)) / (128.0 * (xr - xl) as f64);
+            let dy = (raw(x, yr) - raw(x, yl)) / (128.0 * (yr - yl) as f64);
+            let len = (dx * dx + dy * dy + 1.0).sqrt();
+            let p = field.local(x, y);
+            let uv = [x as f32, y as f32];
+            vertices.push(Vertex {
+                position: [p[0] as f32, p[1] as f32, p[2] as f32],
+                normal: [(-dx / len) as f32, (-dy / len) as f32, (1.0 / len) as f32],
+                uv,
+                lightmap_uv: uv,
+            });
+        }
+    }
+    let mut indices = Vec::new();
+    for c in field.cells() {
+        let a = (c.y * w + c.x) as u32;
+        let (b, cc, d) = (a + 1, a + w as u32, a + w as u32 + 1);
+        if c.flipped {
+            indices.extend_from_slice(&[a, cc, b, b, cc, d]);
+        } else {
+            indices.extend_from_slice(&[a, cc, d, a, d, b]);
+        }
+    }
+    if indices.is_empty() {
+        return None;
+    }
+    let count = u32::try_from(indices.len()).ok()?;
+    Some(MeshData {
+        path: format!("{path} (terrain)"),
+        vertices,
+        indices,
+        sections: vec![SectionRange { first_index: 0, index_count: count }],
+        lightmap_uvs: false,
+    })
 }
 
 /// The world transform of a placement pose (module documentation), or `None` where the boundary refuses it.
@@ -830,6 +884,24 @@ impl DrawPlan {
                 batches.entry(batch).or_default().push(instance);
                 stats.instances += 1;
             }
+        }
+        // Terrain (BL2_MMO fork, decision 2026-12-05-11): each actor whose height field reads is one mesh under its
+        // actor's pose, drawn untextured, opaque and lit (no material slot), two-sided. A stand-in visual: the
+        // game's layer blending, UVs and light maps are not read. UNVERIFIED.
+        for (_, t) in scene.terrains.iter() {
+            let Ok(field) = &t.field else { continue };
+            let pose = frame::Placement::new(t.pose.location, t.pose.rotation, t.pose.draw_scale, t.pose.draw_scale3d);
+            let Some(affine) = pose.affine() else {
+                stats.bad_transform += 1;
+                continue;
+            };
+            let Some(data) = terrain_mesh(&t.path, field) else { continue };
+            meshes.push(data);
+            let mesh_id = u32::try_from(meshes.len() - 1).unwrap_or(u32::MAX);
+            let batch = BatchKey { mesh: mesh_id, section: 0, material: None, lighting: None, two_sided: true, mirrored: affine.mirrors() };
+            batches.entry(batch).or_default().push(Instance::new(&affine));
+            stats.terrain_meshes += 1;
+            stats.instances += 1;
         }
         DrawPlan {
             meshes,

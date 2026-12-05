@@ -187,14 +187,10 @@ pub fn build(scene: &Scene, defs: &mut DefStore, space: &mut ObjectSpace) -> Lev
             bump(&mut census.terrains_refused, "no such level".into());
             continue;
         };
-        let field = {
-            let package = defs.code_mut().1.get(level.package);
-            crate::terrain::read_terrain(package, key.export)
-        };
-        let field = match field {
+        let field = match &t.field {
             Ok(f) => f,
             Err(e) => {
-                bump(&mut census.terrains_refused, e.to_string());
+                bump(&mut census.terrains_refused, e.clone());
                 continue;
             }
         };
