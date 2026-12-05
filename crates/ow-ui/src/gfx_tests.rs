@@ -1,0 +1,276 @@
+//! Synthetic fixtures only (rule 9): every byte here is invented.
+
+use super::*;
+
+fn tag(code: u16, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_tag(&mut out, code, body);
+    out
+}
+
+/// A movie body: a 1-bit-wide frame rect (one byte: nbits 0 -> 5 bits, padded), frame rate and count, then `tags`.
+fn body(tags: &[Vec<u8>]) -> Vec<u8> {
+    let mut b = vec![0x00, 0x00, 0x18, 0x01, 0x00];
+    for t in tags {
+        b.extend_from_slice(t);
+    }
+    b.extend(tag(0, &[]));
+    b
+}
+
+struct NoSources;
+impl Sources for NoSources {
+    fn image(&mut self, _: &ExternalImage) -> Option<Rgba> {
+        None
+    }
+    fn library_fonts(&mut self, _: &str) -> Option<BTreeMap<String, Vec<u8>>> {
+        None
+    }
+}
+
+#[test]
+fn tags_round_trip_short_and_long() {
+    let long = vec![7u8; 100];
+    let mut stream = tag(9, &[1, 2, 3]);
+    stream.extend(tag(26, &long));
+    stream.extend(tag(0, &[]));
+    let tags = read_tags(&stream, 0, stream.len()).unwrap();
+    assert_eq!(tags.len(), 3);
+    assert_eq!(tags[0], (9, &[1u8, 2, 3][..]));
+    assert_eq!(tags[1].1.len(), 100);
+}
+
+#[test]
+fn a_tag_past_the_end_is_an_error() {
+    let mut stream = tag(9, &[1, 2, 3]);
+    stream.truncate(4);
+    assert!(read_tags(&stream, 0, stream.len()).is_err());
+}
+
+#[test]
+fn zlib_stored_has_header_blocks_and_adler() {
+    let z = zlib_stored(b"abc");
+    assert_eq!(&z[..2], &[0x78, 0x01]);
+    assert_eq!(&z[2..7], &[1, 3, 0, 0xFC, 0xFF]);
+    assert_eq!(&z[7..10], b"abc");
+    // adler32("abc") = 0x024d0127
+    assert_eq!(&z[10..], &[0x02, 0x4d, 0x01, 0x27]);
+}
+
+#[test]
+fn scaleform_tags_are_dropped_and_counted_and_others_kept() {
+    let b = body(&[tag(1000, &[0; 4]), tag(9, &[1, 2, 3])]);
+    let (swf, report) = convert(8, &b, &BTreeMap::new(), &mut NoSources).unwrap();
+    assert_eq!(&swf[..4], b"FWS\x08");
+    assert_eq!(u32::from_le_bytes([swf[4], swf[5], swf[6], swf[7]]) as usize, swf.len());
+    assert_eq!(report.dropped.get(&1000), Some(&1));
+    let tags = read_tags(&swf[8..], header_end(&swf[8..]).unwrap(), swf.len() - 8).unwrap();
+    assert_eq!(tags.iter().map(|t| t.0).collect::<Vec<_>>(), vec![9, 0]);
+}
+
+fn external(id: u32, w: u16, h: u16, file: &str) -> Vec<u8> {
+    let mut b = id.to_le_bytes().to_vec();
+    b.extend_from_slice(&1u16.to_le_bytes());
+    b.extend_from_slice(&w.to_le_bytes());
+    b.extend_from_slice(&h.to_le_bytes());
+    b.push(0);
+    b.push(file.len() as u8);
+    b.extend_from_slice(file.as_bytes());
+    b
+}
+
+struct OneImage;
+impl Sources for OneImage {
+    fn image(&mut self, i: &ExternalImage) -> Option<Rgba> {
+        (i.stem() == "Pic").then(|| Rgba { width: 4, height: 4, pixels: [200u8, 100, 50, 255].repeat(16) })
+    }
+    fn library_fonts(&mut self, _: &str) -> Option<BTreeMap<String, Vec<u8>>> {
+        None
+    }
+}
+
+#[test]
+fn an_external_image_becomes_lossless2_cropped_and_premultiplied() {
+    let b = body(&[tag(EXTERNAL_IMAGE2, &external(5, 2, 3, "dir\\Pic.tga"))]);
+    let (swf, report) = convert(8, &b, &BTreeMap::new(), &mut OneImage).unwrap();
+    assert!(report.images[0].1);
+    let tags = read_tags(&swf[8..], header_end(&swf[8..]).unwrap(), swf.len() - 8).unwrap();
+    let (code, l) = tags[0];
+    assert_eq!(code, BITS_LOSSLESS2);
+    assert_eq!(&l[..7], &[5, 0, 5, 2, 0, 3, 0]);
+    // first stored block's data: A, R, G, B (alpha 255 leaves the colour as it is)
+    assert_eq!(&l[7 + 7..7 + 11], &[255, 200, 100, 50]);
+}
+
+#[test]
+fn an_atlas_feeds_sub_images_only() {
+    let mut atlas = external(0, 4, 4, "Pic.png");
+    atlas[0..4].copy_from_slice(&[1, 0, 9, 0]); // atlas index 1 with the marker
+    let mut sub = Vec::new();
+    for v in [7u16, 1, 1, 1, 3, 2] {
+        sub.extend_from_slice(&v.to_le_bytes());
+    }
+    let b = body(&[tag(EXTERNAL_IMAGE2, &atlas), tag(SUB_IMAGE, &sub)]);
+    let (swf, report) = convert(8, &b, &BTreeMap::new(), &mut OneImage).unwrap();
+    assert_eq!(report.sub_images, 1);
+    let tags = read_tags(&swf[8..], header_end(&swf[8..]).unwrap(), swf.len() - 8).unwrap();
+    assert_eq!(tags.len(), 2);
+    assert_eq!(&tags[0].1[..7], &[7, 0, 5, 2, 0, 1, 0]);
+}
+
+#[test]
+fn a_sub_image_of_an_unknown_atlas_is_an_error() {
+    let mut sub = Vec::new();
+    for v in [7u16, 3, 0, 0, 1, 1] {
+        sub.extend_from_slice(&v.to_le_bytes());
+    }
+    assert!(convert(8, &body(&[tag(SUB_IMAGE, &sub)]), &BTreeMap::new(), &mut NoSources).is_err());
+}
+
+fn table() -> BTreeMap<String, String> {
+    load_localization(&[
+        ("Menu".into(), b"[Title]\nStart=\"Press Any Key\"\n; Skip=no\n".to_vec()),
+        ("PatchedMenu".into(), b"[Title]\nQuit=Leave\n".to_vec()),
+    ])
+}
+
+#[test]
+fn localization_reads_sections_quotes_and_patched_files() {
+    let t = table();
+    assert_eq!(t.get("menu.title.start").map(String::as_str), Some("Press Any Key"));
+    assert_eq!(t.get("menu.title.quit").map(String::as_str), Some("Leave"));
+    assert!(!t.contains_key("menu.title.skip"));
+    let mut utf16 = vec![0xFF, 0xFE];
+    for u in "[S]\nK=Vé\n".encode_utf16() {
+        utf16.extend_from_slice(&u.to_le_bytes());
+    }
+    let t2 = load_localization(&[("F".into(), utf16)]);
+    assert_eq!(t2.get("f.s.k").map(String::as_str), Some("Vé"));
+}
+
+#[test]
+fn tokens_in_push_strings_translate_and_jumps_are_re_measured() {
+    // Push "$Menu.Title.Start"; Jump +1 over one byte action (0x07 Stop); End.
+    let s = b"$Menu.Title.Start";
+    let mut push = vec![0u8];
+    push.extend_from_slice(s);
+    push.push(0);
+    let mut code = vec![0x96];
+    code.extend_from_slice(&(push.len() as u16).to_le_bytes());
+    code.extend_from_slice(&push);
+    code.extend_from_slice(&[0x99, 2, 0, 1, 0, 0x07, 0x06, 0x00]);
+    let mut counts = TextCounts::default();
+    let out = localize_actions(&code, &table(), &mut counts);
+    assert_eq!(counts.translated, 1);
+    let new_len = u16::from_le_bytes([out[1], out[2]]) as usize;
+    assert_eq!(&out[4..4 + 13], b"Press Any Key");
+    let jump = 3 + new_len;
+    assert_eq!(&out[jump..jump + 5], &[0x99, 2, 0, 1, 0]);
+}
+
+#[test]
+fn a_jump_into_the_middle_of_an_action_leaves_the_stream_alone() {
+    let s = b"$Menu.Title.Start";
+    let mut push = vec![0u8];
+    push.extend_from_slice(s);
+    push.push(0);
+    let mut code = vec![0x96];
+    code.extend_from_slice(&(push.len() as u16).to_le_bytes());
+    code.extend_from_slice(&push);
+    code.extend_from_slice(&[0x99, 2, 0, 2, 0, 0x96, 1, 0, 2, 0x00]);
+    let mut counts = TextCounts::default();
+    assert_eq!(localize_actions(&code, &table(), &mut counts), code);
+    assert_eq!(counts.script_skipped, 1);
+}
+
+#[test]
+fn aliases_come_from_sample_texts() {
+    let text = b"\0\0<p>$Body = My Font</p>\0";
+    let tags = vec![(EDIT_TEXT, &text[..])];
+    let a = font_aliases(&tags);
+    assert_eq!(a.get("My Font"), Some(&vec!["$Body".to_string()]));
+}
+
+/// A compacted font: one glyph 'A' with one contour of a horizontal line (kind 0, 12 bits) of +3.
+fn compacted() -> Vec<u8> {
+    let mut t = 9u16.to_le_bytes().to_vec();
+    t.extend_from_slice(b"Fnt\0");
+    let base_after_name = t.len();
+    // flags, nominal, ascent, descent, leading, count, size
+    for v in [0u16, 256, 10, 2] {
+        t.extend_from_slice(&v.to_le_bytes());
+    }
+    t.extend_from_slice(&(-1i16).to_le_bytes());
+    t.extend_from_slice(&1u32.to_le_bytes());
+    // glyph data: bounds 0,0,3,0 (si15 one byte each: v<<1), contours 1, move 0,0, edge word (1 edge)<<2, edge
+    let glyph = [0u8, 0, 6, 0, 2, 0, 0, 4 << 1, 0x30, 0x00];
+    t.extend_from_slice(&(glyph.len() as u32).to_le_bytes());
+    let data_at = t.len();
+    t.extend_from_slice(&glyph);
+    assert_eq!(data_at, base_after_name + 18);
+    t.extend_from_slice(&u16::from(b'A').to_le_bytes());
+    t.extend_from_slice(&5u16.to_le_bytes());
+    t.extend_from_slice(&((data_at - 2) as u32).to_le_bytes());
+    t
+}
+
+#[test]
+fn a_compacted_font_decodes_and_re_encodes() {
+    let f = decode_compacted_font(&compacted()).unwrap();
+    assert_eq!((f.id, f.name.as_str(), f.ascent, f.descent, f.leading), (9, "Fnt", 10, 2, -1));
+    assert_eq!(f.glyphs.len(), 1);
+    assert_eq!(f.glyphs[0].contours, vec![(0, 0, vec![Edge::Line(3, 0)])]);
+    assert_eq!(f.glyphs[0].bounds, (0, 0, 3, 0));
+    let d = define_font3(&f);
+    assert_eq!(&d[..4], &[9, 0, 0x8C, 1]);
+    assert_eq!(&d[4..8], b"\x03Fnt");
+    assert_eq!(u16::from_le_bytes([d[8], d[9]]), 1);
+}
+
+#[test]
+fn edge_word_bit_zero_is_skipped_not_guessed() {
+    let mut t = compacted();
+    let n = t.len();
+    // the edge word byte (8 with bit 0 set means a two-byte ui15; use a one-byte word with bit 0: 0b1)
+    let word_at = n - 8 - 3;
+    t[word_at] = 0x01 << 1 | 0; // keep a valid one-byte ui15 ...
+    t[word_at] = 0b0000_0010; // ui15 value 1: bit 0 of the value set
+    let f = decode_compacted_font(&t).unwrap();
+    assert_eq!(f.skipped, vec![u16::from(b'A')]);
+    assert!(f.glyphs[0].contours.is_empty());
+}
+
+struct FontLib;
+impl Sources for FontLib {
+    fn image(&mut self, _: &ExternalImage) -> Option<Rgba> {
+        None
+    }
+    fn library_fonts(&mut self, url: &str) -> Option<BTreeMap<String, Vec<u8>>> {
+        (url == "../lib.swf").then(|| BTreeMap::from([("$Body".to_string(), vec![1, 0, 0xAA, 0xBB])]))
+    }
+}
+
+#[test]
+fn a_font_only_import_is_inlined_with_its_name_exported() {
+    let mut imp = b"..\\lib.swf\0".to_vec();
+    imp.extend_from_slice(&[1, 0]);
+    imp.extend_from_slice(&1u16.to_le_bytes());
+    imp.extend_from_slice(&4u16.to_le_bytes());
+    imp.extend_from_slice(b"$Body\0");
+    let (swf, report) = convert(8, &body(&[tag(IMPORT_ASSETS2, &imp)]), &BTreeMap::new(), &mut FontLib).unwrap();
+    assert_eq!(report.inlined_fonts, vec![(4, "$Body".to_string(), "../lib.swf".to_string())]);
+    let tags = read_tags(&swf[8..], header_end(&swf[8..]).unwrap(), swf.len() - 8).unwrap();
+    assert_eq!(tags[0], (DEFINE_FONT3, &[4u8, 0, 0xAA, 0xBB][..]));
+    assert_eq!(tags[1].0, EXPORT_ASSETS);
+}
+
+#[test]
+fn an_import_the_caller_cannot_supply_is_kept_with_slashes() {
+    let mut imp = b"a\\b.swf\0".to_vec();
+    imp.extend_from_slice(&1u16.to_le_bytes());
+    imp.extend_from_slice(&4u16.to_le_bytes());
+    imp.extend_from_slice(b"X\0");
+    let (swf, _) = convert(8, &body(&[tag(IMPORT_ASSETS, &imp)]), &BTreeMap::new(), &mut NoSources).unwrap();
+    let tags = read_tags(&swf[8..], header_end(&swf[8..]).unwrap(), swf.len() - 8).unwrap();
+    assert!(tags[0].1.starts_with(b"a/b.swf\0"));
+}

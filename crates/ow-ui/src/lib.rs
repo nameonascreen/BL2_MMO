@@ -8,3 +8,5 @@
 //! own files and never edit this `lib.rs` (architecture section 2.3).
 
 pub mod movie;
+// BL2_MMO fork: the GFx-to-SWF converter (the host runs the player's own movies under Ruffle).
+pub mod gfx;
