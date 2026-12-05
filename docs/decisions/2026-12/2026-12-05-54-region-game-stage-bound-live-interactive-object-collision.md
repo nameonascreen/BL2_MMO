@@ -1,16 +1,14 @@
+## 2026-12-05: Region game stage bound live; interactive object collision natives and three host no-ops
+
 AI-assisted (Claude Code). BL2_MMO fork.
 
-# Region game stage bound live; interactive object collision natives and three host no-ops
-
-Date: 2026-12-05
-
-## Context
+### Context
 
 Loading Glacial_P as a new game (the menu's New Game destination) left 37 bring-up failures. The first stops on
 fast travel stations, interactive objects (chests, switches), behavior volumes and destructibles were unbound
 natives. Each fix below moved those actors' `PostBeginPlay` further on.
 
-## Decision
+### Decision
 
 - **`RegionDefinition.GetRegionGameStage(out GameStage, out AwesomeLevel, optional bool)`** is bound in the live
   world (`crates/ow-host/src/world/region_stage.rs`) over upstream's port of the routine
@@ -38,7 +36,7 @@ natives. Each fix below moved those actors' `PostBeginPlay` further on.
   - `WillowInteractiveObject.InitializeRBPhys`: no rigid-body layer. Its pair `TerminateRBPhys`, and the Perch and
     PopulationPoint versions, were already no-ops here.
 
-## Checks
+### Checks
 
 - `cargo build` on Linux and the Windows cross-build.
 - `cargo test -p ow-host -p ow-world`: 200 and 902 passed.
@@ -48,7 +46,7 @@ natives. Each fix below moved those actors' `PostBeginPlay` further on.
 
 UNVERIFIED in the running game: every rule above.
 
-## Not done (the next stops)
+### Not done (the next stops)
 
 - `WillowInteractiveObject.InitializeFromDefinition` reads `Engine.StaticMesh.BodySetup`. `StaticMesh` is an
   intrinsic class with no script declaration, so the VM cannot resolve the import: 67 failures on Sanctuary, 4 on
