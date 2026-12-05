@@ -190,6 +190,9 @@ pub struct Movies {
     time: f64,
     keys: Vec<(f64, String)>,
     shots: Option<(PathBuf, Vec<f64>)>,
+    /// Movies whose `Start` came before the device (the window opens after the world loads): owner, movie path and
+    /// paused, loaded on the first tick with a device ([`tick`]).
+    pending: Vec<(ObjRef, String, bool)>,
     /// What the bridge did, by kind, for the run report.
     pub counts: DetMap<String, usize>,
 }
@@ -281,6 +284,7 @@ pub fn install(vm: &mut Vm, gpu: Option<MovieGpu>, game: &Path) -> Result<(), Vm
         time: 0.0,
         keys,
         shots,
+        pending: Vec::new(),
         counts: DetMap::new(),
     })?;
     Ok(())
@@ -941,17 +945,29 @@ fn start(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let path = ow_vm::path_name::path_name(c.vm, info)?;
     let gpu = svc.borrow().gpu.clone();
     let Some(gpu) = gpu else {
-        svc.borrow_mut().count(format!("{path} not loaded (no device)"));
-        return Ok(Value::Bool(false));
+        // The window's device comes after the world loads, and the front end starts its first movie while loading.
+        // The start waits for the device and runs on the first tick that has one ([`tick`]); `Start` answers true as
+        // for a started movie (calls into it before then find no movie and answer None).
+        let mut s = svc.borrow_mut();
+        if !s.pending.iter().any(|(o, _, _)| *o == me) {
+            s.pending.push((me, path.clone(), paused));
+        }
+        s.count(format!("{path} waiting for the window's device"));
+        return Ok(Value::Bool(true));
     };
-    let url = match convert(c.vm, &path, 0) {
+    start_loaded(c.vm, &svc, &gpu, me, &path, paused)
+}
+
+/// Converts movie `path`, loads it for `me` with `gpu`, and counts the outcome; true once loaded.
+fn start_loaded(vm: &mut Vm, svc: &Rc<RefCell<Movies>>, gpu: &MovieGpu, me: ObjRef, path: &str, paused: bool) -> Result<Value, VmError> {
+    let url = match convert(vm, path, 0) {
         Ok(u) => u,
         Err(e) => {
             svc.borrow_mut().count(format!("{path} not loaded: {e}"));
             return Ok(Value::Bool(false));
         }
     };
-    let made = make_player(&svc, &gpu, me, &url, paused);
+    let made = make_player(svc, gpu, me, &url, paused);
     match made {
         Ok(()) => {
             // The `ext*` calls the first frames raised wait for the next movie call or tick (in the game they come from
@@ -1026,6 +1042,8 @@ fn make_player(svc: &Rc<RefCell<Movies>>, gpu: &MovieGpu, owner: ObjRef, url: &s
 fn close(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let me = this(c)?;
     let svc = service(c.vm)?;
+    // A start still waiting for the device is dropped.
+    svc.borrow_mut().pending.retain(|(o, _, _)| *o != me);
     if slot_of(&svc.borrow(), me).is_none() {
         return Ok(Value::None);
     }
@@ -1816,6 +1834,17 @@ pub fn tick(vm: &mut Vm, dt: f64) -> Result<(), VmError> {
         && let Some(g) = WINDOW_GPU.lock().ok().and_then(|mut g| g.take())
     {
         svc.borrow_mut().gpu = Some(g);
+    }
+    // The starts that waited for it.
+    let gpu = svc.borrow().gpu.clone();
+    if let Some(gpu) = gpu {
+        let pending = std::mem::take(&mut svc.borrow_mut().pending);
+        for (owner, path, paused) in pending {
+            if vm.space.heap.get(owner).is_err() {
+                continue;
+            }
+            start_loaded(vm, &svc, &gpu, owner, &path, paused)?;
+        }
     }
     let window_keys: Vec<(String, u8)> = WINDOW_KEYS.lock().map(|mut k| k.drain(..).collect()).unwrap_or_default();
     for (k, e) in window_keys {

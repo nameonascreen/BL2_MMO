@@ -30,3 +30,11 @@ The fork's changes stay described in `docs/fork/FORK_NOTES.md`.
 - The H4 walk passes: 3,562.2 uu, no start-solid tick.
 
 `ctest` and `tools/verify_packages.py` were not run (no C++ build in this workspace).
+
+**After the merge: the menu movies in the window.** Reported by the maintainer: `--map Menumap --play` in a window
+showed no movies and no main menu. The log said `UI_Frontend_Legal.FrontEnd_Legal not loaded (no device)`: the
+front end starts its first movie while the world loads, and the window (whose device the movies draw with) opens only
+after the load. `GFxMoviePlayer.Start` without a device now keeps the start pending and answers true; the first tick
+that has the window's device loads it (`crates/ow-host/src/world/movies.rs`); `Close` drops a pending start. Seen under
+a virtual display with software Vulkan: the legal movie waits, then plays. Headless runs, which have their device from
+the start, are unchanged (the lobby flow still travels on Continue).
