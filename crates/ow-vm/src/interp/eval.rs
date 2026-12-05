@@ -533,9 +533,13 @@ fn run(vm: &mut Vm, f: &mut Frame, script: &Code) -> Result<(), VmError> {
     if let Some(o) = state_object {
         pc = crate::states::resume_at(vm, o)?;
     }
+    // BL2_MMO fork: whether the next Case compares its value (set by a Switch and by a Case that did not match), so
+    // a Case reached by running on from a matched Case or a case body falls through without comparing (see op::CASE).
+    let mut case_compares = false;
     while pc < statements.len() && !f.returned {
         let s = &statements[pc];
         vm.tick()?;
+        let compares = std::mem::replace(&mut case_compares, false);
         if let Some(o) = state_object {
             crate::states::at_statement(vm, o, pc)?;
         }
@@ -563,16 +567,24 @@ fn run(vm: &mut Vm, f: &mut Frame, script: &Code) -> Result<(), VmError> {
             // 0x03 (`op::SWITCH_SIZED`, BL2_MMO fork): the switched value is its first child too.
             op::SWITCH | op::SWITCH_SIZED => {
                 f.switch_value = eval(vm, f, &s.kids[0], f.this)?;
+                case_compares = true;
                 pc += 1;
             }
+            // BL2_MMO fork: consecutive labels (`case 'Up': case 'Down': body`) compile to consecutive Case statements
+            // with no jump between them (WillowGFxLobbyLoadCharacter.HandleInputKey: four labels, then one body), so a
+            // Case reached by running on from a matched label or a case body falls through without comparing; only
+            // a Case reached from the Switch or from a label that did not match compares. Without this only the last
+            // label of a group ever ran its body. UNVERIFIED against the game's VM: read from the bytecode and from
+            // UnrealScript's documented fall-through.
             op::CASE => {
-                if s.words[0] == 0xFFFF {
-                    pc += 1; // default: always matches
+                if s.words[0] == 0xFFFF || !compares {
+                    pc += 1; // default, or falling through: always runs on
                 } else {
                     let value = eval(vm, f, &s.kids[0], f.this)?;
                     if same_value(&f.switch_value, &value) {
                         pc += 1;
                     } else {
+                        case_compares = true;
                         pc = target(f, script, s.words[0])?;
                     }
                 }

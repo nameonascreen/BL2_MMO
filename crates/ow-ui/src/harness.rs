@@ -31,6 +31,15 @@
 //! `Selection.getControllerFocusGroup(c)` answers 0, `Selection.getControllerMaskByFocusGroup(g)` 1 and
 //! `Selection.setControllerFocusGroup(c, g)` true. The game's CLIK focus handler sets focus only through them, so
 //! without them no list ever takes focus or keys.
+//!
+//! **Focus on hidden objects** (BL2_MMO fork; UNVERIFIED stand-in): Ruffle, like Flash Player, drops the focus when
+//! the focused object is hidden (`_visible = false`) and tells `Selection`'s listeners that focus moved to nothing.
+//! The game's lists hide every row and show them again on each refresh (the Load Character list does it on every
+//! selection change), and with that drop its CLIK focus handler clears the row's `focused` flag each time, so the
+//! row is focused again, the movie calls `FocusOn`, the script refreshes, and the loop never ends (seen headless on
+//! the Load Character screen, 2026-12-05). The real game does not loop there, which suggests Scaleform keeps the
+//! focus. So `Selection.addListener` is wrapped: a listener's `onSetFocus(old, null)` is not passed on while `old`
+//! is hidden. Ruffle's own focus is still dropped; the CLIK handler's record of it is not.
 
 struct Asm {
     code: Vec<u8>,
@@ -424,11 +433,114 @@ fn level0_new(a: &mut Asm, name: &str, class: &str) {
     a.o(SET_MEMBER);
 }
 
+/// `function (params...) { body }` pushed as a value (`DefineFunction` with an empty name).
+fn define_function(a: &mut Asm, params: &[&str], body: &[u8]) {
+    let mut def = vec![0u8];
+    def.extend_from_slice(&(params.len() as u16).to_le_bytes());
+    for p in params {
+        def.extend(p.bytes());
+        def.push(0);
+    }
+    def.extend_from_slice(&(body.len() as u16).to_le_bytes());
+    a.op(DEFINE_FUNCTION, &def);
+    a.code.extend_from_slice(body);
+}
+
+/// Pushes `this[name].apply(this, arguments)` with `this` the variable `owner` (`"this"` in a method).
+fn apply_with_arguments(a: &mut Asm, owner: &str, name: &str) {
+    a.s("arguments");
+    a.o(GET_VAR);
+    a.s(owner);
+    a.o(GET_VAR);
+    a.push(&[P::Int(2)]);
+    a.s(owner);
+    a.o(GET_VAR);
+    a.s(name);
+    a.o(GET_MEMBER);
+    a.s("apply");
+    a.o(CALL_METHOD);
+}
+
+/// The body of a listener's wrapped `onSetFocus(o, n, c)`: focus lost to nothing because `o` was just hidden is not
+/// passed on (module notes, "Focus on hidden objects"); anything else goes to the listener's own `__owOnSetFocus`.
+fn kept_focus_body() -> Vec<u8> {
+    let mut a = Asm::new();
+    a.s("n");
+    a.o(GET_VAR);
+    a.push(&[P::Null]);
+    a.o(EQUALS2);
+    a.o(NOT);
+    a.branch(IF, "pass");
+    a.s("o");
+    a.o(GET_VAR);
+    a.s("_visible");
+    a.o(GET_MEMBER);
+    a.push(&[P::Bool(false)]);
+    a.o(EQUALS2);
+    a.o(NOT);
+    a.branch(IF, "pass");
+    a.push(&[P::Null]);
+    a.o(RETURN);
+    a.label("pass");
+    apply_with_arguments(&mut a, "this", "__owOnSetFocus");
+    a.o(RETURN);
+    a.bytes()
+}
+
+/// The stand-in `Selection.addListener(l)`: `l.onSetFocus` wrapped once (`kept_focus_body`), then the original
+/// (`Selection.__owAdd`) called.
+fn add_listener_body() -> Vec<u8> {
+    let mut a = Asm::new();
+    // if (typeof l.onSetFocus != "function" || l.__owOnSetFocus != undefined) goto add
+    a.s("l");
+    a.o(GET_VAR);
+    a.s("onSetFocus");
+    a.o(GET_MEMBER);
+    a.o(TYPEOF);
+    a.s("function");
+    a.o(EQUALS2);
+    a.o(NOT);
+    a.branch(IF, "add");
+    a.s("l");
+    a.o(GET_VAR);
+    a.s("__owOnSetFocus");
+    a.o(GET_MEMBER);
+    a.push(&[P::Null]);
+    a.o(EQUALS2);
+    a.o(NOT);
+    a.branch(IF, "add");
+    // l.__owOnSetFocus = l.onSetFocus; l.onSetFocus = function (o, n, c) { ... };
+    a.s("l");
+    a.o(GET_VAR);
+    a.s("__owOnSetFocus");
+    a.s("l");
+    a.o(GET_VAR);
+    a.s("onSetFocus");
+    a.o(GET_MEMBER);
+    a.o(SET_MEMBER);
+    a.s("l");
+    a.o(GET_VAR);
+    a.s("onSetFocus");
+    define_function(&mut a, &["o", "n", "c"], &kept_focus_body());
+    a.o(SET_MEMBER);
+    a.label("add");
+    apply_with_arguments(&mut a, "Selection", "__owAdd");
+    a.o(RETURN);
+    a.bytes()
+}
+
 fn frame_script(movie: &str) -> Vec<u8> {
     let mut a = Asm::new();
     // The bridge's own storage, and the movie's external calls routed through it (module notes).
     level0_new(&mut a, "__owargs", "Array");
     level0_new(&mut a, "__ow", "Object");
+    // ASSetPropFlags(ExternalInterface, "call", 0, 4): `call` is read-only in Ruffle (as in Flash Player), so without
+    // clearing that the assignment below did nothing and the movie's calls reached the host unrouted.
+    a.push(&[P::Int(4), P::Int(0), P::Str("call")]);
+    a.ext_interface();
+    a.push(&[P::Int(4), P::Str("ASSetPropFlags")]);
+    a.o(CALL_FUNCTION);
+    a.o(POP);
     a.s("_level0");
     a.o(GET_VAR);
     a.s("__owcall");
@@ -459,6 +571,21 @@ fn frame_script(movie: &str) -> Vec<u8> {
     constant_function(&mut a, &["Selection"], "getControllerFocusGroup", P::Int(0));
     constant_function(&mut a, &["Selection"], "getControllerMaskByFocusGroup", P::Int(1));
     constant_function(&mut a, &["Selection"], "setControllerFocusGroup", P::Bool(true));
+    // Focus kept by a hidden object (module notes): Selection.__owAdd = Selection.addListener;
+    // Selection.addListener = function (l) { ... };
+    a.s("Selection");
+    a.o(GET_VAR);
+    a.s("__owAdd");
+    a.s("Selection");
+    a.o(GET_VAR);
+    a.s("addListener");
+    a.o(GET_MEMBER);
+    a.o(SET_MEMBER);
+    a.s("Selection");
+    a.o(GET_VAR);
+    a.s("addListener");
+    define_function(&mut a, &["l"], &add_listener_body());
+    a.o(SET_MEMBER);
     a.push(&[P::Str(movie), P::Str("_level1")]);
     a.op(GET_URL2, &[0]);
     let body = callback_body();

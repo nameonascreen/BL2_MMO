@@ -238,3 +238,14 @@ game's own Load Character screen; picking one loads its class, level, experience
 missions). The game re-saves a character right after loading it: the host keeps a `.owbak` copy of each file before
 its first overwrite in a run and checks every written file reads back. Saves of DLC classes show the game's "Unloadable
 Save Data" dialog until the host scans the `DLC` folders.
+
+## 2026-12-05: Load Character works end to end in the menus
+
+AI-assisted (Claude Code). BL2_MMO fork. Decision 2026-12-05-02.
+
+Up / Down move the Load Character list, and picking a character loads it and returns to the main menu with
+**Continue** and the character in the party panel. The installed DLC folders are scanned, so DLC characters (a
+Mechromancer) list, load and reach the game's playthrough choice; "Create New" rows appear for the DLC classes too.
+Correction to the section above: the game does not re-save the loaded `.sav`; it writes a backup copy next to it,
+`<file>.sav.bak` (read from script), which the host now does too. Not yet: Continue into a map, and skills, gear and
+missions from the save.

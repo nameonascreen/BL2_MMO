@@ -221,6 +221,33 @@ fn file_id(path: &Path) -> i32 {
         .unwrap_or(-1)
 }
 
+/// A save's `PlayerSaveData` fields (the list's and `EndLoadGame`'s `LoadInfo.CharacterData`), `file` its path as given.
+fn save_data_values(
+    file: &str,
+    path: &std::path::Path,
+    s: &ow_save::model::SaveSummary,
+    def: Option<ObjRef>,
+    character: &str,
+) -> Vec<(&'static str, Value)> {
+    let id = if s.save_id > 0 { s.save_id } else { file_id(path) };
+    vec![
+        ("ExpPoints", Value::Int(s.exp)),
+        ("SaveGameFileId", Value::Int(id)),
+        ("LastSaveDate", Value::string(&s.last_saved)),
+        ("TotalPlayTime", Value::Int(s.play_time)),
+        ("LastVisitedTeleporter", Value::string(&s.teleporter)),
+        ("PlaythroughsCompleted", Value::Int(s.playthroughs_completed)),
+        ("UICharacterName", Value::string(&s.name)),
+        ("ExpLevel", Value::Int(s.level)),
+        ("CharacterName", Value::string(character)),
+        ("PlayerClassDefName", Value::string(&s.class)),
+        ("FilePath", Value::string(file)),
+        // A class the install's scanned packages do not hold (a DLC class: the host does not scan the DLC folders
+        // yet) marks the save as an unloaded DLC character, which the script refuses to load.
+        ("bIsUnloadedDlcCharacter", Value::Bool(def.is_none())),
+    ]
+}
+
 fn get_save_game_list(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let prefix = str_arg(c, 2);
     let svc = service(c.vm)?;
@@ -267,27 +294,7 @@ fn begin_get_data(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         };
         let (def, character) = class_def(c.vm, &s.class);
         let Some(kind) = &kind else { break };
-        let id = if s.save_id > 0 { s.save_id } else { file_id(&path) };
-        let v = build_struct(
-            c.vm,
-            kind,
-            &[
-                ("ExpPoints", Value::Int(s.exp)),
-                ("SaveGameFileId", Value::Int(id)),
-                ("LastSaveDate", Value::string(&s.last_saved)),
-                ("TotalPlayTime", Value::Int(s.play_time)),
-                ("LastVisitedTeleporter", Value::string(&s.teleporter)),
-                ("PlaythroughsCompleted", Value::Int(s.playthroughs_completed)),
-                ("UICharacterName", Value::string(&s.name)),
-                ("ExpLevel", Value::Int(s.level)),
-                ("CharacterName", Value::string(&character)),
-                ("PlayerClassDefName", Value::string(&s.class)),
-                ("FilePath", Value::string(&f)),
-                // A class the install's scanned packages do not hold (a DLC class: the host does not scan the DLC
-                // folders yet) marks the save as an unloaded DLC character, which the script refuses to load.
-                ("bIsUnloadedDlcCharacter", Value::Bool(def.is_none())),
-            ],
-        );
+        let v = build_struct(c.vm, kind, &save_data_values(&f, &path, &s, def, &character));
         if let Some(v) = v {
             list.push(v);
         }
@@ -349,7 +356,28 @@ fn end_load(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let s = ow_save::model::SaveSummary::of(&m);
     let class = c.vm.find_class("WillowGame.PlayerSaveGame")?;
     let save = ow_vm::interp::instantiate_from_defaults(c.vm, class)?;
-    let (def, _) = class_def(c.vm, &s.class);
+    let (def, character) = class_def(c.vm, &s.class);
+    // The out `LoadInfo`: its `CharacterData` the file's list entry. `WillowPlayerController.OnLoadSaveGame` reads
+    // `CharacterData.FilePath`: after a load it saves the character to that path plus ".bak" (the game's own backup
+    // copy; the loaded file itself is not rewritten), and after a failed read it loads that ".bak" instead.
+    let load_info = c.vm.function(c.function).and_then(|d| d.params.get(1)).map(|p| p.kind.clone());
+    let data_kind = match load_info {
+        Some(PropKind::Struct(ty)) => c.vm.space.classes.struct_layout(ty).and_then(|layout| {
+            layout
+                .fields()
+                .find(|(_, d)| c.vm.space.names.text(d.name).eq_ignore_ascii_case("CharacterData"))
+                .map(|(_, d)| (ty, d.kind.clone()))
+        }),
+        _ => None,
+    };
+    if let Some((ty, data_kind)) = data_kind {
+        let file = path.display().to_string();
+        if let Some(data) = build_struct(c.vm, &data_kind, &save_data_values(&file, &path, &s, def, &character))
+            && let Some(info) = build_struct(c.vm, &PropKind::Struct(ty), &[("CharacterData", data)])
+        {
+            c.set_out(1, info)?;
+        }
+    }
     write(c.vm, save, "PlayerClassDefinition", Value::Object(def))?;
     write(c.vm, save, "ExpLevel", Value::Int(s.level))?;
     write(c.vm, save, "ExpPoints", Value::Int(s.exp))?;

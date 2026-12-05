@@ -540,6 +540,11 @@ fn step(world: &mut World, frame: &mut WorldFrame, dt: f32) {
             {
                 frame.kismet.extend(sv.lines());
             }
+            if let Some(st) = world.vm.service::<stand_in::StandIns>()
+                && let Ok(st) = st.try_borrow()
+            {
+                frame.kismet.extend(st.lines());
+            }
             if let Some(f) = world.vm.service::<ow_world::fork_spawn::SpawnFallbacks>() {
                 if let Ok(f) = f.try_borrow() {
                     frame.kismet.extend(f.lines());
@@ -1180,11 +1185,36 @@ pub fn play_balance() -> Result<BalanceState, String> {
     Ok(BalanceState::new(snapshot))
 }
 
+/// The package store over `cooked` and, in Off (BL2_MMO fork), each of the install's DLC folders
+/// (`<game>/DLC/<name>`, in name order), listed after the base game's packages so the base game's scan order is
+/// unchanged. The game mounts its DLC through `WillowDlc.ini`; this host lists every installed DLC's packages, so a
+/// DLC class or map (a Mechromancer save's class definition) is found by name (UNVERIFIED: licensing is not read; the
+/// DLC natives answer "licensed").
+fn installed_packages(cooked: &std::path::Path, mode: ParityMode) -> Result<ow_package::PackageStore, String> {
+    let mut store = ow_package::PackageStore::open(cooked.to_path_buf()).map_err(|e| e.to_string())?;
+    if mode == ParityMode::Off
+        && let Some(game) = cooked.parent().and_then(std::path::Path::parent)
+    {
+        let mut dlcs: Vec<PathBuf> = std::fs::read_dir(game.join("DLC"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        dlcs.sort();
+        for dlc in dlcs {
+            store.add_root(dlc).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(store)
+}
+
 /// A world over the store at `cooked` in `mode` with `map` loaded: the Core natives, the behavior handlers, and in
 /// Off the INT localization roots of the install (as `ow-cli --slice-run` builds its VM). Runs on the world thread.
 pub fn build_installed(cooked: PathBuf, map: String, mode: ParityMode) -> Result<(World, LoadSummary), String> {
     let started = Instant::now();
-    let defs = DefStore::open(cooked.clone(), IdentityPolicy::FirstInScanOrder, mode).map_err(|e| e.to_string())?;
+    let defs = DefStore::new(installed_packages(&cooked, mode)?, IdentityPolicy::FirstInScanOrder, mode);
     let attrs = AttributeSystem::standard().map_err(|e| e.to_string())?;
     let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(attrs), mode);
     ow_vm::natives_core::register(&mut vm).map_err(|e| e.to_string())?;
@@ -1207,6 +1237,7 @@ pub fn build_installed(cooked: PathBuf, map: String, mode: ParityMode) -> Result
         movies::register(&mut world.vm).map_err(|e| e.to_string())?;
         travel::register(&mut world.vm).map_err(|e| e.to_string())?;
         saves::register(&mut world.vm).map_err(|e| e.to_string())?;
+        stand_in::register(&mut world.vm).map_err(|e| e.to_string())?;
     }
     // The fork: the CLI map route's set-up before the load (Off only; `bringup`).
     let mut bring = bringup::BringUpReport::default();
@@ -1248,6 +1279,7 @@ pub mod matinee;
 pub mod movies;
 pub mod travel;
 pub mod saves;
+pub mod stand_in;
 
 #[cfg(test)]
 mod tests;

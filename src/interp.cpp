@@ -820,9 +820,14 @@ struct Interp {
                 ++pc;
             } else break;
         }
+        // BL2_MMO fork: whether the next Case compares (set by a Switch and by a Case that did not match); a Case reached by
+        // running on from a matched label or a case body falls through (the Rust port's op::CASE notes; UNVERIFIED).
+        bool caseCompares = false;
         while (pc < statements.size() && !f.returned) {
             const Expr& s = statements[pc];
             tick();
+            const bool compares = caseCompares;
+            caseCompares = false;
             switch (s.op) {
             case script::EX_EndOfScript: return;
             case script::EX_Stop: return;
@@ -843,11 +848,13 @@ struct Interp {
             case script::EX_Switch:
             case script::EX_StateVariable:  // BL2_MMO fork: 0x03 decodes as a sized switch (census-fitted)
                 f.switchValue = eval(s.kids.at(0), f, f.self);
+                caseCompares = true;
                 ++pc;
                 continue;
             case script::EX_Case: {
-                if (s.words.at(0) == 0xFFFF) { ++pc; continue; }          // default: always matches
+                if (s.words.at(0) == 0xFFFF || !compares) { ++pc; continue; }  // default, or falling through
                 if (sameValue(f.switchValue, eval(s.kids.at(0), f, f.self))) { ++pc; continue; }
+                caseCompares = true;
                 pc = target(f, s.words.at(0));
                 continue;
             }

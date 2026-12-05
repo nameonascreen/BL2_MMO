@@ -175,6 +175,8 @@ pub struct PackageStore {
     global_file_loads: FixedHashMap<String, usize>,
     check: Option<ResolveCheck>,
     check_log: Vec<String>,
+    /// More package trees after the root's (BL2_MMO fork: the install's DLC folders), each listed after it.
+    extra_roots: Vec<PathBuf>,
 }
 
 impl PackageStore {
@@ -237,6 +239,15 @@ impl PackageStore {
         self.global_files.clear();
         let mut found = Vec::new();
         walk(&self.root, &mut found);
+        found.sort_by(|a, b| path_order(a, b));
+        // BL2_MMO fork: each extra tree's files after the root's, in its own sorted order, so the root's scan order
+        // (and every first-in-scan-order identity it settles) is unchanged by them.
+        for extra in &self.extra_roots {
+            let mut more = Vec::new();
+            walk(extra, &mut more);
+            more.sort_by(|a, b| path_order(a, b));
+            found.extend(more);
+        }
         for path in found {
             let path = lexically_normal(&path);
             let stem = path
@@ -249,11 +260,25 @@ impl PackageStore {
                 .push(path.clone());
             self.indexed.push(path);
         }
-        self.indexed.sort_by(|a, b| path_order(a, b));
-        for paths in self.by_name.values_mut() {
-            paths.sort_by(|a, b| path_order(a, b));
+        if self.extra_roots.is_empty() {
+            self.indexed.sort_by(|a, b| path_order(a, b));
+            for paths in self.by_name.values_mut() {
+                paths.sort_by(|a, b| path_order(a, b));
+            }
         }
         Ok(())
+    }
+
+    /// BL2_MMO fork: adds another package tree (an install's DLC content folder), listed after the root's and after
+    /// trees added before it, then lists everything again ([`scan`](Self::scan)). A folder that is not there is
+    /// skipped. With no extra tree the store is exactly as before.
+    pub fn add_root(&mut self, dir: PathBuf) -> Result<(), StoreError> {
+        if !std::fs::metadata(&dir).is_ok_and(|m| m.is_dir()) {
+            return Ok(());
+        }
+        let dir = std::path::absolute(&dir).unwrap_or(dir);
+        self.extra_roots.push(lexically_normal(&dir));
+        self.scan()
     }
 
     /// Every package file of the tree, in the order the global fallback tries them.
@@ -1538,6 +1563,28 @@ mod tests {
             Ordering::Equal
         );
         assert_eq!(merge(&[1, 4, 6], &[2, 4, 9]), [1, 2, 4, 4, 6, 9]);
+    }
+
+    /// BL2_MMO fork: an added tree's files come after the root's, and its packages load by name.
+    #[test]
+    fn an_added_root_is_listed_after_the_root_and_loads_by_name() {
+        let tree = Tree::new("extra_root");
+        tree.write("base/Z.upk", &package(&[], &[("X", 0)]));
+        tree.write("dlc/A_SF.upk", &package(&[], &[("Y", 0)]));
+        let mut store = PackageStore::open(tree.0.join("base")).unwrap();
+        store.add_root(tree.0.join("missing")).unwrap();
+        assert_eq!(store.scan_order().len(), 1, "a missing folder adds nothing");
+        store.add_root(tree.0.join("dlc")).unwrap();
+        let names: Vec<String> = store
+            .scan_order()
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["Z.upk", "A_SF.upk"], "the root's file first although A sorts before Z");
+        let a = store.load(&PackageName::parse("A_SF").unwrap()).unwrap();
+        assert_eq!(store.get(a).name, "A_SF");
+        store.scan().unwrap();
+        assert_eq!(store.scan_order().len(), 2, "a rescan keeps the added tree");
     }
 
     #[test]

@@ -292,6 +292,37 @@ fn fixture() -> Fixture {
             Some(pick(ids, second, default).0)
         },
     );
+    // BL2_MMO fork. PickPair(n): switch (n) { case 1: case 2: return 12; case 3: return 30; default: return 0 }, the two
+    // labels consecutive Case statements with no jump between them (as the game's compiler writes them).
+    let pick_pair = |ids: &FunctionIds, second: u16, third: u16, default: u16| -> (Asm, u16, u16, u16) {
+        let n = ids.get("N");
+        let mut a = Asm::new();
+        a.stmt().raw(&[0x05]).reference(n).raw(&[1]).local(n);
+        a.stmt().raw(&[0x0A]).w(second).int_const(1);
+        let at_second = a.here() as u16;
+        a.stmt().raw(&[0x0A]).w(third).int_const(2);
+        a.stmt().raw(&[0x04]).int_const(12);
+        let at_third = a.here() as u16;
+        a.stmt().raw(&[0x0A]).w(default).int_const(3);
+        a.stmt().raw(&[0x04]).int_const(30);
+        let at_default = a.here() as u16;
+        a.stmt().raw(&[0x0A]).w(0xFFFF);
+        a.stmt().raw(&[0x04]).int_const(0);
+        a.end();
+        (a, at_second, at_third, at_default)
+    };
+    t.function(
+        foo,
+        "PickPair",
+        &[param("Int", "N", 0)],
+        Some(("Int", 0)),
+        &[],
+        &spec(SCRIPT, "PickPair"),
+        |ids| {
+            let (_, second, third, default) = pick_pair(ids, 0, 0, 0);
+            Some(pick_pair(ids, second, third, default).0)
+        },
+    );
     // Virtual dispatch: Foo.Get() = 1, Bar.Get() = 2, Foo.CallGet() = VirtualFunction Get.
     for (owner, value) in [(foo, 1), (bar, 2)] {
         t.function(
@@ -1528,6 +1559,13 @@ fn jumps_and_switch() {
         r.on("Core.Foo", "Core.Foo.Pick2", vec![Value::Bool(true)]),
         Value::Int(1)
     );
+    // BL2_MMO fork: consecutive labels share their body (both, not only the last).
+    for (n, want) in [(1, 12), (2, 12), (3, 30), (4, 0)] {
+        assert_eq!(
+            r.on("Core.Foo", "Core.Foo.PickPair", vec![Value::Int(n)]),
+            Value::Int(want)
+        );
+    }
     assert_eq!(
         r.on("Core.Foo", "Core.Foo.Pick2", vec![Value::Bool(false)]),
         Value::Int(2)

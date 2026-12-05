@@ -720,7 +720,15 @@ fn dispatch(vm: &mut Vm) -> Result<(), VmError> {
             }
             svc.borrow_mut().count(format!("ext call {name}"));
             if std::env::var_os("OW_MENU_TRACE").is_some() {
-                eprintln!("ext {name} {}", stored.as_deref().unwrap_or(""));
+                let detail = match &stored {
+                    Some(base) => format!(
+                        "{:?}",
+                        ow(vm, owner, vec![Ext::String(format!("{base}.1")), Ext::String("get".into()), Ext::String("_target".into())])?
+                    ),
+                    None => format!("{args:?}"),
+                };
+                let detail: String = detail.chars().take(200).collect();
+                eprintln!("ext {name} {} {detail}", stored.as_deref().unwrap_or(""));
             }
             svc.borrow_mut().handling.push(name.clone());
             let r = vm.call(f, Some(target), values);
@@ -1479,6 +1487,28 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     if let Ok(id) = vm.find_function("GFxUI.GFxMoviePlayer.GetVariableObject") {
         vm.replace_native_for(id, std::rc::Rc::new(get_variable_object))?;
     }
+    // WillowGFxMovie3D.FocusOn(Thing): `ow-world` stops on a set `Thing` (it hosts no movie). With the movie's own
+    // calls now reaching script with their objects (the front end's lists call FocusOn on every row change), this
+    // host keeps the note's stored target and leaves the offset at zero: the flat presentation draws no 3D plane to
+    // move (NATIVE_GFX_BRIDGE.md, "WillowGFxMovie3D.FocusOn": "a no-op is safe for the flat Ruffle presentation").
+    if let Ok(id) = vm.find_function("WillowGame.WillowGFxMovie3D.FocusOn") {
+        vm.replace_native_for(
+            id,
+            std::rc::Rc::new(|c: &mut NativeCall<'_>| {
+                let movie = this(c)?;
+                let thing = c.arg(0)?.clone();
+                write(c.vm, movie, "FocusObject", thing)?;
+                let class = c.vm.space.heap.get(movie)?.class;
+                if let Some(p) = c.vm.space.prop(class, "FocusOffset")
+                    && let Some(kind) = c.vm.space.classes.decl(p).map(|d| d.kind.clone())
+                {
+                    let zero = c.vm.space.classes.zero_value(&kind);
+                    c.vm.space.write(movie, PropAddr::scalar(p), zero)?;
+                }
+                Ok(Value::None)
+            }),
+        )?;
+    }
     // ResolveDataStoreMarkup(Markup): not read; the markup kinds the front end passes resolved
     // (`ow_ui::gfx::resolve_markup`: key aliases from the install's default game settings, `<Strings:...>` from its
     // localization); any other markup is left as it is (UNVERIFIED).
@@ -1899,6 +1929,10 @@ pub fn key(vm: &mut Vm, name: &str, event: u8) -> Result<(), VmError> {
         if let Some(f) = vm.find_method(class, &fname, state)? {
             let key = vm.space.names.intern(name);
             let r = vm.call(f, Some(target), vec![Value::Int(0), Value::Name(key), Value::Byte(event)]);
+            if std::env::var_os("OW_MENU_TRACE").is_some() {
+                let path = vm.function(f).map(|d| d.path.as_str().to_string()).unwrap_or_default();
+                eprintln!("key {name} {event} -> {path}: {:?}", r.as_ref().map(|r| &r.ret).map_err(|e| e.to_string()));
+            }
             svc.borrow_mut().count(format!("key {name} {} to {fname}", if event == 0 { "pressed" } else { "released" }));
             match r {
                 Ok(r) if matches!(r.ret, Value::Bool(true)) => handled = true,
