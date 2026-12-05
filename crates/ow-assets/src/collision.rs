@@ -186,6 +186,23 @@ pub fn read_body_setup(package: &Package, index: i32) -> Result<BodyCollision, C
     })
 }
 
+/// A volume's `BrushComponent` export `index` of `package`: the convex hulls of its tagged `BrushAggGeom` (the same
+/// `KAggregateGeom` layout as a body's `AggGeom`; `tools/collision_volumes.py`), in the actor's space. Tags start at
+/// the component prefix (8). Spheres and capsules refuse it, as for a body; no `BrushAggGeom` gives no hull.
+/// BL2_MMO fork.
+pub fn read_brush_aggregate(package: &Package, index: i32) -> Result<BodyCollision, CollisionError> {
+    let mut typer = SchemaTyper::new_empty();
+    typer
+        .add_text(COLLISION_ARRAYS)
+        .map_err(|e| CollisionError::Malformed(format!("schema: {e}")))?;
+    let tagged = props::read_tagged(package, index, 8, &typer)?;
+    let hulls = match tagged.entries.iter().find(|e| e.name == "BrushAggGeom") {
+        None => Vec::new(),
+        Some(entry) => aggregate(&entry.value)?,
+    };
+    Ok(BodyCollision { path: package.path_of(index)?, hulls })
+}
+
 /// The fields of a struct value, or an error naming `what`.
 fn fields<'v>(value: &'v PropValue, what: &str) -> Result<&'v [PropEntry], CollisionError> {
     match value {

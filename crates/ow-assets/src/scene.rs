@@ -501,6 +501,9 @@ pub struct Scene {
     /// Each level's root BSP model (its outer the persistent level), its polygons or why they did not read
     /// ([`crate::bsp`], BL2_MMO fork).
     pub bsp: OrderedMap<ExportKey, Result<crate::bsp::BspModel, String>>,
+    /// Placed actors of a blocking-family volume class (the class name ends in `BlockingVolume`), with that class
+    /// (BL2_MMO fork; read by `movement::level`).
+    pub blocking_volumes: OrderedMap<ExportKey, String>,
     /// By level index (into [`Scene::levels`]), for each level with any model export.
     pub models: OrderedMap<u32, LevelModels>,
     pub gaps: Vec<Gap>,
@@ -522,6 +525,7 @@ impl Scene {
             lights: OrderedMap::new(),
             terrains: OrderedMap::new(),
             bsp: OrderedMap::new(),
+            blocking_volumes: OrderedMap::new(),
             models: OrderedMap::new(),
             gaps: Vec::new(),
         }
@@ -978,6 +982,10 @@ impl Loader<'_> {
                         ),
                     });
                 }
+            } else if class.rsplit('.').next().is_some_and(|n| n.ends_with("BlockingVolume")) {
+                // A blocking-family volume (`tools/collision_volumes.py` `is_blocking_family`), read by the
+                // collision build (BL2_MMO fork).
+                self.scene.blocking_volumes.insert(key, class);
             }
         }
         Ok(())

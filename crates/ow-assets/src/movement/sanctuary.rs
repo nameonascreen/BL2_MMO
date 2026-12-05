@@ -250,6 +250,14 @@ fn census_text(out: &mut String, c: &CollisionCensus) {
     for (reason, n) in c.bsp_refused.iter() {
         let _ = writeln!(out, "  BSP refused: {n} x {reason}");
     }
+    let _ = writeln!(
+        out,
+        "  blocking volumes (BL2_MMO fork): {} blocking ({} hulls), {} not blocking, {} dynamic left out",
+        c.volumes_blocking, c.volume_hulls, c.volumes_not_blocking, c.volumes_dynamic
+    );
+    for (reason, n) in c.volumes_refused.iter() {
+        let _ = writeln!(out, "  volume refused: {n} x {reason}");
+    }
     let beyond = c
         .brushes_refused
         .get(super::collide::BrushError::OutOfBounds.to_string().as_str())

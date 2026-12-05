@@ -15,12 +15,15 @@
 //!   matrix and scale, `frame::Affine::from_ue3_matrix`), then made a [`Brush`]. An affine map keeps a hull convex.
 //! - **Not yet** (each a census line, none replaced by a guess): a mesh with no body (the game's per-polygon
 //!   collision of such a mesh is not read; `prepare_level.py`'s two named triangle stand-ins are not applied),
-//!   the BSP of volume-owned models, and blocking
+//!   the BSP of volume-owned models (their collision is the volume's aggregate, below), and the live state of dynamic
+//!   blocking
 //!   volumes (`tools/collision_volumes.py` is not ported; their placement in the scene is not read either).
 //! - **Terrain** (BL2_MMO fork, decision 2026-12-05-10): each terrain actor's height field ([`crate::terrain`]); each
 //!   cell's two triangles become prisms [`TERRAIN_DEPTH`] deep. A terrain that does not read is a census line.
 //! - **BSP** (BL2_MMO fork, decision 2026-12-05-12): each level's root model ([`crate::bsp`]); each polygon's triangles
 //!   become prisms [`BSP_DEPTH`] deep behind the plane.
+//! - **Blocking volumes** (BL2_MMO fork, decision 2026-12-05-13): each static blocking volume's brush aggregate at its
+//!   location.
 
 use crate::collision::{BodyCollision, read_body_setup};
 use ow_core::{DetMap, NotYet};
@@ -85,6 +88,13 @@ pub struct CollisionCensus {
     pub bsp_models_read: usize,
     pub bsp_triangles: usize,
     pub bsp_refused: DetMap<String, usize>,
+    /// Blocking-family volumes (BL2_MMO fork): placed as blocking, their hulls, not blocking by their flags, dynamic
+    /// (left out: Kismet may switch them), refused by reason.
+    pub volumes_blocking: usize,
+    pub volume_hulls: usize,
+    pub volumes_not_blocking: usize,
+    pub volumes_dynamic: usize,
+    pub volumes_refused: DetMap<String, usize>,
     /// The parts no collision is read for yet.
     pub not_yet: Vec<(String, u64, NotYet)>,
 }
@@ -258,6 +268,41 @@ pub fn build(scene: &Scene, defs: &mut DefStore, space: &mut ObjectSpace) -> Lev
             }
         }
     }
+    // Blocking volumes (BL2_MMO fork, decision 2026-12-05-13; a port of `tools/collision_volumes.py`): each placed
+    // volume of a blocking-family class whose flags `bCollideActors` and `bBlockActors` are both true (class defaults
+    // through the definition store) has its brush component's `BrushAggGeom` hulls placed at its `Location`. A volume
+    // that tags `Rotation`, `DrawScale`, `DrawScale3D` or `PrePivot` is refused (the brush transform's order is not
+    // read); a `DynamicBlockingVolume` is left out (Kismet may switch it; its live state is not observed). UNVERIFIED.
+    for (key, class) in scene.blocking_volumes.iter() {
+        let Some(level) = scene.levels.get(key.level as usize) else { continue };
+        if class.rsplit('.').next() == Some("DynamicBlockingVolume") {
+            census.volumes_dynamic = census.volumes_dynamic.saturating_add(1);
+            continue;
+        }
+        match volume_hulls(scene, defs, space, *key) {
+            Ok(None) => census.volumes_not_blocking = census.volumes_not_blocking.saturating_add(1),
+            Ok(Some((location, hulls))) => {
+                census.volumes_blocking = census.volumes_blocking.saturating_add(1);
+                for hull in &hulls {
+                    census.volume_hulls = census.volume_hulls.saturating_add(1);
+                    let points: Vec<V3> = hull
+                        .vertices
+                        .iter()
+                        .map(|v| [v[0] + location[0], v[1] + location[1], v[2] + location[2]])
+                        .collect();
+                    match Brush::from_hull(&points, &hull.triangles, u32::MAX) {
+                        Ok(b) => {
+                            brushes.push(b);
+                            census.brushes = census.brushes.saturating_add(1);
+                            bump(&mut census.brushes_by_level, level.name.clone());
+                        }
+                        Err(e) => bump(&mut census.brushes_refused, format!("volume: {e}")),
+                    }
+                }
+            }
+            Err(e) => bump(&mut census.volumes_refused, e),
+        }
+    }
     let volume_models: u64 =
         scene.models.values().map(|m| u64::from(m.models)).sum::<u64>().saturating_sub(scene.bsp.len() as u64);
     census.not_yet.push((
@@ -266,9 +311,9 @@ pub fn build(scene: &Scene, defs: &mut DefStore, space: &mut ObjectSpace) -> Lev
         NotYet::not_read("a volume-owned BSP model (its non-zero prefix)", RECORD),
     ));
     census.not_yet.push((
-        "blocking volumes".into(),
-        0,
-        NotYet::not_ported("blocking volumes (tools/collision_volumes.py)", RECORD),
+        "dynamic blocking volumes (their live state)".into(),
+        census.volumes_dynamic as u64,
+        NotYet::needs_real_game("a DynamicBlockingVolume's state after Kismet", 1, RECORD),
     ));
     census.not_yet.push((
         "per-polygon collision of meshes without a body (placements)".into(),
@@ -276,6 +321,61 @@ pub fn build(scene: &Scene, defs: &mut DefStore, space: &mut ObjectSpace) -> Lev
         NotYet::not_read("per-polygon (kDOP) static mesh collision", RECORD),
     ));
     LevelCollision { world: CollisionWorld::new(brushes), census }
+}
+
+/// A blocking volume's placement and hulls (the block above): `Ok(None)` when its flags do not both block.
+fn volume_hulls(
+    scene: &Scene,
+    defs: &mut DefStore,
+    space: &mut ObjectSpace,
+    key: crate::scene::ExportKey,
+) -> Result<Option<([f64; 3], Vec<crate::collision::ConvexHull>)>, String> {
+    use ow_package::props::{self, NoArrayTypes, PropValue};
+    let level = scene.levels.get(key.level as usize).ok_or("no such level")?;
+    let tagged = {
+        let pkg = defs.code_mut().1.get(level.package);
+        props::read_tagged(pkg, key.export, 26, &NoArrayTypes).map_err(|e| e.to_string())?
+    };
+    for name in ["Rotation", "DrawScale", "DrawScale3D", "PrePivot"] {
+        if tagged.entries.iter().any(|e| e.name == name) {
+            return Err(format!("an unsupported volume transform field: {name}"));
+        }
+    }
+    let location = match tagged.entries.iter().find(|e| e.name == "Location").map(|e| &e.value) {
+        Some(PropValue::Struct { fields, .. }) => {
+            let axis = |n: &str| match fields.iter().find(|f| f.name == n).map(|f| &f.value) {
+                Some(PropValue::Float(v)) => Some(f64::from(*v)),
+                _ => None,
+            };
+            match (axis("X"), axis("Y"), axis("Z")) {
+                (Some(x), Some(y), Some(z)) => [x, y, z],
+                _ => return Err("a Location that is not a vector".into()),
+            }
+        }
+        _ => return Err("a volume without Location".into()),
+    };
+    let actor = defs
+        .load_export(space, level.package, key.export, PropertyPrefix::PlacedActor)
+        .map_err(|e| e.to_string())?;
+    let blocks = read_bool(space, actor, "bCollideActors")? && read_bool(space, actor, "bBlockActors")?;
+    if !blocks {
+        return Ok(None);
+    }
+    let component = ["CollisionComponent", "BrushComponent"]
+        .iter()
+        .find_map(|n| match tagged.entries.iter().find(|e| e.name == *n).map(|e| &e.value) {
+            Some(PropValue::Object(i)) if *i > 0 => Some(*i),
+            _ => None,
+        })
+        .ok_or("a blocking volume without a brush component")?;
+    let body = {
+        let pkg = defs.code_mut().1.get(level.package);
+        crate::collision::read_brush_aggregate(pkg, component).map_err(|e| e.to_string())?
+    };
+    if body.hulls.is_empty() {
+        return Err("a volume aggregate with no convex hull".into());
+    }
+    Ok(Some((location, body.hulls)))
 }
 
 /// The mesh's body: resolved from its `body_setup` reference in the holder package, then read.
