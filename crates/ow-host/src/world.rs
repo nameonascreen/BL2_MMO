@@ -1304,6 +1304,8 @@ pub mod stand_in;
 pub mod challenges;
 pub mod skill_effects;
 pub mod player_stats;
+pub mod region_stage;
+pub mod actor_collision;
 
 #[cfg(test)]
 mod tests;

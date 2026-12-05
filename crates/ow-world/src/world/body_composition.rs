@@ -347,7 +347,7 @@ fn require_prop(vm: &Vm, class: ClassId, name: &str) -> Result<(), VmError> {
 /// The collision table (the note's section 4.1, step 5) for `ComponentData.CollisionType`: the component flags set,
 /// the component flags cleared, and the owner's flags set. The component flags are `PrimitiveComponent`'s, named by
 /// bit position against the layout tool (open question 2): UNVERIFIED.
-fn collision_flags(t: u8) -> (&'static [&'static str], &'static [&'static str], &'static [&'static str]) {
+pub fn collision_flags(t: u8) -> (&'static [&'static str], &'static [&'static str], &'static [&'static str]) {
     const CA: &str = "CollideActors";
     const BA: &str = "BlockActors";
     const BRB: &str = "BlockRigidBody";

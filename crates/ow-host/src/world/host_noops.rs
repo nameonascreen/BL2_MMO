@@ -142,6 +142,31 @@ pub const NOOPS: &[(&str, Guard, &str)] = &[
         "makes the rigid bodies of the perch's built body (by name); the host keeps no rigid-body physics layer",
     ),
     (
+        "WillowGame.TravelStation.UpdateCollideAsEncroacher",
+        Guard::Always,
+        "updates whether the station moves through the engine's collision as an encroacher (by name); the host's \
+         collision is built from the placements at load and keeps no encroacher list (BL2_MMO fork)",
+    ),
+    (
+        "WillowGame.WillowInteractiveObject.UpdateCollideAsEncroacher",
+        Guard::Always,
+        "updates whether the object moves through the engine's collision as an encroacher (by name); the host's \
+         collision is built from the placements at load and keeps no encroacher list (BL2_MMO fork)",
+    ),
+    (
+        "Engine.ApexDestructibleActor.CacheFractureEffects",
+        Guard::Always,
+        "caches the fracture particle and sound effects of a destructible's chunks (by name); the host simulates no \
+         APEX destruction and plays no fracture effects (BL2_MMO fork)",
+    ),
+    (
+        "WillowGame.WillowInteractiveObject.InitializeRBPhys",
+        Guard::Always,
+        "makes the rigid bodies of the object's built body (by name; its pair TerminateRBPhys and the perch's and \
+         population point's InitializeRBPhys are no-ops here for the same reason); the host keeps no rigid-body physics \
+         layer (BL2_MMO fork)",
+    ),
+    (
         "WillowGame.WillowInteractiveObject.TerminateRBPhys",
         Guard::Always,
         "removes the object's rigid bodies (by name); the host keeps no rigid-body physics layer, so there are none",
