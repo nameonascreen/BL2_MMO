@@ -1271,10 +1271,15 @@ fn the_named_refusals_are_write_free() {
         let p = pawn_with(&mut e, list);
         let want = match case {
             "rebuild" => {
+                // An old entry that holds a component (BL2_MMO fork: one that holds nothing no longer refuses).
                 let mut set = prop(&e.vm, p, "InstanceDataState");
                 let union = e.union;
-                let zero = e.vm.space.classes.struct_defaults(union).unwrap();
-                set_field(&e.vm, &mut set, "Data", Value::array(vec![zero]), "t").unwrap();
+                let mut entry = e.vm.space.classes.struct_defaults(union).unwrap();
+                let old = make(&mut e.vm, e.cylinder, "Old_Component");
+                let mut cd = field(&e.vm, &entry, "ComponentData", "t").unwrap();
+                set_field(&e.vm, &mut cd, "Component", Value::Object(Some(old)), "t").unwrap();
+                set_field(&e.vm, &mut entry, "ComponentData", cd, "t").unwrap();
+                set_field(&e.vm, &mut set, "Data", Value::array(vec![entry]), "t").unwrap();
                 put(&mut e.vm, p, "InstanceDataState", set);
                 REBUILD.to_string()
             }
@@ -2861,4 +2866,22 @@ fn is_player_pawn_answers_by_the_pawn_test() {
     r.vm.parity = ParityMode::Reference;
     crate::world::render_hooks::register(&mut r.vm).unwrap();
     assert!(!r.vm.has_native(IS_PLAYER_PAWN));
+}
+
+/// BL2_MMO fork (decision 2026-12-05-15): a rebuild whose old entries hold no component and no object empties them
+/// and builds: `Data` holds the new entries only.
+#[test]
+fn a_rebuild_over_entries_that_hold_nothing_replaces_them() {
+    let mut e = env();
+    let template = make(&mut e.vm, e.cylinder, "Cyl_Template");
+    let a = attachment(&mut e, A { template: Some(template), collision: 2, ..A::default() });
+    let p = pawn_with(&mut e, vec![a]);
+    let mut set = prop(&e.vm, p, "InstanceDataState");
+    let zero = e.vm.space.classes.struct_defaults(e.union).unwrap();
+    set_field(&e.vm, &mut set, "Data", Value::array(vec![zero.clone(), zero]), "t").unwrap();
+    put(&mut e.vm, p, "InstanceDataState", set);
+    run(&mut e, p).unwrap();
+    let set = prop(&e.vm, p, "InstanceDataState");
+    let data = field(&e.vm, &set, "Data", "t").unwrap();
+    assert_eq!(data.elements().map(|d| d.len()), Some(1), "the two old entries replaced by the one new entry");
 }

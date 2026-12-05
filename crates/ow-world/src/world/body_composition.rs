@@ -880,7 +880,11 @@ pub fn plan(vm: &Vm, i: &Inputs) -> Result<Option<Plan>, VmError> {
     }
     let need_apply = int(&field(vm, &i.replicated, "bNeedToApplyThisState", "ReplicatedInstanceDataState")?) != 0;
     // 2. A rebuild.
-    if old != 0 {
+    // BL2_MMO fork (decision 2026-12-05-15): a rebuild whose old entries hold no component and no object (map-saved
+    // entries often hold neither) has nothing for the per-entry teardown to release, so the old list is emptied
+    // (section 2, step 2) and the build goes on. One that holds either keeps the refusal: what the teardown does to it
+    // is not read. UNVERIFIED.
+    if old != 0 && !old_entries_hold_nothing(vm, &i.set)? {
         return Err(not_read(REBUILD));
     }
     if items.is_empty() {
@@ -1131,6 +1135,23 @@ pub fn plan(vm: &Vm, i: &Inputs) -> Result<Option<Plan>, VmError> {
 }
 
 
+/// Whether every entry of the set's `Data` holds no component (`ComponentData.Component`) and no `Object`.
+fn old_entries_hold_nothing(vm: &Vm, set: &Value) -> Result<bool, VmError> {
+    let data = field(vm, set, "Data", "InstanceDataSet")?;
+    for e in data.elements().unwrap_or(&[]) {
+        let cd = field(vm, e, "ComponentData", "InstanceDataUnion")?;
+        if object_of(&field(vm, &cd, "Component", "ComponentData")?).is_some() {
+            return Ok(false);
+        }
+        if let Ok(o) = field(vm, e, "Object", "InstanceDataUnion")
+            && object_of(&o).is_some()
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// The build (module documentation): the preflight, then the writes in the note's order, under the write tracker.
 pub fn build(vm: &mut Vm, i: Inputs) -> Result<(), VmError> {
     build_then(vm, i, |_| Ok(()))
@@ -1160,6 +1181,9 @@ fn entry_from(vm: &Vm, plan: &Plan, data: &Value, copied: &[&str]) -> Result<Val
 
 fn writes(vm: &mut Vm, owner: ObjRef, set: Value, replicated: Value, plan: &Plan) -> Result<(), VmError> {
     let mut set = set;
+    // Section 2, step 2: `Data` is emptied before the walk (it is already empty unless this is a rebuild the
+    // preflight allowed).
+    set_field(vm, &mut set, "Data", Value::array(Vec::new()), "InstanceDataSet")?;
     let mut made_objects: Vec<Option<ObjRef>> = Vec::with_capacity(plan.made.len());
     // Each attached component, with the parent a socket attach used (its `Owner` is taken before the publish).
     let mut recorded: Vec<(ObjRef, Option<ObjRef>)> = Vec::new();
