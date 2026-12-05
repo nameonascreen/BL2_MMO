@@ -1495,6 +1495,51 @@ pub fn native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     if !found {
         return Err(not_ported());
     }
+    // Explicit set-up before the write-free build (the hub's ruling keeps loads out of the preflight): every
+    // attachment's component template is loaded, its skeletal mesh and that mesh's sockets (BL2_MMO fork). A load that fails is left for
+    // the build's own refusal.
+    if let Ok(list) = field(c.vm, &composition, "Attachments", "BodyComposition") {
+        for item in list.elements().unwrap_or(&[]).to_vec() {
+            let template = field(c.vm, &item, "Data", "BodyInstanceDataUnion")
+                .and_then(|d| field(c.vm, &d, "ComponentData", "InstanceDataUnion"))
+                .and_then(|cd| field(c.vm, &cd, "Component", "ComponentData"))
+                .ok()
+                .and_then(|v| object_of(&v));
+            if let Some(t) = template
+                && c.vm.defs.is_unloaded(&c.vm.space, t)
+            {
+                let _ = c.vm.defs.ensure_loaded(&mut c.vm.space, t);
+                let log = c.vm.defs.take_log();
+                c.vm.log.extend(log);
+            }
+            // And the template's skeletal mesh, which the attach reads.
+            if let Some(t) = template
+                && !c.vm.defs.is_unloaded(&c.vm.space, t)
+                && let Ok(Some(mesh)) = read_prop(c.vm, t, "SkeletalMesh").map(|v| v.and_then(|v| object_of(&v)))
+                && c.vm.defs.is_unloaded(&c.vm.space, mesh)
+            {
+                let _ = c.vm.defs.ensure_loaded(&mut c.vm.space, mesh);
+                let log = c.vm.defs.take_log();
+                c.vm.log.extend(log);
+            }
+            // And that mesh's sockets (its subobjects, which the socket attach reads).
+            let mesh = template
+                .and_then(|t| read_prop(c.vm, t, "SkeletalMesh").ok().flatten())
+                .and_then(|v| object_of(&v))
+                .filter(|m| !c.vm.defs.is_unloaded(&c.vm.space, *m));
+            if let Some(mesh) = mesh
+                && let Ok(Some(Value::Array(sockets))) = read_prop(c.vm, mesh, "Sockets")
+            {
+                for s in sockets.iter().filter_map(object_of) {
+                    if c.vm.defs.is_unloaded(&c.vm.space, s) {
+                        let _ = c.vm.defs.ensure_loaded(&mut c.vm.space, s);
+                        let log = c.vm.defs.take_log();
+                        c.vm.log.extend(log);
+                    }
+                }
+            }
+        }
+    }
     build(c.vm, Inputs { owner: Some(owner), composition, set, replicated, mode, set_name, replicated_in })?;
     if let Some(v) = read_prop(c.vm, owner, set_name)? {
         c.set_out(2, v)?;

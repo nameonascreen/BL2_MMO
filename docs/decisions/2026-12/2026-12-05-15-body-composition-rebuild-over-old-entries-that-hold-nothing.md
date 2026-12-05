@@ -22,3 +22,11 @@ build as usual. An old entry that holds either keeps the refusal. UNVERIFIED in 
 
 **Tests:** the refusal case of `the_named_refusals_are_write_free` now uses an old entry that holds a component, and
 `a_rebuild_over_entries_that_hold_nothing_replaces_them` checks the new path (invented values).
+
+**Addendum: templates loaded before the build.** The script native (decision 2026-12-05-05) now loads, before the
+write-free build, every attachment's component template, the template's `SkeletalMesh` and that mesh's `Sockets`.
+The hub's ruling keeps loads out of the preflight; this is the explicit set-up step before it. A load that fails is
+left for the build's own refusal. Seen headless: the six resurrect stations (New-U) in PandoraPark_P build their bodies
+and now stop, with 32 interactive objects, at `Actor.SetCollisionAndCollisionType` (38 in all). That native is in no
+record: the body composition record's collision table covers its own component step, not this actor native, so it is
+not stood in for.
