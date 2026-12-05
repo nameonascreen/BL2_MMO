@@ -242,6 +242,43 @@ fn failures_are_counted_and_the_pass_goes_on() {
     });
 }
 
+/// The physics level filter with the engine's level known (BL2_MMO fork, decision 2026-12-05-06): only the current
+/// level's flag counts. At level 1, a static actor whose level-1 flag is clear is hidden and initialised, a movable one
+/// is destroyed, and one whose only clear flag is level 0's is routed as usual. No init-pass failure.
+#[test]
+fn the_physics_level_filter_uses_the_engine_level() {
+    crate::world::tests::run(|| {
+        let (mut f, _g, a) = routed_world(ParityMode::Off, &["Probe", "Probe"]);
+        let (gone, fine) = (a[0], a[1]);
+        let base = f.class("Probe");
+        // A static actor class that declares `bHidden` (the toy `Probe` does not).
+        let hidden_decl = ow_object::layout::PropertyDecl::new(f.w.vm.space.names.intern("bHidden"), ow_object::layout::PropKind::Bool);
+        let hiding = f.w.vm.space.classes.define("Test.HidingProbe", Some(base), vec![hidden_decl]).unwrap();
+        let hidden = f.w.vm.space.alloc(hiding, "HidingProbe", None, ow_object::heap::Origin::Runtime).unwrap();
+        f.w.actors().borrow_mut().place(hidden).unwrap();
+        for level in ["bLoadIfPhysXLevel0", "bLoadIfPhysXLevel2"] {
+            set(&mut f, hidden, level, Value::Bool(true));
+        }
+        let level = ow_object::layout::PropertyDecl::new(f.w.vm.space.names.intern("PhysXLevel"), ow_object::layout::PropKind::Int);
+        let class = f.w.vm.space.classes.define("Test.ToyEngine", Some(base), vec![level]).unwrap();
+        let engine = f.w.vm.space.alloc(class, "ToyEngine", None, ow_object::heap::Origin::Runtime).unwrap();
+        let p = f.w.vm.space.prop(class, "PhysXLevel").unwrap();
+        f.w.vm.space.write(engine, PropAddr::scalar(p), Value::Int(1)).unwrap();
+        f.w.vm.add_service(crate::world::online::EngineObject(engine)).unwrap();
+        set(&mut f, hidden, "bStatic", Value::Bool(true));
+        set(&mut f, hidden, "bLoadIfPhysXLevel1", Value::Bool(false));
+        set(&mut f, gone, "bLoadIfPhysXLevel1", Value::Bool(false));
+        set(&mut f, fine, "bLoadIfPhysXLevel0", Value::Bool(false));
+        let up = bring_up_for_play(&mut f.w, EVERY).unwrap();
+        assert!(up.failures.iter().all(|x| x.step != "init_pass"), "{:?}", up.failures.iter().map(|x| &x.text).collect::<Vec<_>>());
+        assert!(flag_of(&f, hidden, "bHidden"), "the static actor is hidden");
+        assert!(!crate::actors::is_destroyed(&f.w.vm.space, hidden).unwrap());
+        assert!(crate::actors::is_destroyed(&f.w.vm.space, gone).unwrap(), "the movable actor is destroyed");
+        let fine_notes: Vec<i32> = f.all_notes().iter().filter(|(o, _)| *o == fine).map(|(_, k)| *k).collect();
+        assert_eq!(fine_notes, vec![11, 12, 13], "a clear flag for another level changes nothing");
+    });
+}
+
 /// `WillowGameInfo.TravelPostCountdownInProcess` (NATIVE_TRAVEL.md): `TravelPostCountdownTime > 0`, in Off; unbound
 /// under Reference (the C++ stubs it).
 #[test]

@@ -273,15 +273,43 @@ fn pending() -> Vec<NotYet> {
 }
 
 /// The init pass for one actor (module documentation, step 4).
+///
+/// **The physics level filter** (NATIVE_MAP_LOAD.md section 2.2; BL2_MMO fork, decision 2026-12-05-06): with the
+/// engine object's `PhysXLevel` known ([`crate::world::physx_level::current_level`]: the harness setting, the install's
+/// shipped default 0, UNVERIFIED as the player's setting), only the flag for that level counts. An actor whose flag is
+/// clear is removed: destroyed when it is not `bStatic`, else hidden through its `SetHidden(true)` and then initialised
+/// as usual (the record's further engine call for a static actor is not read and not made). With no level known, an
+/// actor with any flag clear keeps the refusal.
 fn init_actor(vm: &mut Vm, o: ObjRef) -> Result<bool, VmError> {
-    for level in ["bLoadIfPhysXLevel0", "bLoadIfPhysXLevel1", "bLoadIfPhysXLevel2"] {
-        if !actors::flag(&vm.space, o, level)? {
-            return Err(NotYet::not_read(
-                "the physics level filter on an actor that does not load at every physics level (which level the \
-                 engine runs at)",
-                RECORD,
-            )
-            .into());
+    const FLAGS: [&str; 3] = ["bLoadIfPhysXLevel0", "bLoadIfPhysXLevel1", "bLoadIfPhysXLevel2"];
+    match crate::world::physx_level::current_level(vm)? {
+        Some(level) => {
+            if !actors::flag(&vm.space, o, FLAGS[level as usize])? {
+                if !actors::flag(&vm.space, o, "bStatic")? {
+                    actors::destroy(vm, o)?;
+                    vm.log.push(format!("map load: the physics level filter destroyed an actor (level {level})"));
+                    return Ok(false);
+                }
+                vm.log.push(format!("map load: the physics level filter hid a static actor (level {level})"));
+                let class = vm.space.heap.get(o)?.class;
+                if let Some(f) = vm.find_method(class, "SetHidden", None)? {
+                    vm.call(f, Some(o), vec![Value::Bool(true)])?;
+                } else {
+                    actors::set_field(&mut vm.space, o, "bHidden", Value::Bool(true))?;
+                }
+            }
+        }
+        None => {
+            for level in FLAGS {
+                if !actors::flag(&vm.space, o, level)? {
+                    return Err(NotYet::not_read(
+                        "the physics level filter on an actor that does not load at every physics level (which level \
+                         the engine runs at)",
+                        RECORD,
+                    )
+                    .into());
+                }
+            }
         }
     }
     if actors::flag(&vm.space, o, "bDeleteMe")? {

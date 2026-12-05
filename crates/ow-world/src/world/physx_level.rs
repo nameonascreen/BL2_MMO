@@ -67,6 +67,18 @@ fn engine(vm: &Vm) -> Result<Option<ObjRef>, VmError> {
     }
 }
 
+/// The engine object's `PhysXLevel` as stored, or None when the world has no engine object, it declares no int
+/// `PhysXLevel`, or the value is outside 0 to 2 (BL2_MMO fork: the map load's physics level filter reads it).
+pub fn current_level(vm: &Vm) -> Result<Option<i32>, VmError> {
+    let Some(engine) = engine(vm)? else { return Ok(None) };
+    let class = vm.space.heap.get(engine)?.class;
+    let Some(p) = vm.space.prop(class, "PhysXLevel") else { return Ok(None) };
+    match vm.space.read(engine, ow_object::ids::PropAddr::scalar(p))? {
+        Value::Int(i) if (0..=2).contains(i) => Ok(Some(*i)),
+        _ => Ok(None),
+    }
+}
+
 /// `engine`'s `PhysXLevel` property, declared as an int, else a data error.
 fn level_prop(vm: &Vm, engine: ObjRef, what: &str) -> Result<ow_object::ids::PropId, VmError> {
     let class = vm.space.heap.get(engine)?.class;
