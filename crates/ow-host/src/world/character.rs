@@ -93,6 +93,122 @@ pub fn choose(vm: &mut Vm, game: ow_object::ids::ObjRef) -> Result<String, VmErr
     Ok(format!("character: {path} (OW_CHARACTER={choice}; the class default had {before:?})"))
 }
 
+/// `WillowGlobals.GetDefaultPlayerSaveGame(CharacterName)`: the save a new character starts from (`LoadGame "default
+/// <name>"`, run by the front end when there is no save). Not read; stand-in (UNVERIFIED): the playable class whose
+/// `CharacterNameId.CharacterName` is `name` (any case; the paths in [`CHARACTERS`], loaded as needed) gives a new
+/// `PlayerSaveGame` from the class defaults with `PlayerClassDefinition` set to it and `SaveGameId` -1 (the new-character
+/// mark `WillowGameInfo.StartNewGame` tests); every other field keeps its default. An unknown name gives None (the
+/// script then reports the load as failed).
+pub fn default_player_save_game(c: &mut ow_vm::api::NativeCall<'_>) -> Result<Value, VmError> {
+    let name = match c.arg(0)? {
+        Value::Str(s) => s.to_string(),
+        _ => String::new(),
+    };
+    let mut paths: Vec<&str> = CHARACTERS.iter().map(|(_, p)| *p).collect();
+    paths.dedup();
+    let mut found = None;
+    for path in paths {
+        let Ok(parsed) = ow_core::ObjectPath::parse(path) else { continue };
+        let def = c.vm.defs.find(&mut c.vm.space, &parsed);
+        c.vm.log.extend(c.vm.defs.take_log());
+        let Ok(Some(def)) = def else { continue };
+        if character_name(c.vm, def).is_some_and(|n| n.eq_ignore_ascii_case(name.trim())) {
+            found = Some(def);
+            break;
+        }
+    }
+    let Some(def) = found else { return Ok(Value::Object(None)) };
+    let class = c.vm.find_class("WillowGame.PlayerSaveGame")?;
+    let save = ow_vm::interp::instantiate_from_defaults(c.vm, class)?;
+    let set = |vm: &mut Vm, field: &str, v: Value| -> Result<(), VmError> {
+        let p = vm.space.prop(class, field).ok_or_else(|| VmError::Script {
+            function: "GetDefaultPlayerSaveGame".into(),
+            message: format!("PlayerSaveGame declares no {field}"),
+        })?;
+        vm.space.write(save, ow_object::ids::PropAddr::scalar(p), v)?;
+        Ok(())
+    };
+    set(c.vm, "PlayerClassDefinition", Value::Object(Some(def)))?;
+    set(c.vm, "SaveGameId", Value::Int(-1))?;
+    Ok(Value::Object(Some(save)))
+}
+
+/// The four words of a `SaveGuid` struct (`A`..`D`), by field name.
+fn guid_words(vm: &Vm, v: &Value) -> Option<(ow_object::ids::StructId, Vec<(usize, i32)>)> {
+    let Value::Struct(s) = v else { return None };
+    let layout = vm.space.classes.struct_layout(s.ty)?;
+    let words = layout
+        .fields()
+        .filter_map(|(slot, _)| match s.fields.get(slot as usize) {
+            Some(Value::Int(i)) => Some((slot as usize, *i)),
+            _ => None,
+        })
+        .collect();
+    Some((s.ty, words))
+}
+
+fn save_guid(vm: &Vm, save: ow_object::ids::ObjRef) -> Option<(ow_object::ids::PropId, Value)> {
+    let class = vm.space.heap.get(save).ok()?.class;
+    let p = vm.space.prop(class, "SaveGuid")?;
+    Some((p, vm.space.read(save, ow_object::ids::PropAddr::scalar(p)).ok()?.clone()))
+}
+
+/// `WillowPlayerController.GenerateSaveGameGuid(save)` (NATIVE_SAVE_LOAD.md): when the save's `SaveGuid` is all zeros,
+/// a new GUID is written and the answer is true; otherwise false and nothing changes. The new words come from the
+/// clock and a per-run counter (unique for the run, as the script needs; the game's generator is not modelled).
+pub fn generate_save_game_guid(c: &mut ow_vm::api::NativeCall<'_>) -> Result<Value, VmError> {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let Value::Object(Some(save)) = c.arg(0)?.clone() else { return Ok(Value::Bool(false)) };
+    let Some((prop, old)) = save_guid(c.vm, save) else { return Ok(Value::Bool(false)) };
+    let Some((ty, words)) = guid_words(c.vm, &old) else { return Ok(Value::Bool(false)) };
+    if words.iter().any(|(_, w)| *w != 0) {
+        return Ok(Value::Bool(false));
+    }
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos() as u64);
+    let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut x = nanos ^ n.rotate_left(32) ^ 0x9E37_79B9_7F4A_7C15;
+    let Value::Struct(sv) = &old else { return Ok(Value::Bool(false)) };
+    let mut fields = sv.fields.to_vec();
+    for (slot, _) in &words {
+        // splitmix64 steps: four well-mixed words.
+        x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = x;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        fields[*slot] = Value::Int(z as i32);
+    }
+    c.vm.space.write(save, ow_object::ids::PropAddr::scalar(prop), Value::structure(ty, fields))?;
+    Ok(Value::Bool(true))
+}
+
+/// `WillowPlayerController.AreSaveGuidsEqual(a, b)` (NATIVE_SAVE_LOAD.md): true when both saves exist and all four
+/// words of their `SaveGuid` match.
+pub fn are_save_guids_equal(c: &mut ow_vm::api::NativeCall<'_>) -> Result<Value, VmError> {
+    let (Value::Object(Some(a)), Value::Object(Some(b))) = (c.arg(0)?.clone(), c.arg(1)?.clone()) else {
+        return Ok(Value::Bool(false));
+    };
+    let words = |vm: &Vm, o| save_guid(vm, o).and_then(|(_, v)| guid_words(vm, &v)).map(|(_, w)| w);
+    Ok(Value::Bool(matches!((words(c.vm, a), words(c.vm, b)), (Some(x), Some(y)) if x == y)))
+}
+
+/// A `PlayerClassDefinition`'s `CharacterNameId.CharacterName`.
+fn character_name(vm: &mut Vm, def: ow_object::ids::ObjRef) -> Option<String> {
+    let read = |vm: &mut Vm, o: ow_object::ids::ObjRef, n: &str| -> Option<Value> {
+        if vm.defs.is_unloaded(&vm.space, o) {
+            let _ = vm.defs.ensure_loaded(&mut vm.space, o);
+        }
+        let class = vm.space.heap.get(o).ok()?.class;
+        let p = vm.space.prop(class, n)?;
+        vm.space.read(o, ow_object::ids::PropAddr::scalar(p)).ok().cloned()
+    };
+    let Some(Value::Object(Some(id))) = read(vm, def, "CharacterNameId") else { return None };
+    match read(vm, id, "CharacterName")? {
+        Value::Str(s) => Some(s.to_string()),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::resolve;

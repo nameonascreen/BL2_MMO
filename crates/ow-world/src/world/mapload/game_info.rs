@@ -143,6 +143,14 @@ pub fn default_game_from_ini(text: &str) -> Result<Option<String>, NotYet> {
 /// [`default_game_from_ini`] over the installed `DefaultGame.ini` under `root` (the install folder). A file larger
 /// than [`MAX_INI_BYTES`], and a read error, are data errors; the reader's refusals are its `NotYet`.
 pub fn installed_default_game(root: &Path) -> Result<Option<String>, VmError> {
+    Ok(default_game_from_ini(&installed_default_game_text(root)?)?)
+}
+
+/// The installed `DefaultGame.ini` under `root` as text (UTF-8, invalid bytes replaced; read only, at most
+/// [`MAX_INI_BYTES`]): the one
+/// reader of the shipped file (the census exemption of decision 2026-11-19-148). The BL2_MMO fork's movie host reads
+/// its menu key aliases through it.
+pub fn installed_default_game_text(root: &Path) -> Result<String, VmError> {
     use std::io::Read as _;
     // In its own case (lane LINUX-PATHS, `ow_core::install`): Aspyr's Linux build names it in lower case.
     let path = ow_core::install::resolve_or_join(root, DEFAULT_GAME_INI).map_err(|e| data_error(e.to_string()))?;
@@ -152,7 +160,7 @@ pub fn installed_default_game(root: &Path) -> Result<Option<String>, VmError> {
     if bytes.len() as u64 > MAX_INI_BYTES {
         return Err(data_error(format!("{} is larger than {MAX_INI_BYTES} bytes", path.display())));
     }
-    Ok(default_game_from_ini(&String::from_utf8_lossy(&bytes))?)
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// The value of the first `GAME=` option in `options` (key compared without case), if any.

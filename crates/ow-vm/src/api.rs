@@ -947,6 +947,26 @@ impl Vm {
         Ok(())
     }
 
+    /// Replaces the binding of native function `f` in its package with `imp` (BL2_MMO fork): for a host layer that
+    /// implements what a lower layer bound as a stand-in (the fork's movie host over `ow-world`'s "not hosted"
+    /// `GFxMoviePlayer.GetVariableObject`). A VM-wide binding of the key is left alone and still loses to this one.
+    /// Refused: a function that is not native.
+    #[track_caller]
+    pub fn replace_native_for(&mut self, f: FuncId, imp: NativeFn) -> Result<(), VmError> {
+        let Some(d) = self.function(f) else {
+            return Err(VmError::Registration { key: format!("{f:?}"), reason: "no such function in this VM" });
+        };
+        let Some(key) = d.native_key.clone() else {
+            return Err(VmError::Registration { key: d.path.as_str().to_string(), reason: "not a native function" });
+        };
+        let at = (package_key(d), key.clone());
+        if self.natives_at.insert(at, imp).is_none() {
+            *self.natives_at_count.entry(key.clone()).or_insert(0) += 1;
+        }
+        self.note_site(&key);
+        Ok(())
+    }
+
     /// Binds `imp` to native key `key` in package `package` only (its package-qualified identity, as
     /// [`Vm::register_native_for`] binds), without a loaded function (lane IMPL-TREE-INIT-OWNER-EVENT, review r1 of
     /// #631, item 4): a binding of the same key in another package leaves this one unbound. Refused: the key already

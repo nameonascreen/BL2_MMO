@@ -201,3 +201,14 @@ Menumap` now plays the real front end's first screens in the host:
 **Next:** the default player save game (D9) so the startup steps reach `ContinueToMenu`; the main menu movie and its
 CLIK list; the key-alias markup from `DefaultGame.ini`; then the pawn's mesh drawn from the game's own pawn (today the
 host draws its own stand-in body), and the use key going through the game's own `InteractionProxy` search.
+
+## 2026-12-04: the main menu works under Ruffle
+
+AI-assisted (Claude Code). BL2_MMO fork. Decision 2026-12-04-36.
+
+`ow-host --map Menumap`: after the legal screen and the title, the game's own main menu draws (New Game, Find Games,
+Network Options, Select Character, Options, Extras, Downloadable Content, Quit) with its party panel; Up / Down move
+the selection and Enter on Options opens the Options submenu. Debugging aid: `OW_MENU_TRACE=1` prints every bridge
+call to the movie and its answer. Not done yet: the green panels the game fills with a 3D view, the key glyphs in the
+tooltips (they come from the install's settings, so they show on a real install, not in the cloud overlay), the CLIK
+data protocol (`_`-prefixed calls, counted), and what each menu item leads to past its first screen.

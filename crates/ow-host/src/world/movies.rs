@@ -24,15 +24,30 @@
 //! - `ActionScript*` (movie and `GFxObject` level): the calling script function's parameters, converted by the note's
 //!   table, sent to the method; the result converted to the caller's return type.
 //! - `SetVariable*`, `GetVariable*`, `Invoke`, `GetVariableObject`, `SingleArgInvoke*`.
+//! - A string the script passes to a movie that starts with `$` is translated first (`ow_ui::gfx::translate_text`:
+//!   `$File.Section.Key` from the install's localization, `$<markup>` resolved), as Scaleform's translator does for the
+//!   texts it shows (UNVERIFIED: which strings the game's translator sees).
 //! - `ext*` calls from the movie: queued while ActionScript runs and dispatched to script right after the movie call
 //!   that raised them returns (the note's calls are synchronous: a value an `ext*` function returns does not reach the
 //!   movie here, and it runs after, not inside, the ActionScript; UNVERIFIED stand-in). The target is the movie's
 //!   `ExternalInterface` object, else the movie object itself. A name starting with `_` (the CLIK data protocol) is
 //!   counted, not ported.
-//! - A `GFxObject` wrapper is a path into the movie (`GetVariableObject`'s): objects that have no path (`CreateObject`)
-//!   are not ported.
+//! - A `GFxObject` wrapper is a path into the movie (`GetVariableObject`'s). `CreateObject(Class)` makes
+//!   `new Class()` at `_level0.__ow.o<N>` and wraps that path. A wrapper passed to the movie (an argument, `SetObject`)
+//!   reaches it as the object at its path (the wrapper SWF's references, `ow_ui::harness`).
+//! - `GFxObject` members by name: `Get` / `GetBool` / `GetFloat` / `GetString` / `GetObject` (a wrapper of the member's
+//!   path when it holds an object, movie clip or function, else None), `Set*` likewise, the `*Element*` forms with the
+//!   index as the member name, `GetText` / `SetText` (`htmlText` when the field's `html` is true, else `text`;
+//!   UNVERIFIED), `SetVisible` (`_visible`), `GetPosition` / `SetPosition` (`_x`, `_y`) and `Invoke`.
+//! - `SetFunction(Member, Context, Name)` and `ActionScriptSetFunction[On]([Target,] Member)` (the calling function's
+//!   first delegate parameter; `GFxClikWidget.SetListener` goes through it): the member becomes a function that calls
+//!   `Context.Name` (the delegate's object and function) after the movie call returns,
+//!   as the `ext*` calls are. Its parameters are read from the movie by path: a scalar by value, an object as a wrapper,
+//!   and a struct (`EventData`) field by field, its `_this` the wrapper of the first argument. UNVERIFIED stand-in: the
+//!   function's return value does not reach the movie.
 //! - `PlayUISound`: counted (no audio). `InitMoviePlayback` / `ShutdownMoviePlayback`: not read; counted no-ops.
-//! - Input: a key the host sends goes to the topmost movie's `OnInputKey` delegate when one is bound.
+//! - Input: a key the host sends goes to the topmost movie's `OnInputKey` delegate when one is bound; a key it does
+//!   not take (false, or no delegate) goes on to the movie as a key event (`movie_key`'s map).
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -135,6 +150,8 @@ struct Slot {
     player: Arc<Mutex<Player>>,
     paused: bool,
     url: String,
+    /// Whether `_level0.__ow` and `_level0.__owargs` are made.
+    bridge: bool,
 }
 
 /// The controllers whose initial storage device selection is done (`SetDoneInitialDeviceSelection`).
@@ -151,10 +168,16 @@ pub struct Movies {
     cooked: PathBuf,
     cache: PathBuf,
     table: BTreeMap<String, String>,
+    /// `<StringAliasMap:Name>` texts from the install's default game settings (`MenuInputMapArray`, PC set).
+    aliases: BTreeMap<String, String>,
     fonts: BTreeMap<String, BTreeMap<String, Vec<u8>>>,
     converted: BTreeMap<String, Result<(), String>>,
     slots: Vec<Slot>,
     wrappers: BTreeMap<ObjRef, (usize, String)>,
+    /// The script functions movie members call (`SetFunction`, `SetListener`), by the number in their relay name.
+    callbacks: Vec<(ObjRef, String)>,
+    /// Objects made by `CreateObject` so far (their names under `_level0.__ow`).
+    made: usize,
     calls: Calls,
     executor: NullExecutor,
     next_id: usize,
@@ -173,8 +196,9 @@ impl Movies {
     /// The report lines (`movies ...`).
     pub fn lines(&self) -> Vec<String> {
         let mut out = vec![format!(
-            "movies: {} playing{}",
+            "movies: {} playing, {} key aliases{}",
             self.slots.len(),
+            self.aliases.len(),
             self.slots.last().map(|s| format!(", top {}", s.url)).unwrap_or_default()
         )];
         for (k, n) in &self.counts {
@@ -216,6 +240,10 @@ pub fn install(vm: &mut Vm, gpu: Option<MovieGpu>, game: &Path) -> Result<(), Vm
         }
     }
     let table = ow_ui::gfx::load_localization(&files);
+    // Through the shipped settings file's one reader (`ow_world::world::mapload::game_info`); none when it is missing.
+    let aliases = ow_world::world::mapload::game_info::installed_default_game_text(game)
+        .map(|t| menu_input_aliases(&t))
+        .unwrap_or_default();
     let keys = std::env::var("OW_MENU_KEYS")
         .ok()
         .map(|s| {
@@ -233,10 +261,13 @@ pub fn install(vm: &mut Vm, gpu: Option<MovieGpu>, game: &Path) -> Result<(), Vm
         cooked,
         cache,
         table,
+        aliases,
         fonts: BTreeMap::new(),
         converted: BTreeMap::new(),
         slots: Vec::new(),
         wrappers: BTreeMap::new(),
+        callbacks: Vec::new(),
+        made: 0,
         calls: Rc::new(RefCell::new(Vec::new())),
         executor: NullExecutor::new(),
         next_id: 0,
@@ -246,6 +277,27 @@ pub fn install(vm: &mut Vm, gpu: Option<MovieGpu>, game: &Path) -> Result<(), Vm
         counts: DetMap::new(),
     })?;
     Ok(())
+}
+
+/// `{FieldName: MappedText}` of the `MenuInputMapArray=(FieldName="...",Set="PC",MappedText="...")` lines of the
+/// settings text, the first of each name kept (as `tools/prepare_skill_tree.py` `key_aliases` reads them).
+pub fn menu_input_aliases(text: &str) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for line in text.lines() {
+        let Some(rest) = line.trim().strip_prefix("MenuInputMapArray=(") else { continue };
+        let field = |name: &str| -> Option<String> {
+            let at = rest.find(&format!("{name}=\""))? + name.len() + 2;
+            let end = rest[at..].find('"')? + at;
+            Some(rest[at..end].to_string())
+        };
+        if field("Set").as_deref() != Some("PC") {
+            continue;
+        }
+        if let (Some(name), Some(mapped)) = (field("FieldName"), field("MappedText")) {
+            out.entry(name).or_insert(mapped);
+        }
+    }
+    out
 }
 
 /// A headless device for the screenshots (`OW_MENU_SHOTS`): any backend Ruffle's helper finds, GL included.
@@ -345,6 +397,7 @@ fn library_path(owner: &str, url: &str) -> Option<(String, String)> {
 
 struct Sources<'a> {
     vm: &'a mut Vm,
+    aliases: BTreeMap<String, String>,
     package: ow_package::PackageId,
     owner: String,
     cooked: PathBuf,
@@ -375,6 +428,10 @@ impl ow_ui::gfx::Sources for Sources<'_> {
     fn library_fonts(&mut self, url: &str) -> Option<BTreeMap<String, Vec<u8>>> {
         let (_, rel) = library_path(&self.folder, url)?;
         self.fonts.get(&rel).cloned()
+    }
+
+    fn aliases(&self) -> BTreeMap<String, String> {
+        self.aliases.clone()
     }
 }
 
@@ -487,12 +544,12 @@ fn convert(vm: &mut Vm, path: &str, depth: u32) -> Result<String, String> {
             }
         }
     }
-    let (table, cooked, cache) = {
+    let (table, cooked, cache, aliases) = {
         let s = svc.borrow();
-        (s.table.clone(), s.cooked.clone(), s.cache.clone())
+        (s.table.clone(), s.cooked.clone(), s.cache.clone(), s.aliases.clone())
     };
     let fonts = svc.borrow().fonts.clone();
-    let mut sources = Sources { vm, package, owner: owner.to_string(), cooked, fonts: &fonts, folder };
+    let mut sources = Sources { vm, aliases, package, owner: owner.to_string(), cooked, fonts: &fonts, folder };
     let result = ow_ui::gfx::convert(version, &body, &table, &mut sources).map_err(|e| e.to_string());
     let out = match result {
         Ok((swf, report)) => {
@@ -539,10 +596,16 @@ fn to_ext(vm: &Vm, wrappers: &BTreeMap<ObjRef, (usize, String)>, v: &Value) -> E
         Value::Byte(b) => Ext::Number(f64::from(*b)),
         Value::Int(i) => Ext::Number(f64::from(*i)),
         Value::Float(f) => Ext::Number(f64::from(*f)),
+        // A `$` text goes through the translator first (module notes).
+        Value::Str(s) if s.starts_with('$') => Ext::String(
+            vm.service::<Movies>()
+                .and_then(|m| m.try_borrow().ok().map(|m| ow_ui::gfx::translate_text(s, &m.table, &m.aliases)))
+                .unwrap_or_else(|| s.to_string()),
+        ),
         Value::Str(s) => Ext::String(s.to_string()),
         Value::Object(None) => Ext::Null,
-        // A wrapper passes the path it stands for (this port's wrappers are paths; module notes).
-        Value::Object(Some(o)) => wrappers.get(o).map_or(Ext::Null, |(_, p)| Ext::String(p.clone())),
+        // A wrapper passes a reference to the path it stands for (module notes; `ow_ui::harness`, "References").
+        Value::Object(Some(o)) => wrappers.get(o).map_or(Ext::Null, |(_, p)| Ext::String(format!("\u{1}{p}"))),
         Value::Array(items) => Ext::List(items.iter().map(|x| to_ext(vm, wrappers, x)).collect()),
         Value::Struct(s) => Ext::Object(
             struct_fields(vm, s.ty)
@@ -580,7 +643,13 @@ fn ow(vm: &mut Vm, owner: ObjRef, args: Vec<Ext>) -> Result<Option<Ext>, VmError
         Some(s) => s.player.clone(),
         None => return Ok(None),
     };
+    let trace = std::env::var_os("OW_MENU_TRACE").is_some().then(|| format!("{args:?}"));
     let r = player.lock().map_err(|_| err("a movie player's lock is poisoned"))?.call_internal_interface("ow", args);
+    // `OW_MENU_TRACE=1`: every bridge call and its answer on stderr (a debugging aid).
+    if let Some(t) = trace {
+        let a: String = format!("{r:?}").chars().take(200).collect();
+        eprintln!("ow {} -> {a}", t.chars().take(300).collect::<String>());
+    }
     dispatch(vm)?;
     Ok(Some(r))
 }
@@ -598,6 +667,10 @@ fn dispatch(vm: &mut Vm) -> Result<(), VmError> {
             let Some(owner) = owner else { continue };
             if name.starts_with('_') {
                 svc.borrow_mut().count(format!("CLIK data message {name} (not ported)"));
+                continue;
+            }
+            if let Some(n) = name.strip_prefix("owfn_").and_then(|n| n.parse::<usize>().ok()) {
+                callback(vm, slot, owner, n, args.first())?;
                 continue;
             }
             let target = match read(vm, owner, "ExternalInterface") {
@@ -865,8 +938,31 @@ fn make_player(svc: &Rc<RefCell<Movies>>, gpu: &MovieGpu, owner: ObjRef, url: &s
         p.set_is_playing(true);
         p.preload(&mut ruffle_core::limits::ExecutionLimit::none());
     }
-    s.executor.run();
-    s.slots.push(Slot { id, owner, player, paused, url: url.to_string() });
+    // Run the wrapper until its callback answers and the movie is in `_level1`, so the script's first calls after
+    // `Start` reach it (the wrapper's frame script registers `ow` and loads the movie asynchronously). At most 60
+    // frames; a movie that is not in by then is reported and left to load on later ticks.
+    let mut ready = false;
+    for _ in 0..60 {
+        s.executor.run();
+        let mut p = player.lock().map_err(|_| "poisoned".to_string())?;
+        p.run_frame();
+        drop(p);
+        s.executor.run();
+        let probe = vec![Ext::String("_level1".into()), Ext::String("get".into()), Ext::String("_currentframe".into())];
+        let r = player.lock().map_err(|_| "poisoned".to_string())?.call_internal_interface("ow", probe);
+        if matches!(&r, Ext::Number(n) if *n >= 1.0) {
+            // Its first frame has run; one more lets the components it placed finish their set-up (their classes
+            // register and construct in the frame's actions), as the first `Advance` does in the game (UNVERIFIED).
+            player.lock().map_err(|_| "poisoned".to_string())?.run_frame();
+            s.executor.run();
+            ready = true;
+            break;
+        }
+    }
+    if !ready {
+        s.count(format!("{url} not in _level1 after 60 frames"));
+    }
+    s.slots.push(Slot { id, owner, player, paused, url: url.to_string(), bridge: false });
     Ok(())
 }
 
@@ -922,6 +1018,219 @@ fn get_variable_object(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     c.vm.space.heap.get_mut(w)?.outer = Some(me);
     svc.borrow_mut().wrappers.insert(w, (slot, format!("_level1.{path}")));
     Ok(Value::Object(Some(w)))
+}
+
+
+/// A new wrapper of `class` (GFxObject when None) for `path` in the movie of `owner` (slot `slot`).
+fn wrap(vm: &mut Vm, owner: ObjRef, slot: usize, class: Option<ow_object::ids::ClassId>, path: String) -> Result<ObjRef, VmError> {
+    let class = match class {
+        Some(k) => k,
+        None => vm.find_class("GFxUI.GFxObject")?,
+    };
+    let w = ow_vm::interp::instantiate_from_defaults(vm, class)?;
+    vm.space.heap.get_mut(w)?.outer = Some(owner);
+    service(vm)?.borrow_mut().wrappers.insert(w, (slot, path));
+    Ok(w)
+}
+
+/// Makes `_level0.__ow` (the objects `CreateObject` makes) and `_level0.__owargs` (the relayed arguments) once per
+/// movie.
+fn ensure_bridge(vm: &mut Vm, owner: ObjRef) -> Result<(), VmError> {
+    let svc = service(vm)?;
+    let ready = slot_of(&svc.borrow(), owner).is_none_or(|s| s.bridge);
+    if ready {
+        return Ok(());
+    }
+    for (name, class) in [("__ow", "Object"), ("__owargs", "Array")] {
+        ow(vm, owner, vec![Ext::String("_level0".into()), Ext::String("new".into()), Ext::String(name.into()), Ext::String(class.into())])?;
+    }
+    if let Some(s) = svc.borrow_mut().slots.iter_mut().find(|s| s.owner == owner) {
+        s.bridge = true;
+    }
+    Ok(())
+}
+
+/// `typeof target[member]` in the movie of `owner`.
+fn type_of(vm: &mut Vm, owner: ObjRef, target: &str, member: &str) -> Result<String, VmError> {
+    Ok(match ow(vm, owner, vec![Ext::String(target.into()), Ext::String("typeof".into()), Ext::String(member.into())])? {
+        Some(Ext::String(t)) => t,
+        _ => String::new(),
+    })
+}
+
+/// A member of a movie value read as a script value of `kind`: an object kind gives a wrapper of the member's path
+/// when the member holds an object, movie clip or function (else None); a scalar kind is read and converted.
+fn read_member(vm: &mut Vm, owner: ObjRef, slot: usize, target: &str, member: &str, kind: &PropKind) -> Result<Value, VmError> {
+    if let PropKind::Object { class, .. } = kind {
+        let t = type_of(vm, owner, target, member)?;
+        if !matches!(t.as_str(), "object" | "movieclip" | "function") {
+            return Ok(Value::Object(None));
+        }
+        let w = wrap(vm, owner, slot, Some(*class), format!("{target}.{member}"))?;
+        return Ok(Value::Object(Some(w)));
+    }
+    let v = ow(vm, owner, vec![Ext::String(target.into()), Ext::String("get".into()), Ext::String(member.into())])?;
+    Ok(v.and_then(|v| from_ext(vm, kind, &v)).unwrap_or_else(|| vm.space.classes.zero_value(kind)))
+}
+
+/// A relayed member function call (module notes, `SetFunction`): callback `n` with the arguments the relay stored
+/// at `_level0.__owargs[index]`.
+fn callback(vm: &mut Vm, slot: usize, owner: ObjRef, n: usize, index: Option<&Ext>) -> Result<(), VmError> {
+    let svc = service(vm)?;
+    let Some((target, fname)) = svc.borrow().callbacks.get(n).cloned() else { return Ok(()) };
+    let Some(Ext::Number(i)) = index else { return Ok(()) };
+    let base = format!("_level0.__owargs.{}", *i as i64);
+    let Ok(obj) = vm.space.heap.get(target) else { return Ok(()) };
+    let (class, state) = (obj.class, obj.state);
+    let Some(f) = vm.find_method(class, &fname, state)? else {
+        svc.borrow_mut().count(format!("movie callback {fname}: no such function"));
+        return Ok(());
+    };
+    let kinds: Vec<PropKind> = vm.function(f).map(|d| d.params.iter().map(|p| p.kind.clone()).collect()).unwrap_or_default();
+    let mut values = Vec::new();
+    for (k, kind) in kinds.iter().enumerate() {
+        let v = match kind {
+            PropKind::Struct(ty) => {
+                let zero = vm.space.classes.zero_value(kind);
+                let Value::Struct(z) = zero else { values.push(zero); continue };
+                let mut fields = z.fields.to_vec();
+                let layout: Vec<(String, usize, PropKind)> = vm
+                    .space
+                    .classes
+                    .struct_layout(*ty)
+                    .map(|l| l.fields().map(|(i, d)| (vm.space.names.text(d.name).to_string(), i as usize, d.kind.clone())).collect())
+                    .unwrap_or_default();
+                let arg = format!("{base}.{k}");
+                // Script names are case-insensitive and ActionScript's are not: each field reads the member whose
+                // name matches it ignoring case (`type` for `Type`).
+                let members: Vec<String> = match ow(vm, owner, vec![Ext::String(arg.clone()), Ext::String("keys".into())])? {
+                    Some(Ext::String(k)) => k.split(',').filter(|x| !x.is_empty()).map(str::to_string).collect(),
+                    _ => Vec::new(),
+                };
+                for (fname, i, fkind) in layout {
+                    let fname = members.iter().find(|m| m.eq_ignore_ascii_case(&fname)).cloned().unwrap_or(fname);
+                    let v = if fname.eq_ignore_ascii_case("_this") {
+                        read_member(vm, owner, slot, &base, &k.to_string(), &fkind)?
+                    } else if matches!(fkind, PropKind::Object { .. } | PropKind::Struct(_) | PropKind::Array(_)) {
+                        continue;
+                    } else {
+                        read_member(vm, owner, slot, &arg, &fname, &fkind)?
+                    };
+                    if let Some(f) = fields.get_mut(i) {
+                        *f = v;
+                    }
+                }
+                Value::structure(*ty, fields)
+            }
+            _ => read_member(vm, owner, slot, &base, &k.to_string(), kind)?,
+        };
+        values.push(v);
+    }
+    // An event struct's `type` names the event in the count (`itemClick`, `change`, ...).
+    let event_type = values.iter().find_map(|v| match v {
+        Value::Struct(sv) => struct_fields(vm, sv.ty)
+            .into_iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("type"))
+            .and_then(|(_, i)| match sv.fields.get(i) {
+                Some(Value::Str(t)) => Some(format!(" ({t})")),
+                _ => None,
+            }),
+        _ => None,
+    });
+    svc.borrow_mut().count(format!("movie callback {fname}{}", event_type.unwrap_or_default()));
+    if let Err(e) = vm.call(f, Some(target), values) {
+        svc.borrow_mut().count(format!("movie callback {fname} stopped: {}", e.to_string().lines().next().unwrap_or_default()));
+    }
+    Ok(())
+}
+
+/// Makes member `member` of the movie value at `path` call `target.fname` (module notes, `SetFunction`).
+fn relay(vm: &mut Vm, owner: ObjRef, path: String, member: String, target: ObjRef, fname: String) -> Result<(), VmError> {
+    ensure_bridge(vm, owner)?;
+    let svc = service(vm)?;
+    let n = {
+        let mut s = svc.borrow_mut();
+        s.callbacks.push((target, fname));
+        s.callbacks.len() - 1
+    };
+    ow(vm, owner, vec![Ext::String(path), Ext::String("forward".into()), Ext::String(member), Ext::String(format!("owfn_{n}"))])?;
+    Ok(())
+}
+
+/// `target[member]` relays to the calling script function's first delegate parameter (`ActionScriptSetFunction*`).
+fn set_function_from_caller(c: &mut NativeCall<'_>, target: ObjRef, member: String) -> Result<Value, VmError> {
+    let Some((owner, _, path)) = object_target(c.vm, target) else { return Ok(Value::None) };
+    let delegate = c.vm.caller_frame().and_then(|f| {
+        f.params.into_iter().find_map(|(_, v)| match v {
+            Value::Delegate(Some(d)) => Some(d),
+            _ => None,
+        })
+    });
+    let Some(d) = delegate else {
+        service(c.vm)?.borrow_mut().count("ActionScriptSetFunction with no delegate parameter set (not set)");
+        return Ok(Value::None);
+    };
+    let object = match (d.object, c.this) {
+        (Some(o), _) | (None, Some(o)) => o,
+        (None, None) => return Ok(Value::None),
+    };
+    let fname = c.vm.space.names.text(d.function).to_string();
+    relay(c.vm, owner, path, member, object, fname)?;
+    Ok(Value::None)
+}
+
+/// The movie, slot and path of a wrapper or movie (`target_of` with the slot).
+fn object_target(vm: &Vm, me: ObjRef) -> Option<(ObjRef, usize, String)> {
+    let (owner, path) = target_of(vm, me)?;
+    let svc = vm.service::<Movies>()?;
+    let slot = slot_of(&svc.borrow(), owner)?.id;
+    Some((owner, slot, path))
+}
+
+/// Native `GFxObject.<name>` reading member `member(c)` as the native's own return kind.
+fn object_get(c: &mut NativeCall<'_>, member: String) -> Result<Value, VmError> {
+    let me = this(c)?;
+    let zero = return_zero(c);
+    let Some((owner, slot, path)) = object_target(c.vm, me) else { return Ok(zero) };
+    let kind = c.vm.function(c.function).and_then(|d| d.result.as_ref()).map(|r| r.kind.clone());
+    match kind {
+        Some(PropKind::Struct(_)) => {
+            let v = ow(c.vm, owner, vec![Ext::String(path), Ext::String("get".into()), Ext::String(member)])?;
+            Ok(ext_to_as_value(c.vm, &zero, &v.unwrap_or(Ext::Undefined)))
+        }
+        Some(PropKind::Object { class, .. }) => {
+            let wanted = match c.arg(1) {
+                Ok(Value::Class(Some(k))) => *k,
+                _ => class,
+            };
+            read_member(c.vm, owner, slot, &path, &member, &PropKind::Object { class: wanted })
+        }
+        Some(k) => read_member(c.vm, owner, slot, &path, &member, &k),
+        None => Ok(zero),
+    }
+}
+
+/// Native `GFxObject.Set*`: member `member` set to argument `at` of the call (an `ASValue`, a scalar or a wrapper).
+fn object_set(c: &mut NativeCall<'_>, member: String, at: usize) -> Result<Value, VmError> {
+    let me = this(c)?;
+    let Some((owner, _, path)) = object_target(c.vm, me) else { return Ok(Value::None) };
+    let v = c.arg(at).cloned().unwrap_or(Value::None);
+    let wrappers = service(c.vm)?.borrow().wrappers.clone();
+    let e = match &v {
+        Value::Struct(_) => as_value_to_ext(c.vm, &v),
+        other => to_ext(c.vm, &wrappers, other),
+    };
+    ow(c.vm, owner, vec![Ext::String(path), Ext::String("set".into()), Ext::String(member), e])?;
+    Ok(Value::None)
+}
+
+fn int_arg(c: &NativeCall<'_>, i: usize) -> i32 {
+    match c.arg(i) {
+        Ok(Value::Int(n)) => *n,
+        Ok(Value::Byte(b)) => i32::from(*b),
+        Ok(Value::Float(f)) => *f as i32,
+        _ => 0,
+    }
 }
 
 fn local_player_answer(c: &mut NativeCall<'_>, lp: bool) -> Result<Value, VmError> {
@@ -992,8 +1301,53 @@ fn behavior_context(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     use ow_combat::hit::bind_fn;
     bind_fn(vm, "Engine.BehaviorBase.GetBehaviorContext", behavior_context)?;
+    bind_fn(vm, "WillowGame.WillowGlobals.GetDefaultPlayerSaveGame", super::character::default_player_save_game)?;
+    bind_fn(vm, "WillowGame.WillowPlayerController.GenerateSaveGameGuid", super::character::generate_save_game_guid)?;
+    bind_fn(vm, "WillowGame.WillowPlayerController.AreSaveGuidsEqual", super::character::are_save_guids_equal)?;
+    // ExtractExpansionSavedataFromUnloadableItemData(save) (NATIVE_SAVE_LOAD.md): reads marker entries of the save's
+    // `UnloadableDlcItemData` back into their fields and removes them. A save with no entries (a new character's
+    // default save, the only kind the host makes yet) has nothing to read; one with entries is not ported.
+    bind_fn(vm, "WillowGame.WillowPlayerController.ExtractExpansionSavedataFromUnloadableItemData", |c| {
+        let Value::Object(Some(save)) = c.arg(0)?.clone() else { return Ok(Value::None) };
+        match read(c.vm, save, "UnloadableDlcItemData") {
+            Some(Value::Array(items)) if !items.is_empty() => Err(ow_core::NotYet::not_ported(
+                "ExtractExpansionSavedataFromUnloadableItemData on a save with entries",
+                "docs/verification/NATIVE_SAVE_LOAD.md",
+            )
+            .into()),
+            _ => Ok(Value::None),
+        }
+    })?;
+    // The press-start session step makes the world a listen server for co-op hosting. The host runs a standalone
+    // world with no networking yet: neither is made (false), counted. Not read; UNVERIFIED stand-in.
+    for name in ["WillowGame.WillowPlayerController.CreateListenServer", "WillowGame.WillowPlayerController.EnableListenServer"] {
+        let what = format!("{} (standalone, no networking: false)", name.rsplit('.').next().unwrap_or(name));
+        bind_fn(vm, name, move |c| {
+            counted(c, &what)?;
+            Ok(Value::Bool(false))
+        })?;
+    }
+    // Object.GuidToString(Guid): only feeds telemetry events (which the host does not send); the four words as 32
+    // upper-case hex digits, in field order. The game's format is UNVERIFIED.
+    bind_fn(vm, "Core.Object.GuidToString", |c| {
+        let v = c.arg(0)?.clone();
+        let Value::Struct(sv) = &v else { return Ok(Value::string("")) };
+        let mut text = String::new();
+        for (_, slot) in struct_fields(c.vm, sv.ty) {
+            if let Some(Value::Int(w)) = sv.fields.get(slot) {
+                text.push_str(&format!("{:08X}", *w as u32));
+            }
+        }
+        Ok(Value::string(&text))
+    })?;
     // The note: a virtual hook whose GearboxGFxMovie version is empty (Willow movie classes override it in script).
     bind_fn(vm, "GearboxFramework.GearboxGFxMovie.InitFromDefinition", |_| Ok(Value::None))?;
+    // A 3D movie's InitFromDefinition (not read): in the game it places the movie on a plane in the world. The host
+    // draws every movie flat over the view, so the placement is not modelled; counted no-op.
+    for name in ["InitFromDefinition", "Set3DMatrices"] {
+        let what = format!("WillowGFxMovie3D.{name} (3D placement not modelled; drawn flat)");
+        bind_fn(vm, &format!("WillowGame.WillowGFxMovie3D.{name}"), move |c| counted(c, &what))?;
+    }
     bind_fn(vm, "GearboxFramework.GFxMovieDefinition.SpawnPlayerMovie", spawn_player_movie)?;
     bind_fn(vm, "GFxUI.GFxMoviePlayer.Start", start)?;
     bind_fn(vm, "GFxUI.GFxMoviePlayer.Close", close)?;
@@ -1016,7 +1370,7 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         bind_fn(vm, &format!("GFxUI.GFxObject.{name}"), |c| action_script(c, true))?;
     }
     bind_fn(vm, "GFxUI.GFxMoviePlayer.SetVariableString", |c| {
-        let v = Ext::String(str_arg(c, 1));
+        let v = to_ext(c.vm, &BTreeMap::new(), &Value::string(&str_arg(c, 1)));
         set_variable(c, v)
     })?;
     bind_fn(vm, "GFxUI.GFxMoviePlayer.SetVariableBool", |c| {
@@ -1062,7 +1416,20 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
             _ => 0.0,
         }))
     })?;
-    bind_fn(vm, "GFxUI.GFxMoviePlayer.GetVariableObject", get_variable_object)?;
+    // `ow-world` binds GetVariableObject first, answering None (its mission screen is not hosted); this host has the
+    // movie, so its binding replaces that one.
+    if let Ok(id) = vm.find_function("GFxUI.GFxMoviePlayer.GetVariableObject") {
+        vm.replace_native_for(id, std::rc::Rc::new(get_variable_object))?;
+    }
+    // ResolveDataStoreMarkup(Markup): not read; the markup kinds the front end passes resolved
+    // (`ow_ui::gfx::resolve_markup`: key aliases from the install's default game settings, `<Strings:...>` from its
+    // localization); any other markup is left as it is (UNVERIFIED).
+    bind_fn(vm, "GFxUI.GFxMoviePlayer.ResolveDataStoreMarkup", |c| {
+        let text = str_arg(c, 0);
+        let svc = service(c.vm)?;
+        let s = svc.borrow();
+        Ok(Value::string(&ow_ui::gfx::resolve_markup(&text, &s.aliases, &s.table)))
+    })?;
     bind_fn(vm, "GFxUI.GFxMoviePlayer.Invoke", |c| {
         let me = this(c)?;
         let (target, method) = split_path(&str_arg(c, 0));
@@ -1108,6 +1475,9 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     // movies; `IsBinkMoviePlaying` answers false too), so there is no video texture to pause, and the install is the
     // game's shipping build (the flag gates debug text).
     bind_fn(vm, "WillowGame.WillowGFxMoviePressStart.IsAttractPlaying", |_| Ok(Value::Bool(false)))?;
+    bind_fn(vm, "WillowGame.WillowPlayerController.IsLoadingMoviePlaying", |_| Ok(Value::Bool(false)))?;
+    // The movies' view is the host's 16:9 stage (1280 x 720).
+    bind_fn(vm, "WillowGame.WillowGameViewportClient.IsWidescreen", |_| Ok(Value::Bool(true)))?;
     bind_fn(vm, "WillowGame.WillowPlayerController.SetTextureMoviePauseState", |c| {
         counted(c, "SetTextureMoviePauseState (no video textures; no-op)")
     })?;
@@ -1120,6 +1490,22 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         Ok(Value::Interface(None))
     })?;
     bind_fn(vm, "GearboxFramework.GearboxPlayerController.GetMyControllerId", |_| Ok(Value::Int(0)))?;
+    // WorldInfo.GetMapInfo(): the level's own map info, its `MyMapInfo` field (stock UE3; UNVERIFIED for this build).
+    bind_fn(vm, "Engine.WorldInfo.GetMapInfo", |c| {
+        let me = this(c)?;
+        Ok(match read(c.vm, me, "MyMapInfo") {
+            Some(v @ Value::Object(_)) => v,
+            _ => Value::Object(None),
+        })
+    })?;
+    // Whether the online service's matchmaking backend is on: offline, no (UNVERIFIED stand-in).
+    bind_fn(vm, "GearboxFramework.SparkInterfaceImpl.WithBifrost", |_| Ok(Value::Bool(false)))?;
+    // HasSignedAllEulas: not read; the EULAs are the online service's (SHiFT), which this offline host never reaches:
+    // true, so the front end does not stop for them (UNVERIFIED stand-in; counted).
+    bind_fn(vm, "WillowGame.WillowPlayerController.HasSignedAllEulas", |c| {
+        counted(c, "HasSignedAllEulas (offline: true)")?;
+        Ok(Value::Bool(true))
+    })?;
     // The per-player "initial storage device selection done" flag pair: not read; kept per controller for the run,
     // false until the script sets it (UNVERIFIED stand-in).
     bind_fn(vm, "WillowGame.WillowPlayerController.HasDoneInitialDeviceSelection", |c| {
@@ -1181,6 +1567,139 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
             Ok(Value::None)
         })?;
     }
+    // GFxObject members by name and by index (module notes).
+    for name in ["Get", "GetBool", "GetFloat", "GetString", "GetObject"] {
+        bind_fn(vm, &format!("GFxUI.GFxObject.{name}"), |c| {
+            let m = str_arg(c, 0);
+            object_get(c, m)
+        })?;
+    }
+    for name in ["GetElement", "GetElementBool", "GetElementFloat", "GetElementString", "GetElementObject"] {
+        bind_fn(vm, &format!("GFxUI.GFxObject.{name}"), |c| {
+            let m = int_arg(c, 0).to_string();
+            object_get(c, m)
+        })?;
+    }
+    for name in ["Set", "SetBool", "SetFloat", "SetString", "SetObject"] {
+        bind_fn(vm, &format!("GFxUI.GFxObject.{name}"), |c| {
+            let m = str_arg(c, 0);
+            object_set(c, m, 1)
+        })?;
+    }
+    for name in ["SetElement", "SetElementBool", "SetElementFloat", "SetElementString", "SetElementObject"] {
+        bind_fn(vm, &format!("GFxUI.GFxObject.{name}"), |c| {
+            let m = int_arg(c, 0).to_string();
+            object_set(c, m, 1)
+        })?;
+    }
+    bind_fn(vm, "GFxUI.GFxObject.SetVisible", |c| object_set(c, "_visible".into(), 0))?;
+    bind_fn(vm, "GFxUI.GFxObject.GetText", |c| {
+        let me = this(c)?;
+        let Some((owner, slot, path)) = object_target(c.vm, me) else { return Ok(Value::string("")) };
+        let html = matches!(read_member(c.vm, owner, slot, &path, "html", &PropKind::Bool)?, Value::Bool(true));
+        read_member(c.vm, owner, slot, &path, if html { "htmlText" } else { "text" }, &PropKind::Str)
+    })?;
+    bind_fn(vm, "GFxUI.GFxObject.SetText", |c| {
+        let me = this(c)?;
+        let Some((owner, slot, path)) = object_target(c.vm, me) else { return Ok(Value::None) };
+        let html = matches!(read_member(c.vm, owner, slot, &path, "html", &PropKind::Bool)?, Value::Bool(true));
+        object_set(c, if html { "htmlText" } else { "text" }.into(), 0)
+    })?;
+    bind_fn(vm, "GFxUI.GFxObject.SetPosition", |c| {
+        object_set(c, "_x".into(), 0)?;
+        object_set(c, "_y".into(), 1)
+    })?;
+    bind_fn(vm, "GFxUI.GFxObject.GetPosition", |c| {
+        let me = this(c)?;
+        let Some((owner, slot, path)) = object_target(c.vm, me) else { return Ok(Value::Bool(false)) };
+        let x = read_member(c.vm, owner, slot, &path, "_x", &PropKind::Float)?;
+        let y = read_member(c.vm, owner, slot, &path, "_y", &PropKind::Float)?;
+        c.set_out(0, x)?;
+        c.set_out(1, y)?;
+        Ok(Value::Bool(true))
+    })?;
+    // Invoke(Member, Args): the member called with the `ASValue` arguments; the result as an `ASValue`.
+    bind_fn(vm, "GFxUI.GFxObject.Invoke", |c| {
+        let me = this(c)?;
+        let zero = return_zero(c);
+        let Some((owner, _, path)) = object_target(c.vm, me) else { return Ok(zero) };
+        let member = str_arg(c, 0);
+        let args: Vec<Ext> = match c.arg(1) {
+            Ok(Value::Array(a)) => a.iter().map(|v| as_value_to_ext(c.vm, v)).collect(),
+            _ => Vec::new(),
+        };
+        let r = ow(c.vm, owner, vec![Ext::String(path), Ext::String("apply".into()), Ext::String(member), Ext::List(args)])?;
+        Ok(ext_to_as_value(c.vm, &zero, &r.unwrap_or(Ext::Undefined)))
+    })?;
+    bind_fn(vm, "GFxUI.GFxObject.SetFunction", |c| {
+        let me = this(c)?;
+        let Some((owner, _, path)) = object_target(c.vm, me) else { return Ok(Value::None) };
+        let member = str_arg(c, 0);
+        let Ok(Value::Object(Some(target))) = c.arg(1).cloned() else { return Ok(Value::None) };
+        let fname = str_arg(c, 2);
+        relay(c.vm, owner, path, member, target, fname)?;
+        Ok(Value::None)
+    })?;
+    // ActionScriptSetFunction[On]([Target,] Member): the calling script function's first delegate parameter is
+    // installed as the member (GFxClikWidget.SetListener's route; module notes). A delegate with no object calls the
+    // native's own object (UNVERIFIED).
+    bind_fn(vm, "GFxUI.GFxObject.ActionScriptSetFunctionOn", |c| {
+        let target = match c.arg(0) {
+            Ok(Value::Object(Some(o))) => *o,
+            _ => return Ok(Value::None),
+        };
+        let member = str_arg(c, 1);
+        set_function_from_caller(c, target, member)
+    })?;
+    bind_fn(vm, "GFxUI.GFxMoviePlayer.ActionScriptSetFunction", |c| {
+        let target = match c.arg(0) {
+            Ok(Value::Object(Some(o))) => *o,
+            _ => return Ok(Value::None),
+        };
+        let member = str_arg(c, 1);
+        set_function_from_caller(c, target, member)
+    })?;
+    bind_fn(vm, "GFxUI.GFxObject.ActionScriptSetFunction", |c| {
+        let me = this(c)?;
+        let member = str_arg(c, 0);
+        set_function_from_caller(c, me, member)
+    })?;
+    // SwfMovie.GetPathForLoadMovie(): not read; the URL a movie's `loadMovie` reaches this movie at: the movie is
+    // converted (as `Start` does) and its file in the conversion cache named relative to any movie's folder
+    // (`../<Package>/<Name>.swf`; UNVERIFIED stand-in for the game's own path form).
+    bind_fn(vm, "GFxUI.SwfMovie.GetPathForLoadMovie", |c| {
+        let me = this(c)?;
+        let path = ow_vm::path_name::path_name(c.vm, me)?;
+        Ok(match convert(c.vm, &path, 0) {
+            Ok(url) => Value::string(&format!("../{url}")),
+            Err(e) => {
+                service(c.vm)?.borrow_mut().count(format!("GetPathForLoadMovie {path}: not converted: {e}"));
+                Value::string("")
+            }
+        })
+    })?;
+    // CreateObject(ASClass, Type): `new ASClass()` at `_level0.__ow.o<N>`, wrapped (module notes).
+    bind_fn(vm, "GFxUI.GFxMoviePlayer.CreateObject", |c| {
+        let me = this(c)?;
+        let svc = service(c.vm)?;
+        let Some(slot) = slot_of(&svc.borrow(), me).map(|s| s.id) else { return Ok(Value::Object(None)) };
+        ensure_bridge(c.vm, me)?;
+        let class_name = str_arg(c, 0);
+        let class_name = if class_name.is_empty() { "Object".to_string() } else { class_name };
+        let n = {
+            let mut s = svc.borrow_mut();
+            s.made += 1;
+            s.made
+        };
+        let name = format!("o{n}");
+        ow(c.vm, me, vec![Ext::String("_level0.__ow".into()), Ext::String("new".into()), Ext::String(name.clone()), Ext::String(class_name)])?;
+        let class = match c.arg(1) {
+            Ok(Value::Class(Some(k))) => Some(*k),
+            _ => None,
+        };
+        let w = wrap(c.vm, me, slot, class, format!("_level0.__ow.{name}"))?;
+        Ok(Value::Object(Some(w)))
+    })?;
     bind_fn(vm, "GearboxFramework.GearboxGFxMovie.InitMoviePlayback", |c| counted(c, "InitMoviePlayback (not read; no-op)"))?;
     bind_fn(vm, "GearboxFramework.GearboxGFxMovie.ShutdownMoviePlayback", |c| {
         counted(c, "ShutdownMoviePlayback (not read; no-op)")
@@ -1273,26 +1792,80 @@ fn shots(svc: &Rc<RefCell<Movies>>, p: &mut Player) {
     }
 }
 
-/// A key event for the topmost movie (module notes): `event` 0 pressed, 1 released.
+/// The movie key an engine key name stands for: the arrows, Enter, Escape, Tab, space and backspace, and the
+/// gamepad's d-pad and A / B as the arrows, Enter and Escape (UNVERIFIED: Scaleform's own key map is not read).
+fn movie_key(name: &str) -> Option<ruffle_core::events::KeyDescriptor> {
+    use ruffle_core::events::{KeyDescriptor, KeyLocation, LogicalKey, NamedKey, PhysicalKey};
+    let (physical, logical) = match name {
+        "Up" | "XboxTypeS_DPad_Up" | "Gamepad_LeftStick_Up" => (PhysicalKey::ArrowUp, LogicalKey::Named(NamedKey::ArrowUp)),
+        "Down" | "XboxTypeS_DPad_Down" | "Gamepad_LeftStick_Down" => (PhysicalKey::ArrowDown, LogicalKey::Named(NamedKey::ArrowDown)),
+        "Left" | "XboxTypeS_DPad_Left" => (PhysicalKey::ArrowLeft, LogicalKey::Named(NamedKey::ArrowLeft)),
+        "Right" | "XboxTypeS_DPad_Right" => (PhysicalKey::ArrowRight, LogicalKey::Named(NamedKey::ArrowRight)),
+        "Enter" | "XboxTypeS_A" => (PhysicalKey::Enter, LogicalKey::Named(NamedKey::Enter)),
+        "Escape" | "XboxTypeS_B" => (PhysicalKey::Escape, LogicalKey::Named(NamedKey::Escape)),
+        "Tab" => (PhysicalKey::Tab, LogicalKey::Named(NamedKey::Tab)),
+        "SpaceBar" => (PhysicalKey::Space, LogicalKey::Character(' ')),
+        "BackSpace" => (PhysicalKey::Backspace, LogicalKey::Named(NamedKey::Backspace)),
+        _ => return None,
+    };
+    Some(KeyDescriptor { physical_key: physical, logical_key: logical, key_location: KeyLocation::Standard })
+}
+
+/// A key event for the topmost movie (module notes): `event` 0 pressed, 1 released. The movie's `OnInputKey`
+/// delegate sees it first; when there is none or it returns false, the movie itself gets it as a key event (Scaleform
+/// passes input the script does not take on to the movie; UNVERIFIED for which keys).
 pub fn key(vm: &mut Vm, name: &str, event: u8) -> Result<(), VmError> {
     let Some(svc) = vm.service::<Movies>() else { return Ok(()) };
-    let owner = svc.borrow().slots.last().map(|s| s.owner);
-    let Some(owner) = owner else { return Ok(()) };
-    let Some(Value::Delegate(Some(d))) = read(vm, owner, "__OnInputKey__Delegate") else {
-        return Ok(());
-    };
-    let target = d.object.unwrap_or(owner);
-    let fname = vm.space.names.text(d.function).to_string();
-    let (class, state) = {
-        let o = vm.space.heap.get(target)?;
-        (o.class, o.state)
-    };
-    let Some(f) = vm.find_method(class, &fname, state)? else { return Ok(()) };
-    let key = vm.space.names.intern(name);
-    let r = vm.call(f, Some(target), vec![Value::Int(0), Value::Name(key), Value::Byte(event)]);
-    svc.borrow_mut().count(format!("key {name} {} to {fname}", if event == 0 { "pressed" } else { "released" }));
-    if let Err(e) = r {
-        svc.borrow_mut().count(format!("key handler {fname} stopped: {}", e.to_string().lines().next().unwrap_or_default()));
+    let top = svc.borrow().slots.last().map(|s| (s.owner, s.player.clone()));
+    let Some((owner, player)) = top else { return Ok(()) };
+    let mut handled = false;
+    if let Some(Value::Delegate(Some(d))) = read(vm, owner, "__OnInputKey__Delegate") {
+        let target = d.object.unwrap_or(owner);
+        let fname = vm.space.names.text(d.function).to_string();
+        let (class, state) = {
+            let o = vm.space.heap.get(target)?;
+            (o.class, o.state)
+        };
+        if let Some(f) = vm.find_method(class, &fname, state)? {
+            let key = vm.space.names.intern(name);
+            let r = vm.call(f, Some(target), vec![Value::Int(0), Value::Name(key), Value::Byte(event)]);
+            svc.borrow_mut().count(format!("key {name} {} to {fname}", if event == 0 { "pressed" } else { "released" }));
+            match r {
+                Ok(r) if matches!(r.ret, Value::Bool(true)) => handled = true,
+                Ok(_) => {}
+                Err(e) => {
+                    handled = true;
+                    svc.borrow_mut().count(format!("key handler {fname} stopped: {}", e.to_string().lines().next().unwrap_or_default()));
+                }
+            }
+        }
+    }
+    // The handler may have closed or replaced the movie: the key goes to the one that is on top now.
+    let still_top = svc.borrow().slots.last().is_some_and(|s| s.owner == owner);
+    if !handled
+        && still_top
+        && let Some(k) = movie_key(name)
+        && let Ok(mut p) = player.lock()
+    {
+        use ruffle_core::events::PlayerEvent;
+        p.handle_event(if event == 0 { PlayerEvent::KeyDown { key: k } } else { PlayerEvent::KeyUp { key: k } });
+        drop(p);
+        svc.borrow_mut().count(format!("key {name} {} to the movie", if event == 0 { "pressed" } else { "released" }));
     }
     dispatch(vm)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::menu_input_aliases;
+
+    #[test]
+    fn menu_input_aliases_keep_the_pc_set_and_the_first_of_each_name() {
+        let ini = "[X]\nMenuInputMapArray=(FieldName=\"Accept\",Set=\"360\",MappedText=\"A\")\n\
+            MenuInputMapArray=(FieldName=\"Accept\",Set=\"PC\", MappedText=\"[Enter]\")\n\
+            MenuInputMapArray=(FieldName=\"Accept\",Set=\"PC\",MappedText=\"later\")\n";
+        let a = menu_input_aliases(ini);
+        assert_eq!(a.len(), 1);
+        assert_eq!(a.get("Accept").map(String::as_str), Some("[Enter]"));
+    }
 }

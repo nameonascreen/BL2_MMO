@@ -959,9 +959,47 @@ pub(crate) fn fit_for_heap(vm: &Vm, kind: &PropKind, value: Value) -> Value {
         // without the assignment rule (an `IntConstByte` argument added to an `array<int>`) reads as that int
         // everywhere: the int of the same number (decision 2026-11-15-28, cause C).
         (PropKind::Int, Value::Byte(b)) => Value::Int(i32::from(b)),
+        // BL2_MMO fork: the same rules inside a struct (by its fields' kinds) and an array (by its element kind), so a
+        // struct built in a local with an object in an interface field (`InterfaceCast` gives the object as it is)
+        // can be stored in a property (WillowScrollingList.PushDataProvider's `DataProviderStack`).
+        (PropKind::Struct(ty), Value::Struct(sv)) if sv.ty == *ty => {
+            let kinds: Vec<(usize, PropKind)> = match vm.space.classes.struct_layout(*ty) {
+                Some(l) => l.fields().map(|(slot, d)| (slot as usize, d.kind.clone())).collect(),
+                None => return Value::Struct(sv),
+            };
+            let mut fields = sv.fields.clone();
+            let mut changed = false;
+            for (slot, kind) in kinds {
+                if let Some(f) = fields.get_mut(slot) {
+                    let fitted = fit_for_heap(vm, &kind, f.clone());
+                    if !ow_object::value::same_value(&fitted, f) || fitted.kind_name() != f.kind_name() {
+                        *f = fitted;
+                        changed = true;
+                    }
+                }
+            }
+            if changed { Value::structure(*ty, fields) } else { Value::Struct(sv) }
+        }
+        (PropKind::Array(inner), Value::Array(items)) if items.iter().any(|x| needs_fit(inner, x)) => {
+            Value::Array(std::rc::Rc::new(items.iter().map(|x| fit_for_heap(vm, inner, x.clone())).collect()))
+        }
         (kind, Value::None) => vm.space.classes.zero_value(kind),
         (_, v) => v,
     }
+}
+
+/// Whether [`fit_for_heap`] could change `v` for an element of kind `kind` (a cheap test before copying an array).
+fn needs_fit(kind: &PropKind, v: &Value) -> bool {
+    matches!(
+        (kind, v),
+        (PropKind::Struct(_), Value::Struct(_))
+            | (PropKind::Interface { .. }, Value::Object(_) | Value::None)
+            | (PropKind::Object { .. }, Value::Interface(_) | Value::None)
+            | (PropKind::Class { .. }, Value::Object(None) | Value::None)
+            | (PropKind::Delegate, Value::Object(None) | Value::None)
+            | (PropKind::Int, Value::Byte(_))
+            | (_, Value::None)
+    )
 }
 
 // ------------------------------------------------------------------------------------------------ expressions

@@ -274,3 +274,88 @@ fn an_import_the_caller_cannot_supply_is_kept_with_slashes() {
     let tags = read_tags(&swf[8..], header_end(&swf[8..]).unwrap(), swf.len() - 8).unwrap();
     assert!(tags[0].1.starts_with(b"a/b.swf\0"));
 }
+
+#[test]
+fn markup_resolves_aliases_strings_and_nested_aliases() {
+    let aliases = BTreeMap::from([
+        ("Accept".to_string(), "<Strings:Menu.Keys.Enter>".to_string()),
+        ("Hint".to_string(), "Press <StringAliasMap:Accept>".to_string()),
+    ]);
+    let table = BTreeMap::from([("menu.keys.enter".to_string(), "[Enter]".to_string())]);
+    assert_eq!(resolve_markup("<StringAliasMap:hint> now", &aliases, &table), "Press [Enter] now");
+    // Unknown tokens stay as they are.
+    assert_eq!(resolve_markup("<StringAliasMap:Nope> <Other:x>", &aliases, &table), "<StringAliasMap:Nope> <Other:x>");
+}
+
+struct WithAliases;
+impl Sources for WithAliases {
+    fn image(&mut self, _: &ExternalImage) -> Option<Rgba> {
+        None
+    }
+    fn library_fonts(&mut self, _: &str) -> Option<BTreeMap<String, Vec<u8>>> {
+        None
+    }
+    fn aliases(&self) -> BTreeMap<String, String> {
+        BTreeMap::from([("Go".to_string(), "Any Key".to_string())])
+    }
+}
+
+/// A DefineEditText with initial text `text`: id, a one-byte rect (nbits 0), flags with HasText, then the text.
+fn edit_text(text: &str) -> Vec<u8> {
+    let mut b = vec![1, 0, 0x00, 0x80, 0x00];
+    b.extend_from_slice(text.as_bytes());
+    b.push(0);
+    b
+}
+
+#[test]
+fn a_dollar_markup_text_is_resolved_whole_in_the_converter() {
+    let b = body(&[tag(EDIT_TEXT, &edit_text("$<StringAliasMap:Go>"))]);
+    let (swf, report) = convert(8, &b, &BTreeMap::new(), &mut WithAliases).unwrap();
+    assert_eq!(report.text.translated, 1);
+    let tags = read_tags(&swf[8..], header_end(&swf[8..]).unwrap(), swf.len() - 8).unwrap();
+    assert!(tags[0].1.ends_with(b"Any Key\0"));
+    // Without the alias it is left as it is and counted.
+    let (swf, report) = convert(8, &b, &BTreeMap::new(), &mut NoSources).unwrap();
+    assert_eq!(report.text.untranslated, 0, "no aliases and no table: the text is not looked at");
+    let tags = read_tags(&swf[8..], header_end(&swf[8..]).unwrap(), swf.len() - 8).unwrap();
+    assert!(tags[0].1.ends_with(b"$<StringAliasMap:Go>\0"));
+}
+
+/// An invented DefineFont3 body: id, flags, name and glyph count (the rest of the font left out).
+fn font3(id: u16, name: &str, glyphs: u16) -> Vec<u8> {
+    let mut b = id.to_le_bytes().to_vec();
+    b.extend_from_slice(&[0x80, 0, name.len() as u8]);
+    b.extend(name.bytes());
+    b.extend_from_slice(&glyphs.to_le_bytes());
+    b
+}
+
+/// An invented DefineEditText body with a 1-bit-wide (all zero) rect and the font `font`.
+fn edit_text_with_font(id: u16, font: u16) -> Vec<u8> {
+    let mut b = id.to_le_bytes().to_vec();
+    b.extend_from_slice(&[0x08, 0x00]); // rect: 1 bit per field, all zero (2 bytes)
+    b.extend_from_slice(&[0x01, 0x00]); // HasFont
+    b.extend_from_slice(&font.to_le_bytes());
+    b.extend_from_slice(&240u16.to_le_bytes());
+    b.push(0);
+    b
+}
+
+#[test]
+fn a_partial_font_is_renamed_and_its_edit_texts_use_the_fuller_one() {
+    let mut stream = Vec::new();
+    for t in [tag(DEFINE_FONT3, &font3(6, "Body", 11)), tag(DEFINE_FONT3, &font3(65, "Body", 293)), tag(EDIT_TEXT, &edit_text_with_font(7, 6))] {
+        stream.extend(t);
+    }
+    let (out, merged) = merge_subset_fonts(&stream).unwrap();
+    assert_eq!(merged, vec![(6, 65, "Body".to_string())]);
+    let tags = read_tags(&out, 0, out.len()).unwrap();
+    assert_eq!(font_header(tags[0].1).unwrap().1, "Body subset 6");
+    assert_eq!(font_header(tags[1].1).unwrap().1, "Body");
+    let at = edit_text_font_at(tags[2].1).unwrap();
+    assert_eq!(&tags[2].1[at..at + 2], &65u16.to_le_bytes());
+    // a movie with one font of each name is left byte for byte
+    let one = tag(DEFINE_FONT3, &font3(1, "Solo", 3));
+    assert_eq!(merge_subset_fonts(&one).unwrap(), (one.clone(), Vec::new()));
+}

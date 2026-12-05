@@ -7,11 +7,25 @@
 //! - `"set"`: `target[a] = b`, returns true; `"get"`: returns `target[a]`;
 //! - `"apply"`: returns `target[a].apply(target, b)`, `b` an array of arguments;
 //! - `"keys"`: `target`'s enumerable member names joined by `,`; `"unhide"`: `ASSetPropFlags(target, null, 0, 1)`;
-//! - `"forward"`: `target[a]` becomes a function that calls `ExternalInterface.call(b, ...arguments)` (the stand-in
-//!   for Scaleform's `SetFunction`);
+//! - `"forward"`: `target[a]` becomes a function that pushes its `arguments` onto `_level0.__owargs` and calls
+//!   `ExternalInterface.call(b, i)`, `i` their index there (the stand-in for Scaleform's `SetFunction`: the host
+//!   reads the arguments it needs by path, so no movie clip is converted whole);
+//! - `"new"`: `target[a] = new (eval(b))()`, returns true (the stand-in for `CreateObject`);
+//! - `"typeof"`: returns `typeof target[a]`;
 //! - anything else: returns `target[op](a, b)`.
 //!
+//! **References.** A string argument that starts with the character U+0001 stands for the object at the path after
+//! it: `b` such a string is replaced by `eval(path)` before the op runs, and so is each such element of `b` for
+//! `"apply"` (how the host passes a `GFxObject` it holds by path; BL2_MMO fork).
+//!
 //! Unlike the Python tool's, this wrapper sets no background colour: the host draws it over the 3D scene.
+//!
+//! **Scaleform's controller extensions, one controller** (BL2_MMO fork; UNVERIFIED stand-ins from their documented
+//! meaning, not from Scaleform code): before the movie loads, `System.capabilities.numControllers` and
+//! `Selection.numFocusGroups` are 1,
+//! `Selection.getControllerFocusGroup(c)` answers 0, `Selection.getControllerMaskByFocusGroup(g)` 1 and
+//! `Selection.setControllerFocusGroup(c, g)` true. The game's CLIK focus handler sets focus only through them, so
+//! without them no list ever takes focus or keys.
 
 struct Asm {
     code: Vec<u8>,
@@ -45,7 +59,13 @@ const STOP: u8 = 0x07;
 const ENUMERATE2: u8 = 0x55;
 const ADD2: u8 = 0x47;
 const CALL_FUNCTION: u8 = 0x3D;
-const INIT_ARRAY: u8 = 0x42;
+const SET_VARIABLE: u8 = 0x1D;
+const TYPEOF: u8 = 0x44;
+const LESS2: u8 = 0x48;
+const INCREMENT: u8 = 0x50;
+const SUBTRACT: u8 = 0x0B;
+const NEW_METHOD: u8 = 0x53;
+const DEFINE_LOCAL: u8 = 0x3C;
 
 impl Asm {
     fn new() -> Asm {
@@ -119,6 +139,30 @@ impl Asm {
         self.branch(IF, label);
     }
 
+    /// (A `DefineFunction` body has the movie's four global registers only, so this uses 2 and 3, as `"keys"` does.)
+    /// `if (typeof reg[r] != "string" || reg[r].charCodeAt(0) != 1) goto skip`
+    fn unless_reference(&mut self, r: u8, skip: &'static str) {
+        self.push(&[P::Reg(r)]);
+        self.o(TYPEOF);
+        self.s("string");
+        self.o(EQUALS2);
+        self.o(NOT);
+        self.branch(IF, skip);
+        self.push(&[P::Int(0), P::Int(1), P::Reg(r), P::Str("charCodeAt")]);
+        self.o(CALL_METHOD);
+        self.push(&[P::Int(1)]);
+        self.o(EQUALS2);
+        self.o(NOT);
+        self.branch(IF, skip);
+    }
+
+    /// Pushes `eval(reg[r].substr(1))`.
+    fn dereference(&mut self, r: u8) {
+        self.push(&[P::Int(1), P::Int(1), P::Reg(r), P::Str("substr")]);
+        self.o(CALL_METHOD);
+        self.o(GET_VAR);
+    }
+
     fn ext_interface(&mut self) {
         self.s("flash");
         self.o(GET_VAR);
@@ -131,20 +175,28 @@ impl Asm {
 
 fn forward_body() -> Vec<u8> {
     let mut a = Asm::new();
+    // var i = _level0.__owargs.push(arguments) - 1;
+    a.s("i");
     a.s("arguments");
     a.o(GET_VAR);
     a.push(&[P::Int(1)]);
+    a.s("_level0");
+    a.o(GET_VAR);
+    a.s("__owargs");
+    a.o(GET_MEMBER);
+    a.s("push");
+    a.o(CALL_METHOD);
+    a.push(&[P::Int(1)]);
+    a.o(SUBTRACT);
+    a.o(DEFINE_LOCAL);
+    // return ExternalInterface.call(b, i);
+    a.s("i");
+    a.o(GET_VAR);
     a.s("b");
     a.o(GET_VAR);
-    a.push(&[P::Int(1)]);
-    a.o(INIT_ARRAY);
-    a.s("concat");
-    a.o(CALL_METHOD);
-    a.push(&[P::Null, P::Int(2)]);
+    a.push(&[P::Int(2)]);
     a.ext_interface();
     a.s("call");
-    a.o(GET_MEMBER);
-    a.s("apply");
     a.o(CALL_METHOD);
     a.o(RETURN);
     a.bytes()
@@ -157,6 +209,16 @@ fn callback_body() -> Vec<u8> {
     a.o(GET_VAR);
     a.op(STORE_REG, &[1]);
     a.o(POP);
+    // b = eval(b.substr(1)) when b is a reference
+    a.s("b");
+    a.o(GET_VAR);
+    a.op(STORE_REG, &[3]);
+    a.o(POP);
+    a.unless_reference(3, "b_plain");
+    a.s("b");
+    a.dereference(3);
+    a.o(SET_VARIABLE);
+    a.label("b_plain");
     a.unless_op("set", "not_set");
     a.push(&[P::Reg(1)]);
     a.s("a");
@@ -175,6 +237,38 @@ fn callback_body() -> Vec<u8> {
     a.o(RETURN);
     a.label("not_get");
     a.unless_op("apply", "not_apply");
+    // for (i = 0; i < b.length; i++) if (b[i] is a reference) b[i] = eval(b[i].substr(1));
+    a.push(&[P::Int(0)]);
+    a.op(STORE_REG, &[2]);
+    a.o(POP);
+    a.label("refs_next");
+    a.push(&[P::Reg(2)]);
+    a.s("b");
+    a.o(GET_VAR);
+    a.s("length");
+    a.o(GET_MEMBER);
+    a.o(LESS2);
+    a.o(NOT);
+    a.branch(IF, "refs_done");
+    a.s("b");
+    a.o(GET_VAR);
+    a.push(&[P::Reg(2)]);
+    a.o(GET_MEMBER);
+    a.op(STORE_REG, &[3]);
+    a.o(POP);
+    a.unless_reference(3, "refs_plain");
+    a.s("b");
+    a.o(GET_VAR);
+    a.push(&[P::Reg(2)]);
+    a.dereference(3);
+    a.o(SET_MEMBER);
+    a.label("refs_plain");
+    a.push(&[P::Reg(2)]);
+    a.o(INCREMENT);
+    a.op(STORE_REG, &[2]);
+    a.o(POP);
+    a.branch(JUMP, "refs_next");
+    a.label("refs_done");
     a.s("b");
     a.o(GET_VAR);
     a.push(&[P::Reg(1)]);
@@ -217,6 +311,28 @@ fn callback_body() -> Vec<u8> {
     a.push(&[P::Bool(true)]);
     a.o(RETURN);
     a.label("not_unhide");
+    a.unless_op("new", "not_new");
+    a.push(&[P::Reg(1)]);
+    a.s("a");
+    a.o(GET_VAR);
+    a.push(&[P::Int(0)]);
+    a.s("b");
+    a.o(GET_VAR);
+    a.o(GET_VAR);
+    a.s("");
+    a.o(NEW_METHOD);
+    a.o(SET_MEMBER);
+    a.push(&[P::Bool(true)]);
+    a.o(RETURN);
+    a.label("not_new");
+    a.unless_op("typeof", "not_typeof");
+    a.push(&[P::Reg(1)]);
+    a.s("a");
+    a.o(GET_VAR);
+    a.o(GET_MEMBER);
+    a.o(TYPEOF);
+    a.o(RETURN);
+    a.label("not_typeof");
     a.unless_op("forward", "call");
     let relay = forward_body();
     a.push(&[P::Reg(1)]);
@@ -244,8 +360,43 @@ fn callback_body() -> Vec<u8> {
     a.bytes()
 }
 
+/// `object.member = function () { return value; }` with `object` reached by `path` (a variable, then members).
+fn constant_function(a: &mut Asm, path: &[&str], member: &str, value: P<'_>) {
+    a.s(path[0]);
+    a.o(GET_VAR);
+    for m in &path[1..] {
+        a.s(m);
+        a.o(GET_MEMBER);
+    }
+    a.s(member);
+    let mut body = Asm::new();
+    body.push(&[value]);
+    body.o(RETURN);
+    let body = body.bytes();
+    let mut def = vec![0u8];
+    def.extend_from_slice(&0u16.to_le_bytes());
+    def.extend_from_slice(&(body.len() as u16).to_le_bytes());
+    a.op(DEFINE_FUNCTION, &def);
+    a.code.extend_from_slice(&body);
+    a.o(SET_MEMBER);
+}
+
 fn frame_script(movie: &str) -> Vec<u8> {
     let mut a = Asm::new();
+    // Scaleform's controller extensions for one controller (module notes).
+    a.s("System");
+    a.o(GET_VAR);
+    a.s("capabilities");
+    a.o(GET_MEMBER);
+    a.push(&[P::Str("numControllers"), P::Int(1)]);
+    a.o(SET_MEMBER);
+    a.s("Selection");
+    a.o(GET_VAR);
+    a.push(&[P::Str("numFocusGroups"), P::Int(1)]);
+    a.o(SET_MEMBER);
+    constant_function(&mut a, &["Selection"], "getControllerFocusGroup", P::Int(0));
+    constant_function(&mut a, &["Selection"], "getControllerMaskByFocusGroup", P::Int(1));
+    constant_function(&mut a, &["Selection"], "setControllerFocusGroup", P::Bool(true));
     a.push(&[P::Str(movie), P::Str("_level1")]);
     a.op(GET_URL2, &[0]);
     let body = callback_body();

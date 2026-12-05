@@ -21,6 +21,14 @@
 //!   `i`'s `LinkDesc`. A `SeqAct_FinishSequence`: the outer sequence's outputs whose `LinkDesc` is its `OutputLabel`.
 //! - `SeqAct_ActivateRemoteEvent`: every `SeqEvent_RemoteEvent` of the loaded map with its `EventName`, then its own
 //!   output 0.
+//! - `SequenceEvent.CheckActivate(Originator, Instigator, bTest, ActivateIndices, bPushTop)` (native, called by
+//!   script such as `Actor.TriggerGlobalEventClass`): refused when the event's `bEnabled` is false, when
+//!   `MaxTriggerCount` is above 0 and `TriggerCount` has reached it, or when `ReTriggerDelay` is above 0 and less
+//!   time than that has passed since `ActivationTime` (the originator's `WorldInfo.TimeSeconds`). With `bTest` it
+//!   only answers. Otherwise it counts the trigger, sets `ActivationTime`, `Instigator` and `Originator` (when unset),
+//!   and queues the event ([`PendingEvents`]): the next Kismet run fires the outputs named by `ActivateIndices`, or
+//!   every output when the array is empty. UNVERIFIED in game: `bPlayerOnly`, `bClientSideOnly` and the originator
+//!   filters are not checked (noted in the report as `CheckActivate unchecked filters`), and `bPushTop` is ignored.
 //! - `SeqAct_Delay` (inputs Start, Stop, Pause; outputs Finished, Aborted) with its `Duration` property, or a linked
 //!   `SeqVar_Float`'s value. A linked variable of any other class leaves the op not run.
 //! - `SeqAct_Interp`: the record's Activated / UpdateOp / StepInterp / UpdateInterp / Deactivated, with move tracks
@@ -395,6 +403,79 @@ impl KismetReport {
 #[derive(Debug, Default)]
 pub struct KismetSlot(pub Option<Kismet>);
 
+/// Events `SequenceEvent.CheckActivate` activated, with the output indices it was given, for the next Kismet run.
+#[derive(Debug, Default)]
+pub struct PendingEvents(pub Vec<(ObjRef, Vec<usize>)>);
+
+/// Binds `Engine.SequenceEvent.CheckActivate` (module notes).
+pub fn register(vm: &mut Vm) -> Result<(), ow_vm::error::VmError> {
+    ow_combat::hit::bind_fn(vm, "Engine.SequenceEvent.CheckActivate", check_activate)?;
+    Ok(())
+}
+
+fn check_activate(c: &mut ow_vm::api::NativeCall<'_>) -> Result<Value, ow_vm::error::VmError> {
+    let Some(event) = c.this else { return Ok(Value::Bool(false)) };
+    let originator = match c.arg(0)? {
+        Value::Object(o) => *o,
+        _ => None,
+    };
+    let instigator = match c.arg(1)? {
+        Value::Object(o) => *o,
+        _ => None,
+    };
+    let test = ow_combat::hit::arg_truth(c, 2)?;
+    let indices: Vec<usize> = match c.arg(3)? {
+        Value::Array(a) => a
+            .iter()
+            .filter_map(|v| match v {
+                Value::Int(i) => usize::try_from(*i).ok(),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let vm = &mut *c.vm;
+    let _ = vm.defs.ensure_loaded(&mut vm.space, event);
+    if read_bool(&vm.space, event, "bEnabled") == Some(false) {
+        return Ok(Value::Bool(false));
+    }
+    let int = |space: &ObjectSpace, name: &str| match read(space, event, name) {
+        Some(Value::Int(i)) => i,
+        _ => 0,
+    };
+    let max = int(&vm.space, "MaxTriggerCount");
+    let count = int(&vm.space, "TriggerCount");
+    if max > 0 && count >= max {
+        return Ok(Value::Bool(false));
+    }
+    let now = originator
+        .and_then(|o| match read(&vm.space, o, "WorldInfo") {
+            Some(Value::Object(Some(wi))) => read_float(&vm.space, wi, "TimeSeconds"),
+            _ => None,
+        })
+        .unwrap_or(0.0);
+    let delay = read_float(&vm.space, event, "ReTriggerDelay").unwrap_or(0.0);
+    let last = read_float(&vm.space, event, "ActivationTime").unwrap_or(0.0);
+    if delay > 0.0 && count > 0 && now - last < delay {
+        return Ok(Value::Bool(false));
+    }
+    if test {
+        return Ok(Value::Bool(true));
+    }
+    write(&mut vm.space, event, "TriggerCount", Value::Int(count.saturating_add(1)));
+    write(&mut vm.space, event, "ActivationTime", Value::Float(now));
+    write(&mut vm.space, event, "Instigator", Value::Object(instigator));
+    if matches!(read(&vm.space, event, "Originator"), Some(Value::Object(None)) | None) {
+        write(&mut vm.space, event, "Originator", Value::Object(originator));
+    }
+    let cell = match vm.service::<PendingEvents>() {
+        Some(cell) => cell,
+        None => vm.add_service(PendingEvents::default())?,
+    };
+    cell.borrow_mut().0.push((event, indices));
+    Ok(Value::Bool(true))
+}
+
 /// Kismet over the loaded map (module notes).
 #[derive(Debug, Clone)]
 pub struct Kismet {
@@ -506,9 +587,30 @@ impl Kismet {
         for d in due.into_iter().rev() {
             self.queue.push(d);
         }
+        self.take_pending(vm);
         self.drain(vm);
         self.update_latent(vm, dt);
         self.drain(vm);
+    }
+
+    /// Fires the events `CheckActivate` queued since the last run (module notes).
+    fn take_pending(&mut self, vm: &mut Vm) {
+        let Some(cell) = vm.service::<PendingEvents>() else { return };
+        let pending = std::mem::take(&mut cell.borrow_mut().0);
+        for (event, indices) in pending {
+            self.report.note("CheckActivate unchecked filters (bPlayerOnly, bClientSideOnly, originator)".to_string());
+            if indices.is_empty() {
+                let n = output_descs(vm, event).len();
+                for i in (0..n).rev() {
+                    self.fire_output(vm, event, i);
+                }
+            } else {
+                for &i in indices.iter().rev() {
+                    self.fire_output(vm, event, i);
+                }
+            }
+            self.ran(vm, event);
+        }
     }
 
     fn drain(&mut self, vm: &mut Vm) {

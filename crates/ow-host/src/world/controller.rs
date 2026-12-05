@@ -982,6 +982,56 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         Ok(Value::Object(object_field(c.vm, hud, "HUDMovie")?))
     })?;
     bind_fn(vm, "Engine.Sequence.FindSeqObjectsByClass", find_seq_objects_by_class)?;
+    // MissionTracker.GetMissionForNumber(Number): not read; the `MissionDef` of the tracker's `MissionList` entry whose
+    // `MissionNumber` is `Number` (the list `ow_mission::mission_list` builds), else None (UNVERIFIED).
+    bind_fn(vm, "WillowGame.MissionTracker.GetMissionForNumber", |c| {
+        let Some(me) = c.this else { return Ok(Value::Object(None)) };
+        let n = match c.arg(0)? {
+            Value::Int(n) => *n,
+            _ => return Ok(Value::Object(None)),
+        };
+        let class = c.vm.space.heap.get(me)?.class;
+        let Some(p) = c.vm.space.prop(class, "MissionList") else { return Ok(Value::Object(None)) };
+        let Value::Array(list) = c.vm.space.read(me, PropAddr::scalar(p))?.clone() else { return Ok(Value::Object(None)) };
+        for entry in list.iter() {
+            let Value::Struct(sv) = entry else { continue };
+            let Some(layout) = c.vm.space.classes.struct_layout(sv.ty) else { continue };
+            let slot = |name: &str| {
+                layout.fields().find(|(_, d)| c.vm.space.names.text(d.name).eq_ignore_ascii_case(name)).map(|(i, _)| i as usize)
+            };
+            let (Some(num), Some(def)) = (slot("MissionNumber"), slot("MissionDef")) else { continue };
+            if matches!(sv.fields.get(num), Some(Value::Int(x)) if *x == n)
+                && let Some(Value::Object(d)) = sv.fields.get(def)
+            {
+                return Ok(Value::Object(*d));
+            }
+        }
+        Ok(Value::Object(None))
+    })?;
+    // UIInteraction.GetPlayerIndex(ControllerId): not read; the index among the local players of the one whose
+    // LocalPlayer has that `ControllerId`, else -1 (stock UE3's meaning of the name; UNVERIFIED).
+    bind_fn(vm, "Engine.UIInteraction.GetPlayerIndex", |c| {
+        let id = match c.arg(0)? {
+            Value::Int(n) => *n,
+            _ => -1,
+        };
+        let players: Vec<ObjRef> = c
+            .vm
+            .service::<ow_world::actors::Actors>()
+            .and_then(|a| a.try_borrow().ok().map(|a| a.local_players().to_vec()))
+            .unwrap_or_default();
+        for (i, pc) in players.iter().enumerate() {
+            let Some(lp) = object_field(c.vm, *pc, "Player")? else { continue };
+            let class = c.vm.space.heap.get(lp)?.class;
+            if let Some(p) = c.vm.space.prop(class, "ControllerId")
+                && matches!(c.vm.space.read(lp, PropAddr::scalar(p))?, Value::Int(x) if *x == id)
+            {
+                return Ok(Value::Int(i32::try_from(i).unwrap_or(-1)));
+            }
+        }
+        Ok(Value::Int(-1))
+    })?;
+    super::kismet::register(vm)?;
     for &(getter, field) in GEARBOX_GLOBALS_GETTERS {
         bind_fn(vm, &format!("GearboxFramework.GearboxGlobals.{getter}"), move |c| {
             let err = |m: String| VmError::Script { function: format!("GearboxGlobals.{getter}"), message: m };

@@ -17,6 +17,11 @@
 //! - `ImportAssets(2)` URLs get `/` for `\`; a font-only import of a library the caller already converted is replaced
 //!   by the fonts themselves (Ruffle's nested-import limit; `gfx_to_swf.py` `inline_fonts`).
 //! - Other Scaleform tags (>= 1000) are dropped and counted.
+//! - Two fonts of one movie with the same name and style (an authoring tool's partial embed beside the full font the
+//!   game ships): the edit texts of the one with fewer glyphs use the fuller one, and the smaller is renamed
+//!   `<name> subset <id>` (its static texts keep it by id). Scaleform finds fonts by name through its font library;
+//!   Ruffle takes the first font of a name, which was the partial one ("MAIN MENU" drawn with an 11-glyph font).
+//!   UNVERIFIED stand-in for Scaleform's lookup.
 //!
 //! DefineBitsLossless2's pixels are zlib "stored" blocks (no compression): the SWF lives only in memory.
 
@@ -381,9 +386,67 @@ fn translate(raw: &[u8], table: &BTreeMap<String, String>, counts: &mut TextCoun
     out
 }
 
+/// A text the game hands its movies at run time, as Scaleform's translator gives it (UNVERIFIED stand-in): a `$`
+/// followed by data-store markup is resolved whole ([`resolve_markup`]); otherwise its `$File.Section.Key` tokens are
+/// translated from `table`, an unknown token left as it is.
+pub fn translate_text(text: &str, table: &BTreeMap<String, String>, aliases: &BTreeMap<String, String>) -> String {
+    if let Some(markup) = text.strip_prefix('$')
+        && (markup.contains("<StringAliasMap:") || markup.contains("<Strings:"))
+    {
+        let resolved = resolve_markup(markup, aliases, table);
+        return if resolved.contains('<') { text.to_string() } else { resolved };
+    }
+    let mut counts = TextCounts::default();
+    String::from_utf8_lossy(&translate(text.as_bytes(), table, &mut counts)).into_owned()
+}
+
+/// Data-store markup in `text` resolved: `<StringAliasMap:Name>` from `aliases` (the install's `MenuInputMapArray`,
+/// PC set) and `<Strings:File.Section.Key>` from `table`, repeated while a pass changes something (an alias may name
+/// another, at most four passes). A token neither names is left as it is.
+pub fn resolve_markup(text: &str, aliases: &BTreeMap<String, String>, table: &BTreeMap<String, String>) -> String {
+    let mut out = text.to_string();
+    for _ in 0..4 {
+        let mut next = String::with_capacity(out.len());
+        let mut rest = out.as_str();
+        while let Some(start) = rest.find('<') {
+            next.push_str(&rest[..start]);
+            let tail = &rest[start..];
+            let Some(end) = tail.find('>') else {
+                next.push_str(tail);
+                rest = "";
+                break;
+            };
+            let token = &tail[1..end];
+            let resolved = if let Some(name) = token.strip_prefix("StringAliasMap:") {
+                aliases.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.clone())
+            } else if let Some(key) = token.strip_prefix("Strings:") {
+                table.get(&key.to_lowercase()).cloned()
+            } else {
+                None
+            };
+            match resolved {
+                Some(v) => next.push_str(&v),
+                None => next.push_str(&tail[..=end]),
+            }
+            rest = &tail[end + 1..];
+        }
+        next.push_str(rest);
+        if next == out {
+            break;
+        }
+        out = next;
+    }
+    out
+}
+
 /// A DefineEditText with its initial text's tokens translated.
-fn localize_edit_text(body: &[u8], table: &BTreeMap<String, String>, counts: &mut TextCounts) -> Vec<u8> {
-    if table.is_empty() || body.last() != Some(&0) || body.len() < 3 {
+fn localize_edit_text(
+    body: &[u8],
+    table: &BTreeMap<String, String>,
+    aliases: &BTreeMap<String, String>,
+    counts: &mut TextCounts,
+) -> Vec<u8> {
+    if (table.is_empty() && aliases.is_empty()) || body.last() != Some(&0) || body.len() < 3 {
         return body.to_vec();
     }
     let rect_bits = usize::from(body[2] >> 3);
@@ -395,7 +458,22 @@ fn localize_edit_text(body: &[u8], table: &BTreeMap<String, String>, counts: &mu
         return body.to_vec();
     };
     let mut out = body[..start].to_vec();
-    out.extend(translate(&body[start..body.len() - 1], table, counts));
+    let text = String::from_utf8_lossy(&body[start..body.len() - 1]).into_owned();
+    // A text that is a `$` followed by data-store markup goes whole to the game's translator, which resolves the markup.
+    if let Some(markup) = text.strip_prefix('$')
+        && (markup.contains("<StringAliasMap:") || markup.contains("<Strings:"))
+    {
+        let resolved = resolve_markup(markup, aliases, table);
+        if resolved.contains('<') {
+            counts.untranslated += 1;
+            out.extend_from_slice(text.as_bytes());
+        } else {
+            counts.translated += 1;
+            out.extend_from_slice(resolved.as_bytes());
+        }
+    } else {
+        out.extend(translate(&body[start..body.len() - 1], table, counts));
+    }
     out.push(0);
     out
 }
@@ -964,6 +1042,8 @@ pub struct Report {
     pub sub_images: usize,
     pub fonts: Vec<(u16, String, usize, usize)>,
     pub inlined_fonts: Vec<(u16, String, String)>,
+    /// Partial fonts whose edit texts now use the movie's fuller font of the same name: (partial id, fuller id, name).
+    pub merged_fonts: Vec<(u16, u16, String)>,
     pub text: TextCounts,
     pub dropped: BTreeMap<u16, usize>,
 }
@@ -974,12 +1054,17 @@ pub trait Sources {
     fn image(&mut self, image: &ExternalImage) -> Option<Rgba>;
     /// The exported fonts of the already converted library an import names (its URL, `/`-separated), if any.
     fn library_fonts(&mut self, url: &str) -> Option<BTreeMap<String, Vec<u8>>>;
+    /// The `<StringAliasMap:Name>` texts the install defines (none by default).
+    fn aliases(&self) -> BTreeMap<String, String> {
+        BTreeMap::new()
+    }
 }
 
 struct Converter<'s> {
     sources: &'s mut dyn Sources,
     aliases: BTreeMap<String, Vec<String>>,
     table: &'s BTreeMap<String, String>,
+    markup: BTreeMap<String, String>,
     atlases: BTreeMap<u16, Rgba>,
     report: Report,
 }
@@ -1062,7 +1147,9 @@ impl Converter<'_> {
                     }
                     self.report.fonts.push((font.id, font.name.clone(), font.glyphs.len(), font.skipped.len()));
                 }
-                EDIT_TEXT => write_tag(&mut out, code, &localize_edit_text(body, self.table, &mut self.report.text)),
+                EDIT_TEXT => {
+                    write_tag(&mut out, code, &localize_edit_text(body, self.table, &self.markup, &mut self.report.text))
+                }
                 DO_ACTION => write_tag(&mut out, code, &localize_actions(body, self.table, &mut self.report.text)),
                 DO_INIT_ACTION => {
                     let mut b = body.get(..2).unwrap_or_default().to_vec();
@@ -1081,6 +1168,78 @@ impl Converter<'_> {
     }
 }
 
+/// `(id, name, bold, italic, glyph count, name range)` of a DefineFont2 / DefineFont3 body.
+fn font_header(body: &[u8]) -> Option<(u16, String, bool, bool, u16, std::ops::Range<usize>)> {
+    let id = u16::from_le_bytes([*body.first()?, *body.get(1)?]);
+    let flags = *body.get(2)?;
+    let len = usize::from(*body.get(4)?);
+    let name_at = 5..5 + len;
+    let name: String = body.get(name_at.clone())?.iter().take_while(|&&c| c != 0).map(|&c| char::from(c)).collect();
+    let glyphs = u16::from_le_bytes([*body.get(5 + len)?, *body.get(6 + len)?]);
+    Some((id, name, flags & 0x01 != 0, flags & 0x02 != 0, glyphs, name_at))
+}
+
+/// The offset of a DefineEditText body's font id, when it has one (`HasFont` without `HasFontClass`).
+fn edit_text_font_at(body: &[u8]) -> Option<usize> {
+    let rect_bits = usize::from(*body.get(2)? >> 3);
+    let flags_at = 2 + (5 + 4 * rect_bits).div_ceil(8);
+    let (f1, _) = (*body.get(flags_at)?, *body.get(flags_at + 1)?);
+    (f1 & 0x01 != 0 && body.len() >= flags_at + 4).then_some(flags_at + 2)
+}
+
+/// Module notes, "Two fonts of one movie with the same name": top-level tags of a converted stream.
+pub fn merge_subset_fonts(stream: &[u8]) -> Result<(Vec<u8>, Vec<(u16, u16, String)>), GfxError> {
+    let tags = read_tags(stream, 0, stream.len())?;
+    let mut best: BTreeMap<(String, bool, bool), (u16, u16)> = BTreeMap::new();
+    for &(code, body) in &tags {
+        if (code == 48 || code == DEFINE_FONT3)
+            && let Some((id, name, bold, italic, glyphs, _)) = font_header(body)
+        {
+            let e = best.entry((name.to_lowercase(), bold, italic)).or_insert((id, glyphs));
+            if glyphs > e.1 {
+                *e = (id, glyphs);
+            }
+        }
+    }
+    let mut map: BTreeMap<u16, (u16, String)> = BTreeMap::new();
+    for &(code, body) in &tags {
+        if (code == 48 || code == DEFINE_FONT3)
+            && let Some((id, name, bold, italic, _, _)) = font_header(body)
+            && let Some(&(full, _)) = best.get(&(name.to_lowercase(), bold, italic))
+            && full != id
+        {
+            map.insert(id, (full, name));
+        }
+    }
+    if map.is_empty() {
+        return Ok((stream.to_vec(), Vec::new()));
+    }
+    let mut out = Vec::with_capacity(stream.len());
+    for &(code, body) in &tags {
+        if (code == 48 || code == DEFINE_FONT3)
+            && let Some((id, name, _, _, _, at)) = font_header(body)
+            && map.contains_key(&id)
+        {
+            let renamed = format!("{name} subset {id}");
+            let mut b = body[..4].to_vec();
+            b.push(renamed.len().min(255) as u8);
+            b.extend(renamed.bytes().take(255));
+            b.extend_from_slice(&body[at.end..]);
+            write_tag(&mut out, code, &b);
+        } else if code == EDIT_TEXT
+            && let Some(at) = edit_text_font_at(body)
+            && let Some((full, _)) = map.get(&u16::from_le_bytes([body[at], body[at + 1]]))
+        {
+            let mut b = body.to_vec();
+            b[at..at + 2].copy_from_slice(&full.to_le_bytes());
+            write_tag(&mut out, code, &b);
+        } else {
+            write_tag(&mut out, code, body);
+        }
+    }
+    Ok((out, map.into_iter().map(|(id, (full, name))| (id, full, name)).collect()))
+}
+
 /// Converts a movie's decompressed stream (`version` from its header) into `FWS` SWF bytes.
 pub fn convert(
     version: u8,
@@ -1090,8 +1249,18 @@ pub fn convert(
 ) -> Result<(Vec<u8>, Report), GfxError> {
     let start = header_end(body)?;
     let tags = read_tags(body, start, body.len())?;
-    let mut c = Converter { sources, aliases: font_aliases(&tags), table, atlases: BTreeMap::new(), report: Report::default() };
+    let markup = sources.aliases();
+    let mut c = Converter {
+        sources,
+        aliases: font_aliases(&tags),
+        table,
+        markup,
+        atlases: BTreeMap::new(),
+        report: Report::default(),
+    };
     let converted = c.convert(&tags)?;
+    let (converted, merged) = merge_subset_fonts(&converted)?;
+    c.report.merged_fonts = merged;
     let mut swf_body = body[..start].to_vec();
     swf_body.extend(converted);
     let mut out = b"FWS".to_vec();

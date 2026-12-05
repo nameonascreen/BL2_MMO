@@ -231,9 +231,14 @@ fn class_and_function(path: &str) -> (&str, &str) {
     (class, function)
 }
 
-/// The world's `WorldInfo` (the combat state's), or `NotYet { LayerAbsent }`, "the world's WorldInfo".
+/// The world's `WorldInfo` (the combat state's, else the world actor service's: the BL2_MMO fork's host keeps it
+/// there), or `NotYet { LayerAbsent }`, "the world's WorldInfo".
 fn world(vm: &Vm) -> Result<ObjRef, VmError> {
-    with_state(vm, |s| s.world)?
+    if let Some(w) = with_state(vm, |s| s.world)? {
+        return Ok(w);
+    }
+    vm.service::<ow_world::actors::Actors>()
+        .and_then(|a| a.try_borrow().ok().and_then(|a| a.world_info()))
         .ok_or_else(|| NotYet::layer_absent("the world's WorldInfo", "ow-world (World::new)", RECORD).into())
 }
 
