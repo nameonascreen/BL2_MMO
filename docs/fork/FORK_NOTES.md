@@ -212,3 +212,18 @@ the selection and Enter on Options opens the Options submenu. Debugging aid: `OW
 call to the movie and its answer. Not done yet: the green panels the game fills with a 3D view, the key glyphs in the
 tooltips (they come from the install's settings, so they show on a real install, not in the cloud overlay), the CLIK
 data protocol (`_`-prefixed calls, counted), and what each menu item leads to past its first screen.
+
+## 2026-12-04: New Game travels to the first map
+
+AI-assisted (Claude Code). BL2_MMO fork.
+
+Enter on **New Game** runs the game's own `WillowGameInfo.StartNewGame` and `openlArg`; the intro video is skipped (no
+Bink decoder, a counted no-op) and the travel is read from `SetPersistentMap` and `WorldInfo.SeamlessTravel` /
+`NextURL` (`crates/ow-host/src/world/travel.rs`). In a window, the host then starts itself again on the destination
+(`--map` replaced, `OW_CHARACTER` set to the character `StartNewGame` chose) and exits, so the window closes and
+reopens on the map; a headless run reports `play world travel asked: to Glacial_P (character ...)`. Seen headless:
+the request names Glacial_P and Maya, and `--map Glacial_P` with that character loads, spawns Maya and runs 1,200
+ticks with no halt. Not seen: the relaunch itself in a window (no window in the cloud test machine). UNVERIFIED stand-ins:
+`GetLevelDependencyList` (the globals' master list, else their definition's), `Actor.GetPackageGuid` (zero),
+`WorldInfo.IsPreparingMapChange` (false), `SeamlessTravel` (kept, not run), and the loader map and streaming, which
+are not modelled.

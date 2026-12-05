@@ -982,6 +982,21 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         Ok(Value::Object(object_field(c.vm, hud, "HUDMovie")?))
     })?;
     bind_fn(vm, "Engine.Sequence.FindSeqObjectsByClass", find_seq_objects_by_class)?;
+    // WillowGlobals.GetLevelDependencyList(): not read; the globals' `MasterLevelDependencyList` when set, else their
+    // definition's `LevelDependencyList` (`GD_Globals.General.LevelList`). The DLC lists the game may merge in are not
+    // (UNVERIFIED).
+    bind_fn(vm, "WillowGame.WillowGlobals.GetLevelDependencyList", |c| {
+        let Some(me) = c.this else { return Ok(Value::Object(None)) };
+        if let Some(l) = object_field(c.vm, me, "MasterLevelDependencyList")? {
+            return Ok(Value::Object(Some(l)));
+        }
+        // The definition as `GetGlobalsDefinition` (bound elsewhere) answers it.
+        let f = c.vm.find_function("WillowGame.WillowGlobals.GetGlobalsDefinition")?;
+        let Value::Object(Some(def)) = c.vm.call(f, Some(me), Vec::new())?.ret else {
+            return Ok(Value::Object(None));
+        };
+        Ok(Value::Object(object_field(c.vm, def, "LevelDependencyList")?))
+    })?;
     // MissionTracker.GetMissionForNumber(Number): not read; the `MissionDef` of the tracker's `MissionList` entry whose
     // `MissionNumber` is `Number` (the list `ow_mission::mission_list` builds), else None (UNVERIFIED).
     bind_fn(vm, "WillowGame.MissionTracker.GetMissionForNumber", |c| {

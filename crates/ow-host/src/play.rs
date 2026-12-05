@@ -573,6 +573,17 @@ impl Simulation for PlayWorld {
                     });
                 }
                 let frame = world.tick(DEFAULT_STEP_SECONDS);
+                // The fork's map travel (`crate::world::travel`): an interactive run starts itself again on the
+                // destination and exits; a headless run only reports it.
+                if self.echo
+                    && let Some(t) = &frame.travel
+                {
+                    println!("travel: the game asked for {}; starting again there", t.map);
+                    match crate::world::travel::relaunch(t) {
+                        Ok(()) => std::process::exit(0),
+                        Err(e) => eprintln!("ow-host: travel to {}: {e}", t.map),
+                    }
+                }
                 if !self.player_synced && let Some(p) = frame.player {
                     self.mover.location = p.location;
                     self.mover.view.yaw = p.yaw;
@@ -807,6 +818,9 @@ pub fn world_text(w: &WorldStats) -> String {
         w.last.pawns.len(),
         w.digest.0
     );
+    if let Some(t) = &w.last.travel {
+        let _ = writeln!(out, "play world travel asked: to {} (character {})", t.map, t.character.as_deref().unwrap_or("not named"));
+    }
     match &w.last.halted {
         Some(h) => {
             let kind = if h.not_yet { "NotYet" } else { "error" };

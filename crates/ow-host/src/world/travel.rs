@@ -1,0 +1,139 @@
+//! Owner: BL2_MMO fork. Map travel requested by the game's script (AI-assisted, Claude Code).
+//!
+//! **What the script does** (read with `research/script_disasm.py`): `WillowPlayerController.openlArg(URL)` (the front
+//! end's New Game ends with it) gives the destination to `WillowSeqAct_PrepareMapChangeFromDefinition.SetPersistentMap`
+//! and calls `WorldInfo.ServerTravel` with the level dependency list's loader map; `ServerTravel` and
+//! `GameInfo.ProcessServerTravel` (script) set `WorldInfo.NextURL`, which the engine acts on.
+//!
+//! **What this does:** `SetPersistentMap(Map)` (native, not read) keeps the map name; after each world tick, a
+//! non-empty `WorldInfo.NextURL`, or a call of `WorldInfo.SeamlessTravel(URL, ...)` (kept), is a travel request: to the kept persistent map, else the URL's map part (before
+//! `?`). The request names the character too: the local controller's `DefaultPlayerCharacterClassName` (what
+//! `WillowGameInfo.StartNewGame` loads a new character from when there is no save). UNVERIFIED stand-in: the loader
+//! map, the streaming and the seamless travel are not modelled; the host carries the request out by starting itself
+//! again on the destination (`crate::play`), so the window closes and reopens.
+
+use ow_object::ids::PropAddr;
+use ow_object::value::Value;
+use ow_vm::api::Vm;
+use ow_vm::error::VmError;
+
+/// The map `SetPersistentMap` named last, if any, and the URL `SeamlessTravel` was given, if it was called.
+#[derive(Debug, Default)]
+pub struct PersistentMap(pub Option<String>, pub Option<String>);
+
+/// A travel the script asked for: the destination map and the character's class path, when known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TravelTo {
+    pub map: String,
+    pub character: Option<String>,
+}
+
+/// Binds `SetPersistentMap` and installs the kept name.
+pub fn register(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.service::<PersistentMap>().is_none() {
+        vm.add_service(PersistentMap::default())?;
+    }
+    ow_combat::hit::bind_fn(vm, "WillowGame.WillowSeqAct_PrepareMapChangeFromDefinition.SetPersistentMap", |c| {
+        let name = match c.arg(0)? {
+            Value::Name(n) => c.vm.space.names.text(*n).to_string(),
+            Value::Str(s) => s.to_string(),
+            _ => String::new(),
+        };
+        if let Some(cell) = c.vm.service::<PersistentMap>() {
+            cell.borrow_mut().0 = (!name.is_empty() && !name.eq_ignore_ascii_case("None")).then_some(name);
+        }
+        Ok(Value::None)
+    })?;
+    // WorldInfo.IsPreparingMapChange(): whether a level change's packages are loading (stock UE3's meaning). The host
+    // loads a map whole when it starts, so none is: false (UNVERIFIED stand-in).
+    ow_combat::hit::bind_fn(vm, "Engine.WorldInfo.IsPreparingMapChange", |_| Ok(Value::Bool(false)))?;
+    // WorldInfo.SeamlessTravel(URL, bAbsolute, MapPackageGuid): not read; the travel is carried out by the host from
+    // its URL, kept here (`ProcessServerTravel` clears `NextURL` after a seamless travel; UNVERIFIED stand-in).
+    ow_combat::hit::bind_fn(vm, "Engine.WorldInfo.SeamlessTravel", |c| {
+        let url = match c.arg(0)? {
+            Value::Str(s) => s.to_string(),
+            _ => String::new(),
+        };
+        if let Some(cell) = c.vm.service::<PersistentMap>() {
+            cell.borrow_mut().1 = Some(url);
+        }
+        Ok(Value::None)
+    })?;
+    // Actor.GetPackageGuid(PackageName): not read; the travel tells clients the map's package GUID, and this standalone
+    // world has no clients: the zero GUID (UNVERIFIED stand-in).
+    ow_combat::hit::bind_fn(vm, "Engine.Actor.GetPackageGuid", |c| {
+        Ok(c.vm.function(c.function).and_then(|d| d.result.as_ref()).map_or(Value::None, |r| c.vm.space.classes.zero_value(&r.kind)))
+    })
+}
+
+fn read(vm: &Vm, o: ow_object::ids::ObjRef, name: &str) -> Option<Value> {
+    let class = vm.space.heap.get(o).ok()?.class;
+    let p = vm.space.prop(class, name)?;
+    vm.space.read(o, PropAddr::scalar(p)).ok().cloned()
+}
+
+/// The travel the world asks for after a tick (module notes), if any.
+pub fn pending(vm: &Vm) -> Option<TravelTo> {
+    let actors = vm.service::<ow_world::actors::Actors>()?;
+    let (wi, pc) = {
+        let a = actors.try_borrow().ok()?;
+        (a.world_info()?, a.local_players().first().copied())
+    };
+    let (kept, seamless) = vm.service::<PersistentMap>().map(|m| (m.borrow().0.clone(), m.borrow().1.clone())).unwrap_or_default();
+    let url = match (read(vm, wi, "NextURL"), seamless) {
+        (Some(Value::Str(s)), _) if !s.is_empty() => s.to_string(),
+        (_, Some(u)) => u,
+        _ => return None,
+    };
+    let map = kept.unwrap_or_else(|| url.split('?').next().unwrap_or_default().to_string());
+    if map.is_empty() {
+        return None;
+    }
+    let character = pc.and_then(|pc| match read(vm, pc, "DefaultPlayerCharacterClassName") {
+        Some(Value::Str(s)) if !s.is_empty() => Some(s.to_string()),
+        _ => None,
+    });
+    Some(TravelTo { map, character })
+}
+
+/// Starts this program again on the travel's map (the same arguments, `--map` replaced or added, `OW_CHARACTER` set
+/// to the character), for the window to exit after. The new process is a child of this one only until this exits.
+pub fn relaunch(t: &TravelTo) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("this program's path: {e}"))?;
+    let args = travel_args(std::env::args().skip(1).collect(), &t.map);
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(&args);
+    if let Some(c) = &t.character {
+        cmd.env("OW_CHARACTER", c);
+    }
+    cmd.spawn().map(|_| ()).map_err(|e| format!("starting {}: {e}", t.map))
+}
+
+/// `args` with the value after `--map` replaced by `map`, or `--map map` added when there is none.
+pub fn travel_args(mut args: Vec<String>, map: &str) -> Vec<String> {
+    match args.iter().position(|a| a == "--map") {
+        Some(i) if i + 1 < args.len() => args[i + 1] = map.to_string(),
+        _ => {
+            args.retain(|a| a != "--map");
+            args.push("--map".into());
+            args.push(map.to_string());
+        }
+    }
+    args
+}
+
+#[cfg(test)]
+mod tests {
+    use super::travel_args;
+
+    fn v(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn the_map_argument_is_replaced_or_added() {
+        assert_eq!(travel_args(v(&["--game", "G", "--map", "Menu", "--x"]), "Next_P"), v(&["--game", "G", "--map", "Next_P", "--x"]));
+        assert_eq!(travel_args(v(&["--game", "G"]), "Next_P"), v(&["--game", "G", "--map", "Next_P"]));
+        assert_eq!(travel_args(v(&["--game", "G", "--map"]), "Next_P"), v(&["--game", "G", "--map", "Next_P"]));
+    }
+}

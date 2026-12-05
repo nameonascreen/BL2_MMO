@@ -99,6 +99,8 @@ pub struct WorldFrame {
     pub player: Option<PlayerPose>,
     /// The fork: the player controller's `PlayerClass` definition (which Vault Hunter the pawn is).
     pub player_archetype: Option<String>,
+    /// The fork: a map travel the script asked for (`travel`), kept once asked.
+    pub travel: Option<travel::TravelTo>,
 }
 
 /// BL2_MMO fork: a player pawn's pose in the game's units (uu, Z-up; rotator units).
@@ -381,6 +383,9 @@ fn serve(
             apply_player_pose(&mut world.vm, pose);
         }
         step(&mut world, &mut frame, dt);
+        if frame.travel.is_none() {
+            frame.travel = travel::pending(&world.vm);
+        }
         frame.player = read_player_pose(&world.vm);
         frame.player_archetype = player_pawn(&world.vm).and_then(|(pc, _)| {
             let vm = &world.vm;
@@ -1195,6 +1200,7 @@ pub fn build_installed(cooked: PathBuf, map: String, mode: ParityMode) -> Result
         let game = cooked.parent().and_then(std::path::Path::parent).map(std::path::Path::to_path_buf).unwrap_or_else(|| cooked.clone());
         movies::install(&mut world.vm, gpu, &game).map_err(|e| e.to_string())?;
         movies::register(&mut world.vm).map_err(|e| e.to_string())?;
+        travel::register(&mut world.vm).map_err(|e| e.to_string())?;
     }
     // The fork: the CLI map route's set-up before the load (Off only; `bringup`).
     let mut bring = bringup::BringUpReport::default();
@@ -1234,6 +1240,7 @@ pub mod pause_ticker;
 pub mod skeleton;
 pub mod matinee;
 pub mod movies;
+pub mod travel;
 
 #[cfg(test)]
 mod tests;

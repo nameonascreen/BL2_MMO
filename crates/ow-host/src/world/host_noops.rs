@@ -100,6 +100,17 @@ pub const NOOPS: &[(&str, Guard, &str)] = &[
         "shows or hides the engine's loading movie (by name and its callers); the host has no loading movie",
     ),
     (
+        "WillowGame.WillowPlayerController.SetLoadingMovieSkipEnabled",
+        Guard::Always,
+        "allows or blocks skipping the loading movie (by name); the host has no loading movie",
+    ),
+    (
+        "WillowGame.WillowPlayerController.ClientPlayBinkMovie",
+        Guard::Always,
+        "plays a full-screen Bink video (the intro cinematic and the like); the host has no Bink decoder, so the video \
+         is skipped as if it had been played through",
+    ),
+    (
         "WillowGame.WillowHUD.LoadBuildInfo",
         Guard::Always,
         "fills BuildNumber, BuildTag and BuildChangelist, read only by WillowHUD.DrawBuildInfo (the developer overlay the \
