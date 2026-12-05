@@ -264,6 +264,9 @@ impl<S: Simulation> App<S> {
                     ));
                 }
                 let size = window.inner_size();
+                if let Some(input) = self.input.as_mut() {
+                    input.set_window_size(size.width, size.height);
+                }
                 self.pending.push(HostCommand::Resized { width: size.width, height: size.height });
                 self.gpu = Some(gpu);
             }

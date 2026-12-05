@@ -122,6 +122,9 @@ pub struct InputCollector {
     look: bool,
     /// The trigger was pressed since the last message (a click shorter than a frame still counts).
     fire_press: bool,
+    /// The window's inner size and the cursor's position in it, physical pixels (BL2_MMO fork: the UI movies' mouse).
+    window_size: (f64, f64),
+    cursor: (f64, f64),
 }
 
 /// The engine's name of a key (UE3's `Keys` names), for the UI movies; `None` for keys they do not need.
@@ -154,8 +157,19 @@ impl InputCollector {
         InputCollector { interactive, want_grab: interactive, ..InputCollector::default() }
     }
 
+    /// BL2_MMO fork: while a UI movie is shown the cursor is the menu's, so it is not grabbed.
     pub fn wants_grab(&self) -> bool {
-        self.want_grab
+        self.want_grab && !crate::world::movies::visible()
+    }
+
+    /// The window's inner size, for the cursor's place over the UI movies (BL2_MMO fork).
+    pub fn set_window_size(&mut self, width: u32, height: u32) {
+        self.window_size = (f64::from(width.max(1)), f64::from(height.max(1)));
+    }
+
+    fn cursor_fraction(&self) -> (f64, f64) {
+        let (w, h) = if self.window_size.0 > 0.0 { self.window_size } else { (1280.0, 720.0) };
+        (self.cursor.0 / w, self.cursor.1 / h)
     }
 
     /// The host says whether mouse motion should turn the view (the cursor is grabbed, or grabbing was refused and
@@ -179,6 +193,20 @@ impl InputCollector {
                 if let PhysicalKey::Code(code) = event.physical_key {
                     self.key(code, event.state == ElementState::Pressed, event.repeat, *is_synthetic);
                 }
+            }
+            WindowEvent::Resized(size) => self.set_window_size(size.width, size.height),
+            // BL2_MMO fork: while a UI movie is shown, the cursor and the left button are the menu's.
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor = (position.x, position.y);
+                if crate::world::movies::visible() {
+                    let (fx, fy) = self.cursor_fraction();
+                    crate::world::movies::push_window_mouse(0, fx, fy);
+                }
+            }
+            WindowEvent::MouseInput { state, button: MouseButton::Left, .. } if crate::world::movies::visible() => {
+                let (fx, fy) = self.cursor_fraction();
+                crate::world::movies::push_window_mouse(if *state == ElementState::Pressed { 1 } else { 2 }, fx, fy);
+                self.held.fire = false;
             }
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
                 self.left_button(*state == ElementState::Pressed);

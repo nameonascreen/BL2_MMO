@@ -129,6 +129,19 @@ pub fn relaunch(t: &TravelTo) -> Result<(), String> {
     if let Some(f) = &t.save {
         cmd.env(crate::world::saves::SAVE_FILE_ENV, f);
     }
+    // BL2_MMO fork, Windows: when this run's output goes to a file (a batch file's log), the new process is detached
+    // from the console, so closing the console after this process exits does not end it; it keeps writing to the same
+    // file. With the output on a console it stays attached (a detached process has no console to print to).
+    #[cfg(windows)]
+    {
+        use std::io::IsTerminal;
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        if !std::io::stdout().is_terminal() {
+            cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+        }
+    }
     cmd.spawn().map(|_| ()).map_err(|e| format!("starting {}: {e}", t.map))
 }
 

@@ -111,6 +111,18 @@ pub fn visible() -> bool {
     VISIBLE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Mouse events from the window for the topmost movie: kind (0 move, 1 left down, 2 left up) and the cursor as a
+/// fraction of the window (the overlay stretches the stage over the whole window).
+static WINDOW_MOUSE: Mutex<Vec<(u8, f64, f64)>> = Mutex::new(Vec::new());
+
+/// A mouse event from the window (BL2_MMO fork): `kind` 0 a move, 1 the left button down, 2 up; `fx`, `fy` the cursor
+/// as a fraction of the window's width and height.
+pub fn push_window_mouse(kind: u8, fx: f64, fy: f64) {
+    if let Ok(mut m) = WINDOW_MOUSE.lock() {
+        m.push((kind, fx, fy));
+    }
+}
+
 /// A key event from the window, by the engine's key name (`Enter`, `Up`, `A`, ...), for the topmost movie.
 pub fn push_window_key(name: &str, event: u8) {
     if let Ok(mut k) = WINDOW_KEYS.lock() {
@@ -1849,6 +1861,29 @@ pub fn tick(vm: &mut Vm, dt: f64) -> Result<(), VmError> {
     let window_keys: Vec<(String, u8)> = WINDOW_KEYS.lock().map(|mut k| k.drain(..).collect()).unwrap_or_default();
     for (k, e) in window_keys {
         key(vm, &k, e)?;
+    }
+    // The window's mouse, to the topmost movie, in stage pixels (the overlay stretches the stage over the window).
+    let mouse: Vec<(u8, f64, f64)> = WINDOW_MOUSE.lock().map(|mut m| m.drain(..).collect()).unwrap_or_default();
+    if !mouse.is_empty() {
+        let top = svc.borrow().slots.last().map(|s| s.player.clone());
+        if let Some(top) = top {
+            use ruffle_core::events::{MouseButton, PlayerEvent};
+            for (kind, fx, fy) in mouse {
+                let (x, y) = (fx.clamp(0.0, 1.0) * f64::from(STAGE.0), fy.clamp(0.0, 1.0) * f64::from(STAGE.1));
+                let event = match kind {
+                    0 => PlayerEvent::MouseMove { x, y },
+                    1 => PlayerEvent::MouseDown { x, y, button: MouseButton::Left, index: None },
+                    _ => PlayerEvent::MouseUp { x, y, button: MouseButton::Left },
+                };
+                if let Ok(mut p) = top.lock() {
+                    p.handle_event(event);
+                }
+                if kind != 0 {
+                    svc.borrow_mut().count("mouse clicks to the movie");
+                }
+            }
+            dispatch(vm)?;
+        }
     }
     let (players, keys) = {
         let mut s = svc.borrow_mut();

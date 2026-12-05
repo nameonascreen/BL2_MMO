@@ -38,3 +38,21 @@ after the load. `GFxMoviePlayer.Start` without a device now keeps the start pend
 that has the window's device loads it (`crates/ow-host/src/world/movies.rs`); `Close` drops a pending start. Seen under
 a virtual display with software Vulkan: the legal movie waits, then plays. Headless runs, which have their device from
 the start, are unchanged (the lobby flow still travels on Continue).
+
+## Addendum: the menu's mouse, and travel surviving the console
+
+AI-assisted (Claude Code). Two problems from the maintainer's run of `play-real-menu.bat`:
+
+- **Clicks went to the gun.** The window sent the left button to the player as probe shots, never to the menu
+  movies. Now, while a UI movie is shown (`movies::visible()`), the cursor is not grabbed, cursor moves and left
+  clicks are queued (`movies::push_window_mouse`) as fractions of the window, and the next tick sends them to the
+  topmost movie as Ruffle `MouseMove` / `MouseDown` / `MouseUp` in stage pixels (1280x720, since the overlay stretches
+  the stage over the window). Nothing fires while a movie is shown.
+- **The destination map died after a menu travel.** Travel relaunches the host as a new process and the old one
+  exits, which ended the batch file's `pause` and let the console close, taking the child with it. On Windows, when
+  the run's output goes to a file, the new process is now started with `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP`
+  and keeps writing to the same log; with output on a console it stays attached as before.
+
+Verified: `cargo build` (Linux and the Windows cross-build) and `cargo test -p ow-host` (200 passed). UNVERIFIED:
+mouse hit-testing against the real menu buttons, and the detached travel, both untested on Windows until the
+maintainer's next run; Ruffle's mouse handling on BL2's menu clips is not checked against the real game's.
