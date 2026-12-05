@@ -2442,8 +2442,8 @@ fn a_reference_spawn_records_no_archetype_and_no_pick() {
 }
 
 /// The `Controller` base of `ApplyCharacterClassStartingValues`, Off: every pool deleted, then the class's
-/// `ResourcePools` in array order from the lowest slot; no class deletes only; one resource twice is `NotYet` before
-/// anything changes. A player controller off the authority gets the base too (decision 2026-11-19-57). Reference
+/// `ResourcePools` in array order from the lowest slot; no class deletes only; one resource twice keeps the first pool
+/// (BL2_MMO fork: `CreatePool`'s flag taken as false, UNVERIFIED). A player controller off the authority gets the base too (decision 2026-11-19-57). Reference
 /// leaves it unbound.
 #[test]
 fn the_class_starting_values_delete_then_create_in_class_order() {
@@ -2456,14 +2456,17 @@ fn the_class_starting_values_delete_then_create_in_class_order() {
     let twice = crate::hit::stock_object(vm, "ToyStarting.Class_Twice").unwrap();
     apply_class_starting_values(vm, enemy.mind, Some(two)).unwrap();
     assert_eq!(pool_definitions(vm, enemy.mind), [(0, "Pool_Health".to_string()), (1, "Pool_Ammo".to_string())]);
-    let refused = apply_class_starting_values(vm, enemy.mind, Some(twice)).unwrap_err();
-    assert!(matches!(&refused, VmError::NotYet(n) if n.missing == ow_core::Missing::NotRead), "{refused}");
-    assert_eq!(pool_definitions(vm, enemy.mind).len(), 2, "nothing changed");
-    // An accuracy pool of a resource the class already lists (review r1 of #412): refused before the delete.
+    // One resource twice (fork): `CreatePool` with the flag false keeps the first pool and makes no second.
+    apply_class_starting_values(vm, enemy.mind, Some(twice)).unwrap();
+    assert_eq!(pool_definitions(vm, enemy.mind), names(&[(0, "Pool_Health")]));
+    // An accuracy pool of a resource the class already lists (review r1 of #412): no longer refused for the shared
+    // resource, but this toy mind declares no `AccuracyPool` field, which is bad data caught before the delete.
     let accuracy = crate::hit::stock_object(vm, "ToyStarting.Class_Accuracy").unwrap();
     let refused = apply_class_starting_values(vm, enemy.mind, Some(accuracy)).unwrap_err();
-    assert!(matches!(&refused, VmError::NotYet(n) if n.missing == ow_core::Missing::NotRead), "{refused}");
-    assert_eq!(pool_definitions(vm, enemy.mind).len(), 2, "nothing changed");
+    assert!(refused.to_string().contains("AccuracyPool"), "{refused}");
+    assert_eq!(pool_definitions(vm, enemy.mind), names(&[(0, "Pool_Health")]), "nothing changed");
+    apply_class_starting_values(vm, enemy.mind, Some(two)).unwrap();
+    assert_eq!(pool_definitions(vm, enemy.mind).len(), 2);
     // A class argument that is not an object reference is an error, never "no class" (which deletes every pool).
     let f = vm.find_function("Engine.Controller.ApplyCharacterClassStartingValues").unwrap();
     let wrong = vm.call(f, Some(enemy.mind), vec![Value::Int(3)]);
@@ -2631,8 +2634,8 @@ fn the_player_override_gates_the_pools_on_authority_and_player_class_and_the_eve
     assert_eq!(*calls.borrow(), [6, 3, 4, 1]);
 }
 
-/// Off: one resource twice across the base and the override (`CreatePool`'s reinitialise flag is not read) is
-/// `NotYet { NotRead }` before anything changes, with no event; off the authority the override's pools are not made,
+/// Off: one resource twice across the base and the override keeps the first pool and runs the event (BL2_MMO fork:
+/// `CreatePool`'s reinitialise flag taken as false, UNVERIFIED); off the authority the override's pools are not made,
 /// so the same class is fine. A player controller without `PlayerClass` (the plain fixture class) is an error on the
 /// authority, before anything changes. Reference binds neither native.
 #[test]
@@ -2647,10 +2650,11 @@ fn the_player_override_refuses_before_anything_changes() {
     apply(vm, player, Some(class)).unwrap();
     let before = pool_definitions(vm, player);
     set_player_class(vm, player, Some("ToyPlayerStarting.Class_DupExp"));
-    let refused = apply(vm, player, Some(dup)).unwrap_err();
-    assert!(matches!(&refused, VmError::NotYet(n) if n.missing == ow_core::Missing::NotRead), "{refused}");
-    assert_eq!(pool_definitions(vm, player), before, "nothing changed");
-    assert_eq!(*calls.borrow(), [6], "no event");
+    // One resource twice across the base and the override (fork): the first pool kept, no second, the event run.
+    let _ = before;
+    apply(vm, player, Some(dup)).unwrap();
+    assert_eq!(pool_definitions(vm, player), names(&[(0, "Pool_Health")]));
+    assert_eq!(*calls.borrow(), [6, 1], "the event ran once, seeing one pool");
     set_role(vm, player, false);
     apply(vm, player, Some(dup)).unwrap();
     assert_eq!(pool_definitions(vm, player), names(&[(0, "Pool_Health")]));

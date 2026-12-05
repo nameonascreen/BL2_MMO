@@ -330,8 +330,9 @@ fn class_argument(v: &Value, unit: &str) -> Result<Option<ObjRef>, VmError> {
 /// - bad data: a class whose `ResourcePools` is not an array of objects, or whose accuracy definition fields are not
 ///   objects (all three must be declared); a `Role` that is not a byte; a `PlayerClass` or a player definition field
 ///   that is not an object; a reference field that is not a pool reference struct (all four fields, their kinds);
-/// - `NotYet { NotRead }`: pools that name one resource twice (the base's and the override's together; `CreatePool`'s
-///   reinitialise flag is not given), and any pool to make when the controller's manager is not the authority, or when
+/// - (fork) pools that name one resource twice are not refused: the second gets `CreatePool`'s answer with the
+///   reinitialise flag false (the first pool kept, an invalid reference; the flag is UNVERIFIED);
+/// - `NotYet { NotRead }`: any pool to make when the controller's manager is not the authority, or when
 ///   there is no manager and none would be spawned (the note's open question 3: what creation does on such a manager);
 /// - `NotYet { NotPorted }`: when the event will run and resolves to the stock declaration, its final call's
 ///   `InitPlayerSkillTree` being a native nothing binds (NATIVE_SKILLS.md; an override is taken as it is); a planned
@@ -498,26 +499,24 @@ fn object_field(vm: &mut Vm, o: ObjRef, name: &str, unit: &str) -> Result<Option
 }
 
 /// The checks on a plan that change nothing (reviews r1 and r2 of #444):
-/// - one resource twice is `NotYet { NotRead }`;
+/// - one resource twice is allowed (fork; `CreatePool` keeps the first pool);
 /// - every pool to make: its pool class's `InitializeAuthoritative` must exist (else `NotYet { NotRead }` naming it) and
 ///   must not be a native nothing binds (`NotYet { NotPorted }`);
 /// - every reference field to be written must be a pool reference struct (its type is returned) whose `PoolManager`
 ///   can hold the manager the pools go into and whose `Data` can hold the pool class (else bad data);
 /// - any pool to make needs an authoritative manager, or one that would be spawned ([`check_creation`]).
 fn check_plan(vm: &mut Vm, controller: ObjRef, plan: &[Step], unit: &str) -> Result<Vec<Option<StructId>>, VmError> {
-    let mut resources = Vec::new();
     let mut types = Vec::new();
     for &(def, field) in plan {
         let def = super::access::loaded(vm, def)?;
-        let resource = object(vm, def, "Resource")?;
-        if resource.is_some() && resources.contains(&resource) {
-            return Err(NotYet::not_read(
-                "ApplyCharacterClassStartingValues for pools that name one resource twice (CreatePool's reinitialise flag is not given)",
-                RECORD_CLASS_STARTING,
-            )
-            .into());
-        }
-        resources.push(resource);
+        // Read for its kind check (bad data when it is not an object).
+        object(vm, def, "Resource")?;
+        // One resource twice (BL2_MMO fork): not refused. `create` calls `CreatePool` with the reinitialise flag
+        // false, whose record (NATIVE_COMBAT_GROUNDWORK.md 1.3 step 4) leaves the first pool as it is and answers the
+        // invalid reference, which a reference field then holds. The flag the native passes is not read: UNVERIFIED.
+        // With true the record's step 5 gives a reference that does not validate either, so the field reads invalid in
+        // both readings; they differ only by the first pool's `Reinitialize` and one step of `NextPoolGUID`. Seen in
+        // data: the Mechromancer's action-skill and melee cooldown pools share one resource.
         let pool_class = ow_world::pools::pool_class_of(vm, def)?;
         if let Some(class) = pool_class {
             let Some(f) = vm.find_method(class, "InitializeAuthoritative", None)? else {
