@@ -100,6 +100,12 @@ pub const NOOPS: &[(&str, Guard, &str)] = &[
         "shows or hides the engine's loading movie (by name and its callers); the host has no loading movie",
     ),
     (
+        "Engine.Actor.SetForcedInitialReplicatedProperty",
+        Guard::Standalone,
+        "makes the server send a property's value on the actor's first replication even when it equals the default \
+         (by name and its callers, which pass the property object and True); a standalone world replicates nothing",
+    ),
+    (
         "WillowGame.WillowPopulationPoint.InitializeRBPhys",
         Guard::Always,
         "makes the rigid bodies of the spawner's built body (by name; the pickup ruling R3 of \

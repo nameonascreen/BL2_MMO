@@ -383,6 +383,11 @@ pub(crate) fn fixture(broken_defaults: bool) -> Vec<u8> {
     d.prop("Object", pointed, "Target", object);
     let pointer = d.cls("Pointer", object);
     d.prop("Struct", pointer, "Ptr", pointed);
+    // A property object (BL2_MMO fork, decision 2026-12-05-07): an export of class Core.BoolProperty, which the
+    // installed Core does not export, as script's object constants reach one.
+    let core_package = d.p.add_import("Core", "Package", 0, "Core");
+    let bool_property = d.p.add_import("Core", "Class", core_package, "BoolProperty");
+    d.p.add_export(bool_property, "Flag", ints(&[0, 0]));
     d.build()
 }
 
@@ -794,6 +799,26 @@ fn a_class_no_package_exports_gets_a_stand_in_class_in_the_reference_mode_only()
     assert_eq!(w.space.heap.get(mesh).unwrap().class, mesh_class);
     assert!(w.state.native_classes.is_empty());
     assert!(!w.space.classes.is_native(mesh_class));
+}
+
+/// BL2_MMO fork (decision 2026-12-05-07): in Off, an object of a Core property class decodes to the stand-in class
+/// (no properties of its own); another engine-native class still refuses.
+#[test]
+fn a_property_object_gets_the_stand_in_class_in_off() {
+    let mut w = world("property-off", false);
+    let flag = w.export("Flag");
+    let core = w.core;
+    let leaf = w.class("Leaf");
+    w.cx(ParityMode::Off).layout(leaf).unwrap();
+    let o = w.cx(ParityMode::Off).resource(core, flag).unwrap().expect("the property object");
+    let class = w.space.heap.get(o).unwrap().class;
+    let layout = w.space.classes.layout(class);
+    assert_eq!(layout.path().as_str(), "Core.BoolProperty");
+    assert_eq!(layout.own_decls().count(), 0, "no native property is invented");
+    assert_eq!(w.state.native_classes, ["Core.BoolProperty"]);
+    let mesh = w.export("Mesh");
+    let err = w.cx(ParityMode::Off).resource(core, mesh).unwrap_err();
+    assert!(matches!(err, DecodeError::NotYet(_)), "{err:?}");
 }
 
 #[test]

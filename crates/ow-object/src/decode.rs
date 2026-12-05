@@ -1540,7 +1540,12 @@ impl<'a> ValueCx<'a> {
         {
             return Ok(id);
         }
-        if self.mode != ParityMode::Reference {
+        // BL2_MMO fork (decision 2026-12-05-07): a property class of Core (`Core.BoolProperty`, `Core.IntProperty`, ...)
+        // gets the stand-in class in Off too. Script passes property objects as object constants (for example
+        // `Actor.SetForcedInitialReplicatedProperty(ObjectConst(Emitter.bCurrentlyActive), True)`); the stand-in has no
+        // properties, so nothing can read a field of it and get an invented value.
+        let property_class = path.strip_prefix("Core.").is_some_and(|n| n.ends_with("Property") && !n.contains('.'));
+        if self.mode != ParityMode::Reference && !property_class {
             return Err(DecodeError::NotYet(NotYet::not_read(
                 format!("engine-native class {path}: no installed package exports it"),
                 RECORD,

@@ -1,0 +1,27 @@
+## 2026-12-05: Property objects get the stand-in class in Off; forced initial replication is a standalone no-op
+
+AI-assisted (Claude Code). BL2_MMO fork (not upstream ReBased). A parsing-behaviour change in `ow-object`'s decoder.
+
+**What was seen.** Every `Emitter` in a map stopped in `PostBeginPlay` with "engine-native class Core.BoolProperty: no
+installed package exports it". Read with `research/script_disasm.py` (output kept under ignored `local/analysis/`), the
+function's last call passes a property object as an object constant: `Actor.SetForcedInitialReplicatedProperty` with
+the `Emitter.bCurrentlyActive` property and True. The decoder makes such an object only with its class, and the
+installed Core does not export the property classes (they are built into the engine). Decision 2026-11-15-08 defines a
+stand-in class (no properties, under `Core.Object`) for an engine-native class only under `ParityMode::Reference`.
+
+**What changed.**
+- `ValueCx::native_class` (`crates/ow-object/src/decode.rs`): a class path `Core.<Name>Property` gets the same stand-in
+  in Off too. Every other engine-native class keeps the Off `NotYet`. The stand-in declares nothing, so no field of a
+  property object can be read with an invented value; such a read fails as an undeclared property.
+- `Actor.SetForcedInitialReplicatedProperty` is a counted host no-op under the standalone guard
+  (`crates/ow-host/src/world/host_noops.rs`). Read by its name and its callers: it asks the server to send the
+  property's value on the actor's first replication; a standalone world replicates nothing. Outside a standalone world
+  it stays `NotYet`.
+
+**Seen headless (PandoraPark_P with Save0006):** the 167 Emitters finish `PostBeginPlay`; bring-up failures fall from
+374 to 207. **UNVERIFIED:** the native's effect (a name reading), and that nothing else on these paths reads a property
+object's fields.
+
+**Test:** `a_property_object_gets_the_stand_in_class_in_off` (ow-object, synthetic fixture): in Off an export of class
+`Core.BoolProperty` decodes to the stand-in class with no declarations, and the fixture's `Engine.StaticMesh` object
+still refuses.
