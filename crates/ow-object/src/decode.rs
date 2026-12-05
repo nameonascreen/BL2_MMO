@@ -1544,7 +1544,10 @@ impl<'a> ValueCx<'a> {
         // gets the stand-in class in Off too. Script passes property objects as object constants (for example
         // `Actor.SetForcedInitialReplicatedProperty(ObjectConst(Emitter.bCurrentlyActive), True)`); the stand-in has no
         // properties, so nothing can read a field of it and get an invented value.
-        let property_class = path.strip_prefix("Core.").is_some_and(|n| n.ends_with("Property") && !n.contains('.'));
+        // `Core.Class` likewise (decision 2026-12-05-09): script names it as a constant (`DynamicLoadObject(Path,
+        // class'Class')`), and the installed Core does not export it either.
+        let property_class = path == "Core.Class"
+            || path.strip_prefix("Core.").is_some_and(|n| n.ends_with("Property") && !n.contains('.'));
         if self.mode != ParityMode::Reference && !property_class {
             return Err(DecodeError::NotYet(NotYet::not_read(
                 format!("engine-native class {path}: no installed package exports it"),

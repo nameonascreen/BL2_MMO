@@ -1496,6 +1496,47 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         mission_observers(c.vm)?.borrow_mut().0.entry((me, mission)).or_default().push(observer);
         Ok(Value::None)
     })?;
+    // Object.DynamicLoadObject(ObjectName, ObjectClass, optional MayFail) (BL2_MMO fork, decision 2026-12-05-09; no
+    // record, stock UE3 by its name and its callers, UNVERIFIED): the object at the path `ObjectName`. With
+    // `ObjectClass` the class `Core.Class` the answer is the named class (a class value); otherwise the object the
+    // definition store holds at that path, when its class is `ObjectClass` or a child of it. Anything else is None.
+    bind_fn(vm, "Core.Object.DynamicLoadObject", |c| {
+        let name = match c.arg(0)? {
+            Value::Str(s) => s.to_string(),
+            _ => return Ok(Value::Object(None)),
+        };
+        let class_class = c.vm.space.classes.by_path("Core.Class");
+        // The class argument: a class value, or a class object (an object whose class is `Core.Class`, as the
+        // constant `class'Class'` arrives), taken as the class at its path.
+        let want = match c.arg(1)?.clone() {
+            Value::Class(k) => k,
+            Value::Object(Some(o)) if class_class.is_some() && Some(c.vm.space.heap.get(o)?.class) == class_class => {
+                let path = ow_vm::path_name::path_name(c.vm, o).unwrap_or_default();
+                c.vm.space.classes.by_path(&path)
+            }
+            _ => None,
+        };
+        if name.is_empty() {
+            return Ok(Value::Object(None));
+        }
+        if want.is_some() && want == class_class {
+            return Ok(match c.vm.find_class_if_present(&name)? {
+                Some(k) => Value::Class(Some(k)),
+                None => Value::Class(None),
+            });
+        }
+        let Ok(path) = ow_core::ObjectPath::parse(&name) else { return Ok(Value::Object(None)) };
+        let found = c.vm.defs.find(&mut c.vm.space, &path);
+        c.vm.log.extend(c.vm.defs.take_log());
+        let Ok(Some(o)) = found else { return Ok(Value::Object(None)) };
+        if let Some(want) = want {
+            let class = c.vm.space.heap.get(o)?.class;
+            if !c.vm.space.classes.is_child_of(class, want) {
+                return Ok(Value::Object(None));
+            }
+        }
+        Ok(Value::Object(Some(o)))
+    })?;
     // MissionTracker.IsMissionObjectiveActive / IsObjectiveSetActive / IsMissionObjectiveComplete
     // (NATIVE_OBJECTIVE_TRIGGERS.md; UNVERIFIED): the three thin natives over the tracker's records.
     bind_fn(vm, "WillowGame.MissionTracker.IsMissionObjectiveActive", |c| {

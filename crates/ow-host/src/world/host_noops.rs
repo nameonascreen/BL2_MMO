@@ -119,6 +119,12 @@ pub const NOOPS: &[(&str, Guard, &str)] = &[
          format (docs/verification/NAVMESH_FORMAT.md) and keeps no engine-side copy to upgrade",
     ),
     (
+        "Engine.DecalManager.SetNumberOfDecals",
+        Guard::Always,
+        "sizes the decal manager's pool of decals (by name; called when the manager is spawned); the host draws no \
+         decals",
+    ),
+    (
         "Engine.SkeletalMeshComponent.SetClothFrozen",
         Guard::Always,
         "freezes or unfreezes the component's cloth simulation (by name); the host simulates no cloth",
