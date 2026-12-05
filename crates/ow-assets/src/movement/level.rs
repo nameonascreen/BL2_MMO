@@ -15,8 +15,10 @@
 //!   matrix and scale, `frame::Affine::from_ue3_matrix`), then made a [`Brush`]. An affine map keeps a hull convex.
 //! - **Not yet** (each a census line, none replaced by a guess): a mesh with no body (the game's per-polygon
 //!   collision of such a mesh is not read; `prepare_level.py`'s two named triangle stand-ins are not applied),
-//!   terrain and BSP collision (`tools/terrain_decode.py` and `tools/bsp_decode.py` are not ported), and blocking
+//!   BSP collision (`tools/bsp_decode.py` is not ported), and blocking
 //!   volumes (`tools/collision_volumes.py` is not ported; their placement in the scene is not read either).
+//! - **Terrain** (BL2_MMO fork, decision 2026-12-05-10): each terrain actor's height field ([`crate::terrain`]); each
+//!   cell's two triangles become prisms [`TERRAIN_DEPTH`] deep. A terrain that does not read is a census line.
 
 use crate::collision::{BodyCollision, read_body_setup};
 use ow_core::{DetMap, NotYet};
@@ -30,6 +32,9 @@ use super::collide::{Brush, CollisionWorld};
 use super::geom::V3;
 use crate::placement::{Affine, Placement as FramePlacement, Ue3Matrix, component_to_world};
 use crate::scene::{MeshStatus, Pose, Scene};
+
+/// How far below a terrain triangle its collision prism reaches, uu (the host's own value, not the game's).
+pub const TERRAIN_DEPTH: f64 = 64.0;
 
 /// The record a `NotYet` of this module names.
 pub const RECORD: &str = "docs/decisions/2026-11/2026-11-16-52-host-movement-and-collision-h4.md";
@@ -66,6 +71,11 @@ pub struct CollisionCensus {
     pub brushes_by_level: DetMap<String, usize>,
     /// Hulls that did not become a brush, by reason.
     pub brushes_refused: DetMap<String, usize>,
+    /// Terrain (BL2_MMO fork, [`crate::terrain`]): actors read, their cells placed as brushes, and actors refused by
+    /// reason.
+    pub terrains_read: usize,
+    pub terrain_cells: usize,
+    pub terrains_refused: DetMap<String, usize>,
     /// The parts no collision is read for yet.
     pub not_yet: Vec<(String, u64, NotYet)>,
 }
@@ -169,12 +179,49 @@ pub fn build(scene: &Scene, defs: &mut DefStore, space: &mut ObjectSpace) -> Lev
             }
         }
     }
-    let terrain_components: u64 = scene.terrains.values().map(|t| u64::from(t.components)).sum();
-    census.not_yet.push((
-        format!("terrain collision ({} actors)", scene.terrains.len()),
-        terrain_components,
-        NotYet::not_ported("terrain collision (tools/terrain_decode.py)", RECORD),
-    ));
+    // Terrain (BL2_MMO fork, decision 2026-12-05-10): each cell's two triangles, each made a prism that reaches
+    // TERRAIN_DEPTH below its top face (a convex brush; a flat triangle is not one). The prism is the host's stand-in
+    // shape for a surface: the game's terrain collision is not read. UNVERIFIED.
+    for (key, t) in scene.terrains.iter() {
+        let Some(level) = scene.levels.get(key.level as usize) else {
+            bump(&mut census.terrains_refused, "no such level".into());
+            continue;
+        };
+        let field = {
+            let package = defs.code_mut().1.get(level.package);
+            crate::terrain::read_terrain(package, key.export)
+        };
+        let field = match field {
+            Ok(f) => f,
+            Err(e) => {
+                bump(&mut census.terrains_refused, e.to_string());
+                continue;
+            }
+        };
+        let pose = FramePlacement::new(t.pose.location, t.pose.rotation, t.pose.draw_scale, t.pose.draw_scale3d);
+        let Some(affine) = pose.affine() else {
+            bump(&mut census.terrains_refused, "a pose that does not place".into());
+            continue;
+        };
+        census.terrains_read = census.terrains_read.saturating_add(1);
+        let source = u32::MAX;
+        for cell in field.cells() {
+            census.terrain_cells = census.terrain_cells.saturating_add(1);
+            for tri in field.triangles(cell) {
+                let top: Vec<V3> = tri.iter().map(|p| affine.point(*p)).collect();
+                let mut points = top.clone();
+                points.extend(top.iter().map(|p| [p[0], p[1], p[2] - TERRAIN_DEPTH]));
+                match Brush::from_hull(&points, &[], source) {
+                    Ok(b) => {
+                        brushes.push(b);
+                        census.brushes = census.brushes.saturating_add(1);
+                        bump(&mut census.brushes_by_level, level.name.clone());
+                    }
+                    Err(e) => bump(&mut census.brushes_refused, format!("terrain: {e}")),
+                }
+            }
+        }
+    }
     let bsp: u64 = scene.models.values().map(|m| u64::from(m.models)).sum();
     census.not_yet.push((
         "BSP collision (models)".into(),

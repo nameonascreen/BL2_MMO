@@ -18,4 +18,5 @@ pub mod scene;
 pub mod skeletal;
 pub mod skeletal_lods;
 pub mod texture;
+pub mod terrain;
 pub mod tfc;

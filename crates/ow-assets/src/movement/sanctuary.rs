@@ -234,6 +234,14 @@ fn census_text(out: &mut String, c: &CollisionCensus) {
     );
     let by_level: Vec<String> = c.brushes_by_level.iter().map(|(l, n)| format!("{l} {n}")).collect();
     let _ = writeln!(out, "  brushes by level: {}", by_level.join(", "));
+    let _ = writeln!(
+        out,
+        "  terrain (BL2_MMO fork): {} actor(s) read, {} cells placed as prisms",
+        c.terrains_read, c.terrain_cells
+    );
+    for (reason, n) in c.terrains_refused.iter() {
+        let _ = writeln!(out, "  terrain refused: {n} x {reason}");
+    }
     let beyond = c
         .brushes_refused
         .get(super::collide::BrushError::OutOfBounds.to_string().as_str())
