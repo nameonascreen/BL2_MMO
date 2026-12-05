@@ -535,6 +535,11 @@ fn step(world: &mut World, frame: &mut WorldFrame, dt: f32) {
             {
                 frame.kismet.extend(m.lines());
             }
+            if let Some(sv) = world.vm.service::<saves::Saves>()
+                && let Ok(sv) = sv.try_borrow()
+            {
+                frame.kismet.extend(sv.lines());
+            }
             if let Some(f) = world.vm.service::<ow_world::fork_spawn::SpawnFallbacks>() {
                 if let Ok(f) = f.try_borrow() {
                     frame.kismet.extend(f.lines());
@@ -1201,6 +1206,7 @@ pub fn build_installed(cooked: PathBuf, map: String, mode: ParityMode) -> Result
         movies::install(&mut world.vm, gpu, &game).map_err(|e| e.to_string())?;
         movies::register(&mut world.vm).map_err(|e| e.to_string())?;
         travel::register(&mut world.vm).map_err(|e| e.to_string())?;
+        saves::register(&mut world.vm).map_err(|e| e.to_string())?;
     }
     // The fork: the CLI map route's set-up before the load (Off only; `bringup`).
     let mut bring = bringup::BringUpReport::default();
@@ -1241,6 +1247,7 @@ pub mod skeleton;
 pub mod matinee;
 pub mod movies;
 pub mod travel;
+pub mod saves;
 
 #[cfg(test)]
 mod tests;

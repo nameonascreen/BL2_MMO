@@ -227,3 +227,14 @@ ticks with no halt. Not seen: the relaunch itself in a window (no window in the 
 `GetLevelDependencyList` (the globals' master list, else their definition's), `Actor.GetPackageGuid` (zero),
 `WorldInfo.IsPreparingMapChange` (false), `SeamlessTravel` (kept, not run), and the loader map and streaming, which
 are not modelled.
+
+## 2026-12-05: real BL2 saves
+
+AI-assisted (Claude Code). BL2_MMO fork. Decision 2026-12-05-01.
+
+The host reads and writes the player's own `.sav` files (`%USERPROFILE%\Documents\My Games\Borderlands 2\WillowGame\SaveData\<id>`,
+the folder with the newest save; `OW_SAVE_DIR` overrides it). **Select Character** lists the saved characters in the
+game's own Load Character screen; picking one loads its class, level, experience and name (not yet its skills, gear or
+missions). The game re-saves a character right after loading it: the host keeps a `.owbak` copy of each file before
+its first overwrite in a run and checks every written file reads back. Saves of DLC classes show the game's "Unloadable
+Save Data" dialog until the host scans the `DLC` folders.

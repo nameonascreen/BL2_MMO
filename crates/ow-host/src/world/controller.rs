@@ -316,6 +316,10 @@ pub const GEARBOX_GLOBALS_GETTERS: &[(&str, &str)] = &[
     ("GetMessageManager", "TheMessageManager"),
 ];
 
+/// The trackers whose mission list `GetAllMissions` built (once each).
+#[derive(Debug, Default)]
+pub struct BuiltMissionLists(pub std::collections::BTreeSet<ObjRef>);
+
 /// The persistent level's root sequence, as [`find_game_sequence`] found it at load (a VM service).
 #[derive(Debug)]
 pub struct GameSequence(pub Result<ObjRef, String>);
@@ -1022,6 +1026,126 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
             }
         }
         Ok(Value::Object(None))
+    })?;
+    // MissionTracker.InitializeWorldMissionState(MissionList, FilteredMissions, WPC): NATIVE_SAVE_LOAD.md's record, the
+    // empty-list case only: every record reset to a zero record keeping its `MissionDef` (`bFiltered` set for a filtered
+    // definition), each definition's `bGameStageLocked` cleared and `GameStage` zeroed, `DependentMissions` emptied,
+    // `bDataValidated` set, every record `bInitialized`; true. Not done: the record's behavior replay and observer
+    // notifications (steps 8 and 9). A non-empty saved list (applying saved missions) is `NotYet { NotPorted }`.
+    // UNVERIFIED in game.
+    bind_fn(vm, "WillowGame.MissionTracker.InitializeWorldMissionState", |c| {
+        let Some(me) = c.this else { return Ok(Value::Bool(false)) };
+        if matches!(c.arg(0)?, Value::Array(a) if !a.is_empty()) {
+            return Err(ow_core::NotYet::not_ported("MissionTracker.InitializeWorldMissionState with saved missions", "docs/verification/NATIVE_SAVE_LOAD.md").into());
+        }
+        let filtered: Vec<ObjRef> = match c.arg(1)? {
+            Value::Array(a) => a.iter().filter_map(|v| if let Value::Object(Some(o)) = v { Some(*o) } else { None }).collect(),
+            _ => Vec::new(),
+        };
+        let class = c.vm.space.heap.get(me)?.class;
+        let Some(p) = c.vm.space.prop(class, "MissionList") else { return Ok(Value::Bool(true)) };
+        let Value::Array(list) = c.vm.space.read(me, PropAddr::scalar(p))?.clone() else { return Ok(Value::Bool(true)) };
+        let mut out = Vec::with_capacity(list.len());
+        let mut defs = Vec::new();
+        for r in list.iter() {
+            let Value::Struct(sv) = r else { out.push(r.clone()); continue };
+            let Some(layout) = c.vm.space.classes.struct_layout(sv.ty) else { out.push(r.clone()); continue };
+            let slot = |n: &str| layout.fields().find(|(_, d)| c.vm.space.names.text(d.name).eq_ignore_ascii_case(n)).map(|(i, _)| i as usize);
+            let Value::Struct(zero) = c.vm.space.classes.zero_value(&ow_object::layout::PropKind::Struct(sv.ty)) else { continue };
+            let mut fields = zero.fields.clone();
+            let def = slot("MissionDef").and_then(|i| sv.fields.get(i).cloned());
+            if let (Some(i), Some(d)) = (slot("MissionDef"), def.clone()) {
+                fields[i] = d;
+            }
+            if let (Some(i), Some(Value::Object(Some(d)))) = (slot("bFiltered"), &def) {
+                fields[i] = Value::Bool(filtered.contains(d));
+            }
+            if let Some(i) = slot("bInitialized") {
+                fields[i] = Value::Bool(true);
+            }
+            if let Some(Value::Object(Some(d))) = def {
+                defs.push(d);
+            }
+            out.push(Value::structure(sv.ty, fields));
+        }
+        c.vm.space.write(me, PropAddr::scalar(p), Value::Array(std::rc::Rc::new(out)))?;
+        for d in defs {
+            let dc = c.vm.space.heap.get(d)?.class;
+            if let Some(q) = c.vm.space.prop(dc, "bGameStageLocked") {
+                c.vm.space.write(d, PropAddr::scalar(q), Value::Bool(false))?;
+            }
+            if let Some(q) = c.vm.space.prop(dc, "GameStage") {
+                c.vm.space.write(d, PropAddr::scalar(q), Value::Int(0))?;
+            }
+        }
+        if let Some(q) = c.vm.space.prop(class, "DependentMissions") {
+            c.vm.space.write(me, PropAddr::scalar(q), Value::Array(std::rc::Rc::new(Vec::new())))?;
+        }
+        if let Some(q) = c.vm.space.prop(class, "bDataValidated") {
+            c.vm.space.write(me, PropAddr::scalar(q), Value::Bool(true))?;
+        }
+        Ok(Value::Bool(true))
+    })?;
+    // MissionTracker.SetActiveMission(Mission, bFromActivation, WPC): not read beyond NATIVE_MISSION_SCRIPT_BRIDGE.md's
+    // table; the tracked mission (`ActiveMission`) becomes `Mission`. The kickoff record, the early-exit gate and the
+    // `OnActiveMissionChanged` delegates are not modelled (UNVERIFIED stand-in; the host world has no mission bridge).
+    bind_fn(vm, "WillowGame.MissionTracker.SetActiveMission", |c| {
+        let Some(me) = c.this else { return Ok(Value::None) };
+        let m = match c.arg(0)? {
+            Value::Object(o) => *o,
+            _ => None,
+        };
+        let class = c.vm.space.heap.get(me)?.class;
+        if let Some(p) = c.vm.space.prop(class, "ActiveMission") {
+            c.vm.space.write(me, PropAddr::scalar(p), Value::Object(m))?;
+        }
+        Ok(Value::None)
+    })?;
+    // WillowPlayerReplicationInfo.IsRemotePlayer(): in a standalone world every player is local: false (outside one,
+    // NotYet).
+    bind_fn(vm, "WillowGame.WillowPlayerReplicationInfo.IsRemotePlayer", |c| standalone_only(c, "IsRemotePlayer", Value::Bool(false)))?;
+    // MissionTracker.GetAllMissions(out Missions): the tracker's `MissionList` built once by upstream's list build
+    // (`ow_mission::mission_list::build`, NATIVE_MISSION_LIST_BUILD.md) on the first call, then its definitions in list
+    // order appended to the array (as upstream's bridge answers it).
+    bind_fn(vm, "WillowGame.MissionTracker.GetAllMissions", |c| {
+        let Some(me) = c.this else { return Ok(Value::None) };
+        if c.vm.service::<BuiltMissionLists>().is_none() {
+            c.vm.add_service(BuiltMissionLists::default())?;
+        }
+        let cell = c.vm.service::<BuiltMissionLists>().ok_or_else(|| VmError::Script { function: "GetAllMissions".into(), message: "no list service".into() })?;
+        if !cell.borrow().0.contains(&me) {
+            cell.borrow_mut().0.insert(me);
+            let mut ran = false;
+            ow_mission::mission_list::build(c.vm, me, &mut ran)?;
+        }
+        let mut out: Vec<Value> = match c.arg(0)? {
+            Value::Array(a) => a.as_ref().clone(),
+            _ => Vec::new(),
+        };
+        out.extend(ow_mission::mission_list::missions(c.vm, me)?);
+        c.set_out(0, Value::Array(std::rc::Rc::new(out)))?;
+        Ok(Value::None)
+    })?;
+    // MissionTracker.GetMissionStatus(Mission): the `Status` of the record whose `MissionDef` is `Mission` (found by
+    // scanning, not the game's binary search: the same record), else 0, NotStarted (NATIVE_MISSION_SCRIPT_BRIDGE.md's
+    // table; UNVERIFIED in game).
+    bind_fn(vm, "WillowGame.MissionTracker.GetMissionStatus", |c| {
+        let (Some(me), Ok(Value::Object(Some(m)))) = (c.this, c.arg(0).cloned()) else { return Ok(Value::Byte(0)) };
+        let class = c.vm.space.heap.get(me)?.class;
+        let Some(p) = c.vm.space.prop(class, "MissionList") else { return Ok(Value::Byte(0)) };
+        let Value::Array(list) = c.vm.space.read(me, PropAddr::scalar(p))?.clone() else { return Ok(Value::Byte(0)) };
+        for r in list.iter() {
+            let Value::Struct(sv) = r else { continue };
+            let Some(layout) = c.vm.space.classes.struct_layout(sv.ty) else { continue };
+            let slot = |n: &str| layout.fields().find(|(_, d)| c.vm.space.names.text(d.name).eq_ignore_ascii_case(n)).map(|(i, _)| i as usize);
+            if slot("MissionDef").and_then(|i| sv.fields.get(i)) == Some(&Value::Object(Some(m))) {
+                return Ok(match slot("Status").and_then(|i| sv.fields.get(i)) {
+                    Some(Value::Byte(b)) => Value::Byte(*b),
+                    _ => Value::Byte(0),
+                });
+            }
+        }
+        Ok(Value::Byte(0))
     })?;
     // UIInteraction.GetPlayerIndex(ControllerId): not read; the index among the local players of the one whose
     // LocalPlayer has that `ControllerId`, else -1 (stock UE3's meaning of the name; UNVERIFIED).

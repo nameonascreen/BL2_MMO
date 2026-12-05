@@ -7,12 +7,17 @@
 //! - `"set"`: `target[a] = b`, returns true; `"get"`: returns `target[a]`;
 //! - `"apply"`: returns `target[a].apply(target, b)`, `b` an array of arguments;
 //! - `"keys"`: `target`'s enumerable member names joined by `,`; `"unhide"`: `ASSetPropFlags(target, null, 0, 1)`;
-//! - `"forward"`: `target[a]` becomes a function that pushes its `arguments` onto `_level0.__owargs` and calls
-//!   `ExternalInterface.call(b, i)`, `i` their index there (the stand-in for Scaleform's `SetFunction`: the host
-//!   reads the arguments it needs by path, so no movie clip is converted whole);
+//! - `"forward"`: `target[a]` becomes a function that pushes its `arguments` onto `_level0.__owargs` and calls the
+//!   original `ExternalInterface.call(b, i)`, `i` their index there (the stand-in for Scaleform's `SetFunction`: the
+//!   host reads the arguments it needs by path, so no movie clip is converted whole);
 //! - `"new"`: `target[a] = new (eval(b))()`, returns true (the stand-in for `CreateObject`);
 //! - `"typeof"`: returns `typeof target[a]`;
 //! - anything else: returns `target[op](a, b)`.
+//!
+//! **The movie's own external calls** (BL2_MMO fork): before the movie loads, the wrapper keeps the original
+//! `ExternalInterface.call` as `_level0.__owcall` and replaces it with a function that pushes its `arguments` (the name
+//! first) onto `_level0.__owargs` and calls the original as `owext(i)`; `_level0.__owargs` (an array) and `_level0.__ow`
+//! (an object) are made then too. So an object the movie passes reaches the host as a path, never converted whole.
 //!
 //! **References.** A string argument that starts with the character U+0001 stands for the object at the path after
 //! it: `b` such a string is replaced by `eval(path)` before the op runs, and so is each such element of `b` for
@@ -66,6 +71,8 @@ const INCREMENT: u8 = 0x50;
 const SUBTRACT: u8 = 0x0B;
 const NEW_METHOD: u8 = 0x53;
 const DEFINE_LOCAL: u8 = 0x3C;
+const NEW_OBJECT: u8 = 0x40;
+const INIT_ARRAY: u8 = 0x42;
 
 impl Asm {
     fn new() -> Asm {
@@ -173,9 +180,8 @@ impl Asm {
     }
 }
 
-fn forward_body() -> Vec<u8> {
-    let mut a = Asm::new();
-    // var i = _level0.__owargs.push(arguments) - 1;
+/// `var i = _level0.__owargs.push(arguments) - 1;`
+fn store_arguments(a: &mut Asm) {
     a.s("i");
     a.s("arguments");
     a.o(GET_VAR);
@@ -189,16 +195,43 @@ fn forward_body() -> Vec<u8> {
     a.push(&[P::Int(1)]);
     a.o(SUBTRACT);
     a.o(DEFINE_LOCAL);
-    // return ExternalInterface.call(b, i);
+}
+
+/// `return _level0.__owcall.apply(ExternalInterface, [<name>, i]);`, `name` pushed by `push_name` (an array
+/// initializer takes its first element from the top of the stack, so `i` goes first).
+fn call_original_with_index(a: &mut Asm, push_name: impl FnOnce(&mut Asm)) {
     a.s("i");
     a.o(GET_VAR);
-    a.s("b");
-    a.o(GET_VAR);
+    push_name(a);
     a.push(&[P::Int(2)]);
+    a.o(INIT_ARRAY);
     a.ext_interface();
-    a.s("call");
+    a.push(&[P::Int(2)]);
+    a.s("_level0");
+    a.o(GET_VAR);
+    a.s("__owcall");
+    a.o(GET_MEMBER);
+    a.s("apply");
     a.o(CALL_METHOD);
     a.o(RETURN);
+}
+
+fn forward_body() -> Vec<u8> {
+    let mut a = Asm::new();
+    store_arguments(&mut a);
+    call_original_with_index(&mut a, |a| {
+        a.s("b");
+        a.o(GET_VAR);
+    });
+    a.bytes()
+}
+
+/// The stand-in for the movie's own `ExternalInterface.call(name, ...)`: its arguments stored, the original called as
+/// `owext(i)`.
+fn external_call_body() -> Vec<u8> {
+    let mut a = Asm::new();
+    store_arguments(&mut a);
+    call_original_with_index(&mut a, |a| a.s("owext"));
     a.bytes()
 }
 
@@ -381,8 +414,37 @@ fn constant_function(a: &mut Asm, path: &[&str], member: &str, value: P<'_>) {
     a.o(SET_MEMBER);
 }
 
+/// `_level0[name] = new Class()`.
+fn level0_new(a: &mut Asm, name: &str, class: &str) {
+    a.s("_level0");
+    a.o(GET_VAR);
+    a.s(name);
+    a.push(&[P::Int(0), P::Str(class)]);
+    a.o(NEW_OBJECT);
+    a.o(SET_MEMBER);
+}
+
 fn frame_script(movie: &str) -> Vec<u8> {
     let mut a = Asm::new();
+    // The bridge's own storage, and the movie's external calls routed through it (module notes).
+    level0_new(&mut a, "__owargs", "Array");
+    level0_new(&mut a, "__ow", "Object");
+    a.s("_level0");
+    a.o(GET_VAR);
+    a.s("__owcall");
+    a.ext_interface();
+    a.s("call");
+    a.o(GET_MEMBER);
+    a.o(SET_MEMBER);
+    a.ext_interface();
+    a.s("call");
+    let body = external_call_body();
+    let mut def = vec![0u8];
+    def.extend_from_slice(&0u16.to_le_bytes());
+    def.extend_from_slice(&(body.len() as u16).to_le_bytes());
+    a.op(DEFINE_FUNCTION, &def);
+    a.code.extend_from_slice(&body);
+    a.o(SET_MEMBER);
     // Scaleform's controller extensions for one controller (module notes).
     a.s("System");
     a.o(GET_VAR);

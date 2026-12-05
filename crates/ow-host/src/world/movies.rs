@@ -31,7 +31,11 @@
 //!   that raised them returns (the note's calls are synchronous: a value an `ext*` function returns does not reach the
 //!   movie here, and it runs after, not inside, the ActionScript; UNVERIFIED stand-in). The target is the movie's
 //!   `ExternalInterface` object, else the movie object itself. A name starting with `_` (the CLIK data protocol) is
-//!   counted, not ported.
+//!   counted, not ported. **Echoes:** the game's calls run inside the ActionScript that raises them, so a call the
+//!   handler's own movie calls raise again sees the movie mid-change and settles; here they run after it, so the same
+//!   call raised while its handler runs is dropped and counted instead (the Load Character lobby's `FocusOn` ->
+//!   `SetListSelection` -> `ClearSlots` -> `FocusOn` would otherwise never end). UNVERIFIED stand-in for synchronous
+//!   delivery.
 //! - A `GFxObject` wrapper is a path into the movie (`GetVariableObject`'s). `CreateObject(Class)` makes
 //!   `new Class()` at `_level0.__ow.o<N>` and wraps that path. A wrapper passed to the movie (an argument, `SetObject`)
 //!   reaches it as the object at its path (the wrapper SWF's references, `ow_ui::harness`).
@@ -178,6 +182,8 @@ pub struct Movies {
     callbacks: Vec<(ObjRef, String)>,
     /// Objects made by `CreateObject` so far (their names under `_level0.__ow`).
     made: usize,
+    /// The `ext*` calls being run now (module notes, "echoes").
+    handling: Vec<String>,
     calls: Calls,
     executor: NullExecutor,
     next_id: usize,
@@ -268,6 +274,7 @@ pub fn install(vm: &mut Vm, gpu: Option<MovieGpu>, game: &Path) -> Result<(), Vm
         wrappers: BTreeMap::new(),
         callbacks: Vec::new(),
         made: 0,
+        handling: Vec::new(),
         calls: Rc::new(RefCell::new(Vec::new())),
         executor: NullExecutor::new(),
         next_id: 0,
@@ -665,6 +672,18 @@ fn dispatch(vm: &mut Vm) -> Result<(), VmError> {
         for (slot, name, args) in pending {
             let owner = svc.borrow().slots.iter().find(|s| s.id == slot).map(|s| s.owner);
             let Some(owner) = owner else { continue };
+            // The movie's own external call, its arguments stored by the wrapper (`ow_ui::harness`): the name is the
+            // first, the rest are read by path for the target function's parameters.
+            let (name, stored) = if name == "owext" {
+                let Some(Ext::Number(i)) = args.first() else { continue };
+                let base = format!("_level0.__owargs.{}", *i as i64);
+                match ow(vm, owner, vec![Ext::String(base.clone()), Ext::String("get".into()), Ext::String("0".into())])? {
+                    Some(Ext::String(n)) => (n, Some(base)),
+                    _ => continue,
+                }
+            } else {
+                (name, None)
+            };
             if name.starts_with('_') {
                 svc.borrow_mut().count(format!("CLIK data message {name} (not ported)"));
                 continue;
@@ -686,13 +705,27 @@ fn dispatch(vm: &mut Vm) -> Result<(), VmError> {
                 continue;
             };
             let kinds: Vec<PropKind> = vm.function(f).map(|d| d.params.iter().map(|p| p.kind.clone()).collect()).unwrap_or_default();
-            let values: Vec<Value> = kinds
-                .iter()
-                .enumerate()
-                .map(|(i, k)| args.get(i).and_then(|a| from_ext(vm, k, a)).unwrap_or_else(|| vm.space.classes.zero_value(k)))
-                .collect();
+            let values: Vec<Value> = match &stored {
+                Some(base) => read_params(vm, owner, slot, base, 1, &kinds)?,
+                None => kinds
+                    .iter()
+                    .enumerate()
+                    .map(|(i, k)| args.get(i).and_then(|a| from_ext(vm, k, a)).unwrap_or_else(|| vm.space.classes.zero_value(k)))
+                    .collect(),
+            };
+            // An echo: the same call raised by the movie while the script runs it (module notes).
+            if svc.borrow().handling.contains(&name) {
+                svc.borrow_mut().count(format!("ext call {name} raised while it ran (dropped)"));
+                continue;
+            }
             svc.borrow_mut().count(format!("ext call {name}"));
-            if let Err(e) = vm.call(f, Some(target), values) {
+            if std::env::var_os("OW_MENU_TRACE").is_some() {
+                eprintln!("ext {name} {}", stored.as_deref().unwrap_or(""));
+            }
+            svc.borrow_mut().handling.push(name.clone());
+            let r = vm.call(f, Some(target), values);
+            svc.borrow_mut().handling.pop();
+            if let Err(e) = r {
                 svc.borrow_mut().count(format!("ext call {name} stopped: {}", e.to_string().lines().next().unwrap_or_default()));
             }
         }
@@ -913,8 +946,9 @@ fn start(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let made = make_player(&svc, &gpu, me, &url, paused);
     match made {
         Ok(()) => {
+            // The `ext*` calls the first frames raised wait for the next movie call or tick (in the game they come from
+            // the movie's first `Advance`, which the script's `Start` runs after its own set-up).
             svc.borrow_mut().count(format!("started {path}"));
-            dispatch(c.vm)?;
             Ok(Value::Bool(true))
         }
         Err(e) => {
@@ -1088,22 +1122,12 @@ fn read_member(vm: &mut Vm, owner: ObjRef, slot: usize, target: &str, member: &s
     Ok(v.and_then(|v| from_ext(vm, kind, &v)).unwrap_or_else(|| vm.space.classes.zero_value(kind)))
 }
 
-/// A relayed member function call (module notes, `SetFunction`): callback `n` with the arguments the relay stored
-/// at `_level0.__owargs[index]`.
-fn callback(vm: &mut Vm, slot: usize, owner: ObjRef, n: usize, index: Option<&Ext>) -> Result<(), VmError> {
-    let svc = service(vm)?;
-    let Some((target, fname)) = svc.borrow().callbacks.get(n).cloned() else { return Ok(()) };
-    let Some(Ext::Number(i)) = index else { return Ok(()) };
-    let base = format!("_level0.__owargs.{}", *i as i64);
-    let Ok(obj) = vm.space.heap.get(target) else { return Ok(()) };
-    let (class, state) = (obj.class, obj.state);
-    let Some(f) = vm.find_method(class, &fname, state)? else {
-        svc.borrow_mut().count(format!("movie callback {fname}: no such function"));
-        return Ok(());
-    };
-    let kinds: Vec<PropKind> = vm.function(f).map(|d| d.params.iter().map(|p| p.kind.clone()).collect()).unwrap_or_default();
+/// The arguments stored at `base` (`_level0.__owargs[i]`), from index `offset`, read as script values of `kinds`
+/// (module notes, `SetFunction`): a scalar by value, an object as a wrapper of its path, a struct field by field.
+fn read_params(vm: &mut Vm, owner: ObjRef, slot: usize, base: &str, offset: usize, kinds: &[PropKind]) -> Result<Vec<Value>, VmError> {
     let mut values = Vec::new();
     for (k, kind) in kinds.iter().enumerate() {
+        let k = k + offset;
         let v = match kind {
             PropKind::Struct(ty) => {
                 let zero = vm.space.classes.zero_value(kind);
@@ -1125,7 +1149,7 @@ fn callback(vm: &mut Vm, slot: usize, owner: ObjRef, n: usize, index: Option<&Ex
                 for (fname, i, fkind) in layout {
                     let fname = members.iter().find(|m| m.eq_ignore_ascii_case(&fname)).cloned().unwrap_or(fname);
                     let v = if fname.eq_ignore_ascii_case("_this") {
-                        read_member(vm, owner, slot, &base, &k.to_string(), &fkind)?
+                        read_member(vm, owner, slot, base, &k.to_string(), &fkind)?
                     } else if matches!(fkind, PropKind::Object { .. } | PropKind::Struct(_) | PropKind::Array(_)) {
                         continue;
                     } else {
@@ -1137,10 +1161,28 @@ fn callback(vm: &mut Vm, slot: usize, owner: ObjRef, n: usize, index: Option<&Ex
                 }
                 Value::structure(*ty, fields)
             }
-            _ => read_member(vm, owner, slot, &base, &k.to_string(), kind)?,
+            _ => read_member(vm, owner, slot, base, &k.to_string(), kind)?,
         };
         values.push(v);
     }
+    Ok(values)
+}
+
+/// A relayed member function call (module notes, `SetFunction`): callback `n` with the arguments the relay stored
+/// at `_level0.__owargs[index]`.
+fn callback(vm: &mut Vm, slot: usize, owner: ObjRef, n: usize, index: Option<&Ext>) -> Result<(), VmError> {
+    let svc = service(vm)?;
+    let Some((target, fname)) = svc.borrow().callbacks.get(n).cloned() else { return Ok(()) };
+    let Some(Ext::Number(i)) = index else { return Ok(()) };
+    let base = format!("_level0.__owargs.{}", *i as i64);
+    let Ok(obj) = vm.space.heap.get(target) else { return Ok(()) };
+    let (class, state) = (obj.class, obj.state);
+    let Some(f) = vm.find_method(class, &fname, state)? else {
+        svc.borrow_mut().count(format!("movie callback {fname}: no such function"));
+        return Ok(());
+    };
+    let kinds: Vec<PropKind> = vm.function(f).map(|d| d.params.iter().map(|p| p.kind.clone()).collect()).unwrap_or_default();
+    let values = read_params(vm, owner, slot, &base, 0, &kinds)?;
     // An event struct's `type` names the event in the count (`itemClick`, `change`, ...).
     let event_type = values.iter().find_map(|v| match v {
         Value::Struct(sv) => struct_fields(vm, sv.ty)
@@ -1483,6 +1525,8 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         "GearboxFramework.GearboxGFxMovie.MovieState_Enable",
         "GFxUI.GFxMoviePlayer.SetAlignment",
         "GFxUI.GFxMoviePlayer.SetViewScaleMode",
+        "WillowGame.WillowGFxDialogBox.SetViewScaleMode",
+        "WillowGame.WillowGFxDialogBox.SetAlignment",
     ] {
         let what = format!("{} (not read; no-op)", name.rsplit('.').next().unwrap_or(name));
         bind_fn(vm, name, move |c| counted(c, &what))?;
@@ -1573,12 +1617,16 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         Ok(Value::Bool(matches!(read(c.vm, me, "bCaptureInput"), Some(Value::Bool(true)))))
     })?;
     // GFxObject.GotoAndPlay / GotoAndStop(frame): not read; by name, the clip's own gotoAndPlay / gotoAndStop.
-    for (name, method) in [("GotoAndPlay", "gotoAndPlay"), ("GotoAndStop", "gotoAndStop")] {
+    // The `I` forms take the frame number.
+    for (name, method) in [("GotoAndPlay", "gotoAndPlay"), ("GotoAndStop", "gotoAndStop"), ("GotoAndPlayI", "gotoAndPlay"), ("GotoAndStopI", "gotoAndStop")] {
         bind_fn(vm, &format!("GFxUI.GFxObject.{name}"), move |c| {
             let me = this(c)?;
-            let frame = str_arg(c, 0);
+            let frame = match c.arg(0) {
+                Ok(Value::Int(n)) => Ext::Number(f64::from(*n)),
+                _ => Ext::String(str_arg(c, 0)),
+            };
             if let Some((owner, path)) = target_of(c.vm, me) {
-                ow(c.vm, owner, vec![Ext::String(path), Ext::String("apply".into()), Ext::String(method.into()), Ext::List(vec![Ext::String(frame)])])?;
+                ow(c.vm, owner, vec![Ext::String(path), Ext::String("apply".into()), Ext::String(method.into()), Ext::List(vec![frame])])?;
             }
             Ok(Value::None)
         })?;
@@ -1693,6 +1741,12 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
                 Value::string("")
             }
         })
+    })?;
+    // WillowGFxUIManager.IsMoviePlaying(Movie): whether that movie is one this host is playing (UNVERIFIED stand-in by
+    // the name).
+    bind_fn(vm, "WillowGame.WillowGFxUIManager.IsMoviePlaying", |c| {
+        let Ok(Value::Object(Some(m))) = c.arg(0).cloned() else { return Ok(Value::Bool(false)) };
+        Ok(Value::Bool(slot_of(&service(c.vm)?.borrow(), m).is_some()))
     })?;
     // CreateObject(ASClass, Type): `new ASClass()` at `_level0.__ow.o<N>`, wrapped (module notes).
     bind_fn(vm, "GFxUI.GFxMoviePlayer.CreateObject", |c| {

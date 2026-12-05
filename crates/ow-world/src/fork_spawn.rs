@@ -9,7 +9,8 @@
 //! **The fallback**, only when a host installs [`SpawnFallbacks`] (the fork's ow-host does; upstream's tests and CLI
 //! do not, so their behaviour is unchanged), and only for a class that is `Engine.Pawn` or `Engine.Inventory` (an item
 //! handed to a pawn rides on it and blocks nothing) or `WillowGame.InteractionProxy` (the use-trigger a pawn spawns at
-//! its own location; it blocks nothing) or a child of one: where one of the
+//! its own location; it blocks nothing) or `WillowGame.PlayerStandIn` (the front end's character on display in the menu
+//! level, placed by script at its stand-in point; nothing plays against it) or a child of one: where one of the
 //! four steps below would refuse for collision (a `NotYet`), the spawn goes on as if the step found nothing to do, and
 //! the step is counted by name and class:
 //! 1. the spot search: the actor is placed at the requested location (for the player, a designer-placed start);
@@ -39,7 +40,7 @@ impl SpawnFallbacks {
 pub fn applies(vm: &Vm, class: ClassId) -> bool {
     vm.parity == ow_core::ParityMode::Off
         && vm.service::<SpawnFallbacks>().is_some()
-        && ["Engine.Pawn", "Engine.Inventory", "WillowGame.InteractionProxy"]
+        && ["Engine.Pawn", "Engine.Inventory", "WillowGame.InteractionProxy", "WillowGame.PlayerStandIn"]
             .iter()
             .any(|path| vm.space.classes.by_path(path).is_some_and(|p| vm.space.classes.is_child_of(class, p)))
 }

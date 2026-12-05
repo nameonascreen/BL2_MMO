@@ -82,6 +82,13 @@ mod tests {
                 {
                     continue;
                 }
+                // BL2_MMO fork, maintainer decision 2026-12-05-01: the fork's save manager reads and writes the
+                // player's `.sav` files under the player's folder's `SaveData`, which this scan's folder needle names.
+                // It reads no config file (no `.ini`, nothing under `Config`), so UpdateURL and SaveConfig are
+                // unaffected.
+                if path.ends_with("ow-host/src/world/saves.rs") {
+                    continue;
+                }
                 for n in &needles {
                     // A needle counts only as a whole word at its end (`.ini`, not `.init`).
                     let whole = text.match_indices(n.as_str()).any(|(at, _)| {

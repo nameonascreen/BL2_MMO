@@ -225,7 +225,8 @@ fn selected(text: &str, section: &str, key: &str) -> Result<Option<String>, VmEr
             return Err(bad("ambiguous duplicate localization key"));
         }
         let value = value.trim();
-        let value = if value.starts_with('"') || value.ends_with('"') {
+        let quoted = value.starts_with('"');
+        let value = if quoted {
             value
                 .strip_prefix('"')
                 .and_then(|v| v.strip_suffix('"'))
@@ -233,7 +234,10 @@ fn selected(text: &str, section: &str, key: &str) -> Result<Option<String>, VmEr
         } else {
             value
         };
-        if value.contains('\\') || value.contains('"') {
+        // BL2_MMO fork: an unquoted value keeps its inner quotes as they are. The shipped menus' HTML texts are such
+        // values (`<font color="#FFFFFF">...`, `[LoadCharacter] PlaythroughFormat`), and their quotes are the
+        // attribute syntax the movie needs. A backslash, and a quote inside a quoted value, stay unread.
+        if value.contains('\\') || (quoted && value.contains('"')) {
             return Err(NotYet::not_read(
                 "Object.Localize selected escape/embedded quote syntax",
                 RECORD,

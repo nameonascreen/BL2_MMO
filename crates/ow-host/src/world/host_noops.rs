@@ -111,6 +111,27 @@ pub const NOOPS: &[(&str, Guard, &str)] = &[
          is skipped as if it had been played through",
     ),
     (
+        "WillowGame.WillowPlayerController.UpdateLcdMissionStatus",
+        Guard::Always,
+        "updates a Logitech keyboard's LCD panel (by name); the host drives no keyboard display",
+    ),
+    (
+        "WillowGame.WillowPlayerController.UpdateLcdExp",
+        Guard::Always,
+        "updates a Logitech keyboard's LCD panel (by name); the host drives no keyboard display",
+    ),
+    (
+        "WillowGame.WillowPlayerController.UpdateLcdFriendsList",
+        Guard::Always,
+        "updates a Logitech keyboard's LCD panel (by name); the host drives no keyboard display",
+    ),
+    (
+        "WillowGame.WillowPlayerController.ApplyGatewayDLCStations",
+        Guard::Always,
+        "adds the DLC campaigns' gateway stations to the fast-travel list (by name); not read, so no DLC gateway is \
+         listed until it is",
+    ),
+    (
         "WillowGame.WillowHUD.LoadBuildInfo",
         Guard::Always,
         "fills BuildNumber, BuildTag and BuildChangelist, read only by WillowHUD.DrawBuildInfo (the developer overlay the \
@@ -216,13 +237,6 @@ pub const HOST_ANSWERS: &[(&str, Answer, Guard, &str)] = &[
         Guard::Always,
         "the UI manager's current screen movie; SpawnPlayerMovie makes none in this host (no Scaleform player), so none \
          is playing",
-    ),
-    (
-        "WillowGame.WillowGlobals.GetWillowSaveGameManager",
-        Answer::NoObject,
-        Guard::Always,
-        "the save storage layer (NATIVE_SAVE_LOAD.md: the manager fronts platform storage) is not built while the save \
-         format waits on maintainer decision D9; script null-checks it (GetCachedSaveGame), giving a new character",
     ),
     (
         "GearboxFramework.GFxMovieDefinition.SpawnPlayerMovie",

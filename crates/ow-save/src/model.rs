@@ -1,2 +1,84 @@
-//! Owner: lane W7-SAVE. The `PlayerSaveGame` model and load order over `DefinitionData`; the on-disk format waits on
-//! maintainer decision D9. Not started: this file is a scaffold stub (W0-SCAFFOLD).
+//! Owner: lane W7-SAVE; BL2_MMO fork (AI-assisted, Claude Code). What the save message's fields mean, as far as they
+//! are checked. The numbers below were read from the maintainer's own two PC saves (kept under `local/`, never
+//! committed), each by what its value shows:
+//!
+//! - 1: the `PlayerClassDefinition` path (a class path in both saves).
+//! - 2: `ExpLevel`, 3: `ExpPoints` (a level and an experience total that go together in both saves).
+//! - 7: `PlaythroughsCompleted` (1 for the save that had finished the first playthrough, 0 for the other).
+//! - 19: `UIPreferences`, a message whose field 1 is the name the player gave the character.
+//! - 20: `SaveGameId` (the number in the file's name, in both).
+//! - 26: `LastSavedDate`, `yyyymmddhhmmss` text.
+//!
+//! UNVERIFIED (named by a plausible reading only, not used for anything that changes play): 25 `TotalPlayTime` in
+//! seconds, 17 `LastVisitedTeleporter`. Every other field is kept as it is and written back unchanged.
+
+use crate::proto::Message;
+
+pub const CLASS: u32 = 1;
+pub const EXP_LEVEL: u32 = 2;
+pub const EXP_POINTS: u32 = 3;
+pub const PLAYTHROUGHS_COMPLETED: u32 = 7;
+pub const LAST_VISITED_TELEPORTER: u32 = 17;
+pub const UI_PREFERENCES: u32 = 19;
+pub const UI_CHARACTER_NAME: u32 = 1;
+pub const SAVE_GAME_ID: u32 = 20;
+pub const TOTAL_PLAY_TIME: u32 = 25;
+pub const LAST_SAVED_DATE: u32 = 26;
+
+/// What the character list shows of one save (module notes for each field's evidence).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SaveSummary {
+    pub class: String,
+    pub level: i32,
+    pub exp: i32,
+    pub playthroughs_completed: i32,
+    pub name: String,
+    pub save_id: i32,
+    pub last_saved: String,
+    /// UNVERIFIED reading.
+    pub play_time: i32,
+    /// UNVERIFIED reading.
+    pub teleporter: String,
+}
+
+fn int(m: &Message, n: u32) -> i32 {
+    m.varint(n).map_or(0, |v| v as i64 as i32)
+}
+
+impl SaveSummary {
+    /// The summary of a save message; a field the message lacks gives its zero.
+    pub fn of(m: &Message) -> SaveSummary {
+        SaveSummary {
+            class: m.text(CLASS).unwrap_or_default(),
+            level: int(m, EXP_LEVEL),
+            exp: int(m, EXP_POINTS),
+            playthroughs_completed: int(m, PLAYTHROUGHS_COMPLETED),
+            name: m.message(UI_PREFERENCES).and_then(|p| p.text(UI_CHARACTER_NAME)).unwrap_or_default(),
+            save_id: int(m, SAVE_GAME_ID),
+            last_saved: m.text(LAST_SAVED_DATE).unwrap_or_default(),
+            play_time: int(m, TOTAL_PLAY_TIME),
+            teleporter: m.text(LAST_VISITED_TELEPORTER).unwrap_or_default(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::Wire;
+
+    #[test]
+    fn a_summary_reads_the_checked_fields() {
+        let mut prefs = Message::default();
+        prefs.set(UI_CHARACTER_NAME, Wire::Bytes(b"Invented".to_vec()));
+        let mut m = Message::default();
+        m.set(CLASS, Wire::Bytes(b"Pkg.Invented.Class".to_vec()));
+        m.set(EXP_LEVEL, Wire::Varint(12));
+        m.set(UI_PREFERENCES, Wire::Bytes(prefs.encode()));
+        m.set(SAVE_GAME_ID, Wire::Varint(3));
+        m.set(LAST_SAVED_DATE, Wire::Bytes(b"20000102030405".to_vec()));
+        let s = SaveSummary::of(&m);
+        assert_eq!((s.class.as_str(), s.level, s.name.as_str(), s.save_id), ("Pkg.Invented.Class", 12, "Invented", 3));
+        assert_eq!(s.exp, 0);
+    }
+}

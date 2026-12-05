@@ -1889,5 +1889,20 @@ fn invoke(vm: &mut Vm, function: FuncId, target: Ctx, args: Vec<Arg>) -> Result<
         let class = vm.space.heap.get(object)?.class;
         ensure_class_code(vm, class)?;
     }
+    // BL2_MMO fork, a debugging aid: `OW_VM_TRACE=<text>` prints every script call whose function path contains the
+    // text (any case), and how it ended, on stderr.
+    static TRACE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    if let Some(want) = TRACE.get_or_init(|| std::env::var("OW_VM_TRACE").ok().map(|t| t.to_ascii_lowercase()))
+        && let Some(path) = vm.function(function).map(|d| d.path.as_str().to_string())
+        && path.to_ascii_lowercase().contains(want.as_str())
+    {
+        eprintln!("vm call {path}");
+        let r = vm.call_bound(function, target, args);
+        match &r {
+            Ok(_) => eprintln!("vm done {path}"),
+            Err(e) => eprintln!("vm error {path}: {}", e.to_string().lines().next().unwrap_or_default()),
+        }
+        return Ok(r?.ret);
+    }
     Ok(vm.call_bound(function, target, args)?.ret)
 }
