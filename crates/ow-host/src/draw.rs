@@ -592,6 +592,12 @@ pub struct DrawPlan {
 /// per cell that exists, split along the cell's diagonal and wound to face +Z (`prepare_terrain.py` `cell_faces`).
 /// `None` for a field with no cell or more vertices than an index can name.
 pub fn terrain_mesh(path: &str, field: &ow_assets::terrain::Heightfield) -> Option<MeshData> {
+    terrain_mesh_scaled(path, field, [1.0, 1.0])
+}
+
+/// [`terrain_mesh`] with the UVs of sample `(x, y)` at `(x * scale[0], y * scale[1])` (a terrain material's mapping
+/// scale; `tools/prepare_terrain.py` writes the same UVs, with its OBJ's flipped V).
+pub fn terrain_mesh_scaled(path: &str, field: &ow_assets::terrain::Heightfield, scale: [f64; 2]) -> Option<MeshData> {
     let (w, h) = (field.width, field.height);
     if w < 2 || h < 2 || w.checked_mul(h)? > u32::MAX as usize {
         return None;
@@ -606,7 +612,7 @@ pub fn terrain_mesh(path: &str, field: &ow_assets::terrain::Heightfield) -> Opti
             let dy = (raw(x, yr) - raw(x, yl)) / (128.0 * (yr - yl) as f64);
             let len = (dx * dx + dy * dy + 1.0).sqrt();
             let p = field.local(x, y);
-            let uv = [x as f32, y as f32];
+            let uv = [(x as f64 * scale[0]) as f32, (y as f64 * scale[1]) as f32];
             vertices.push(Vertex {
                 position: [p[0] as f32, p[1] as f32, p[2] as f32],
                 normal: [(-dx / len) as f32, (-dy / len) as f32, (1.0 / len) as f32],
@@ -928,10 +934,20 @@ impl DrawPlan {
                 stats.bad_transform += 1;
                 continue;
             };
-            let Some(data) = terrain_mesh(&t.path, field) else { continue };
+            // The first layer's material (the single-layer approximation of `tools/prepare_terrain.py`), tiled by its
+            // mapping scale; without one, untextured.
+            let scale = t.layer_material.as_ref().and_then(|(_, s)| *s).unwrap_or([1.0, 1.0]);
+            let Some(data) = terrain_mesh_scaled(&t.path, field, scale) else { continue };
             meshes.push(data);
             let mesh_id = u32::try_from(meshes.len() - 1).unwrap_or(u32::MAX);
-            let batch = BatchKey { mesh: mesh_id, section: 0, material: None, lighting: None, two_sided: true, mirrored: affine.mirrors() };
+            let material = t.layer_material.as_ref().and_then(|(path, _)| {
+                let sm = scene.materials.get(path.as_str())?;
+                Some(*slot_ids.entry(path.clone()).or_insert_with(|| {
+                    slots.push(MaterialSlot::new(path, sm, library));
+                    u32::try_from(slots.len() - 1).unwrap_or(u32::MAX)
+                }))
+            });
+            let batch = BatchKey { mesh: mesh_id, section: 0, material, lighting: None, two_sided: true, mirrored: affine.mirrors() };
             batches.entry(batch).or_default().push(Instance::new(&affine));
             stats.terrain_meshes += 1;
             stats.instances += 1;

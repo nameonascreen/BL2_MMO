@@ -449,6 +449,10 @@ pub struct TerrainActor {
     pub components: u32,
     /// The height field, or why it did not read.
     pub field: Result<crate::terrain::Heightfield, String>,
+    /// The material of its first layer that resolves (a key of [`Scene::materials`]), and that layer's terrain
+    /// material's mapping scale when it is a pure axis-aligned `LocalToMapping` (`tools/prepare_terrain.py`
+    /// `mapping_scale`), for the host's single-layer approximation (BL2_MMO fork).
+    pub layer_material: Option<(String, Option<[f64; 2]>)>,
 }
 
 /// A level's BSP: its model exports, named but not decoded.
@@ -1266,10 +1270,12 @@ impl Loader<'_> {
             }
         }
         let field = crate::terrain::read_terrain(pkg, key.export).map_err(|e| e.to_string());
+        let layer_material = self.terrain_layer_material(o);
         self.scene.terrains.insert(
             key,
             TerrainActor {
                 field,
+                layer_material,
                 path: path.to_string(),
                 pose,
                 components,
@@ -1403,6 +1409,64 @@ impl Loader<'_> {
                 Ok(Some(path))
             }
         }
+    }
+
+    /// The first terrain layer whose material resolves: `Layers[i].Setup` (a `TerrainLayerSetup`), its
+    /// `Materials[j].Material` (a `TerrainMaterial`), that one's `Material` read as a scene material, and its mapping
+    /// scale (BL2_MMO fork). Anything that does not read is skipped; none found is `None`.
+    fn terrain_layer_material(&mut self, terrain: ObjRef) -> Option<(String, Option<[f64; 2]>)> {
+        let layers = match read(self.space, terrain, "Layers") {
+            Ok(Some(Value::Array(a))) => a.to_vec(),
+            _ => return None,
+        };
+        for layer in &layers {
+            let Some(Value::Object(Some(setup))) = struct_field(self.space, layer, "Setup").cloned() else { continue };
+            if self.defs.ensure_loaded(self.space, setup).is_err() {
+                continue;
+            }
+            let materials = match read(self.space, setup, "Materials") {
+                Ok(Some(Value::Array(a))) => a.to_vec(),
+                _ => continue,
+            };
+            for entry in &materials {
+                let Some(Value::Object(Some(tm))) = struct_field(self.space, entry, "Material").cloned() else { continue };
+                if self.defs.ensure_loaded(self.space, tm).is_err() {
+                    continue;
+                }
+                let Ok(Some(material)) = read_object(self.space, tm, "Material") else { continue };
+                let Ok(path) = self.material(material) else { continue };
+                let usable = self.scene.materials.get(path.as_str()).is_some_and(|m| matches!(m.status, MaterialStatus::Read));
+                if !usable {
+                    continue;
+                }
+                return Some((path, self.mapping_scale(tm)));
+            }
+        }
+        None
+    }
+
+    /// `tools/prepare_terrain.py` `mapping_scale`: a terrain material's `LocalToMapping` when it is a pure axis-aligned
+    /// scale (X on the X plane, Y on the Y plane, any Z, W 1, every other entry 0), as `[su, sv]` (both above 0).
+    fn mapping_scale(&self, tm: ObjRef) -> Option<[f64; 2]> {
+        let m = read(self.space, tm, "LocalToMapping").ok()??;
+        let plane = |name: &str| -> Option<[f64; 4]> {
+            let p = struct_field(self.space, m, name)?;
+            let mut out = [0.0; 4];
+            for (slot, axis) in out.iter_mut().zip(["X", "Y", "Z", "W"]) {
+                *slot = match struct_field(self.space, p, axis)? {
+                    Value::Float(f) if f.is_finite() => f64::from(*f),
+                    _ => return None,
+                };
+            }
+            Some(out)
+        };
+        let (x, y, z, w) = (plane("XPlane")?, plane("YPlane")?, plane("ZPlane")?, plane("WPlane")?);
+        let zero = |v: f64| v.abs() <= 1e-9;
+        let pure = zero(x[1]) && zero(x[2]) && zero(x[3])
+            && zero(y[0]) && zero(y[2]) && zero(y[3])
+            && zero(z[0]) && zero(z[1]) && zero(z[3])
+            && zero(w[0]) && zero(w[1]) && zero(w[2]) && (w[3] - 1.0).abs() <= 1e-9;
+        (pure && x[0] > 0.0 && y[1] > 0.0).then_some([x[0], y[1]])
     }
 
     /// Material handle `o`: its path, its chain read once (module documentation).
