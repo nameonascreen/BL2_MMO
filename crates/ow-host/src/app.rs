@@ -163,6 +163,8 @@ struct App<S> {
     sim: S,
     window: Option<Arc<Window>>,
     gpu: Option<Gpu>,
+    /// The fork's UI movies' overlay, made with the device (`crate::movie_overlay`).
+    movies: Option<crate::movie_overlay::MovieOverlay>,
     /// The renderer plugged in by [`run_with`], if any.
     drawer: Option<Box<dyn Drawer>>,
     /// The play mode's input ([`run_play`]), and the grab it has now.
@@ -191,6 +193,7 @@ impl<S: Simulation> App<S> {
             window: None,
             gpu: None,
             drawer: None,
+            movies: None,
             input: None,
             grab: Grab::Released,
             pending: Vec::new(),
@@ -248,6 +251,17 @@ impl<S: Simulation> App<S> {
                     && let Err(e) = drawer.attach(gpu.device(), gpu.queue(), gpu.format())
                 {
                     return self.stop(event_loop, Outcome::Failed(format!("attaching the renderer: {e}")));
+                }
+                // The fork's UI movies draw with this device (only the play mode runs a world that plays them).
+                if self.input.is_some() {
+                    let (instance, adapter) = gpu.instance_and_adapter();
+                    self.movies = Some(crate::movie_overlay::MovieOverlay::new(
+                        instance,
+                        adapter,
+                        gpu.device(),
+                        gpu.queue(),
+                        gpu.format(),
+                    ));
                 }
                 let size = window.inner_size();
                 self.pending.push(HostCommand::Resized { width: size.width, height: size.height });
@@ -321,9 +335,14 @@ impl<S: Simulation> App<S> {
             drawer.snapshot(&snapshot);
         }
         let Some(gpu) = self.gpu.as_mut() else { return };
+        let movies = self.movies.as_ref();
         let rendered = match self.drawer.as_mut() {
             Some(drawer) => gpu.render_with(&mut |device, queue, encoder, view, size| {
-                drawer.encode(device, queue, encoder, view, size, dt)
+                let r = drawer.encode(device, queue, encoder, view, size, dt);
+                if let Some(m) = movies {
+                    m.encode(encoder, view);
+                }
+                r
             }),
             None => gpu.render(snapshot.clear),
         };

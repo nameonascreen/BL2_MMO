@@ -124,6 +124,29 @@ pub struct InputCollector {
     fire_press: bool,
 }
 
+/// The engine's name of a key (UE3's `Keys` names), for the UI movies; `None` for keys they do not need.
+fn engine_key_name(code: winit::keyboard::KeyCode) -> Option<&'static str> {
+    use winit::keyboard::KeyCode as K;
+    Some(match code {
+        K::Enter | K::NumpadEnter => "Enter",
+        K::Escape => "Escape",
+        K::ArrowUp => "Up",
+        K::ArrowDown => "Down",
+        K::ArrowLeft => "Left",
+        K::ArrowRight => "Right",
+        K::Space => "SpaceBar",
+        K::Tab => "Tab",
+        K::Backspace => "BackSpace",
+        K::KeyA => "A",
+        K::KeyD => "D",
+        K::KeyE => "E",
+        K::KeyQ => "Q",
+        K::KeyS => "S",
+        K::KeyW => "W",
+        _ => return None,
+    })
+}
+
 impl InputCollector {
     /// A collector for an interactive run (it wants the cursor at once) or a scripted one (keys other than Escape and
     /// F1 do nothing, and the cursor is left alone).
@@ -175,6 +198,12 @@ impl InputCollector {
             return;
         }
         let press = down && !repeat;
+        // BL2_MMO fork: while a UI movie plays, keys also go to it by the engine's key names (`world::movies`).
+        if !repeat && crate::world::movies::visible()
+            && let Some(name) = engine_key_name(code)
+        {
+            crate::world::movies::push_window_key(name, if down { 0 } else { 1 });
+        }
         match code {
             KeyCode::Escape if press => self.want_grab = false,
             KeyCode::F1 if press => self.toggle_fly = true,

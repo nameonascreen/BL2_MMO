@@ -66,6 +66,16 @@ ENGINE_CRATES = {
     'winit': ('ow-host', '0.30.13'),
 }
 CRATES_IO = 'registry+https://github.com/rust-lang/crates.io-index'
+# BL2_MMO fork: the Ruffle crates (THIRD_PARTY.md "Ruffle crates", maintainer approval in chat 2026-12-04), from git at
+# one commit: (the one crate that may declare it, the repository, the commit).
+RUFFLE = 'https://github.com/ruffle-rs/ruffle'
+RUFFLE_REV = '1e5c01030009e65c8a0f7e995794cb78393f25eb'
+GIT_CRATES = {
+    'ruffle_core': ('ow-host', RUFFLE, RUFFLE_REV),
+    'ruffle_render_wgpu': ('ow-host', RUFFLE, RUFFLE_REV),
+}
+# Git sources the Ruffle crates may pull in: the ruffle-rs organisation's repositories, each pinned to a commit.
+GIT_ORG = 'git+https://github.com/ruffle-rs/'
 
 # The float functions every rule reaches only through ow_core::num (5.1 N3): powers, exponentials, logarithms, roots,
 # trigonometry. The method form (`x.sqrt()`) and the path forms (`f64::sqrt(x)`, `<f64>::sqrt(x)`) are refused.
@@ -152,6 +162,8 @@ def check_edges(root):
                 path = spec.get('path') if isinstance(spec, dict) else None
                 if dep in ENGINE_CRATES and path is None:
                     problems += _engine_problems(crate, table_name, dep, spec)
+                elif dep in GIT_CRATES and path is None:
+                    problems += _git_problems(crate, table_name, dep, spec)
                 elif path is None or dep not in CRATES or pathlib.PurePosixPath(path).name != dep:
                     problems.append(f'{crate}: [{table_name}] {dep} is not a workspace crate by path '
                                     '(third-party crates need a THIRD_PARTY.md entry, AGENTS.md rule 6)')
@@ -182,6 +194,29 @@ def _engine_problems(crate, table_name, dep, spec):
     return problems
 
 
+def _git_problems(crate, table_name, dep, spec):
+    owner, repo, rev = GIT_CRATES[dep]
+    where = f'{crate}: [{table_name}] {dep}'
+    if crate != owner:
+        return [f'{where}: the Ruffle crates are allowed only in {owner}']
+    if table_name != 'dependencies':
+        return [f'{where}: the Ruffle crates belong in [dependencies] only']
+    if not isinstance(spec, dict) or spec.get('git') != repo or spec.get('rev') != rev:
+        return [f'{where}: must be git {repo} at rev {rev}']
+    extra = sorted(set(spec) - {'git', 'rev', 'default-features', 'features'})
+    return [f'{where}: only git, rev, default-features and features may be set, not {extra}'] if extra else []
+
+
+def _git_source_ok(name, source):
+    if name in GIT_CRATES:
+        _, repo, rev = GIT_CRATES[name]
+        return source == f'git+{repo}?rev={rev}#{rev}'
+    if not source.startswith(GIT_ORG) or '?rev=' not in source:
+        return False
+    rev, _, commit = source.split('?rev=', 1)[1].partition('#')
+    return len(rev) == 40 and rev == commit
+
+
 def _lock_problems(packages):
     """Every registry package must be reachable from an engine crate at its approved version; nothing else may have
     a source. Dependency entries in Cargo.lock are "name" or "name version" (the version only when two are locked)."""
@@ -194,12 +229,16 @@ def _lock_problems(packages):
         if source is None:
             if name not in CRATES:
                 problems.append(f'Cargo.lock: {name} is neither a workspace crate nor from a registry')
+        elif source.startswith('git+'):
+            if not _git_source_ok(name, source):
+                problems.append(f'Cargo.lock: {name} comes from {source}, not a pinned ruffle-rs commit')
         elif source != CRATES_IO:
             problems.append(f'Cargo.lock: {name} comes from {source}, not crates.io')
         elif name in ENGINE_CRATES and package.get('version') != ENGINE_CRATES[name][1]:
             problems.append(f'Cargo.lock: {name} {package.get("version")} is not the approved {ENGINE_CRATES[name][1]}')
     reached, todo = set(), [p for name in ENGINE_CRATES for p in by_name.get(name, [])
                             if p.get('source') == CRATES_IO and p.get('version') == ENGINE_CRATES[name][1]]
+    todo += [p for name in GIT_CRATES for p in by_name.get(name, []) if _git_source_ok(name, p.get('source') or '')]
     while todo:
         package = todo.pop()
         key = (package.get('name'), package.get('version'))
@@ -288,7 +327,12 @@ class WorkspaceShape(unittest.TestCase):
     def test_the_host_declares_exactly_the_engine_crates(self):
         host = tomllib.loads((ROOT / 'crates' / 'ow-host' / 'Cargo.toml').read_text(encoding='utf-8'))
         third_party = {dep: spec for dep, spec in host['dependencies'].items() if dep not in CRATES}
+        git = {dep: third_party.pop(dep) for dep in list(third_party) if dep in GIT_CRATES}
         self.assertEqual(third_party, {name: f'={version}' for name, (_, version) in ENGINE_CRATES.items()})
+        # BL2_MMO fork: the two Ruffle crates, at the approved commit.
+        self.assertEqual(sorted(git), sorted(GIT_CRATES))
+        for dep, spec in git.items():
+            self.assertEqual((spec['git'], spec['rev']), GIT_CRATES[dep][1:])
         locked = {(p['name'], p['version']) for p in tomllib.loads((ROOT / 'Cargo.lock').read_text(encoding='utf-8'))
                   ['package'] if p['name'] in ENGINE_CRATES}
         self.assertEqual(locked, {(name, version) for name, (_, version) in ENGINE_CRATES.items()})

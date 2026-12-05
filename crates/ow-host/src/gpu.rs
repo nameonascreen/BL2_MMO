@@ -126,6 +126,8 @@ pub type DrawFrame<'a> = dyn FnMut(
 /// The device and the window's surface.
 pub struct Gpu {
     instance: wgpu::Instance,
+    /// The adapter itself (the fork's UI movies build their renderer's descriptors from it).
+    wgpu_adapter: wgpu::Adapter,
     window: Arc<Window>,
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
@@ -176,6 +178,7 @@ impl Gpu {
         surface.configure(&device, &config);
         let gpu = Gpu {
             instance,
+            wgpu_adapter: adapter,
             window,
             surface,
             device,
@@ -202,6 +205,11 @@ impl Gpu {
             self.config.height = height;
             self.surface.configure(&self.device, &self.config);
         }
+    }
+
+    /// The instance and adapter (the fork's UI movies, `crate::movie_overlay`).
+    pub fn instance_and_adapter(&self) -> (&wgpu::Instance, &wgpu::Adapter) {
+        (&self.instance, &self.wgpu_adapter)
     }
 
     /// The device, for a renderer to upload with (lane H2's seam).

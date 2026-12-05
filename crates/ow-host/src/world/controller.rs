@@ -55,9 +55,12 @@
 //!   map, `Menumap` (compared without case). By the installed file's name; UNVERIFIED.
 //! - `MissionTracker.IsDataValid()`: the tracker's `bDataValidated`, nothing else (NATIVE_CONTROLLER_HELPERS.md, "who sets
 //!   it" still open: `ValidateData` is its only writer). Keep-existing: `ow_mission`'s bridge wins where it is registered.
-//! - `UIRoot.GetDataStoreFieldValue(Markup, out FieldValue, Owner)`: for a `<Registry:...>` markup, false with the out
-//!   value untouched: the registry data store starts empty in a fresh run and nothing here writes it (the front end
-//!   writes keys such as `HardcoreMode` when the player picks them). Any other data store is `NotYet { NotRead }`.
+//! - `UIRoot.SetDataStoreFieldValue(Markup, FieldValue, Owner)` / `GetDataStoreFieldValue(Markup, out FieldValue,
+//!   Owner)` for a `<Registry:Key>` markup: the registry data store as stock UE3's in-memory key/value store, kept for
+//!   the run ([`Registry`], keys compared in any case). A write keeps the whole field value and answers true; a read
+//!   of a key written before gives it back and answers true, else false with the out value untouched (the store
+//!   starts empty in a fresh run). The press-start movie writes `HasBeenThroughTitleScreen` and the like. UNVERIFIED
+//!   (stock behaviour as remembered; the native is not read). Any other data store is `NotYet { NotRead }`.
 //! - `UIInteraction.GetPlayerCount()`: the engine's local players: the world's list, or 1 before login (the map route
 //!   makes the one local player first). More than one is not modelled.
 //! - **The engine's player objects** ([`set_up_engine_players`], before the map load): NATIVE_MAP_LOAD.md 6.1 reads the
@@ -464,6 +467,32 @@ fn find_seq_objects_by_class(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     walk(c.vm, me, wanted, recursive, sequence, &mut out, 0)?;
     c.set_out(2, Value::Array(std::rc::Rc::new(out)))?;
     Ok(Value::None)
+}
+
+/// The registry data store's values for the run (module notes), by lower-cased key.
+#[derive(Debug, Default)]
+pub struct Registry(pub ow_core::DetMap<String, Value>);
+
+/// The key of a `<Registry:Key>` markup (lower case), else `None`.
+pub fn registry_key(markup: &str) -> Option<String> {
+    let m = markup.trim();
+    let lower = m.to_ascii_lowercase();
+    let rest = lower.strip_prefix("<registry:")?;
+    Some(rest.strip_suffix('>').unwrap_or(rest).to_string())
+}
+
+/// A registry value's `StringValue` (the field the string helpers use), if the key was written.
+pub fn registry_string(vm: &Vm, key: &str) -> Option<String> {
+    let r = vm.service::<Registry>()?;
+    let r = r.borrow();
+    let Value::Struct(s) = r.0.get(&key.to_ascii_lowercase())? else { return None };
+    let layout = vm.space.classes.struct_layout(s.ty)?;
+    layout.fields().find_map(|(slot, d)| {
+        (vm.space.names.text(d.name).eq_ignore_ascii_case("StringValue")).then(|| match s.fields.get(slot as usize) {
+            Some(Value::Str(x)) => Some(x.to_string()),
+            _ => None,
+        })?
+    })
 }
 
 fn object_field(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError> {
@@ -893,10 +922,33 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
             Value::Str(s) => s.to_string(),
             _ => String::new(),
         };
-        if markup.to_ascii_lowercase().starts_with("<registry:") {
-            return Ok(Value::Bool(false));
+        if let Some(key) = registry_key(&markup) {
+            let stored = c.vm.service::<Registry>().and_then(|r| r.borrow().0.get(&key).cloned());
+            return Ok(Value::Bool(match stored {
+                Some(v) => {
+                    c.set_out(1, v)?;
+                    true
+                }
+                None => false,
+            }));
         }
         Err(ow_core::NotYet::not_read(format!("UIRoot.GetDataStoreFieldValue of {markup}"), "docs/fork/FORK_NOTES.md").into())
+    })?;
+    bind_fn(vm, "Engine.UIRoot.SetDataStoreFieldValue", |c| {
+        let markup = match c.arg(0)? {
+            Value::Str(s) => s.to_string(),
+            _ => String::new(),
+        };
+        if let Some(key) = registry_key(&markup) {
+            let value = c.arg(1)?.clone();
+            let svc = match c.vm.service::<Registry>() {
+                Some(r) => r,
+                None => c.vm.add_service(Registry::default())?,
+            };
+            svc.borrow_mut().0.insert(key, value);
+            return Ok(Value::Bool(true));
+        }
+        Err(ow_core::NotYet::not_read(format!("UIRoot.SetDataStoreFieldValue of {markup}"), "docs/fork/FORK_NOTES.md").into())
     })?;
     bind_fn(vm, "Engine.UIInteraction.GetPlayerCount", |c| {
         let n = c.vm.service::<ow_world::actors::Actors>().and_then(|a| a.try_borrow().ok().map(|a| a.local_players().len())).unwrap_or(0);

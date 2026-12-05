@@ -260,3 +260,44 @@ struct ClassCode {
     functions: BTreeMap<String, FuncId>,
     states: BTreeMap<String, BTreeMap<String, FuncId>>,
 }
+
+/// BL2_MMO fork (AI-assisted, Claude Code): the innermost running script function's parameters, for natives that send
+/// their caller's parameters (the GFx `ActionScript*` family, docs/verification/NATIVE_GFX_BRIDGE.md: "the calling
+/// script function: its declared parameters in declaration order, their types and current values, and its return
+/// property").
+#[derive(Debug, Clone)]
+pub struct CallerFrame {
+    pub function: FuncId,
+    /// Each parameter (the return value excluded) in declaration order: its declaration and its value as it stands in
+    /// the frame (a static array as an array of its elements).
+    pub params: Vec<(PropertyDecl, ow_object::value::Value)>,
+    /// The return value's declaration, if the function has one.
+    pub result: Option<PropertyDecl>,
+}
+
+impl crate::api::Vm {
+    /// The frame of the innermost script function running (natives are not frames, so inside a native called from
+    /// script this is its caller); `None` outside script or for a state's code. An `out` parameter reads the frame's
+    /// own copy, not the caller's storage it aliases (UNVERIFIED for that case; the GFx helpers pass plain values).
+    pub fn caller_frame(&self) -> Option<CallerFrame> {
+        let function = *self.code.stack.last()?;
+        let code = self.code.code.get(&function)?;
+        if code.state_code {
+            return None;
+        }
+        let store = self.code.frames.last()?;
+        let mut params = Vec::with_capacity(code.params.len());
+        for &entry in &code.params {
+            let local = code.locals.get(entry)?;
+            let n = usize::try_from(local.decl.array_dim.max(1)).ok()?;
+            let value = if n == 1 {
+                store.slots.get(local.slot)?.clone()
+            } else {
+                ow_object::value::Value::Array(Rc::new(store.slots.get(local.slot..local.slot + n)?.to_vec()))
+            };
+            params.push((local.decl.clone(), value));
+        }
+        let result = code.result.and_then(|r| code.locals.get(r)).map(|l| l.decl.clone());
+        Some(CallerFrame { function, params, result })
+    }
+}

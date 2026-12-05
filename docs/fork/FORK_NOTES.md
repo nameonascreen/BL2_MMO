@@ -168,5 +168,36 @@ character select. `OW_CHARACTER` picks another: `axton`, `salvador`, `zero`, `ga
 `default`. The play report's last world line names the controller's `PlayerClass` (`GD_Siren.Character.CharClass_Siren`
 in Sanctuary). Only Maya's path is used elsewhere in the project; the others are by name, checked at run time.
 
-**Next:** the pawn's mesh drawn from the game's own pawn (today the
+### The game's own menus under Ruffle (2026-12-04)
+
+The maintainer chose to embed Ruffle (THIRD_PARTY.md "Ruffle crates") to run the game's own UI movies. `--map
+Menumap` now plays the real front end's first screens in the host:
+
+- **Conversion at run time** (`ow_ui::gfx`, decision 2026-12-04-34): a movie definition's `SwfMovie` and the
+  libraries it imports are converted from the player's install into a per-run cache under the temp folder; the output
+  is identical to the Python tools'. The wrapper SWF (`ow_ui::harness`) gives the host its `ow(...)` callback.
+- **The bridge** (`crate::world::movies`, after NATIVE_GFX_BRIDGE.md): `SpawnPlayerMovie` (a stand-in),
+  `Start`/`Close`/`Advance`, the `ActionScript*` family with the caller's parameters (`Vm::caller_frame`, a new
+  read-only VM API), `SetVariable*`/`GetVariable*`/`Invoke`, `GetVariableObject` wrappers as movie paths, `ext*`
+  calls dispatched to script right after the movie call that raised them (not inside it: a value an `ext*` function
+  returns does not reach the movie), and keys to the movie's `OnInputKey` delegate. Everything not read is a counted
+  stand-in, listed in the module notes and in the run report (`play world movies ...`).
+- **Menumap's Kismet**: `SeqAct_ApplyBehavior` (behaviours applied to the op's targets, `SeqVar_PrimaryLocalPlayer`
+  as the local controller), `WillowSeqCond_GoStraightToMainMenu` (from the registry) and `SeqCond_HasValidSaveGame`
+  ("No": no saves are read yet, D9). `BehaviorBase.GetBehaviorContext` is bound in the host with the rule of
+  NATIVE_BEHAVIOR_CONTEXT.md. The registry data store is an in-session key/value store now.
+- **A VM fix** (decision 2026-12-04-35): `DelegateFunction`'s operands are read as the bytecode shows them in Off;
+  before, every delegate call was skipped.
+- **Offline answers**: no Gearbox online service (`GetSparkInterface` None), no attract video, a shipping build, the
+  per-player device-selection and save-games flags kept for the run.
+- **The window**: the movie draws over the scene (`crate::movie_overlay`); keys go to it while it plays.
+- **Seen (headless, software GL, screenshots)**: the logos and the legal text from the install's localization, the
+  autosave notice, the title, "press any key" (the `$<StringAliasMap:...>` key markup is not resolved yet), a key
+  plays the title's out animation, and the startup steps run through DLC, patcher files and Spark.
+- **Where it stops**: the storage-device step loads the default save of a new character (`LoadGame "default ..."`),
+  whose native `WillowGlobals.GetDefaultPlayerSaveGame` is not read and sits on decision D9. The main menu
+  (`UI_FrontEnd_TitleMenusClik`, `FrontendGFxMovie`) comes after it and also needs the CLIK list data protocol.
+
+**Next:** the default player save game (D9) so the startup steps reach `ContinueToMenu`; the main menu movie and its
+CLIK list; the key-alias markup from `DefaultGame.ini`; then the pawn's mesh drawn from the game's own pawn (today the
 host draws its own stand-in body), and the use key going through the game's own `InteractionProxy` search.

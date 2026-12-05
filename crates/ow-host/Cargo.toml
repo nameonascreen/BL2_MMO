@@ -24,6 +24,10 @@ path = "src/lib.rs"
 # Engine crates, pinned exactly, default features (the benchmark built on them; no feature was needed beyond them).
 wgpu = "=30.0.1"
 winit = "=0.30.13"
+# BL2_MMO fork: Ruffle, to run the player's own menu movies (maintainer approval in chat 2026-12-04, THIRD_PARTY.md
+# "Ruffle crates"), pinned to one commit. Core without its default features (no audio decoders, no AVM2 extras).
+ruffle_core = { git = "https://github.com/ruffle-rs/ruffle", rev = "1e5c01030009e65c8a0f7e995794cb78393f25eb", default-features = false }
+ruffle_render_wgpu = { git = "https://github.com/ruffle-rs/ruffle", rev = "1e5c01030009e65c8a0f7e995794cb78393f25eb" }
 ow-core = { path = "../ow-core" }
 ow-container = { path = "../ow-container" }
 ow-package = { path = "../ow-package" }

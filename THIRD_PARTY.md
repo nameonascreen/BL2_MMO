@@ -337,6 +337,33 @@ for wgpu's async calls, buffer bytes packed by hand, its own small matrix code),
   `Cargo.lock`. Nothing is vendored: no crate source is in the repository, and no code from them is copied into it.
   The built `ow-host` links them statically; nothing is distributed by the project.
 
+## Ruffle crates (BL2_MMO fork; maintainer approval in chat 2026-12-04)
+
+AI-assisted (Claude Code). The fork's maintainer (nameonascreen) chose, in chat on 2026-12-04, to embed the Ruffle Flash
+player in the host to run the game's own menu movies (title, main menu), over host-drawn stand-in menus. This entry is
+for the fork; it does not speak for upstream ReBased.
+
+- **Direct dependencies:** `ruffle_core` and `ruffle_render_wgpu` 0.7.1, from https://github.com/ruffle-rs/ruffle at
+  commit `1e5c01030009e65c8a0f7e995794cb78393f25eb` (2026-11-15), pinned by `rev`. Licence `MIT OR Apache-2.0`
+  (upstream `LICENSE.md`; the workspace `license` field). That commit is the newest whose `Cargo.toml` uses exactly the
+  host's `wgpu` 30.0.1 and declares no `rust-version` above the project's 1.96.0 pin (from 2026-12-04 Ruffle requires
+  Rust 1.100). `ruffle_core` without its default features.
+- **Build step:** `ruffle_core`'s build script compiles Ruffle's AVM2 `playerglobal` with Java (a JDK on `PATH` at build
+  time). The fork's builds use the build machine's JDK; nothing Java ships in the host.
+- **Use:** `crates/ow-host` only: the movie player for the menus, drawn with the host's own `wgpu` device. The movies it
+  plays are converted at run time from the player's own install (`crates/ow-ui/src/gfx.rs`, decision 2026-12-04-34);
+  none is stored or shipped. No Ruffle code is copied into the repository.
+- **Transitive closure** (`Cargo.lock` after the change, `cargo metadata --format-version 1 --locked`, 2026-12-04): 439
+  third-party packages (422 from crates.io, 17 from git). The git ones all come from the `ruffle-rs` organisation, each
+  pinned to a commit: 14 from `ruffle` at the commit above (`asc`, `build_playerglobal`, `flv-rs`, `naga-agal`,
+  `naga-pixelbender`, `pixel_bender`, `ruffle_common`, `ruffle_core`, `ruffle_macros`, `ruffle_render`,
+  `ruffle_render_wgpu`, `ruffle_video`, `ruffle_wstr`, `swf`), `flash-lso` from `rust-flash-lso` at `11a0836a`,
+  `h263-rs-yuv` from `h263-rs` at `8215bc7a`, and `regress` from `regras3` at `6d48179d`. Licence expressions as each
+  crate's Cargo `license` field gives them: all permissive or offering a permissive choice; the two that also offer a
+  copyleft one are taken under their permissive option (`self_cell` 1.3.0 `Apache-2.0 OR GPL-2.0-only`: Apache-2.0;
+  `r-efi` 5.3.0 and 6.0.0 `MIT OR Apache-2.0 OR LGPL-2.1-or-later`: MIT). `tests/crate_edges_test.py` allows the two
+  direct crates only in `ow-host`, only at that commit.
+
 ## Tools CI installs for the tests (Node.js, numpy, Pillow)
 
 Since PR #222 (lane ci-test-deps, 2026-11-11) CI installs these three tools only to run tests, and ctest registers the

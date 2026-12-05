@@ -91,6 +91,7 @@ pub mod overlay;
 pub mod play;
 pub mod weapon;
 pub mod world;
+pub mod movie_overlay;
 
 /// The scene loader moved to `ow_assets::scene` (lane LINK-2-HEADLESS-MOVER, decision 2026-11-19-66), so the
 /// headless mover in `ow-cli` loads maps the same way; re-exported so `crate::scene` paths are unchanged.

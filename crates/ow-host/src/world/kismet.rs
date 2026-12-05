@@ -885,6 +885,62 @@ impl Kismet {
                 self.fire_output(vm, op, 0);
                 Some(true)
             }
+            // BL2_MMO fork: `SeqAct_ApplyBehavior` (a native op, not read; stand-in, UNVERIFIED): each behavior in
+            // `Behaviors` is applied to each object on the op's variable links through its script
+            // `ApplyBehaviorToContext(ContextObject, ...)`, the other context arguments left at zero. A
+            // `SeqVar_Player` (and its `SeqVar_PrimaryLocalPlayer`) stands for the primary local player's controller,
+            // as the engine fills it when read; any other object variable gives its `ObjValue`. Then `Out`.
+            "Engine.SeqAct_ApplyBehavior" => {
+                let links = self.variable_links(vm, op);
+                let mut targets = Vec::new();
+                for (_, vars) in &links {
+                    for &var in vars {
+                        let vc = ow_attr::eval::class_path(&vm.space, var);
+                        if vc.ends_with("SeqVar_PrimaryLocalPlayer") || vc == "Engine.SeqVar_Player" {
+                            let pc = vm
+                                .service::<ow_world::actors::Actors>()
+                                .and_then(|a| a.try_borrow().ok().and_then(|a| a.local_players().first().copied()));
+                            targets.extend(pc);
+                        } else if let Some(Value::Object(Some(o))) = read(&vm.space, var, "ObjValue") {
+                            targets.push(o);
+                        }
+                    }
+                }
+                let behaviors: Vec<ObjRef> = match read(&vm.space, op, "Behaviors") {
+                    Some(Value::Array(items)) => items.iter().filter_map(|v| if let Value::Object(Some(o)) = v { Some(*o) } else { None }).collect(),
+                    _ => Vec::new(),
+                };
+                for &b in &behaviors {
+                    let _ = vm.defs.ensure_loaded(&mut vm.space, b);
+                    for &t in &targets {
+                        match ow_world::actors::send_event(vm, b, "ApplyBehaviorToContext", vec![Value::Object(Some(t))]) {
+                            Ok(true) => {}
+                            Ok(false) => self.report.note(format!("{class}: {} has no ApplyBehaviorToContext", ow_attr::eval::class_path(&vm.space, b))),
+                            Err(e) => self.report.note(format!("{class}: ApplyBehaviorToContext: {}", first_line(&e.to_string()))),
+                        }
+                    }
+                }
+                if targets.is_empty() {
+                    self.report.note(format!("{class}: no target object"));
+                }
+                self.fire_outputs_named(vm, op, "Out");
+                Some(true)
+            }
+            // BL2_MMO fork: the two front-end conditions of Menumap (native ops, not read; stand-ins, UNVERIFIED).
+            // GoStraightToMainMenu: "Yes" when the registry's `GoStraightToMainMenu` holds "1" (the press-start movie
+            // writes it, "0" on the title screen), else "No".
+            "WillowGame.WillowSeqCond_GoStraightToMainMenu" => {
+                let yes = super::controller::registry_string(vm, "GoStraightToMainMenu").is_some_and(|v| v == "1");
+                self.report.note(format!("{class}: answered {} from the registry (stand-in)", if yes { "Yes" } else { "No" }));
+                self.fire_outputs_named(vm, op, if yes { "Yes" } else { "No" });
+                Some(true)
+            }
+            // HasValidSaveGame: "No": the host reads no save game yet (decision D9).
+            "WillowGame.SeqCond_HasValidSaveGame" => {
+                self.report.note(format!("{class}: answered No (no save game is read yet, decision D9)"));
+                self.fire_outputs_named(vm, op, "No");
+                Some(true)
+            }
             "Engine.SeqCond_CompareBool" => {
                 let links = self.variable_links(vm, op);
                 let values = self.linked_numbers(vm, &links, "Bool")?;

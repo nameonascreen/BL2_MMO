@@ -521,6 +521,15 @@ fn step(world: &mut World, frame: &mut WorldFrame, dt: f32) {
                 }
             }
             frame.kismet.extend(world.isolation_lines());
+            // The fork's UI movies: advanced on the real delta, then their report.
+            if let Err(e) = movies::tick(&mut world.vm, if dt.is_finite() { f64::from(dt) } else { 0.0 }) {
+                frame.kismet.push(format!("movies tick stopped: {}", e.to_string().lines().next().unwrap_or_default()));
+            }
+            if let Some(m) = world.vm.service::<movies::Movies>()
+                && let Ok(m) = m.try_borrow()
+            {
+                frame.kismet.extend(m.lines());
+            }
             if let Some(f) = world.vm.service::<ow_world::fork_spawn::SpawnFallbacks>() {
                 if let Ok(f) = f.try_borrow() {
                     frame.kismet.extend(f.lines());
@@ -1177,6 +1186,16 @@ pub fn build_installed(cooked: PathBuf, map: String, mode: ParityMode) -> Result
         vm.add_service(backend).map_err(|e| e.to_string())?;
     }
     let mut world = World::new(vm, play_balance()?, &[]).map_err(|e| e.to_string())?;
+    if mode == ParityMode::Off {
+        // The fork's UI movies (`movies`), bound before the bring-up's packs so their natives win.
+        let gpu = movies::run_gpu().unwrap_or_else(|e| {
+            eprintln!("ow-host: no device for the UI movies: {e}");
+            None
+        });
+        let game = cooked.parent().and_then(std::path::Path::parent).map(std::path::Path::to_path_buf).unwrap_or_else(|| cooked.clone());
+        movies::install(&mut world.vm, gpu, &game).map_err(|e| e.to_string())?;
+        movies::register(&mut world.vm).map_err(|e| e.to_string())?;
+    }
     // The fork: the CLI map route's set-up before the load (Off only; `bringup`).
     let mut bring = bringup::BringUpReport::default();
     let player = if mode == ParityMode::Off { bringup::set_up_before_load(&mut world, &mut bring) } else { None };
@@ -1214,6 +1233,7 @@ pub mod kismet;
 pub mod pause_ticker;
 pub mod skeleton;
 pub mod matinee;
+pub mod movies;
 
 #[cfg(test)]
 mod tests;

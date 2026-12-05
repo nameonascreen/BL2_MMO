@@ -11,6 +11,10 @@
 //!   called on that object; otherwise the delegate's own declaration (its default body) is called on the context
 //!   object. No function is logged (`delegate <name> is not bound`) and gives None. The arguments are bound as for any
 //!   call (`eval::call_function`).
+//! - **BL2_MMO fork, Off** (decision 2026-12-04-35, `call_off`): the installed bytecode shows the call's reference
+//!   operand naming the delegate *property* (a local, or the context object's property) and its name operand the
+//!   delegate's *function*; Off reads it that way, and a bound delegate held in a local calls its function on its
+//!   object like a property one. The two bullets below are the C++ reading, kept under `ParityMode::Reference`.
 //! - **A delegate held in a local variable.** The C++ does not read it and always calls the declaration (its own note:
 //!   "not supported yet", UNVERIFIED). Under `ParityMode::Reference` that is reproduced; in Off mode the local is read
 //!   and an unbound one calls the declaration as above (both readings agree), while a bound one is `NotYet`: which
@@ -94,8 +98,62 @@ fn parts(vm: &Vm, v: &Value) -> (Option<ObjRef>, String) {
     }
 }
 
+/// BL2_MMO fork, `ParityMode::Off` (decision 2026-12-04-35): `DelegateFunction`'s reference operand names the delegate
+/// property (a local of the running function, or a property of the context object) and its name operand the
+/// delegate's own function, as the installed bytecode shows (the reference resolves to a property export, never a
+/// function, in every call checked). A bound delegate calls its function on its object, a local one included; an
+/// unbound one calls the declaration (the function of that name the context object sees). UNVERIFIED in the game.
+fn call_off(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> Result<Value, VmError> {
+    let function_name = e.names.first().ok_or_else(|| missing(f, e, "a delegate function name"))?.clone();
+    let reference = *e.refs.first().ok_or_else(|| missing(f, e, "a delegate property reference"))?;
+    let local = e.bytes.first().is_some_and(|&b| b != 0);
+    let property = {
+        let (code, store) = vm.defs.code_mut();
+        code.resolve_ref(store, f.code.package, reference)
+            .and_then(|(p, i)| store.get(p).exports.get(usize::try_from(i).ok()?.checked_sub(1)?).map(|x| x.name.clone()))
+    };
+    let held = match &property {
+        Some(name) if local => {
+            let wanted = vm.space.names.find(name);
+            match f.code.locals.iter().position(|l| Some(l.decl.name) == wanted) {
+                Some(entry) => read(vm, &local_place_of(f, entry))?,
+                None => Value::None,
+            }
+        }
+        Some(name) => property_delegate(vm, f, ctx, name)?,
+        None => Value::None,
+    };
+    let (function, target) = match bound(vm, &held) {
+        Some((object, name)) => {
+            let (class, state) = {
+                let o = vm.space.heap.get(object)?;
+                (o.class, o.state)
+            };
+            (vm.find_method(class, &name, state)?, Some(object))
+        }
+        None => match ctx {
+            Some(object) => {
+                let (class, state) = {
+                    let o = vm.space.heap.get(object)?;
+                    (o.class, o.state)
+                };
+                (vm.find_method(class, &function_name, state)?, ctx)
+            }
+            None => (None, ctx),
+        },
+    };
+    let Some(function) = function else {
+        vm.log.push(format!("delegate {function_name} is not bound"));
+        return Ok(Value::None);
+    };
+    call_function(vm, f, function, target, e)
+}
+
 /// `DelegateFunction` (C++ `callDelegate`).
 pub(crate) fn call(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> Result<Value, VmError> {
+    if vm.parity == ParityMode::Off {
+        return call_off(vm, f, e, ctx);
+    }
     let property = e
         .names
         .first()
@@ -194,13 +252,12 @@ fn local_delegate(vm: &mut Vm, f: &Frame, name: &str) -> Result<Value, VmError> 
 /// `aggregate.rs`.
 #[cfg(test)]
 mod tests {
-    use ow_core::{Missing, ParityMode};
+    use ow_core::ParityMode;
     use ow_object::value::{DelegateValue, Value};
     use ow_package::testkit::reflect::{ClassBodySpec, class_body};
     use ow_package::testkit::script::{CPF_OPT, CPF_OUT, FunctionSpec, Param, ScriptToy};
     use ow_package::testkit::{Export, ints};
 
-    use crate::error::VmError;
     use crate::interp::aggregate::tests::{OPERATOR, Run, SCRIPT, Toy, class_param, let_, returns};
 
     const CPF_PARM: u64 = 0x80;
@@ -325,6 +382,25 @@ mod tests {
                 })
             },
         );
+        // The same two calls in the operand order the installed bytecode shows (decision 2026-12-04-35, Off): the
+        // reference names the delegate property (the instance property, or the local parameter `D`), the name the
+        // delegate's function.
+        let on_hit_name = names(&mut toy, "OnHit");
+        toy.script("CallHitOff", &[], Some(("Object", object)), |_, a| {
+            returns(a, |a| {
+                a.raw(&[0x42, 0]).reference(property).raw(&on_hit_name).raw(&[0x16]);
+            })
+        });
+        toy.script(
+            "CallLocalOff",
+            &[Param::new("Delegate", "D")],
+            Some(("Object", object)),
+            |ids, a| {
+                returns(a, |a| {
+                    a.raw(&[0x42, 1]).reference(ids.get("D")).raw(&on_hit_name).raw(&[0x16]);
+                })
+            },
+        );
         toy
     }
 
@@ -337,11 +413,12 @@ mod tests {
         let mut toy = delegates();
         let mut r = toy.run(ParityMode::Off);
         let (a, b) = (r.object("Core.Foo"), r.object("Core.Foo"));
+        // Off reads the bytecode's operand order (decision 2026-12-04-35): `CallHitOff`.
         // Unbound: the declaration's default body, on the context object.
-        assert_eq!(r.on(a, "Core.Foo.CallHit", vec![]), obj(a));
+        assert_eq!(r.on(a, "Core.Foo.CallHitOff", vec![]), obj(a));
         // Bound to b.Target: Target runs on b.
         r.on(a, "Core.Foo.Bind", vec![obj(b)]);
-        assert_eq!(r.on(a, "Core.Foo.CallHit", vec![]), obj(b));
+        assert_eq!(r.on(a, "Core.Foo.CallHitOff", vec![]), obj(b));
         assert_eq!(
             r.on(a, "Core.Foo.IsTarget", vec![obj(b)]),
             Value::Bool(true)
@@ -365,22 +442,20 @@ mod tests {
         assert_eq!(r.on(a, "Core.Foo.IsEmpty", vec![]), Value::Bool(false));
         // A function the bound object does not have: logged, None.
         r.on(a, "Core.Foo.BindMissing", vec![obj(b)]);
-        assert_eq!(r.on(a, "Core.Foo.CallHit", vec![]), Value::None);
+        assert_eq!(r.on(a, "Core.Foo.CallHitOff", vec![]), Value::None);
         assert!(
-            r.vm.log
-                .iter()
-                .any(|l| l == "delegate __OnHit__Delegate is not bound"),
+            r.vm.log.iter().any(|l| l == "delegate OnHit is not bound"),
             "{:?}",
             r.vm.log
         );
         // EmptyDelegate unbinds it.
         r.on(a, "Core.Foo.Unbind", vec![]);
         assert_eq!(r.on(a, "Core.Foo.IsEmpty", vec![]), Value::Bool(true));
-        assert_eq!(r.on(a, "Core.Foo.CallHit", vec![]), obj(a));
+        assert_eq!(r.on(a, "Core.Foo.CallHitOff", vec![]), obj(a));
     }
 
     #[test]
-    fn a_delegate_held_in_a_local_follows_the_cxx_under_reference_and_is_not_yet_bound_in_off_mode()
+    fn a_delegate_held_in_a_local_follows_the_cxx_under_reference_and_calls_its_function_in_off_mode()
     {
         let mut toy = delegates();
         let bytes = toy.t.build();
@@ -392,16 +467,16 @@ mod tests {
                 object: Some(b),
                 function: target,
             }));
+            // Each reading in its own operand order (decision 2026-12-04-35).
+            let script = if mode == ParityMode::Off { "Core.Foo.CallLocalOff" } else { "Core.Foo.CallLocal" };
             // Unbound (not supplied): the declaration, in both readings.
-            assert_eq!(r.on(a, "Core.Foo.CallLocal", vec![]), obj(a));
-            let called = r.call("Core.Foo.CallLocal", Some(a), vec![bound]);
+            assert_eq!(r.on(a, script, vec![]), obj(a));
+            let called = r.call(script, Some(a), vec![bound]);
             match mode {
                 // The C++ never reads the local: the declaration again.
                 ParityMode::Reference => assert_eq!(called.unwrap().ret, obj(a)),
-                _ => match called {
-                    Err(VmError::NotYet(n)) => assert_eq!(n.missing, Missing::NotRead),
-                    other => panic!("expected NotYet, got {other:?}"),
-                },
+                // Off: the bound local's function, on its object.
+                _ => assert_eq!(called.unwrap().ret, obj(b)),
             }
         }
     }
