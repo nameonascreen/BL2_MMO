@@ -540,6 +540,14 @@ fn step(world: &mut World, frame: &mut WorldFrame, dt: f32) {
             {
                 frame.kismet.extend(sv.lines());
             }
+            if let Some(line) = saves::local_player_line(&world.vm) {
+                frame.kismet.push(line);
+            }
+            if let Some(ch) = world.vm.service::<challenges::Challenges>()
+                && let Ok(ch) = ch.try_borrow()
+            {
+                frame.kismet.extend(ch.lines());
+            }
             if let Some(st) = world.vm.service::<stand_in::StandIns>()
                 && let Ok(st) = st.try_borrow()
             {
@@ -1187,7 +1195,7 @@ pub fn play_balance() -> Result<BalanceState, String> {
 
 /// The package store over `cooked` and, in Off (BL2_MMO fork), each of the install's DLC folders
 /// (`<game>/DLC/<name>`, in name order), listed after the base game's packages so the base game's scan order is
-/// unchanged. The game mounts its DLC through `WillowDlc.ini`; this host lists every installed DLC's packages, so a
+/// unchanged. The game mounts its DLC through each DLC's own `WillowDlc` config file; this host lists every installed DLC's packages, so a
 /// DLC class or map (a Mechromancer save's class definition) is found by name (UNVERIFIED: licensing is not read; the
 /// DLC natives answer "licensed").
 fn installed_packages(cooked: &std::path::Path, mode: ParityMode) -> Result<ow_package::PackageStore, String> {
@@ -1237,12 +1245,25 @@ pub fn build_installed(cooked: PathBuf, map: String, mode: ParityMode) -> Result
         movies::register(&mut world.vm).map_err(|e| e.to_string())?;
         travel::register(&mut world.vm).map_err(|e| e.to_string())?;
         saves::register(&mut world.vm).map_err(|e| e.to_string())?;
+        saves::set_game_dir(&mut world.vm, &game).map_err(|e| e.to_string())?;
         stand_in::register(&mut world.vm).map_err(|e| e.to_string())?;
+        challenges::register(&mut world.vm).map_err(|e| e.to_string())?;
+        skill_effects::register(&mut world.vm).map_err(|e| e.to_string())?;
+        player_stats::register(&mut world.vm).map_err(|e| e.to_string())?;
     }
     // The fork: the CLI map route's set-up before the load (Off only; `bringup`).
     let mut bring = bringup::BringUpReport::default();
     let player = if mode == ParityMode::Off { bringup::set_up_before_load(&mut world, &mut bring) } else { None };
     let name = PackageName::parse(&map).map_err(|e| format!("{map}: {e}"))?;
+    if mode == ParityMode::Off {
+        let loaded = travel::LoadedMap(map.clone());
+        match world.vm.service::<travel::LoadedMap>() {
+            Some(cell) => *cell.borrow_mut() = loaded,
+            None => {
+                world.vm.add_service(loaded).map_err(|e| e.to_string())?;
+            }
+        }
+    }
     let report = load_map(&mut world, &name).map_err(|e| format!("loading {map} into the world: {e}"))?;
     if mode == ParityMode::Off {
         bringup::bring_up(&mut world, &cooked, &map, player, &report.levels, &mut bring);
@@ -1280,6 +1301,9 @@ pub mod movies;
 pub mod travel;
 pub mod saves;
 pub mod stand_in;
+pub mod challenges;
+pub mod skill_effects;
+pub mod player_stats;
 
 #[cfg(test)]
 mod tests;

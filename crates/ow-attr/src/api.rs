@@ -314,6 +314,19 @@ pub trait AttrWorld {
         .into())
     }
 
+    /// BL2_MMO fork: the player profile's value for the badass reward `reward` (`BadassAttributeValueResolver`,
+    /// NATIVE_ATTRIBUTES.md section 6, low confidence). The default answers `NotYet { LayerAbsent("ow-save (the player
+    /// profile)") }`, as the resolver did before this seam: only a world that holds a profile can answer.
+    fn badass_reward_rank(&mut self, reward: ObjRef) -> Result<f32, AttrError> {
+        let _ = reward;
+        Err(NotYet::layer_absent(
+            "BadassAttributeValueResolver: the player profile's badass rank",
+            "ow-save (the player profile)",
+            "NATIVE_ATTRIBUTES.md section 6",
+        )
+        .into())
+    }
+
     /// The current world's `TimeSeconds`; `Ok(None)` when there is no world (the reader then takes 0).
     /// `RandomAttributeValueResolver`'s saved values expire against it in `ParityMode::Off` (NATIVE_ATTR_RESOLVERS.md
     /// section 3). The default answers `NotYet { LayerAbsent("ow-vm") }`: a world with no clock (an offline world, a
@@ -650,6 +663,15 @@ pub enum ProbeOp {
 
 /// Where a writable attribute's number lives (NATIVE_ATTRIBUTES.md section 3).
 ///
+/// BL2_MMO fork: a VM service with the player profile's badass reward values, which the VM's
+/// [`AttrWorld::badass_reward_rank`] answers from: a reward listed here gets its value, any other gets `unlisted`
+/// (`None`: not known, the resolver's `NotYet` as before).
+#[derive(Debug, Default, Clone)]
+pub struct ProfileBadassRanks {
+    pub ranks: Vec<(ObjRef, f32)>,
+    pub unlisted: Option<f32>,
+}
+
 /// `#[non_exhaustive]`: a resolver with its own set-base (`BadassAttributeValueResolver`, not read in detail) would
 /// add a variant.
 #[non_exhaustive]

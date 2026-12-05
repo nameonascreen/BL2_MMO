@@ -819,11 +819,15 @@ fn weapon_resource_pool_follows_the_hand() {
         walk(&s.sys, &[Some(r)], Some(off_gun), &mut s.w),
         Ok(Some(off_pool))
     );
-    // A source that is not a weapon: not read.
+    // BL2_MMO fork: a source that is not a weapon takes the primary resource's pool (the engine query on that source).
     let player = s.player;
+    s.w.queries.push((
+        (EngineQuery::ResourcePool { resource: main }, player),
+        main_pool,
+    ));
     assert_eq!(
-        missing(walk(&s.sys, &[Some(r)], Some(player), &mut s.w)),
-        Missing::NotRead
+        walk(&s.sys, &[Some(r)], Some(player), &mut s.w),
+        Ok(Some(main_pool))
     );
 }
 

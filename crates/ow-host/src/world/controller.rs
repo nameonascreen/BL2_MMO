@@ -612,6 +612,42 @@ fn colliding_actors(c: &mut NativeCall<'_>) -> Result<ow_vm::api::IteratorResult
     Ok(ow_vm::api::IteratorResult::new(1, items))
 }
 
+/// Delivers every pending skill tree definition request (see `InitPlayerSkillTree` in `register`).
+fn deliver_skill_tree_loads(vm: &mut Vm) -> Result<(), VmError> {
+    let requests = std::mem::take(&mut ow_skills::tree::init::pending(vm)?.borrow_mut().requests);
+    for r in requests {
+        let Ok(path) = ow_core::ObjectPath::parse(&r.path) else { continue };
+        let found = vm.defs.find(&mut vm.space, &path);
+        vm.log.extend(vm.defs.take_log());
+        let Ok(Some(def)) = found else { continue };
+        let _ = vm.defs.ensure_loaded(&mut vm.space, def);
+        let (class, state) = {
+            let o = vm.space.heap.get(r.player_context)?;
+            (o.class, o.state)
+        };
+        let Some(f) = vm.find_method(class, "RunStreamingDataEvent", state)? else { continue };
+        let params: Vec<(String, ow_object::layout::PropKind)> = vm
+            .function(f)
+            .map(|d| d.params.iter().map(|p| (vm.space.names.text(p.name).to_string(), p.kind.clone())).collect())
+            .unwrap_or_default();
+        let event = vm.space.names.intern(&r.event);
+        let args: Vec<Value> = params
+            .iter()
+            .map(|(name, kind)| match name.to_ascii_lowercase().as_str() {
+                "eventname" => Value::Name(event),
+                "eventinstigator" => Value::Object(Some(r.instigator)),
+                "othereventparticipantobject" => Value::Object(Some(def)),
+                "payload" => Value::Object(r.payload),
+                "intparam" => Value::Int(r.int_param),
+                "floatparam" => Value::Float(r.float_param),
+                _ => vm.space.classes.zero_value(kind),
+            })
+            .collect();
+        vm.call(f, Some(r.player_context), args)?;
+    }
+    Ok(())
+}
+
 pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     use ow_combat::hit::bind_fn;
     bind_fn(vm, "Engine.Pawn.SetDesiredRotation", set_desired_rotation)?;
@@ -1101,6 +1137,284 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         }
         Ok(Value::None)
     })?;
+    // WillowPawn.GetAWillowPawn() (IBodyPawn): a WillowPawn's own answer is itself (the interface's "the WillowPawn
+    // this body is"; UNVERIFIED that the pawn's native adds anything). Vehicles keep their own binding, if any.
+    bind_fn(vm, "WillowGame.WillowPawn.GetAWillowPawn", |c| Ok(Value::Object(c.this)))?;
+    // WillowPawn.SetGameStage(Stage): the pawn's `GameStage` property set (an accessor by its name and the property
+    // the class declares; UNVERIFIED that the native does more, such as replication flags).
+    bind_fn(vm, "WillowGame.WillowPawn.SetGameStage", |c| {
+        if let Some(me) = c.this {
+            let stage = match c.arg(0)? {
+                Value::Int(i) => *i,
+                _ => 0,
+            };
+            let class = c.vm.space.heap.get(me)?.class;
+            if let Some(p) = c.vm.space.prop(class, "GameStage") {
+                c.vm.space.write(me, ow_object::ids::PropAddr::scalar(p), Value::Int(stage))?;
+            }
+        }
+        Ok(Value::None)
+    })?;
+    // WillowPlayerReplicationInfo.InitializeAllCurrencyOnHand(Amounts): each currency's amount set from the save's
+    // list by index, clamped to [0, the type's cap] (the caps of NATIVE_CONTROLLER_HELPERS.md and of the pre-load
+    // fixup); golden keys (type 3) are kept by the controller, not here, so skipped. UNVERIFIED: read from the name,
+    // its one caller (`ServerSetSaveGameData`, with the save's `CurrencyOnHand`) and the currency notes.
+    bind_fn(vm, "WillowGame.WillowPlayerReplicationInfo.InitializeAllCurrencyOnHand", |c| {
+        let Some(me) = c.this else { return Ok(Value::None) };
+        let amounts: Vec<i64> = match c.arg(0)? {
+            Value::Array(a) => a.iter().map(|v| if let Value::Int(i) = v { i64::from(*i) } else { 0 }).collect(),
+            Value::Int(i) => vec![i64::from(*i)],
+            _ => Vec::new(),
+        };
+        for (ty, amount) in amounts.into_iter().enumerate() {
+            let ty = ty as i64;
+            if ty >= ow_combat::down::CURRENCY_TYPES || ty == ow_combat::down::GOLDEN_KEYS {
+                continue;
+            }
+            let cap = match ty {
+                0 => 99_999_999,
+                1 => 500,
+                _ => 999,
+            };
+            // An info without that slot keeps nothing (the save's amount is not lost: the save is unchanged).
+            let _ = ow_combat::down::set_currency_on_hand(c.vm, me, ty, amount.clamp(0, cap));
+        }
+        Ok(Value::None)
+    })?;
+    // WillowPlayerController.ResetSkillTree(bIgnoreProficiencies, optional bIsCharacterLoad) (NATIVE_SKILLS.md 3.1):
+    // the controller's tree reset through upstream's `SkillTree::reset` (grades to their defaults, tiers locked, the
+    // root's first tier open), the refund returned. A tree the skills service does not hold yet refunds 0. Not
+    // ported: the tree listeners' notification (a native on the controller, not read) and, outside a character load,
+    // the one-bool client event the note names only as "most likely ClientResetSkillTree" (not sent). UNVERIFIED.
+    bind_fn(vm, "WillowGame.WillowPlayerController.ResetSkillTree", |c| {
+        let Some(pc) = c.this else { return Ok(Value::Int(0)) };
+        let ignore = ow_combat::hit::arg_truth(c, 0)?;
+        let class = c.vm.space.heap.get(pc)?.class;
+        let tree = match c.vm.space.prop(class, "PlayerSkillTree").map(|p| c.vm.space.read(pc, ow_object::ids::PropAddr::scalar(p))) {
+            Some(Ok(Value::Object(Some(t)))) => *t,
+            _ => return Ok(Value::Int(0)),
+        };
+        let trees = ow_skills::tree::install(c.vm)?;
+        let refund = match trees.borrow_mut().get_mut(tree) {
+            Some(t) => t.reset(ignore).map_err(|e| VmError::Script {
+                function: "WillowPlayerController.ResetSkillTree".to_string(),
+                message: e.to_string(),
+            })?,
+            None => 0,
+        };
+        Ok(Value::Int(refund))
+    })?;
+    // WillowPlayerController.GetPawnInventoryManager() (NATIVE_CONTROLLER_HELPERS.md; upstream codes it in
+    // `ow_inventory::pickup`, whose whole native set the host does not bind yet): the pawn's `InvManager` when it is a
+    // `WillowInventoryManager`, else None; None with no pawn. The on-foot rule only (a vehicle's driver is not followed).
+    if vm.find_function("WillowGame.WillowPlayerController.GetPawnInventoryManager").is_ok() {
+        let _ = vm.register_native(ow_inventory::pickup::GET_PAWN_INVENTORY_MANAGER, std::rc::Rc::new(|c: &mut NativeCall<'_>| {
+            let read_obj = |vm: &Vm, o: ObjRef, name: &str| -> Option<ObjRef> {
+                let class = vm.space.heap.get(o).ok()?.class;
+                let p = vm.space.prop(class, name)?;
+                match vm.space.read(o, ow_object::ids::PropAddr::scalar(p)).ok()? {
+                    Value::Object(Some(x)) => Some(*x),
+                    _ => None,
+                }
+            };
+            let Some(pc) = c.this else { return Ok(Value::Object(None)) };
+            let Some(pawn) = read_obj(c.vm, pc, "Pawn") else { return Ok(Value::Object(None)) };
+            let Some(manager) = read_obj(c.vm, pawn, "InvManager") else { return Ok(Value::Object(None)) };
+            let class = c.vm.space.heap.get(manager)?.class;
+            let ok = c
+                .vm
+                .space
+                .classes
+                .by_path("WillowGame.WillowInventoryManager")
+                .is_some_and(|m| c.vm.space.classes.is_child_of(class, m));
+            Ok(Value::Object(ok.then_some(manager)))
+        }));
+    }
+    // SkillEffectManager.RefreshSkillsForInstigator / RefreshSkillsAffectingInstigator(Instigator) (NATIVE_SKILLS.md
+    // 4.5): a forced refresh of every active skill of that instigator (and, for the second, of other instigators'
+    // skills that reach it). With no active skill at all there is nothing to refresh and nothing changes, which is
+    // what loading a save meets (no skills are applied yet); with any active skill the refresh itself (re-gathering
+    // contexts, recomputing modifiers) is not ported, so it stops as NotYet rather than doing part of it.
+    for path in ["WillowGame.SkillEffectManager.RefreshSkillsForInstigator", "WillowGame.SkillEffectManager.RefreshSkillsAffectingInstigator"] {
+        bind_fn(vm, path, |c| {
+            let Some(me) = c.this else { return Ok(Value::None) };
+            let class = c.vm.space.heap.get(me)?.class;
+            let any = match c.vm.space.prop(class, "ActiveSkills").map(|p| c.vm.space.read(me, ow_object::ids::PropAddr::scalar(p))) {
+                Some(Ok(Value::Array(a))) => a.iter().any(|v| matches!(v, Value::Object(Some(_)))),
+                _ => false,
+            };
+            if any {
+                return Err(ow_core::NotYet::not_read("SkillEffectManager's forced refresh of active skills", "NATIVE_SKILLS.md 4.5").into());
+            }
+            Ok(Value::None)
+        })?;
+    }
+    // Pawn.OnHealthPoolMaxValueModified(NewMax): the pawn's `HealthMaxVar` set to the new maximum
+    // (NATIVE_COMBAT_GROUNDWORK.md names this native as where `HealthMaxVar` is refreshed; its body is not read, so
+    // UNVERIFIED that it does nothing more, such as moving `HealthVar`).
+    bind_fn(vm, "Engine.Pawn.OnHealthPoolMaxValueModified", |c| {
+        if let Some(me) = c.this {
+            let v = match c.arg(0)? {
+                Value::Float(f) => *f,
+                Value::Int(i) => *i as f32,
+                _ => return Ok(Value::None),
+            };
+            let class = c.vm.space.heap.get(me)?.class;
+            if let Some(p) = c.vm.space.prop(class, "HealthMaxVar") {
+                c.vm.space.write(me, ow_object::ids::PropAddr::scalar(p), Value::Float(v))?;
+            }
+        }
+        Ok(Value::None)
+    })?;
+    // WillowPlayerController.FixupSavedWeapons(out Weapons) (NATIVE_SAVE_LOAD.md: patch-compat for a few known weapons):
+    // an empty list has nothing to patch; a list with weapons stops as NotYet (which weapons it patches is not read).
+    bind_fn(vm, "WillowGame.WillowPlayerController.FixupSavedWeapons", |c| match c.arg(0)? {
+        Value::Array(a) if !a.is_empty() => {
+            Err(ow_core::NotYet::not_read("FixupSavedWeapons on saved weapons (which weapons it patches)", "NATIVE_SAVE_LOAD.md").into())
+        }
+        _ => Ok(Value::None),
+    })?;
+    // WillowPlayerController.ApplyStatsSaveGameData(SaveGame) (NATIVE_SAVE_LOAD.md): nothing when the save's
+    // `StatsData` is empty (the note's own condition); a non-empty blob (Unreal archive format) stops as NotYet.
+    bind_fn(vm, "WillowGame.WillowPlayerController.ApplyStatsSaveGameData", |c| {
+        let Value::Object(Some(save)) = c.arg(0)?.clone() else { return Ok(Value::None) };
+        let class = c.vm.space.heap.get(save)?.class;
+        let empty = match c.vm.space.prop(class, "StatsData").map(|p| c.vm.space.read(save, ow_object::ids::PropAddr::scalar(p))) {
+            Some(Ok(Value::Array(a))) => a.is_empty(),
+            _ => true,
+        };
+        if !empty {
+            return Err(ow_core::NotYet::not_read("ApplyStatsSaveGameData on a saved stats blob", "NATIVE_SAVE_LOAD.md").into());
+        }
+        Ok(Value::None)
+    })?;
+    // WillowGlobals.GetPlayerChallenges(optional bool): the globals definition's `ChallengeList.PlayerChallenges` (the
+    // installed list of 227 definitions), loaded. UNVERIFIED: the bool's meaning is not read (taken as not adding
+    // anything, such as DLC challenges), nor whether the native filters the list.
+    bind_fn(vm, "WillowGame.WillowGlobals.GetPlayerChallenges", |c| {
+        let read_obj = |vm: &Vm, o: ObjRef, name: &str| -> Option<ObjRef> {
+            let class = vm.space.heap.get(o).ok()?.class;
+            let p = vm.space.prop(class, name)?;
+            match vm.space.read(o, ow_object::ids::PropAddr::scalar(p)).ok()? {
+                Value::Object(Some(x)) => Some(*x),
+                _ => None,
+            }
+        };
+        let Some(globals) = c.this else { return Ok(Value::Array(std::rc::Rc::new(Vec::new()))) };
+        let Some(def) = read_obj(c.vm, globals, "TheGlobalsDefinition") else { return Ok(Value::Array(std::rc::Rc::new(Vec::new()))) };
+        let _ = c.vm.defs.ensure_loaded(&mut c.vm.space, def);
+        let Some(list) = read_obj(c.vm, def, "ChallengeList") else { return Ok(Value::Array(std::rc::Rc::new(Vec::new()))) };
+        let _ = c.vm.defs.ensure_loaded(&mut c.vm.space, list);
+        let class = c.vm.space.heap.get(list)?.class;
+        let items = match c.vm.space.prop(class, "PlayerChallenges").map(|p| c.vm.space.read(list, ow_object::ids::PropAddr::scalar(p))) {
+            Some(Ok(Value::Array(a))) => a.to_vec(),
+            _ => Vec::new(),
+        };
+        for v in &items {
+            if let Value::Object(Some(o)) = v {
+                let _ = c.vm.defs.ensure_loaded(&mut c.vm.space, *o);
+            }
+        }
+        Ok(Value::Array(std::rc::Rc::new(items)))
+    })?;
+    // WillowPlayerController.TranslateLevelToBaseName(Level): the level's name without a trailing "_P" (the persistent
+    // map suffix), so a map and its persistent level compare equal (challenge `AssociatedMap` against the current
+    // map). UNVERIFIED: the body is not read; other suffixes or a lookup table may apply. Answered in the declared
+    // result's kind (name or string).
+    bind_fn(vm, "WillowGame.WillowPlayerController.TranslateLevelToBaseName", |c| {
+        let text = match c.arg(0)? {
+            Value::Name(n) => c.vm.space.names.text(*n).to_string(),
+            Value::Str(s) => s.to_string(),
+            _ => String::new(),
+        };
+        let base = if text.len() > 2 && text[text.len() - 2..].eq_ignore_ascii_case("_P") { text[..text.len() - 2].to_string() } else { text };
+        let kind = c.vm.function(c.function).and_then(|d| d.result.as_ref()).map(|r| r.kind.clone());
+        Ok(match kind {
+            Some(ow_object::layout::PropKind::Name) => Value::Name(c.vm.space.names.intern(&base)),
+            _ => Value::string(&base),
+        })
+    })?;
+    // WillowPlayerController.StatsAreReady(): whether the player's stats are set up. The host builds no player stats
+    // object (the stats blob and its notifier are not ported), so false: `ResetStatsListeners` waits on a 0.1 s timer
+    // as the game does before its stats are ready. UNVERIFIED reading of the name.
+    bind_fn(vm, "WillowGame.WillowPlayerController.StatsAreReady", |_| Ok(Value::Bool(false)))?;
+    // WillowPlayerController.ApplyDLCExpansionData(SaveGame): nothing when the save's `DLCExpansionData` is empty (the
+    // host does not load it yet); with entries, NotYet (the per-DLC data's application is not read).
+    bind_fn(vm, "WillowGame.WillowPlayerController.ApplyDLCExpansionData", |c| {
+        let Value::Object(Some(save)) = c.arg(0)?.clone() else { return Ok(Value::None) };
+        let class = c.vm.space.heap.get(save)?.class;
+        let empty = match c.vm.space.prop(class, "DLCExpansionData").map(|p| c.vm.space.read(save, ow_object::ids::PropAddr::scalar(p))) {
+            Some(Ok(Value::Array(a))) => a.is_empty(),
+            _ => true,
+        };
+        if !empty {
+            return Err(ow_core::NotYet::not_read("ApplyDLCExpansionData on saved DLC data", "NATIVE_SAVE_LOAD.md").into());
+        }
+        Ok(Value::None)
+    })?;
+    // WillowGlobals.IsCodeUnlocked(Code): whether a marketing / promotion code is unlocked on this machine. The host
+    // reads no unlock records, so none is: false (UNVERIFIED stand-in; the save keeps its own code fields unchanged).
+    bind_fn(vm, "WillowGame.WillowGlobals.IsCodeUnlocked", |_| Ok(Value::Bool(false)))?;
+    // Skill.GetEffectInstigator() (NATIVE_SKILL_EFFECTS_AND_CONSTRAINTS.md): `SkillInstigator` when the definition's
+    // `EffectSourceInstanceDataName` is None; a named instance-data source (looked up on the instigator) stops as
+    // NotYet (that lookup is not ported).
+    bind_fn(vm, "WillowGame.Skill.GetEffectInstigator", |c| {
+        let read_val = |vm: &Vm, o: ObjRef, name: &str| -> Option<Value> {
+            let class = vm.space.heap.get(o).ok()?.class;
+            let p = vm.space.prop(class, name)?;
+            vm.space.read(o, ow_object::ids::PropAddr::scalar(p)).ok().cloned()
+        };
+        let Some(me) = c.this else { return Ok(Value::Object(None)) };
+        let instigator = match read_val(c.vm, me, "SkillInstigator") {
+            Some(Value::Object(o)) => o,
+            _ => None,
+        };
+        if let Some(Value::Object(Some(def))) = read_val(c.vm, me, "Definition") {
+            let _ = c.vm.defs.ensure_loaded(&mut c.vm.space, def);
+            if let Some(Value::Name(n)) = read_val(c.vm, def, "EffectSourceInstanceDataName")
+                && !c.vm.space.names.text(n).eq_ignore_ascii_case("None")
+            {
+                return Err(ow_core::NotYet::not_read(
+                    "Skill.GetEffectInstigator with a named instance-data source",
+                    "NATIVE_SKILL_EFFECTS_AND_CONSTRAINTS.md",
+                )
+                .into());
+            }
+        }
+        Ok(Value::Object(instigator))
+    })?;
+    // WillowPlayerController.InitPlayerSkillTree(): upstream's rule (`ow_skills::tree::init`), which records the
+    // definition request for a later delivery (its assumption A3), then the delivery: each pending request's
+    // `SkillTreePath` found and loaded, and the controller's `RunStreamingDataEvent(SkillTreeDefinitionLoaded, ...)`
+    // run with it, which initializes the tree (`PlayerSkillTree.Initialize`). Delivered inside the call: the note's
+    // case of a definition that loads at once (NATIVE_INIT_PLAYER_SKILL_TREE.md, A1); the host loads packages
+    // synchronously. UNVERIFIED that the game delivers before the save is applied (its load path waits for it).
+    if let Ok(id) = vm.find_function(ow_skills::tree::init::PATH) {
+        vm.replace_native_for(
+            id,
+            std::rc::Rc::new(|c: &mut NativeCall<'_>| {
+                let Some(pc) = c.this else { return Ok(Value::None) };
+                ow_skills::tree::init::init_player_skill_tree(c.vm, pc)?;
+                deliver_skill_tree_loads(c.vm)?;
+                Ok(Value::None)
+            }),
+        )?;
+    }
+    // PlayerSkillTree.RegisterListener / UnRegisterListener(Listener): the tree's listener list (NATIVE_SKILLS.md, "Not
+    // read yet": their bodies). Kept as nothing here: the only notification the note names (`HandleSkillTreeReset`
+    // after a reset) is not sent by this host's `ResetSkillTree` either. UNVERIFIED stand-in.
+    for path in ["WillowGame.PlayerSkillTree.RegisterListener", "WillowGame.PlayerSkillTree.UnRegisterListener"] {
+        bind_fn(vm, path, |_| Ok(Value::None))?;
+    }
+    // WillowPlayerController.DetectAndRestoreMissingProfileData(SaveGame): restores player-profile data from a save
+    // when the profile lacks it (its name; the body is not read). This host keeps no player profile to restore into
+    // (the badass values answer a fresh profile's), so nothing is done. UNVERIFIED stand-in.
+    bind_fn(vm, "WillowGame.WillowPlayerController.DetectAndRestoreMissingProfileData", |_| Ok(Value::None))?;
+    // WillowPlayerController.NotifyReadyToLoadPendingSavegame(): scheduled by `RunStreamingDataEvent` once the skill
+    // tree definition has loaded; by its name it lets a save load that waited for the tree go ahead. In this host the
+    // tree is delivered inside `InitPlayerSkillTree` (above), before the spawn applies the cached save, so no load is
+    // waiting: nothing is done. UNVERIFIED stand-in (the body is not read).
+    bind_fn(vm, "WillowGame.WillowPlayerController.NotifyReadyToLoadPendingSavegame", |_| Ok(Value::None))?;
     // WillowPlayerReplicationInfo.IsRemotePlayer(): in a standalone world every player is local: false (outside one,
     // NotYet).
     bind_fn(vm, "WillowGame.WillowPlayerReplicationInfo.IsRemotePlayer", |c| standalone_only(c, "IsRemotePlayer", Value::Bool(false)))?;

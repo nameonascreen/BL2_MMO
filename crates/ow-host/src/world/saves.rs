@@ -31,6 +31,10 @@
 //!   as the file had it. Before the first overwrite of a file in a run, the old file is copied to `<file>.owbak`; the
 //!   written file is read back, and one that does not give the message back is replaced by that copy.
 //!   `OnSaveComplete` is then called.
+//! - **Travel** (BL2_MMO fork): a travel starts this program again on the new map (`travel::relaunch`) with the loaded
+//!   character's save file in `OW_SAVE_FILE`; the new process loads it into controller 0's cache the first time the
+//!   cache is asked for, so the map's `WillowPlayerController.LoadCachedSaveGame` applies it, as the game keeps the
+//!   loaded save in memory across a travel.
 //! - The cache (`Get/Has/SetCachedPlayerSaveGame`, `ClearCache`) per controller id, `Get/SetNumSaveGames`, and the two
 //!   display strings (`GetHumanReadableStringFromSaveDateString`: `yyyy-mm-dd hh:mm`; `...FromTimePlayed`: `h:mm`).
 
@@ -57,6 +61,14 @@ pub struct Saves {
     /// Each loaded `PlayerSaveGame`'s file and message (what `SaveGame` writes back over).
     loaded: BTreeMap<ObjRef, (PathBuf, Message)>,
     backed_up: BTreeSet<PathBuf>,
+    /// The save file a travel handed over (`SAVE_FILE_ENV`), loaded and cached for controller 0 the first time the
+    /// cache is asked for, until then.
+    handed_over: Option<PathBuf>,
+    /// Per controller, the level and experience the pre-load fixup read from the save (`GetExpLevelLoadedFromSavedGame`,
+    /// `GetExpPointsLoadedFromSavedGame`).
+    loaded_values: BTreeMap<ObjRef, (i32, i32)>,
+    /// The level-cap upgrade packs the install carries (`level_cap_packs`), set by [`set_game_dir`].
+    level_cap_packs: usize,
     /// What the manager did, for the run report.
     pub counts: BTreeMap<String, usize>,
 }
@@ -354,8 +366,6 @@ fn end_load(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let svc = service(c.vm)?;
     let Some((path, m)) = svc.borrow_mut().pending.take() else { return Ok(Value::Object(None)) };
     let s = ow_save::model::SaveSummary::of(&m);
-    let class = c.vm.find_class("WillowGame.PlayerSaveGame")?;
-    let save = ow_vm::interp::instantiate_from_defaults(c.vm, class)?;
     let (def, character) = class_def(c.vm, &s.class);
     // The out `LoadInfo`: its `CharacterData` the file's list entry. `WillowPlayerController.OnLoadSaveGame` reads
     // `CharacterData.FilePath`: after a load it saves the character to that path plus ".bak" (the game's own backup
@@ -378,26 +388,74 @@ fn end_load(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
             c.set_out(1, info)?;
         }
     }
-    write(c.vm, save, "PlayerClassDefinition", Value::Object(def))?;
-    write(c.vm, save, "ExpLevel", Value::Int(s.level))?;
-    write(c.vm, save, "ExpPoints", Value::Int(s.exp))?;
-    write(c.vm, save, "PlaythroughsCompleted", Value::Int(s.playthroughs_completed))?;
-    write(c.vm, save, "SaveGameId", Value::Int(if s.save_id > 0 { s.save_id } else { file_id(&path) }))?;
-    write(c.vm, save, "LastSavedDate", Value::string(&s.last_saved))?;
-    if let Some(Value::Struct(_)) = read(c.vm, save, "UIPreferences")
-        && let Some(kind) = prop_kind(c.vm, save, "UIPreferences")
-        && let Some(v) = build_struct(c.vm, &kind, &[("CharacterName", Value::string(&s.name))])
+    let id = int_arg(c, 0);
+    let save = make_save_game(c.vm, path, m, id)?;
+    Ok(Value::Object(Some(save)))
+}
+
+/// A `PlayerSaveGame` from the save file at `path` (its message `m`), cached for controller `id` (module notes).
+fn make_save_game(vm: &mut Vm, path: PathBuf, m: Message, id: i32) -> Result<ObjRef, VmError> {
+    let s = ow_save::model::SaveSummary::of(&m);
+    let class = vm.find_class("WillowGame.PlayerSaveGame")?;
+    let save = ow_vm::interp::instantiate_from_defaults(vm, class)?;
+    let (def, _) = class_def(vm, &s.class);
+    let svc = service(vm)?;
+    write(vm, save, "PlayerClassDefinition", Value::Object(def))?;
+    write(vm, save, "ExpLevel", Value::Int(s.level))?;
+    write(vm, save, "ExpPoints", Value::Int(s.exp))?;
+    write(vm, save, "PlaythroughsCompleted", Value::Int(s.playthroughs_completed))?;
+    write(vm, save, "SaveGameId", Value::Int(if s.save_id > 0 { s.save_id } else { file_id(&path) }))?;
+    write(vm, save, "LastSavedDate", Value::string(&s.last_saved))?;
+    write(vm, save, "TotalPlayTime", Value::Int(s.play_time))?;
+    // The stations: where Continue starts (`FrontendGFxMovie.LaunchSaveGameEx` travels to the last visited station's
+    // level, through `ApplyVisitedTeleporterData`).
+    write_text(vm, save, "LastVisitedTeleporter", &s.teleporter)?;
+    let visited = m.texts(ow_save::model::VISITED_TELEPORTERS);
+    if let Some(PropKind::Array(inner)) = prop_kind(vm, save, "VisitedTeleporters") {
+        let items: Vec<Value> = visited.iter().filter_map(|t| text_value(vm, &inner, t)).collect();
+        write(vm, save, "VisitedTeleporters", Value::Array(std::rc::Rc::new(items)))?;
+    }
+    if let Some(Value::Struct(_)) = read(vm, save, "UIPreferences")
+        && let Some(kind) = prop_kind(vm, save, "UIPreferences")
+        && let Some(v) = build_struct(vm, &kind, &[("CharacterName", Value::string(&s.name))])
     {
         // Only the name is set; the struct's other fields keep the class defaults' zero.
-        write(c.vm, save, "UIPreferences", v)?;
+        write(vm, save, "UIPreferences", v)?;
     }
     svc.borrow_mut().loaded.insert(save, (path, m));
     // The loaded save is the controller's cached one from here: `FinishSaveGameLoad` reads it back through
     // `GetCachedSaveGame` without setting it (UNVERIFIED: that the native caches it is read from that use).
-    let id = int_arg(c, 0);
     svc.borrow_mut().cached.insert(id, save);
     svc.borrow_mut().count("made a PlayerSaveGame from a save (level, class and name; not skills, items or missions)");
-    Ok(Value::Object(Some(save)))
+    Ok(save)
+}
+
+/// `text` as a value of `kind` (a string or a name), when it is one of those.
+fn text_value(vm: &mut Vm, kind: &PropKind, text: &str) -> Option<Value> {
+    match kind {
+        PropKind::Str => Some(Value::string(text)),
+        PropKind::Name => Some(Value::Name(vm.space.names.intern(text))),
+        _ => None,
+    }
+}
+
+/// Writes `text` to `o.name` when that is declared as a string or a name.
+fn write_text(vm: &mut Vm, o: ObjRef, name: &str, text: &str) -> Result<(), VmError> {
+    if let Some(kind) = prop_kind(vm, o, name)
+        && let Some(v) = text_value(vm, &kind, text)
+    {
+        write(vm, o, name, v)?;
+    }
+    Ok(())
+}
+
+/// A string or name value's text.
+fn value_text(vm: &Vm, v: &Value) -> Option<String> {
+    match v {
+        Value::Str(s) => Some(s.to_string()),
+        Value::Name(n) => Some(vm.space.names.text(*n).to_string()),
+        _ => None,
+    }
 }
 
 /// The checked fields of `save` written into `m` (module notes, `SaveGame`).
@@ -415,6 +473,18 @@ fn fill_message(vm: &Vm, save: ObjRef, m: &mut Message) {
     for (n, field) in [("ExpLevel", f::EXP_LEVEL), ("ExpPoints", f::EXP_POINTS), ("PlaythroughsCompleted", f::PLAYTHROUGHS_COMPLETED), ("SaveGameId", f::SAVE_GAME_ID)] {
         if let Some(v) = int(n) {
             m.set(field, Wire::Varint(v as i64 as u64));
+        }
+    }
+    if let Some(t) = read(vm, save, "LastVisitedTeleporter").and_then(|v| value_text(vm, &v))
+        && !t.is_empty()
+    {
+        m.set(f::LAST_VISITED_TELEPORTER, Wire::Bytes(t.into_bytes()));
+    }
+    if let Some(Value::Array(items)) = read(vm, save, "VisitedTeleporters") {
+        let list: Vec<String> = items.iter().filter_map(|v| value_text(vm, v)).collect();
+        // Written only when the character's list changed, so an unchanged save keeps its fields as they were.
+        if list != m.texts(f::VISITED_TELEPORTERS) {
+            m.set_all(f::VISITED_TELEPORTERS, list.into_iter().map(|t| Wire::Bytes(t.into_bytes())).collect());
         }
     }
     if let Some(Value::Str(d)) = read(vm, save, "LastSavedDate")
@@ -492,11 +562,199 @@ fn save_game(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     Ok(Value::None)
 }
 
+/// The level cap with no upgrade pack, and what each pack adds, in pack order (NATIVE_LOOT.md, "Level cap": 50, then
+/// 11, 11 and 8, the third-playthrough cap's figures; UNVERIFIED that the player's experience cap uses the same).
+const BASE_LEVEL_CAP: i32 = 50;
+const LEVEL_CAP_STEPS: [i32; 3] = [11, 11, 8];
+/// The install's DLC folders taken for the three level-cap packs, in pack order: `Gladiolus` (its startup packages
+/// include `GD_Playthrough3Tuning` and its package holds a `DownloadableBalanceModifierDefinition`), `Lobelia` and
+/// `Anemone`. UNVERIFIED identification (folder code names, not read from the DLC manager); a pack counts when its
+/// folder is there, as every installed DLC is taken as licensed.
+const LEVEL_CAP_FOLDERS: [&str; 3] = ["Gladiolus", "Lobelia", "Anemone"];
+
+/// A report line with the first local player's level, experience pool and unspent skill points, once a save has been
+/// applied to it (`None` before, or with no player).
+pub fn local_player_line(vm: &Vm) -> Option<String> {
+    let actors = vm.service::<ow_world::actors::Actors>()?;
+    let pc = actors.try_borrow().ok()?.local_players().first().copied()?;
+    let applied = vm.service::<Saves>()?.try_borrow().ok()?.loaded_values.contains_key(&pc);
+    if !applied {
+        return None;
+    }
+    let pri = match read(vm, pc, "PlayerReplicationInfo") {
+        Some(Value::Object(Some(p))) => p,
+        _ => return None,
+    };
+    let int = |o: ObjRef, n: &str| as_int(read(vm, o, n)).unwrap_or(-1);
+    Some(format!(
+        "saves the loaded character in the map: level {}, unspent skill points {}",
+        int(pri, "ExpLevel"),
+        int(pri, "GeneralSkillPoints")
+    ))
+}
+
+/// The environment variable a travel's new process gets the loaded character's save file in (`travel::relaunch`).
+pub const SAVE_FILE_ENV: &str = "OW_SAVE_FILE";
+
+/// The file of the save cached for controller `id`, when it came from a file.
+pub fn cached_file(vm: &Vm, id: i32) -> Option<PathBuf> {
+    let svc = vm.service::<Saves>()?;
+    let s = svc.try_borrow().ok()?;
+    let save = s.cached.get(&id)?;
+    s.loaded.get(save).map(|(p, _)| p.clone())
+}
+
+/// Controller 0's cache, filled from the handed-over save file the first time (module notes, "Travel").
+fn take_handed_over(vm: &mut Vm, id: i32) -> Result<(), VmError> {
+    let svc = service(vm)?;
+    if id != 0 || svc.borrow().cached.contains_key(&id) {
+        return Ok(());
+    }
+    let Some(path) = svc.borrow_mut().handed_over.take() else { return Ok(()) };
+    let read = std::fs::read(&path)
+        .map_err(|e| e.to_string())
+        .and_then(|b| ow_save::sav::read(&b).map_err(|e| e.to_string()))
+        .and_then(|m| Message::parse(&m).map_err(|e| e.to_string()));
+    match read {
+        Ok(m) => {
+            make_save_game(vm, path, m, id)?;
+            svc.borrow_mut().count("loaded the save a travel handed over");
+        }
+        Err(e) => svc.borrow_mut().count(format!("the save a travel handed over does not read: {e}")),
+    }
+    Ok(())
+}
+
+/// Field `name` of struct value `v`.
+fn struct_get(vm: &Vm, v: &Value, name: &str) -> Option<Value> {
+    let s = v.as_struct()?;
+    let layout = vm.space.classes.struct_layout(s.ty)?;
+    let (slot, _) = layout.fields().find(|(_, d)| vm.space.names.text(d.name).eq_ignore_ascii_case(name))?;
+    s.fields.get(slot as usize).cloned()
+}
+
+/// `v` with its field `name` set to `x` (unchanged when it has no such field).
+fn struct_set(vm: &Vm, v: &Value, name: &str, x: Value) -> Value {
+    let Some(s) = v.as_struct() else { return v.clone() };
+    let Some(layout) = vm.space.classes.struct_layout(s.ty) else { return v.clone() };
+    let Some((slot, _)) = layout.fields().find(|(_, d)| vm.space.names.text(d.name).eq_ignore_ascii_case(name)) else {
+        return v.clone();
+    };
+    let mut fields = s.fields.clone();
+    if let Some(f) = fields.get_mut(slot as usize) {
+        *f = x;
+    }
+    Value::structure(s.ty, fields)
+}
+
+fn as_int(v: Option<Value>) -> Option<i32> {
+    match v {
+        Some(Value::Int(i)) => Some(i),
+        Some(Value::Byte(b)) => Some(i32::from(b)),
+        _ => None,
+    }
+}
+
+/// The player's level cap: 50 plus the packs' steps (`level_cap_packs`).
+fn max_level(vm: &Vm) -> i32 {
+    let packs = vm.service::<Saves>().and_then(|s| s.try_borrow().ok().map(|s| s.level_cap_packs)).unwrap_or(0);
+    BASE_LEVEL_CAP + LEVEL_CAP_STEPS.iter().take(packs).sum::<i32>()
+}
+
+/// The currency caps by `CurrencyOnHand` index (NATIVE_SAVE_LOAD.md, the pre-load fixup: 0 money, 1 Eridium, 2 to 12
+/// the rest).
+fn currency_cap(i: usize) -> i32 {
+    match i {
+        0 => 99_999_999,
+        1 => 500,
+        _ => 999,
+    }
+}
+
+/// `WillowPlayerController.AttemptPreSaveGameLoadFixup(SaveGame)` from NATIVE_SAVE_LOAD.md's implementer checklist
+/// (UNVERIFIED in game; medium-high confidence in the note): the loaded level and experience kept for the two getters;
+/// the weapon slots raised (to `NumQuickSlotsFlourished + 2`, then the mission rule's floor of 2: the host loads no
+/// missions yet, so no mission adds to it); the level, backpack size, bank size and each currency clamped; the unspent
+/// skill points recomputed from the level and the saved grades. Fields the save object lacks are left alone.
+fn pre_load_fixup(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let (Some(pc), Ok(Value::Object(Some(save)))) = (c.this, c.arg(0).cloned()) else { return Ok(Value::None) };
+    let vm = &mut *c.vm;
+    let level = as_int(read(vm, save, "ExpLevel")).unwrap_or(1);
+    let points = as_int(read(vm, save, "ExpPoints")).unwrap_or(0);
+    service(vm)?.borrow_mut().loaded_values.insert(pc, (level, points));
+    if let Some(slots) = read(vm, save, "InventorySlotData") {
+        let mut slots = slots;
+        if let Some(ready) = as_int(struct_get(vm, &slots, "WeaponReadyMax"))
+            && ready < 4
+        {
+            let flourished = as_int(struct_get(vm, &slots, "NumQuickSlotsFlourished")).unwrap_or(0);
+            let raised = ready.max(flourished + 2).max(2);
+            slots = struct_set(vm, &slots, "WeaponReadyMax", Value::Int(raised));
+        }
+        if let Some(misc) = as_int(struct_get(vm, &slots, "InventorySlotMax_Misc")) {
+            slots = struct_set(vm, &slots, "InventorySlotMax_Misc", Value::Int(misc.clamp(12, 39)));
+        }
+        write(vm, save, "InventorySlotData", slots)?;
+    }
+    let level = level.clamp(1, max_level(vm));
+    write(vm, save, "ExpLevel", Value::Int(level))?;
+    if let Some(bank) = as_int(read(vm, save, "MaxBankSlots")) {
+        write(vm, save, "MaxBankSlots", Value::Int(bank.clamp(6, 24)))?;
+    }
+    if let Some(Value::Array(money)) = read(vm, save, "CurrencyOnHand") {
+        let clamped: Vec<Value> = money
+            .iter()
+            .enumerate()
+            .map(|(i, v)| match v {
+                Value::Int(n) => Value::Int((*n).clamp(0, currency_cap(i))),
+                other => other.clone(),
+            })
+            .collect();
+        write(vm, save, "CurrencyOnHand", Value::Array(std::rc::Rc::new(clamped)))?;
+    }
+    let total = if level >= 5 { level - 4 } else { 0 };
+    let spent: i32 = match read(vm, save, "SkillData") {
+        Some(Value::Array(skills)) => skills.iter().filter_map(|s| as_int(struct_get(vm, s, "Grade"))).sum(),
+        _ => 0,
+    };
+    write(vm, save, "GeneralSkillPoints", Value::Int(total - spent.clamp(0, total)))?;
+    Ok(Value::None)
+}
+
+/// Records the install's folder: how many level-cap packs it carries (`LEVEL_CAP_FOLDERS`, counted in order up to the
+/// first missing one).
+pub fn set_game_dir(vm: &mut Vm, game: &std::path::Path) -> Result<(), VmError> {
+    let packs = LEVEL_CAP_FOLDERS.iter().take_while(|f| game.join("DLC").join(f).is_dir()).count();
+    service(vm)?.borrow_mut().level_cap_packs = packs;
+    Ok(())
+}
+
+fn xp_err(message: String) -> VmError {
+    VmError::Script { function: "WillowPlayerController.GetExpPointsRequiredForLevel".to_string(), message }
+}
+
 /// Binds the manager natives and installs the service (module notes).
 pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     use ow_combat::hit::bind_fn;
+    // The experience pool's "current value changed" hook (NATIVE_LEVEL_UP_ATTRIBUTES.md section 4: not read) taken as
+    // empty, so loading a save can set the pool: the level is applied by script itself (`ApplyPlayerSaveGameData`)
+    // and level-ups during play come from the pool's per-frame update, not from this hook (the mission bridge's
+    // reading). UNVERIFIED, fitted: what the hook does is not read.
+    if vm.service::<ow_world::pools::ExtraEmptyHooks>().is_none() {
+        vm.add_service(ow_world::pools::ExtraEmptyHooks(vec![(
+            "ExperienceResourcePool".to_string(),
+            "loading a save sets the experience pool".to_string(),
+        )]))?;
+    }
+    // The player profile's badass reward values (`BadassAttributeValueResolver`): the profile (`profile.bin`, beside
+    // the saves) is not read yet, so every reward answers 0, a fresh profile's value. UNVERIFIED stand-in: the
+    // player's own Badass Rank bonuses are not applied until the profile's reward records are read.
+    if vm.service::<ow_attr::api::ProfileBadassRanks>().is_none() {
+        vm.add_service(ow_attr::api::ProfileBadassRanks { ranks: Vec::new(), unlisted: Some(0.0) })?;
+    }
     if vm.service::<Saves>().is_none() {
-        vm.add_service(Saves { dir: save_dir(), ..Saves::default() })?;
+        let handed_over = std::env::var_os(SAVE_FILE_ENV).map(PathBuf::from);
+        vm.add_service(Saves { dir: save_dir(), handed_over, ..Saves::default() })?;
     }
     const M: &str = "WillowGame.WillowSaveGameManager.";
     bind_fn(vm, "WillowGame.WillowGlobals.GetWillowSaveGameManager", manager)?;
@@ -510,10 +768,12 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     bind_fn(vm, &format!("{M}SaveGame"), save_game)?;
     bind_fn(vm, &format!("{M}GetCachedPlayerSaveGame"), |c| {
         let id = int_arg(c, 0);
+        take_handed_over(c.vm, id)?;
         Ok(Value::Object(service(c.vm)?.borrow().cached.get(&id).copied()))
     })?;
     bind_fn(vm, &format!("{M}HasCachedPlayerSaveGame"), |c| {
         let id = int_arg(c, 0);
+        take_handed_over(c.vm, id)?;
         Ok(Value::Bool(service(c.vm)?.borrow().cached.contains_key(&id)))
     })?;
     bind_fn(vm, &format!("{M}SetCachedPlayerSaveGame"), |c| {
@@ -672,6 +932,74 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     ] {
         bind_fn(vm, native, |_| Ok(Value::Bool(true)))?;
     }
+    // The level-cap upgrade packs and the player's level cap (module notes, `level_cap_packs`).
+    bind_fn(vm, "WillowGame.WillowDownloadableContentManager.GetNumberOfLicensedLevelCapUpgrades", |c| {
+        Ok(Value::Int(service(c.vm)?.borrow().level_cap_packs as i32))
+    })?;
+    bind_fn(vm, "WillowGame.WillowPlayerController.GetMaxExpLevel", |c| Ok(Value::Int(max_level(c.vm))))?;
+    // The highest overpower level: NATIVE_LOOT.md's "capped at 10 (8 plus 2)" read as 8 with the second pack and 2
+    // more with the third, none before (UNVERIFIED: which pack brings which is not read).
+    bind_fn(vm, "WillowGame.WillowPlayerController.GetMaximumPossibleOverpowerModifier", |c| {
+        let packs = service(c.vm)?.borrow().level_cap_packs;
+        Ok(Value::Int(match packs {
+            0 | 1 => 0,
+            2 => 8,
+            _ => 10,
+        }))
+    })?;
+    // SetNeedsProfileWrite(ControllerId, bNeeds): marks the player profile for writing. The host does not write
+    // `profile.bin` (the player's own profile stays as the game left it), so the mark is counted and nothing is
+    // written. UNVERIFIED stand-in.
+    bind_fn(vm, &format!("{M}SetNeedsProfileWrite"), |c| {
+        if matches!(c.arg(1)?, Value::Bool(true)) {
+            service(c.vm)?.borrow_mut().count("a profile write asked for (the host does not write the profile)");
+        }
+        Ok(Value::None)
+    })?;
+    // The pre-load fixup and the two values it keeps (`pre_load_fixup`).
+    bind_fn(vm, "WillowGame.WillowPlayerController.AttemptPreSaveGameLoadFixup", pre_load_fixup)?;
+    bind_fn(vm, "WillowGame.WillowPlayerController.GetExpLevelLoadedFromSavedGame", |c| {
+        let pc = c.this;
+        Ok(Value::Int(pc.and_then(|pc| service(c.vm).ok()?.borrow().loaded_values.get(&pc).map(|v| v.0)).unwrap_or(0)))
+    })?;
+    bind_fn(vm, "WillowGame.WillowPlayerController.GetExpPointsLoadedFromSavedGame", |c| {
+        let pc = c.this;
+        Ok(Value::Int(pc.and_then(|pc| service(c.vm).ok()?.borrow().loaded_values.get(&pc).map(|v| v.1)).unwrap_or(0)))
+    })?;
+    // The experience a level needs: the installed curve (`ow_balance::curve::experience_required`, verified live for
+    // levels 1..59 and recorded for 1..80; NATIVE_PROGRESSION.md section 3), evaluated as the mission bridge does.
+    bind_fn(vm, "WillowGame.WillowPlayerController.GetExpPointsRequiredForLevel", |c| {
+        let level = int_arg(c, 0);
+        let path = ow_core::ObjectPath::parse(ow_mission::bridge::CURVE_PATH).map_err(|e| xp_err(e.to_string()))?;
+        let found = c.vm.defs.find(&mut c.vm.space, &path);
+        c.vm.log.extend(c.vm.defs.take_log());
+        let Ok(Some(curve)) = found else {
+            return Err(xp_err(format!("the experience curve {} is not in the install", ow_mission::bridge::CURVE_PATH)));
+        };
+        let _ = c.vm.defs.ensure_loaded(&mut c.vm.space, curve);
+        let sys = c.vm.attrs.clone();
+        let r = ow_balance::curve::experience_required(
+            &sys,
+            &mut ow_attr::api::EvalCx::new(c.vm),
+            curve,
+            ow_balance::types::ExpLevel::new(level),
+        )
+        .map_err(|e| xp_err(format!("experience for level {level}: {e}")))?;
+        Ok(Value::Int(i32::try_from(r).unwrap_or(i32::MAX)))
+    })?;
+    // A station's level: its `StationLevelName` (every installed station definition carries one; UNVERIFIED that the
+    // native adds nothing, such as a DLC level's own name).
+    bind_fn(vm, "WillowGame.TravelStationDefinition.GetStationLevelName", |c| {
+        let Some(me) = c.this else { return Ok(Value::Name(c.vm.space.names.intern("None"))) };
+        let _ = c.vm.defs.ensure_loaded(&mut c.vm.space, me);
+        Ok(match read(c.vm, me, "StationLevelName") {
+            Some(v @ Value::Name(_)) => v,
+            _ => Value::Name(c.vm.space.names.intern("None")),
+        })
+    })?;
+    // Whether a station belongs to a DLC that is not installed: false, as every DLC the install carries is taken as
+    // installed and licensed above (UNVERIFIED stand-in; the DLC manager's records are not read).
+    bind_fn(vm, "WillowGame.WillowPlayerController.IsStationToUninstalledDlc", |_| Ok(Value::Bool(false)))?;
     // The PS3 split-screen user number: not a PS3, 0 (the value the PC path passes through unread).
     bind_fn(vm, "Engine.PlayerController.GetPS3SplitScreenUserNumber", |_| Ok(Value::Int(0)))?;
     bind_fn(vm, &format!("{M}GetHumanReadableStringFromSaveDateString"), |c| Ok(Value::string(&human_date(&str_arg(c, 0)))))?;

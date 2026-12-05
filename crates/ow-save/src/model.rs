@@ -18,6 +18,9 @@ pub const CLASS: u32 = 1;
 pub const EXP_LEVEL: u32 = 2;
 pub const EXP_POINTS: u32 = 3;
 pub const PLAYTHROUGHS_COMPLETED: u32 = 7;
+/// The stations the character has visited, one name per field (repeated; read in both of the maintainer's saves:
+/// a list of station names, the last-visited one among them).
+pub const VISITED_TELEPORTERS: u32 = 16;
 pub const LAST_VISITED_TELEPORTER: u32 = 17;
 pub const UI_PREFERENCES: u32 = 19;
 pub const UI_CHARACTER_NAME: u32 = 1;

@@ -21,11 +21,18 @@ use ow_vm::error::VmError;
 #[derive(Debug, Default)]
 pub struct PersistentMap(pub Option<String>, pub Option<String>);
 
+/// The map this process loaded (its `--map`, as given), set by the host after the load (BL2_MMO fork).
+#[derive(Debug, Default)]
+pub struct LoadedMap(pub String);
+
 /// A travel the script asked for: the destination map and the character's class path, when known.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TravelTo {
     pub map: String,
     pub character: Option<String>,
+    /// The save file of the character the first local player has loaded (BL2_MMO fork, `saves::cached_file`): the
+    /// new process loads it again, as the game keeps the loaded save across a travel.
+    pub save: Option<std::path::PathBuf>,
 }
 
 /// Binds `SetPersistentMap` and installs the kept name.
@@ -43,6 +50,13 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
             cell.borrow_mut().0 = (!name.is_empty() && !name.eq_ignore_ascii_case("None")).then_some(name);
         }
         Ok(Value::None)
+    })?;
+    // WorldInfo.GetStreamingPersistentMapName(): the persistent map's name, which in this host is the map the process
+    // loaded (`LoadedMap`; the host streams no persistent map of its own). As a string. UNVERIFIED that the native
+    // strips nothing (an extension or a path), which the `--map` name does not carry anyway.
+    ow_combat::hit::bind_fn(vm, "Engine.WorldInfo.GetStreamingPersistentMapName", |c| {
+        let name = c.vm.service::<LoadedMap>().map(|m| m.borrow().0.clone()).unwrap_or_default();
+        Ok(Value::string(&name))
     })?;
     // WorldInfo.IsPreparingMapChange(): whether a level change's packages are loading (stock UE3's meaning). The host
     // loads a map whole when it starts, so none is: false (UNVERIFIED stand-in).
@@ -93,7 +107,8 @@ pub fn pending(vm: &Vm) -> Option<TravelTo> {
         Some(Value::Str(s)) if !s.is_empty() => Some(s.to_string()),
         _ => None,
     });
-    Some(TravelTo { map, character })
+    let save = crate::world::saves::cached_file(vm, 0);
+    Some(TravelTo { map, character, save })
 }
 
 /// Starts this program again on the travel's map (the same arguments, `--map` replaced or added, `OW_CHARACTER` set
@@ -105,6 +120,9 @@ pub fn relaunch(t: &TravelTo) -> Result<(), String> {
     cmd.args(&args);
     if let Some(c) = &t.character {
         cmd.env("OW_CHARACTER", c);
+    }
+    if let Some(f) = &t.save {
+        cmd.env(crate::world::saves::SAVE_FILE_ENV, f);
     }
     cmd.spawn().map(|_| ()).map_err(|e| format!("starting {}: {e}", t.map))
 }

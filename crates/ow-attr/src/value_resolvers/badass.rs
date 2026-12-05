@@ -26,15 +26,20 @@ impl ValueResolver for Badass {
         _previous: f32,
         cx: &mut EvalCx<'_>,
     ) -> Result<f32, AttrError> {
-        object(
+        let reward = object(
             "AssociatedBadassReward",
             &required(cx, resolver, "AssociatedBadassReward")?,
         )?;
-        Err(NotYet::layer_absent(
-            "BadassAttributeValueResolver: the player profile's badass rank",
-            "ow-save (the player profile)",
-            RECORD,
-        )
-        .into())
+        // BL2_MMO fork: the world's profile answers (`AttrWorld::badass_reward_rank`); a world without one answers
+        // the `NotYet { LayerAbsent }` this resolver gave before.
+        match reward {
+            Some(r) => cx.world.badass_reward_rank(r),
+            None => Err(NotYet::layer_absent(
+                "BadassAttributeValueResolver: the player profile's badass rank",
+                "ow-save (the player profile)",
+                RECORD,
+            )
+            .into()),
+        }
     }
 }

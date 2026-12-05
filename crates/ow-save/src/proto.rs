@@ -174,6 +174,26 @@ impl Message {
         }
     }
 
+    /// Every field numbered `n` that is UTF-8 text, in order.
+    pub fn texts(&self, n: u32) -> Vec<String> {
+        self.all(n)
+            .filter_map(|w| match w {
+                Wire::Bytes(b) => String::from_utf8(b.clone()).ok(),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Replaces every field numbered `n` with `values`, in order, where the first of them was (appended when there
+    /// was none); the other fields keep their places.
+    pub fn set_all(&mut self, n: u32, values: Vec<Wire>) {
+        let at = self.0.iter().position(|f| f.number == n).unwrap_or(self.0.len());
+        let before = self.0[..at].iter().filter(|f| f.number != n).count();
+        self.0.retain(|f| f.number != n);
+        let new = values.into_iter().map(|value| Field { number: n, value });
+        self.0.splice(before..before, new);
+    }
+
     /// Sets the first field numbered `n` to `value` (appended when there is none).
     pub fn set(&mut self, n: u32, value: Wire) {
         match self.0.iter_mut().find(|f| f.number == n) {
@@ -186,6 +206,24 @@ impl Message {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_all_replaces_a_repeated_field_in_place() {
+        let b = |s: &str| Wire::Bytes(s.as_bytes().to_vec());
+        let mut m = Message(vec![
+            Field { number: 1, value: Wire::Varint(7) },
+            Field { number: 16, value: b("a") },
+            Field { number: 16, value: b("b") },
+            Field { number: 17, value: b("b") },
+        ]);
+        assert_eq!(m.texts(16), ["a", "b"]);
+        m.set_all(16, vec![b("a"), b("b"), b("c")]);
+        assert_eq!(m.texts(16), ["a", "b", "c"]);
+        assert_eq!(m.0.first().map(|f| f.number), Some(1));
+        assert_eq!(m.0.last().map(|f| f.number), Some(17));
+        m.set_all(18, vec![b("x")]);
+        assert_eq!(m.0.last().map(|f| f.number), Some(18));
+    }
 
     #[test]
     fn varints_read_and_write_in_the_shortest_form() {

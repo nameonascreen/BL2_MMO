@@ -86,6 +86,12 @@ pub const MANAGER_CLASS: &str = "Engine.ResourcePoolManager";
 pub const KNOWN_HOOK_CLASSES: [&str; 3] =
     ["ResourcePool", "HealthResourcePool", "ShieldResourcePool"];
 
+/// BL2_MMO fork: more pool classes whose "current value changed" hook a host takes as empty, each with its reason (a
+/// VM service; none installed means only [`KNOWN_HOOK_CLASSES`]). The fork's host installs it (UNVERIFIED port
+/// answers; see where it does).
+#[derive(Debug, Default)]
+pub struct ExtraEmptyHooks(pub Vec<(String, String)>);
+
 /// The attributes `ClearAttributeModifierStacks` empties (NATIVE_ATTRIBUTES.md section 8).
 pub const CLEARED_STACKS: [&str; 7] = [
     "MinValue",
@@ -621,6 +627,13 @@ pub fn current_hook_refusal(vm: &Vm, pool: ObjRef) -> Result<(), VmError> {
     if KNOWN_HOOK_CLASSES
         .iter()
         .any(|k| k.eq_ignore_ascii_case(&name))
+    {
+        return Ok(());
+    }
+    if vm
+        .service::<ExtraEmptyHooks>()
+        .and_then(|h| h.try_borrow().ok().map(|h| h.0.iter().any(|(k, _)| k.eq_ignore_ascii_case(&name))))
+        .unwrap_or(false)
     {
         return Ok(());
     }

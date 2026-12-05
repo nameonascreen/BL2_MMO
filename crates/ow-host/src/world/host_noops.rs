@@ -100,6 +100,11 @@ pub const NOOPS: &[(&str, Guard, &str)] = &[
         "shows or hides the engine's loading movie (by name and its callers); the host has no loading movie",
     ),
     (
+        "WillowGame.WillowLeviathanService.PublishEvents",
+        Guard::Always,
+        "sends the queued telemetry events to Gearbox's service (by name and its callers); the host sends no telemetry",
+    ),
+    (
         "WillowGame.WillowPlayerController.SetLoadingMovieSkipEnabled",
         Guard::Always,
         "allows or blocks skipping the loading movie (by name); the host has no loading movie",

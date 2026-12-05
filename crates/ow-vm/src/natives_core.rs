@@ -996,6 +996,9 @@ fn strings(vm: &mut Vm) -> Result<(), VmError> {
     reg(vm, "Object.Caps(string)", |c| {
         Ok(Value::string(&text(c, 0)?.to_ascii_uppercase()))
     })?;
+    // BL2_MMO fork: `ToHex(int)`, eight upper-case hexadecimal digits of the value's bits (stock UE3's `%08X`;
+    // UNVERIFIED in game). `WillowPlayerController.LoadPlayerSaveGame` builds a telemetry string with it.
+    reg(vm, "Object.ToHex(int)", |c| Ok(Value::string(&format!("{:08X}", int(c, 0)? as u32))))?;
     reg(vm, "Object.Locs(string)", |c| {
         Ok(Value::string(&lowered(&text(c, 0)?)))
     })?;
@@ -2636,6 +2639,8 @@ mod tests {
             h.call("Object.$(string,string)", vec![hi, lo]),
             s("\u{FFFD}\u{FFFD}")
         );
+        assert_eq!(h.call("Object.ToHex(int)", vec![i(255)]), s("000000FF"));
+        assert_eq!(h.call("Object.ToHex(int)", vec![i(-1)]), s("FFFFFFFF"));
         assert_eq!(
             h.call("Object.Caps(string)", vec![s("aB1\u{e9}")]),
             s("AB1\u{e9}"),

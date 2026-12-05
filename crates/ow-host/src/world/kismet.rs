@@ -410,7 +410,57 @@ pub struct PendingEvents(pub Vec<(ObjRef, Vec<usize>)>);
 /// Binds `Engine.SequenceEvent.CheckActivate` (module notes).
 pub fn register(vm: &mut Vm) -> Result<(), ow_vm::error::VmError> {
     ow_combat::hit::bind_fn(vm, "Engine.SequenceEvent.CheckActivate", check_activate)?;
+    ow_combat::hit::bind_fn(vm, "Engine.SequenceOp.PopulateLinkedVariableValues", populate_linked_variables)?;
     Ok(())
+}
+
+/// `SequenceOp.PopulateLinkedVariableValues` (BL2_MMO fork): the op's own properties copied out to the variables
+/// linked to it, each link by its `PropertyName` (stock UE3's documented meaning: "copies the values from member
+/// variables contained by this sequence op into any attached sequence variables"; the reverse of the copy the generic
+/// action path makes before it runs). An object property goes to object variables' `ObjValue`, an int, float or bool
+/// to the variable's `IntValue`, `FloatValue` or `bValue`, whichever it declares. A named variable is followed to the
+/// variables of that name when the map's runtime is at hand (between ticks), else skipped. `GameInfo.RestartPlayer`
+/// calls it on a `SeqEvent_PlayerSpawned` after setting its `SpawnPoint`. UNVERIFIED in game: conversions between
+/// kinds are not made.
+fn populate_linked_variables(c: &mut ow_vm::api::NativeCall<'_>) -> Result<Value, ow_vm::error::VmError> {
+    let Some(op) = c.this else { return Ok(Value::None) };
+    let vm = &mut *c.vm;
+    let _ = vm.defs.ensure_loaded(&mut vm.space, op);
+    let names: Vec<Option<String>> = match read(&vm.space, op, "VariableLinks") {
+        Some(Value::Array(a)) => a.iter().map(|l| field(&vm.space, l, "PropertyName").and_then(|v| text(vm, v))).collect(),
+        _ => Vec::new(),
+    };
+    let named: DetMap<String, Vec<ObjRef>> = vm
+        .service::<KismetSlot>()
+        .and_then(|s| s.try_borrow().ok().and_then(|s| s.0.as_ref().map(|k| k.named.clone())))
+        .unwrap_or_default();
+    for (i, (_, vars)) in raw_variable_links(vm, op).into_iter().enumerate() {
+        let Some(prop) = names.get(i).cloned().flatten().filter(|p| p != "None") else { continue };
+        let Some(value) = read(&vm.space, op, &prop) else { continue };
+        let mut targets = Vec::new();
+        for var in vars {
+            let _ = vm.defs.ensure_loaded(&mut vm.space, var);
+            if ow_attr::eval::class_path(&vm.space, var) == NAMED_VARIABLE {
+                let name = read_name(vm, var, "FindVarName").unwrap_or_default();
+                targets.extend(named.get(&name).into_iter().flatten().copied());
+            } else {
+                targets.push(var);
+            }
+        }
+        for var in targets {
+            let slot = match &value {
+                Value::Object(_) => "ObjValue",
+                Value::Int(_) => "IntValue",
+                Value::Float(_) => "FloatValue",
+                Value::Bool(_) => "bValue",
+                _ => continue,
+            };
+            if read(&vm.space, var, slot).is_some_and(|v| std::mem::discriminant(&v) == std::mem::discriminant(&value)) {
+                write(&mut vm.space, var, slot, value.clone());
+            }
+        }
+    }
+    Ok(Value::None)
 }
 
 fn check_activate(c: &mut ow_vm::api::NativeCall<'_>) -> Result<Value, ow_vm::error::VmError> {

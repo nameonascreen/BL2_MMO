@@ -2,11 +2,10 @@
 //! confidence medium). Finding the owner (the resource definition's own owner resolver) and its pool for the resource
 //! is the engine's, through [`EngineQuery::ResourcePool`]. UNVERIFIED in the running game.
 
-use ow_core::NotYet;
 use ow_object::ids::ObjRef;
 use ow_object::value::Value;
 
-use super::{RECORD, ensure_loaded, is_a, not_declared, object_prop};
+use super::{ensure_loaded, is_a, not_declared, object_prop};
 use crate::api::{AttrError, ContextResolver, EngineQuery, EvalCx};
 use crate::registry::AttributeSystem;
 
@@ -54,7 +53,9 @@ impl ContextResolver for ResourcePool {
 
 /// `WeaponResourcePoolAttributeContextResolver`: as [`ResourcePool`] with the resolver's `PrimaryHandResource`, or
 /// its `OffHandResource` when the source weapon's `bOffHand` is set. That the two resources are the resolver's
-/// fields is this port's reading of the record. A source that is not a weapon is `NotYet { NotRead }`.
+/// fields is this port's reading of the record. A source that is not a weapon takes the `PrimaryHandResource` (BL2_MMO
+/// fork: the record's off-hand case is conditioned on the source weapon, so any other source is the primary case; the
+/// Badass Rank skill's ammo effects resolve from the player's controller; medium confidence, UNVERIFIED).
 /// Registered as `Engine.WeaponResourcePoolAttributeContextResolver` ([`super::READ_FROM_PACKAGES`]).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WeaponResourcePool;
@@ -74,12 +75,8 @@ impl ContextResolver for WeaponResourcePool {
             let parts = cx.world.parts();
             let space = &*parts.space;
             if !is_a(space, s, "Engine.Weapon")? {
-                return Err(NotYet::not_read(
-                    format!("{WHO} on a source that is not a weapon"),
-                    RECORD,
-                )
-                .into());
-            }
+                false
+            } else {
             let class = space.heap.get(s)?.class;
             let Some(prop) = space.prop(class, "bOffHand") else {
                 return Err(not_declared(space, s, "bOffHand", WHO));
@@ -95,6 +92,7 @@ impl ContextResolver for WeaponResourcePool {
                         reason: format!("bOffHand holds {}, not a byte or bool", other.kind_name()).into(),
                     });
                 }
+            }
             }
         };
         let field = if off_hand {

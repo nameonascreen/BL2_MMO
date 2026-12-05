@@ -249,3 +249,11 @@ Mechromancer) list, load and reach the game's playthrough choice; "Create New" r
 Correction to the section above: the game does not re-save the loaded `.sav`; it writes a backup copy next to it,
 `<file>.sav.bak` (read from script), which the host now does too. Not yet: Continue into a map, and skills, gear and
 missions from the save.
+
+## 2026-12-05: Continue takes the loaded character into its map
+
+AI-assisted (Claude Code). BL2_MMO fork. Decision 2026-12-05-03.
+
+After picking a character, **Continue** travels to the level of its last visited station; the host restarts there
+with the save handed over, and the game's own save load runs in the map: the character has its level. Skills, gear,
+weapons and missions are not loaded from the save yet; Badass Rank bonuses are a fresh profile's (none).

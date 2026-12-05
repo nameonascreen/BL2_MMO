@@ -1724,6 +1724,26 @@ impl AttrWorld for Vm {
         WorldParts::new(&mut self.space, Some(&mut self.defs))
     }
 
+    /// BL2_MMO fork: from the [`ow_attr::api::ProfileBadassRanks`] service when one is installed; otherwise the trait's
+    /// default `NotYet`.
+    fn badass_reward_rank(&mut self, reward: ObjRef) -> Result<f32, AttrError> {
+        if let Some(s) = self.service::<ow_attr::api::ProfileBadassRanks>() {
+            let s = s.borrow();
+            if let Some((_, v)) = s.ranks.iter().find(|(r, _)| *r == reward) {
+                return Ok(*v);
+            }
+            if let Some(v) = s.unlisted {
+                return Ok(v);
+            }
+        }
+        Err(ow_core::NotYet::layer_absent(
+            "BadassAttributeValueResolver: the player profile's badass rank",
+            "ow-save (the player profile)",
+            "NATIVE_ATTRIBUTES.md section 6",
+        )
+        .into())
+    }
+
     /// Through the [`WorldHooks`]; without them `NotYet { LayerAbsent("ow-world") }`.
     fn globals(&mut self) -> Result<ObjRef, AttrError> {
         self.with_hooks("the engine globals object", |h, w| h.globals(w))

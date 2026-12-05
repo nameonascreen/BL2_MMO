@@ -123,10 +123,24 @@ pub fn register_packs(world: &mut World) -> Result<(), VmError> {
     }
     ow_combat::hit::Pack.register(&mut world.vm)?;
     ow_skills::action_skill::manager::Pack.register(&mut world.vm)?;
+    // Upstream's skill natives (IsSkillActive, the grade test, modifier values, skill state): a save load reaches them.
+    if let Err(e) = ow_skills::action_skill::Pack.register(&mut world.vm) {
+        eprintln!("ow-host: upstream's skill natives did not bind whole: {e}");
+    }
     ow_world::world::pawn_data::Pack.register(&mut world.vm)?;
     ow_skills::tree::init::Pack.register(&mut world.vm)?;
+    // Upstream's skill tree natives (Initialize, UpgradeSkill, SetSkillGrade, points spent, the action skill): a save
+    // load and the skill tree reach them.
+    if let Err(e) = ow_skills::tree::Pack.register(&mut world.vm) {
+        eprintln!("ow-host: upstream's skill tree natives did not bind whole: {e}");
+    }
     ow_world::world::online::register_offline_engine(&mut world.vm)?;
     ow_world::world::physx_level::set_physx_level(&mut world.vm, ow_world::world::physx_level::HARNESS_PHYSX_LEVEL)?;
+    // Upstream's whole inventory pack (the manager, equip, pickup and spawn natives) when it binds cleanly; otherwise
+    // only the pieces the host bound before (BL2_MMO fork: loading a save reaches the manager's natives).
+    if let Err(e) = ow_inventory::manager::Pack.register(&mut world.vm) {
+        eprintln!("ow-host: upstream's inventory pack did not bind whole: {e}");
+    }
     ow_inventory::equip::material_instances::register(&mut world.vm)?;
     ow_inventory::attach_mesh::bind_engine_attach(&mut world.vm)?;
     ow_inventory::globals::register(&mut world.vm)?;
