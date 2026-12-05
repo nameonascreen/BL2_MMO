@@ -73,3 +73,22 @@ confidence). Not ported, counted in the run report: the activation of Active mis
 weapon, starting the first set), re-evaluation and blocking, the region stage lowering, the behavior replay and the
 observer notification. Seen headless on Save0006: 43 missions applied, none deferred, 3 restored as active without their
 activation, both in the lobby and in the map; the backup save still decodes byte-identical to the original.
+
+**Then: the world reads the restored missions.** Bound in the host, from the records (all UNVERIFIED):
+- `MissionTracker.RegisterMissionObserver` / `UnregisterMissionObserver` (NATIVE_BEHAVIOR_POPULATION.md): nothing off the
+  authority or for None; the observer's `MissionReactionLevelLoad(Tracker, Mission)` at once; stored per mission
+  unless the mission is Complete and not `bRepeatable`. Kept in a host service, not in the tracker's `MissionObservers`
+  property. After a save restore, every stored observer is told "level load" (step 9; step 8's behavior replay is still
+  not ported, counted).
+- `IsMissionObjectiveActive`, `IsObjectiveSetActive`, `IsMissionObjectiveComplete` (NATIVE_OBJECTIVE_TRIGGERS.md), and
+  the base `MissionObjectiveSetDefinition.ContainsObjective`, read as membership of the set's `ObjectiveDefs` (the
+  branching and collection overrides stay unbound).
+- `RegisterWaypoint` / `UnregisterWaypoint`: the component kept per mission; the owner-kind skip (not decoded) is not
+  applied, and the marker refresh is not run (the host draws no mission markers; counted).
+- `MissionTracker.IsObjectiveBitSet(Objective, Bit)`: in no record. A name reading: bit `Bit` of the objective's raw
+  progress (the record says remember-items objectives store a mask there).
+- `WillowItem.CacheItemCard`: a counted host no-op (the host drives no item cards yet).
+
+Seen headless (Save0006 in Sanctuary): 9 observers told level load after the restore, 9 waypoints registered; the
+mission pickup spawners now get as far as `WillowItem.RecomputeAttributeBaseValues`, whose body was never read
+(NATIVE_RECOMPUTE_ATTRIBUTE_BASE_VALUES.md, "the item variant"). That is the next stop for them.

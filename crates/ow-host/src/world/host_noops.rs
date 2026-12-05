@@ -100,6 +100,12 @@ pub const NOOPS: &[(&str, Guard, &str)] = &[
         "shows or hides the engine's loading movie (by name and its callers); the host has no loading movie",
     ),
     (
+        "WillowGame.WillowItem.CacheItemCard",
+        Guard::Always,
+        "builds the item's card data for the pickup and inventory item cards (by name and its callers); the host does \
+         not drive item cards yet (HUD_PARITY.md: the pickup item card is missing)",
+    ),
+    (
         "WillowGame.WillowLeviathanService.PublishEvents",
         Guard::Always,
         "sends the queued telemetry events to Gearbox's service (by name and its callers); the host sends no telemetry",

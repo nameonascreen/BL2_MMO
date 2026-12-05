@@ -686,6 +686,137 @@ fn ensure_mission_list(vm: &mut Vm, me: ObjRef) -> Result<(), VmError> {
     Ok(())
 }
 
+/// The mission observers each tracker keeps, per mission, in registration order (a VM service; the game keeps them in
+/// the tracker's `MissionObservers`, NATIVE_BEHAVIOR_POPULATION.md).
+#[derive(Debug, Default)]
+pub struct MissionObservers(pub std::collections::BTreeMap<(ObjRef, ObjRef), Vec<ObjRef>>);
+
+fn mission_observers(vm: &mut Vm) -> Result<std::rc::Rc<std::cell::RefCell<MissionObservers>>, VmError> {
+    if vm.service::<MissionObservers>().is_none() {
+        vm.add_service(MissionObservers::default())?;
+    }
+    vm.service::<MissionObservers>()
+        .ok_or_else(|| VmError::Script { function: "RegisterMissionObserver".into(), message: "no observer service".into() })
+}
+
+/// The status byte of tracker `me`'s record for `mission` (NotStarted, 0, when there is none).
+fn record_status(vm: &Vm, me: ObjRef, mission: ObjRef) -> u8 {
+    let Some(Value::Array(list)) = prop_value(vm, me, "MissionList") else { return 0 };
+    for r in list.iter() {
+        if obj_value(struct_field(vm, r, "MissionDef")) == Some(mission) {
+            return byte_of(struct_field(vm, r, "Status"));
+        }
+    }
+    0
+}
+
+/// Calls `observer`'s `MissionReactionLevelLoad(Tracker, Mission)` by name (the interface thunk's path). An observer
+/// without the function is skipped.
+fn level_load_reaction(vm: &mut Vm, observer: ObjRef, tracker: ObjRef, mission: ObjRef) -> Result<(), VmError> {
+    let Ok(class) = vm.space.heap.get(observer).map(|o| o.class) else { return Ok(()) };
+    let Some(f) = vm.find_method(class, "MissionReactionLevelLoad", None)? else { return Ok(()) };
+    vm.call(f, Some(observer), vec![Value::Object(Some(tracker)), Value::Object(Some(mission))])?;
+    Ok(())
+}
+
+/// Whether tracker `me` is the authority copy (`Role` 3; a tracker without a byte `Role` is taken as one).
+fn tracker_is_authority(vm: &Vm, me: ObjRef) -> bool {
+    !matches!(prop_value(vm, me, "Role"), Some(Value::Byte(r)) if r != 3)
+}
+
+/// Kind 0 of the tracker's notifications after a load: every stored observer of every record told "level load", in
+/// list order then registration order; an observer that is gone is dropped.
+fn notify_level_load(vm: &mut Vm, me: ObjRef) -> Result<usize, VmError> {
+    let missions: Vec<ObjRef> = match prop_value(vm, me, "MissionList") {
+        Some(Value::Array(list)) => list.iter().filter_map(|r| obj_value(struct_field(vm, r, "MissionDef"))).collect(),
+        _ => Vec::new(),
+    };
+    let cell = mission_observers(vm)?;
+    let mut told = 0;
+    for m in missions {
+        let list = cell.borrow().0.get(&(me, m)).cloned().unwrap_or_default();
+        let mut kept = Vec::new();
+        for o in list {
+            if vm.space.heap.get(o).is_err() {
+                continue;
+            }
+            kept.push(o);
+            level_load_reaction(vm, o, me, m)?;
+            told += 1;
+        }
+        cell.borrow_mut().0.insert((me, m), kept);
+    }
+    Ok(told)
+}
+
+/// Tracker `me`'s record for `mission`, if it has one.
+fn record_of(vm: &Vm, me: ObjRef, mission: ObjRef) -> Option<Value> {
+    let Some(Value::Array(list)) = prop_value(vm, me, "MissionList") else { return None };
+    list.iter().find(|r| obj_value(struct_field(vm, r, "MissionDef")) == Some(mission)).cloned()
+}
+
+/// The mission that owns objective or set `o` (its `Outer`), when that is a mission definition.
+fn owning_mission(vm: &mut Vm, o: ObjRef) -> Option<ObjRef> {
+    let _ = vm.defs.ensure_loaded(&mut vm.space, o);
+    let outer = vm.space.heap.get(o).ok()?.outer?;
+    let mission_class = vm.space.classes.by_path("WillowGame.MissionDefinition")?;
+    let class = vm.space.heap.get(outer).ok()?.class;
+    vm.space.classes.is_child_of(class, mission_class).then_some(outer)
+}
+
+/// The objective's progress in `record` as a count (its slot in the mission's `ObjectiveDefs`), translated through the
+/// objective's `TranslateObjectiveCount` when it has `bRememberItemsWithinObjective`. None when the objective is not
+/// one of the mission's.
+fn objective_count_in(vm: &mut Vm, mission: ObjRef, record: &Value, objective: ObjRef) -> Result<Option<i32>, VmError> {
+    let _ = vm.defs.ensure_loaded(&mut vm.space, mission);
+    let Some(Value::Array(defs)) = prop_value(vm, mission, "ObjectiveDefs") else { return Ok(None) };
+    let Some(i) = defs.iter().position(|d| matches!(d, Value::Object(Some(o)) if *o == objective)) else { return Ok(None) };
+    let raw = match struct_field(vm, record, "ObjectivesProgress") {
+        Some(Value::Array(p)) => match p.get(i) {
+            Some(Value::Int(v)) => *v,
+            _ => 0,
+        },
+        _ => 0,
+    };
+    if !matches!(prop_value(vm, objective, "bRememberItemsWithinObjective"), Some(Value::Bool(true))) {
+        return Ok(Some(raw));
+    }
+    let class = vm.space.heap.get(objective)?.class;
+    let Some(f) = vm.find_method(class, "TranslateObjectiveCount", None)? else { return Ok(Some(raw)) };
+    Ok(Some(match vm.call(f, Some(objective), vec![Value::Int(raw)])?.ret {
+        Value::Int(v) => v,
+        _ => raw,
+    }))
+}
+
+fn objective_target(vm: &Vm, objective: ObjRef) -> i32 {
+    match prop_value(vm, objective, "ObjectiveCount") {
+        Some(Value::Int(v)) => v,
+        _ => 0,
+    }
+}
+
+/// The tracker's "can this objective be updated" test (NATIVE_OBJECTIVE_TRIGGERS.md; UNVERIFIED).
+fn objective_active(vm: &mut Vm, me: ObjRef, objective: ObjRef) -> Result<bool, VmError> {
+    let Some(mission) = owning_mission(vm, objective) else { return Ok(false) };
+    let Some(record) = record_of(vm, me, mission) else { return Ok(false) };
+    if !matches!(byte_of(struct_field(vm, &record, "Status")), 1 | 2) {
+        return Ok(false);
+    }
+    let Some(set) = obj_value(struct_field(vm, &record, "ActiveObjectiveSet")) else { return Ok(false) };
+    let Some(count) = objective_count_in(vm, mission, &record, objective)? else { return Ok(false) };
+    let class = vm.space.heap.get(set)?.class;
+    let Some(f) = vm.find_method(class, "ContainsObjective", None)? else { return Ok(false) };
+    if !matches!(vm.call(f, Some(set), vec![Value::Object(Some(objective))])?.ret, Value::Bool(true)) {
+        return Ok(false);
+    }
+    Ok(count < objective_target(vm, objective))
+}
+
+/// The waypoint components each tracker keeps, per mission (a VM service; the game's `MissionWaypoints`).
+#[derive(Debug, Default)]
+pub struct MissionWaypoints(pub std::collections::BTreeMap<(ObjRef, ObjRef), Vec<ObjRef>>);
+
 fn mission_status_rank(status: u8) -> u8 {
     status
 }
@@ -913,6 +1044,11 @@ fn initialize_world_mission_state(c: &mut NativeCall<'_>) -> Result<Value, VmErr
     set_prop(vm, me, "MissionList", Value::Array(std::rc::Rc::new(records)))?;
     set_prop(vm, me, "DependentMissions", Value::Array(std::rc::Rc::new(deferred.clone())))?;
     count_note(vm, &format!("missions restored from the save: {applied} applied, {} waiting on dependencies", deferred.len()));
+    // 9. Observers told "level load" (kind 0), every record. Step 8's behavior replay, which the record puts first, is
+    // not ported (counted).
+    let told = notify_level_load(vm, me)?;
+    count_note(vm, &format!("mission observers told level load after the restore: {told}"));
+    count_note(vm, "mission state replay (behavior events) after the restore: not ported, skipped");
     if activation_skipped > 0 {
         count_note(
             vm,
@@ -1340,6 +1476,136 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     // MissionTracker.InitializeWorldMissionState(MissionList, FilteredMissions, WPC): NATIVE_SAVE_LOAD.md's record
     // (`initialize_world_mission_state` below).
     bind_fn(vm, "WillowGame.MissionTracker.InitializeWorldMissionState", initialize_world_mission_state)?;
+    // MissionTracker.RegisterMissionObserver(Observer, Mission) (NATIVE_BEHAVIOR_POPULATION.md; UNVERIFIED): nothing for
+    // a None observer or mission or a tracker that is not the authority; else the observer's level-load reaction at
+    // once, then the observer stored under the mission unless that mission is Complete and not `bRepeatable`.
+    bind_fn(vm, "WillowGame.MissionTracker.RegisterMissionObserver", |c| {
+        let Some(me) = c.this else { return Ok(Value::None) };
+        let (Value::Object(Some(observer)), Value::Object(Some(mission))) = (c.arg(0)?.clone(), c.arg(1)?.clone()) else {
+            return Ok(Value::None);
+        };
+        if !tracker_is_authority(c.vm, me) {
+            return Ok(Value::None);
+        }
+        level_load_reaction(c.vm, observer, me, mission)?;
+        let _ = c.vm.defs.ensure_loaded(&mut c.vm.space, mission);
+        let repeatable = matches!(prop_value(c.vm, mission, "bRepeatable"), Some(Value::Bool(true)));
+        if record_status(c.vm, me, mission) == 4 && !repeatable {
+            return Ok(Value::None);
+        }
+        mission_observers(c.vm)?.borrow_mut().0.entry((me, mission)).or_default().push(observer);
+        Ok(Value::None)
+    })?;
+    // MissionTracker.IsMissionObjectiveActive / IsObjectiveSetActive / IsMissionObjectiveComplete
+    // (NATIVE_OBJECTIVE_TRIGGERS.md; UNVERIFIED): the three thin natives over the tracker's records.
+    bind_fn(vm, "WillowGame.MissionTracker.IsMissionObjectiveActive", |c| {
+        let (Some(me), Value::Object(Some(o))) = (c.this, c.arg(0)?.clone()) else { return Ok(Value::Bool(false)) };
+        Ok(Value::Bool(objective_active(c.vm, me, o)?))
+    })?;
+    bind_fn(vm, "WillowGame.MissionTracker.IsObjectiveSetActive", |c| {
+        let (Some(me), Value::Object(Some(set))) = (c.this, c.arg(0)?.clone()) else { return Ok(Value::Bool(false)) };
+        let Some(mission) = owning_mission(c.vm, set) else { return Ok(Value::Bool(false)) };
+        let Some(record) = record_of(c.vm, me, mission) else { return Ok(Value::Bool(false)) };
+        if obj_value(struct_field(c.vm, &record, "ActiveObjectiveSet")) == Some(set) {
+            return Ok(Value::Bool(true));
+        }
+        Ok(Value::Bool(matches!(struct_field(c.vm, &record, "SubObjectiveSets"),
+            Some(Value::Array(a)) if a.iter().any(|v| matches!(v, Value::Object(Some(o)) if *o == set)))))
+    })?;
+    bind_fn(vm, "WillowGame.MissionTracker.IsMissionObjectiveComplete", |c| {
+        let (Some(me), Value::Object(Some(o))) = (c.this, c.arg(0)?.clone()) else { return Ok(Value::Bool(false)) };
+        let Some(mission) = owning_mission(c.vm, o) else { return Ok(Value::Bool(false)) };
+        let Some(record) = record_of(c.vm, me, mission) else { return Ok(Value::Bool(false)) };
+        if !matches!(byte_of(struct_field(c.vm, &record, "Status")), 1..=4) {
+            return Ok(Value::Bool(false));
+        }
+        let Some(count) = objective_count_in(c.vm, mission, &record, o)? else { return Ok(Value::Bool(false)) };
+        Ok(Value::Bool(count == objective_target(c.vm, o)))
+    })?;
+    // MissionTracker.IsObjectiveBitSet(Objective, Bit): not in the records. Read by its name and by the record's note
+    // that a `bRememberItemsWithinObjective` objective stores a mask as its progress: bit `Bit` (0 to 31) of the
+    // objective's raw progress in its mission's record; false for None, an unknown mission or objective, or a bit out of
+    // range. UNVERIFIED (a name reading, not read from native code).
+    bind_fn(vm, "WillowGame.MissionTracker.IsObjectiveBitSet", |c| {
+        let (Some(me), Value::Object(Some(o))) = (c.this, c.arg(0)?.clone()) else { return Ok(Value::Bool(false)) };
+        let bit = match c.arg(1)? {
+            Value::Int(b) => *b,
+            Value::Byte(b) => *b as i32,
+            _ => return Ok(Value::Bool(false)),
+        };
+        if !(0..32).contains(&bit) {
+            return Ok(Value::Bool(false));
+        }
+        let Some(mission) = owning_mission(c.vm, o) else { return Ok(Value::Bool(false)) };
+        let Some(record) = record_of(c.vm, me, mission) else { return Ok(Value::Bool(false)) };
+        let Some(Value::Array(defs)) = prop_value(c.vm, mission, "ObjectiveDefs") else { return Ok(Value::Bool(false)) };
+        let Some(i) = defs.iter().position(|d| matches!(d, Value::Object(Some(x)) if *x == o)) else {
+            return Ok(Value::Bool(false));
+        };
+        let raw = match struct_field(c.vm, &record, "ObjectivesProgress") {
+            Some(Value::Array(p)) => match p.get(i) {
+                Some(Value::Int(v)) => *v,
+                _ => 0,
+            },
+            _ => 0,
+        };
+        Ok(Value::Bool((raw as u32) & (1u32 << bit) != 0))
+    })?;
+    // MissionObjectiveSetDefinition.ContainsObjective(Objective): the base set's rule, read as "the objective is in the
+    // set's `ObjectiveDefs`" (the branching and collection subclasses override it and are not bound here; UNVERIFIED).
+    bind_fn(vm, "WillowGame.MissionObjectiveSetDefinition.ContainsObjective", |c| {
+        let (Some(me), Value::Object(Some(o))) = (c.this, c.arg(0)?.clone()) else { return Ok(Value::Bool(false)) };
+        let _ = c.vm.defs.ensure_loaded(&mut c.vm.space, me);
+        Ok(Value::Bool(matches!(prop_value(c.vm, me, "ObjectiveDefs"),
+            Some(Value::Array(a)) if a.iter().any(|v| matches!(v, Value::Object(Some(x)) if *x == o)))))
+    })?;
+    // MissionTracker.RegisterWaypoint(Waypoint, Mission) / UnregisterWaypoint (NATIVE_OBJECTIVE_TRIGGERS.md; UNVERIFIED):
+    // ignored for None and for a mission that is Complete and not `bRepeatable`; else the component kept under the
+    // mission. The owner-kind skip (not decoded) is not applied, and the marker refresh for the tracked mission is
+    // presentation the host does not draw (counted).
+    bind_fn(vm, "WillowGame.MissionTracker.RegisterWaypoint", |c| {
+        let Some(me) = c.this else { return Ok(Value::None) };
+        let (Value::Object(Some(w)), Value::Object(Some(mission))) = (c.arg(0)?.clone(), c.arg(1)?.clone()) else {
+            return Ok(Value::None);
+        };
+        let _ = c.vm.defs.ensure_loaded(&mut c.vm.space, mission);
+        let repeatable = matches!(prop_value(c.vm, mission, "bRepeatable"), Some(Value::Bool(true)));
+        if record_status(c.vm, me, mission) == 4 && !repeatable {
+            return Ok(Value::None);
+        }
+        if c.vm.service::<MissionWaypoints>().is_none() {
+            c.vm.add_service(MissionWaypoints::default())?;
+        }
+        if let Some(cell) = c.vm.service::<MissionWaypoints>() {
+            cell.borrow_mut().0.entry((me, mission)).or_default().push(w);
+        }
+        count_note(c.vm, "mission waypoints registered (markers not drawn)");
+        Ok(Value::None)
+    })?;
+    bind_fn(vm, "WillowGame.MissionTracker.UnregisterWaypoint", |c| {
+        let Some(me) = c.this else { return Ok(Value::None) };
+        let (Value::Object(Some(w)), Value::Object(Some(mission))) = (c.arg(0)?.clone(), c.arg(1)?.clone()) else {
+            return Ok(Value::None);
+        };
+        if let Some(cell) = c.vm.service::<MissionWaypoints>()
+            && let Some(list) = cell.borrow_mut().0.get_mut(&(me, mission))
+        {
+            list.retain(|x| *x != w);
+        }
+        Ok(Value::None)
+    })?;
+    // MissionTracker.UnregisterMissionObserver(Observer, Mission): the inverse (not read separately; read as removing
+    // every stored copy of the observer under the mission, UNVERIFIED).
+    bind_fn(vm, "WillowGame.MissionTracker.UnregisterMissionObserver", |c| {
+        let Some(me) = c.this else { return Ok(Value::None) };
+        let (Value::Object(Some(observer)), Value::Object(Some(mission))) = (c.arg(0)?.clone(), c.arg(1)?.clone()) else {
+            return Ok(Value::None);
+        };
+        if let Some(list) = mission_observers(c.vm)?.borrow_mut().0.get_mut(&(me, mission)) {
+            list.retain(|o| *o != observer);
+        }
+        Ok(Value::None)
+    })?;
     // MissionTracker.SetActiveMission(Mission, bFromActivation, WPC): not read beyond NATIVE_MISSION_SCRIPT_BRIDGE.md's
     // table; the tracked mission (`ActiveMission`) becomes `Mission`. The kickoff record, the early-exit gate and the
     // `OnActiveMissionChanged` delegates are not modelled (UNVERIFIED stand-in; the host world has no mission bridge).
