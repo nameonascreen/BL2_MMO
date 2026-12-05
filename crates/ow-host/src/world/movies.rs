@@ -717,10 +717,25 @@ fn write(vm: &mut Vm, o: ObjRef, name: &str, v: Value) -> Result<bool, VmError> 
     }
 }
 
-/// `"a.b.c"` as (`"_level1.a.b"`, `"c"`); a bare name as (`"_level1"`, name).
+/// A movie path as the wrapper SWF resolves it: relative to the movie (`_level1`); a path that already starts at a
+/// level or `_global` is kept, and `_root` is the movie's root, `_level1`.
+fn absolute(path: &str) -> String {
+    let first = path.split('.').next().unwrap_or_default();
+    if first == "_root" {
+        format!("_level1{}", &path[first.len()..])
+    } else if first.starts_with("_level") || first == "_global" {
+        path.to_string()
+    } else if path.is_empty() {
+        "_level1".to_string()
+    } else {
+        format!("_level1.{path}")
+    }
+}
+
+/// `"a.b.c"` as (`"_level1.a.b"`, `"c"`); a bare name as (`"_level1"`, name) ([`absolute`] for the target).
 fn split_path(path: &str) -> (String, String) {
     match path.rsplit_once('.') {
-        Some((t, m)) => (format!("_level1.{t}"), m.to_string()),
+        Some((t, m)) => (absolute(t), m.to_string()),
         None => ("_level1".to_string(), path.to_string()),
     }
 }
@@ -1016,7 +1031,7 @@ fn get_variable_object(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     };
     let w = ow_vm::interp::instantiate_from_defaults(c.vm, class)?;
     c.vm.space.heap.get_mut(w)?.outer = Some(me);
-    svc.borrow_mut().wrappers.insert(w, (slot, format!("_level1.{path}")));
+    svc.borrow_mut().wrappers.insert(w, (slot, absolute(&path)));
     Ok(Value::Object(Some(w)))
 }
 
@@ -1302,6 +1317,7 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     use ow_combat::hit::bind_fn;
     bind_fn(vm, "Engine.BehaviorBase.GetBehaviorContext", behavior_context)?;
     bind_fn(vm, "WillowGame.WillowGlobals.GetDefaultPlayerSaveGame", super::character::default_player_save_game)?;
+    bind_fn(vm, "WillowGame.WillowGlobals.GetUISortedValidPlayerNameIdentifiers", super::character::ui_sorted_player_name_identifiers)?;
     bind_fn(vm, "WillowGame.WillowPlayerController.GenerateSaveGameGuid", super::character::generate_save_game_guid)?;
     bind_fn(vm, "WillowGame.WillowPlayerController.AreSaveGuidsEqual", super::character::are_save_guids_equal)?;
     // ExtractExpansionSavedataFromUnloadableItemData(save) (NATIVE_SAVE_LOAD.md): reads marker entries of the save's
@@ -1857,7 +1873,17 @@ pub fn key(vm: &mut Vm, name: &str, event: u8) -> Result<(), VmError> {
 
 #[cfg(test)]
 mod tests {
-    use super::menu_input_aliases;
+    use super::{absolute, menu_input_aliases, split_path};
+
+    #[test]
+    fn movie_paths_resolve_from_the_movie_root() {
+        assert_eq!(absolute("menu.list"), "_level1.menu.list");
+        assert_eq!(absolute("_level1.lobby"), "_level1.lobby");
+        assert_eq!(absolute("_root.lobby"), "_level1.lobby");
+        assert_eq!(absolute("_global.gfx"), "_global.gfx");
+        assert_eq!(split_path("_level1.lobby.SetQuadrant"), ("_level1.lobby".to_string(), "SetQuadrant".to_string()));
+        assert_eq!(split_path("Name"), ("_level1".to_string(), "Name".to_string()));
+    }
 
     #[test]
     fn menu_input_aliases_keep_the_pc_set_and_the_first_of_each_name() {

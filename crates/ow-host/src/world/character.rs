@@ -133,6 +133,40 @@ pub fn default_player_save_game(c: &mut ow_vm::api::NativeCall<'_>) -> Result<Va
     Ok(Value::Object(Some(save)))
 }
 
+/// The playable classes in the order the character select lists them: the base game's four in their release order,
+/// then the two DLC classes (UNVERIFIED: the game's own sort is not read).
+pub const UI_ORDER: &[&str] = &[
+    "GD_Soldier.Character.CharClass_Soldier",
+    ow_mission::bridge::PLAYER_CLASS_PATH,
+    "GD_Mercenary.Character.CharClass_Mercenary",
+    "GD_Assassin.Character.CharClass_Assassin",
+    "GD_Tulip_Mechromancer.Character.CharClass_Mechromancer",
+    "GD_Lilac_PlayerClass.Character.CharClass_LilacPlayerClass",
+];
+
+/// `WillowGlobals.GetUISortedValidPlayerNameIdentifiers(out Identifiers, bool)`: not read; stand-in (UNVERIFIED): the
+/// `CharacterNameId` of each class of [`UI_ORDER`] that loads from the install (a DLC class the install lacks is left
+/// out), in that order. The flag is not read.
+pub fn ui_sorted_player_name_identifiers(c: &mut ow_vm::api::NativeCall<'_>) -> Result<Value, VmError> {
+    let mut out = Vec::new();
+    for path in UI_ORDER {
+        let Ok(parsed) = ow_core::ObjectPath::parse(path) else { continue };
+        let def = c.vm.defs.find(&mut c.vm.space, &parsed);
+        c.vm.log.extend(c.vm.defs.take_log());
+        let Ok(Some(def)) = def else { continue };
+        if c.vm.defs.is_unloaded(&c.vm.space, def) {
+            let _ = c.vm.defs.ensure_loaded(&mut c.vm.space, def);
+        }
+        let class = c.vm.space.heap.get(def)?.class;
+        let Some(p) = c.vm.space.prop(class, "CharacterNameId") else { continue };
+        if let Value::Object(Some(id)) = c.vm.space.read(def, ow_object::ids::PropAddr::scalar(p))?.clone() {
+            out.push(Value::Object(Some(id)));
+        }
+    }
+    c.set_out(0, Value::Array(std::rc::Rc::new(out)))?;
+    Ok(Value::None)
+}
+
 /// The four words of a `SaveGuid` struct (`A`..`D`), by field name.
 fn guid_words(vm: &Vm, v: &Value) -> Option<(ow_object::ids::StructId, Vec<(usize, i32)>)> {
     let Value::Struct(s) = v else { return None };
