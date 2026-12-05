@@ -290,6 +290,14 @@ pub const NOOPS: &[(&str, Guard, &str)] = &[
 /// change what the host does.
 pub const HOST_ANSWERS: &[(&str, Answer, Guard, &str)] = &[
     (
+        "Engine.WorldInfo.AddNavMeshToList",
+        Answer::Bool(true),
+        Guard::Always,
+        "adds a navigation mesh to the engine's list of loaded meshes (by name); the host's path query finds the meshes \
+         in the package data and keeps no such list. Its one script caller (GBXNavMesh.PostBeginPlay) discards the \
+         answer (read with research/script_disasm.py), so the value is never read",
+    ),
+    (
         "WillowGame.WillowGFxUIManager.GetPlayingMovie",
         Answer::NoObject,
         Guard::Always,

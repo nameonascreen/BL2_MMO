@@ -34,3 +34,8 @@ no-op refused at bind time now also prints its name to stderr: before, the refus
 native bound after it without saying which entry was wrong. Bring-up failures in PandoraPark_P: 182. The WorldInfo's
 `PreBeginPlay` still stops at `DynamicLoadObject(..., class'Class')` (no Rust binding, and `Core.Class` is not
 exported); it would spawn the emitter pool, the decal manager and the particle event manager.
+
+**Then: `WorldInfo.AddNavMeshToList`.** A counted host answer (true) rather than a no-op, since it returns a bool.
+Read with `research/script_disasm.py`, its one script caller, `GBXNavMesh.PostBeginPlay`, discards the answer, so the
+value is never read; the effect (the engine's list of loaded meshes) is a layer the host does not keep. Bring-up
+failures in PandoraPark_P: 110.
