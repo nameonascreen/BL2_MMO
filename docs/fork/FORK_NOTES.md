@@ -257,3 +257,24 @@ AI-assisted (Claude Code). BL2_MMO fork. Decision 2026-12-05-03.
 After picking a character, **Continue** travels to the level of its last visited station; the host restarts there
 with the save handed over, and the game's own save load runs in the map: the character has its level. Skills, gear,
 weapons and missions are not loaded from the save yet; Badass Rank bonuses are a fresh profile's (none).
+
+## 2026-12-05 (later): skills, missions, the Mechromancer, terrain and collision
+
+AI-assisted (Claude Code). BL2_MMO fork. Decisions 2026-12-05-03 (addenda) to 2026-12-05-14.
+
+- **From the save:** skills, ammo, inventory slots, money and missions load and write back (only when changed; the
+  game's post-load backup decodes byte-identical to the original). Restored missions reach the world: mission
+  observers, objective queries and waypoint registration are bound. Items and weapons are **not** loaded (their
+  serial format needs a reference that is a maintainer decision: Gibbed's save editor, `docs/TOOLING.md`).
+- **The Mechromancer** (DLC class) loads through the lobby, the playthrough dialog and Continue, with her level, skill
+  points and missions; the travel takes the class from the save.
+- **World bring-up:** far more actors finish their set-up (in PandoraPark_P the failures fall from 1,369 to 181): the
+  physics level filter, body composition for spawners, perches and interactive objects, property objects and
+  `Core.Class` as script constants, `DynamicLoadObject`, and counted host no-ops for layers the host does not keep
+  (rigid bodies, navigation network, cloth, decals, replication).
+- **Terrain, BSP and blocking volumes** collide (ports of our own `tools/terrain_decode.py`, `tools/bsp_decode.py` and
+  `tools/collision_volumes.py`), and terrain and BSP are drawn (terrain with its first layer's material, BSP
+  untextured). The H4 walk still passes unchanged.
+- **Not yet:** items, enemies (population spawning), mission activation and progress, the rebuild of map-saved body
+  compositions, the item variant of `RecomputeAttributeBaseValues`, the Badass Rank values from the profile. Every
+  rule above is UNVERIFIED in the running game.
