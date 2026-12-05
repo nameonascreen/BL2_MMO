@@ -100,6 +100,23 @@ pub const NOOPS: &[(&str, Guard, &str)] = &[
         "shows or hides the engine's loading movie (by name and its callers); the host has no loading movie",
     ),
     (
+        "WillowGame.WillowPopulationPoint.InitializeRBPhys",
+        Guard::Always,
+        "makes the rigid bodies of the spawner's built body (by name; the pickup ruling R3 of \
+         NATIVE_L5_LOOT_TOSS_AND_PICKUP_SPAWN.md answers the pickups' set-up the same way); the host keeps no \
+         rigid-body physics layer, so no body is made",
+    ),
+    (
+        "WillowGame.Perch.InitializeRBPhys",
+        Guard::Always,
+        "makes the rigid bodies of the perch's built body (by name); the host keeps no rigid-body physics layer",
+    ),
+    (
+        "WillowGame.WillowInteractiveObject.TerminateRBPhys",
+        Guard::Always,
+        "removes the object's rigid bodies (by name); the host keeps no rigid-body physics layer, so there are none",
+    ),
+    (
         "WillowGame.WillowItem.CacheItemCard",
         Guard::Always,
         "builds the item's card data for the pickup and inventory item cards (by name and its callers); the host does \

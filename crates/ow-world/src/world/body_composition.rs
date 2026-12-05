@@ -8,7 +8,9 @@
 //!
 //! **Scope** (the note's section 7): the pawn wrapper only, mode 0, the pawn's own `InstanceDataState` and
 //! `ReplicatedInstanceDataState` as the destinations; the owner is a `WillowPawn`, so it has the replayer
-//! (`PostInitBodyComposition`). The script native, for the other callers, is `NotYet { NotPorted }` ([`SCRIPT_CALL`]).
+//! (`PostInitBodyComposition`). The script native, for the other callers, is `NotYet { NotPorted }` ([`SCRIPT_CALL`]),
+//! except (BL2_MMO fork, decision 2026-12-05-05) for the owners whose destinations are fields of their own
+//! ([`OWN_FIELD_OWNERS`]), which take the same build with no replayer (they do not implement it).
 //!
 //! **Hub rulings** (2026-11-19):
 //! 1. a component made from a template counts as valid (the validity check is not modelled);
@@ -533,6 +535,8 @@ pub struct Plan {
     made: Vec<Made>,
     authority: bool,
     entry_struct: StructId,
+    set_name: &'static str,
+    replicated_in: Option<&'static str>,
 }
 
 /// The call's inputs.
@@ -542,6 +546,12 @@ pub struct Inputs {
     pub set: Value,
     pub replicated: Value,
     pub mode: u8,
+    /// The owner's field the instance-data set is written to: [`SET`] for a pawn, `InstanceState` for the script
+    /// callers that name it so (BL2_MMO fork).
+    pub set_name: &'static str,
+    /// The owner's struct field that holds the replicated state as its `ReplicatedInstanceDataState` member, or None
+    /// when the owner holds it directly (BL2_MMO fork: `WillowInteractiveObject` keeps it in `ReplicatedState`).
+    pub replicated_in: Option<&'static str>,
 }
 
 /// The two destinations (the pawn's own properties).
@@ -885,9 +895,12 @@ pub fn plan(vm: &Vm, i: &Inputs) -> Result<Option<Plan>, VmError> {
         return Err(not_read(MENU_MODES));
     }
     let owner_class = vm.space.heap.get(owner)?.class;
-    for name in [SET, REPLICATED, "Components"] {
+    for name in [i.set_name, i.replicated_in.unwrap_or(REPLICATED), "Components"] {
         require_prop(vm, owner_class, name)?;
     }
+    // The replayer (section 2, step 4): only an owner that implements `IBodyCompositionInstance` (a `WillowPawn` does)
+    // gets the PostInitBodyComposition writes (BL2_MMO fork, for the script callers' owners).
+    let replayer = has_replayer(vm, owner_class);
     if authority {
         require_prop(vm, owner_class, "bNetDirty")?;
         require_prop(vm, owner_class, "bForceNetUpdate")?;
@@ -1029,8 +1042,12 @@ pub fn plan(vm: &Vm, i: &Inputs) -> Result<Option<Plan>, VmError> {
                     }
                     _ => None,
                 };
-                // The pawn's PostInitBodyComposition (section 4.5), mode 0.
+                // The pawn's PostInitBodyComposition (section 4.5), mode 0; none for an owner without the replayer.
                 let mut post = PostInit::default();
+                if !replayer {
+                    made.push(Made::Component { template, class, collision, post, socket: socket_attach, link });
+                    continue;
+                }
                 // A pawn field the hook releases first (a detach and a global list): the hub's release ruling (lane
                 // IMPL-MAYA-PAWN-FROM-ARCHETYPE, NATIVE_MAYA_PAWN_SPAWN_SOURCE.md section 6.3, following the game;
                 // narrowed by review of #766, item 1, after NATIVE_INITIALIZE_BODY_COMPOSITION.md section 4.5's "or
@@ -1110,7 +1127,7 @@ pub fn plan(vm: &Vm, i: &Inputs) -> Result<Option<Plan>, VmError> {
     if made.iter().any(|m| matches!(m, Made::Component { .. })) {
         crate::actors::record_ready(vm)?;
     }
-    Ok(Some(Plan { attachments, made, authority, entry_struct }))
+    Ok(Some(Plan { attachments, made, authority, entry_struct, set_name: i.set_name, replicated_in: i.replicated_in }))
 }
 
 
@@ -1153,11 +1170,11 @@ fn writes(vm: &mut Vm, owner: ObjRef, set: Value, replicated: Value, plan: &Plan
             Made::Switch { .. } => {
                 let mut e = a.data.clone();
                 set_field(vm, &mut e, "Float", Value::Float(0.0), "InstanceDataUnion")?;
-                append(vm, owner, &mut set, e)?;
+                append(vm, owner, plan.set_name, &mut set, e)?;
             }
             Made::Custom => {
                 let e = entry_from(vm, plan, &a.data, &["Name", "Type", "BodyCompositionIndex"])?;
-                append(vm, owner, &mut set, e)?;
+                append(vm, owner, plan.set_name, &mut set, e)?;
             }
             Made::Component { template, class, collision, post, socket, link } => {
                 let made = make_component(vm, owner, *template)?;
@@ -1168,7 +1185,7 @@ fn writes(vm: &mut Vm, owner: ObjRef, set: Value, replicated: Value, plan: &Plan
                 let mut cd = field(vm, &e, "ComponentData", "InstanceDataUnion")?;
                 set_field(vm, &mut cd, "Component", Value::Object(Some(made)), "ComponentData")?;
                 set_field(vm, &mut e, "ComponentData", cd, "InstanceDataUnion")?;
-                append(vm, owner, &mut set, e)?;
+                append(vm, owner, plan.set_name, &mut set, e)?;
                 if is_a(vm, *class, PRIMITIVE) {
                     let (on, off, owner_on) = collision_flags(*collision);
                     for f in on {
@@ -1236,7 +1253,7 @@ fn writes(vm: &mut Vm, owner: ObjRef, set: Value, replicated: Value, plan: &Plan
         let mut rep = replicated;
         set_field(vm, &mut rep, "SwitchStateBitField", Value::Int(bits as i32), "ReplicatedInstanceDataState")?;
         set_field(vm, &mut rep, "ActiveSwitchValues", Value::Int(values as i32), "ReplicatedInstanceDataState")?;
-        write_prop(vm, owner, REPLICATED, rep)?;
+        write_replicated(vm, owner, plan.replicated_in, rep)?;
         write_prop(vm, owner, "bNetDirty", Value::Bool(true))?;
         write_prop(vm, owner, "bForceNetUpdate", Value::Bool(true))?;
     }
@@ -1323,12 +1340,34 @@ fn write_prop(vm: &mut Vm, o: ObjRef, name: &str, v: Value) -> Result<(), VmErro
     Ok(())
 }
 
-fn append(vm: &mut Vm, owner: ObjRef, set: &mut Value, entry: Value) -> Result<(), VmError> {
+/// The owner's replicated state: its own field, or the member of struct field `outer`.
+fn read_replicated(vm: &Vm, owner: ObjRef, outer: Option<&str>) -> Result<Option<Value>, VmError> {
+    match outer {
+        None => read_prop(vm, owner, REPLICATED),
+        Some(o) => match read_prop(vm, owner, o)? {
+            Some(v) => Ok(Some(field(vm, &v, REPLICATED, o)?)),
+            None => Ok(None),
+        },
+    }
+}
+
+fn write_replicated(vm: &mut Vm, owner: ObjRef, outer: Option<&str>, rep: Value) -> Result<(), VmError> {
+    match outer {
+        None => write_prop(vm, owner, REPLICATED, rep),
+        Some(o) => {
+            let mut v = read_prop(vm, owner, o)?.ok_or_else(|| script(format!("the owner has no {o}")))?;
+            set_field(vm, &mut v, REPLICATED, rep, o)?;
+            write_prop(vm, owner, o, v)
+        }
+    }
+}
+
+fn append(vm: &mut Vm, owner: ObjRef, set_name: &str, set: &mut Value, entry: Value) -> Result<(), VmError> {
     let mut data = field(vm, set, "Data", "InstanceDataSet")?;
     let items = data.array_mut().ok_or_else(|| script("InstanceDataSet.Data is not an array".into()))?;
     items.push(entry);
     set_field(vm, set, "Data", data, "InstanceDataSet")?;
-    write_prop(vm, owner, SET, set.clone())
+    write_prop(vm, owner, set_name, set.clone())
 }
 
 /// A new component from `template`, its outer the owner, its properties the template's (the template is loaded
@@ -1370,10 +1409,76 @@ fn attach_to_actor(vm: &mut Vm, owner: ObjRef, component: ObjRef) -> Result<(), 
     Ok(())
 }
 
-/// The script native, for callers outside the pawn wrapper (nested or local destinations): outside the note's
-/// contract, `NotYet { NotPorted }`.
-fn native(_c: &mut NativeCall<'_>) -> Result<Value, VmError> {
-    Err(NotYet::not_ported(SCRIPT_CALL, RECORD).into())
+/// Whether owner class `class` has the replayer: a `WillowPawn`, or a class implementing `IBodyCompositionInstance`
+/// (looked for in the three packages that could declare it; none found reads as not implemented).
+fn has_replayer(vm: &Vm, class: ClassId) -> bool {
+    if is_a(vm, class, "WillowGame.WillowPawn") {
+        return true;
+    }
+    ["WillowGame.IBodyCompositionInstance", "GearboxFramework.IBodyCompositionInstance", "Engine.IBodyCompositionInstance"]
+        .iter()
+        .filter_map(|p| vm.space.classes.by_path(p))
+        .any(|i| vm.implements_read_only(class, i).ok().flatten() == Some(true))
+}
+
+/// The script callers whose destinations are fields of the owner, mode 0 (the note's section 1): `Perch.InitBody`,
+/// `WillowPopulationPoint.PostBeginPlay` and `WillowVehicle.PostBeginPlay` (their own fields), and
+/// `WillowInteractiveObject.InitializeFromDefinition` (its replicated state the `ReplicatedState` struct's member).
+pub const OWN_FIELD_OWNERS: [&str; 4] =
+    ["WillowGame.Perch", "WillowGame.WillowPopulationPoint", "WillowGame.WillowVehicle", "WillowGame.WillowInteractiveObject"];
+
+/// The script native (BL2_MMO fork). For an owner of [`OWN_FIELD_OWNERS`] in mode 0 whose two arguments are its own
+/// fields' current values, the destinations are those fields, so the pawn wrapper's build runs on them (with no
+/// replayer unless the owner has one), and the two out arguments are then set from the fields, so the VM's copy back
+/// writes what the build wrote. Any other call (a nested or local destination: `WillowInteractiveObject`, the menu
+/// stand-ins) stays `NotYet { NotPorted }`, the hub's ruling. UNVERIFIED in game.
+pub fn native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let not_ported = || -> VmError { NotYet::not_ported(SCRIPT_CALL, RECORD).into() };
+    let (Ok(Value::Object(owner)), Ok(composition), Ok(set), Ok(replicated)) = (c.arg(0).cloned(), c.arg(1).cloned(), c.arg(2).cloned(), c.arg(3).cloned()) else {
+        return Err(not_ported());
+    };
+    let Some(owner) = owner else { return Ok(Value::None) };
+    let mode = match c.arg(4) {
+        Ok(Value::Byte(b)) => *b,
+        Ok(Value::Int(i)) => *i as u8,
+        _ => 0,
+    };
+    let class = c.vm.space.heap.get(owner)?.class;
+    if mode != 0 || !OWN_FIELD_OWNERS.iter().any(|p| is_a(c.vm, class, p)) {
+        return Err(not_ported());
+    }
+    // The destination: the owner's own set field (`InstanceDataState`, or `InstanceState` as population points and
+    // perches name it) holding the argument's value, and its `ReplicatedInstanceDataState` likewise.
+    let mut set_name = None;
+    for name in [SET, "InstanceState"] {
+        if c.vm.space.prop(class, name).is_some() && read_prop(c.vm, owner, name)?.as_ref() == Some(&set) {
+            set_name = Some(name);
+            break;
+        }
+    }
+    let Some(set_name) = set_name else { return Err(not_ported()) };
+    // The replicated state: the owner's own field, or its `ReplicatedState` struct's member (the interactive object).
+    let mut replicated_in = None;
+    let mut found = false;
+    for outer in [None, Some("ReplicatedState")] {
+        let declared = c.vm.space.prop(class, outer.unwrap_or(REPLICATED)).is_some();
+        if declared && read_replicated(c.vm, owner, outer).ok().flatten().as_ref() == Some(&replicated) {
+            replicated_in = outer;
+            found = true;
+            break;
+        }
+    }
+    if !found {
+        return Err(not_ported());
+    }
+    build(c.vm, Inputs { owner: Some(owner), composition, set, replicated, mode, set_name, replicated_in })?;
+    if let Some(v) = read_prop(c.vm, owner, set_name)? {
+        c.set_out(2, v)?;
+    }
+    if let Some(v) = read_replicated(c.vm, owner, replicated_in)? {
+        c.set_out(3, v)?;
+    }
+    Ok(Value::None)
 }
 
 /// Binds the script native (Off only; the caller checks the mode). A key bound first keeps its binding.

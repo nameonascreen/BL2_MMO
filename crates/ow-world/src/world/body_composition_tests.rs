@@ -1232,6 +1232,8 @@ fn the_packing_fields_are_probed_before_any_write() {
         set: prop(&e.vm, p, "InstanceDataState"),
         replicated: e.vm.space.classes.struct_defaults(short).unwrap(),
         mode: 0,
+        set_name: SET,
+        replicated_in: None,
     };
     let before = Counters::read(&e.vm);
     let err = build(&mut e.vm, inputs).unwrap_err();
@@ -1311,7 +1313,8 @@ fn a_refusal_after_a_write_is_marked() {
     assert_eq!(n.record, RECORD);
 }
 
-/// The script native, for callers outside the pawn wrapper: `NotYet { NotPorted }`.
+/// The script native, for a call that is not an own-field owner's (here one with no arguments): `NotYet { NotPorted }`
+/// (BL2_MMO fork: the own-field owners are built, the rest keep the hub's ruling).
 #[test]
 fn the_script_native_is_not_ported() {
     let mut e = env();

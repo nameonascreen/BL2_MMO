@@ -204,6 +204,8 @@ pub fn initialize_pawn_meshes(c: &mut NativeCall<'_>) -> Result<Value, VmError> 
         set: read(crate::world::body_composition::SET)?,
         replicated: read(crate::world::body_composition::REPLICATED)?,
         mode: 0,
+        set_name: crate::world::body_composition::SET,
+        replicated_in: None,
     };
     // BL2_MMO fork: under the host's fork switch, a second call for a pawn whose composition was built from this same
     // BodyClass is a counted no-op (`crate::fork_spawn::BuiltBodies`), not upstream's rebuild refusal: the same

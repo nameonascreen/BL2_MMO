@@ -13,11 +13,10 @@
 //! `ow-world`'s refusal. **A port answer, UNVERIFIED**: the real build (modes 4 and 5, the stand-in's mesh hook) has
 //! no analyst note yet; it is needed once the menus' 3D scene is drawn.
 
-use ow_core::NotYet;
 use ow_object::value::Value;
 use ow_vm::api::{NativeCall, Vm};
 use ow_vm::error::VmError;
-use ow_world::world::body_composition::{FUNCTION, RECORD, SCRIPT_CALL};
+use ow_world::world::body_composition::FUNCTION;
 
 /// The stand-in's class.
 pub const STAND_IN: &str = "WillowGame.PlayerStandIn";
@@ -49,7 +48,8 @@ fn initialize_body_composition(c: &mut NativeCall<'_>) -> Result<Value, VmError>
         _ => false,
     };
     if !is_stand_in {
-        return Err(NotYet::not_ported(SCRIPT_CALL, RECORD).into());
+        // Every other caller goes to `ow-world`'s script native (the own-field owners; the rest stay NotYet there).
+        return ow_world::world::body_composition::native(c);
     }
     if let Some(s) = c.vm.service::<StandIns>() {
         *s.borrow_mut().counts.entry("a menu stand-in's body not built (no 3D menu scene is drawn)".to_string()).or_insert(0) += 1;
