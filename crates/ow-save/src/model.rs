@@ -22,6 +22,13 @@ use crate::proto::Message;
 // - 11: `ResourceData`, one message per resource: 1 the resource path, 2 its pool definition path, 3 `Amount` (a
 //   32-bit float), 4 `UpgradeLevel`;
 // - 13: `InventorySlotData`: 1 `InventorySlotMax_Misc`, 2 `WeaponReadyMax`, 3 `NumQuickSlotsFlourished`.
+// - 18: `MissionPlaythroughs`, one message per playthrough in order (no playthrough number field): 2
+//   `ActiveMission` (a mission path, or empty), 3 one `MissionData` entry per mission: 1 the mission path, 2 `Status`,
+//   5 `ObjectivesProgress` (packed varints, one per `ObjectiveDefs` entry), 6 the active objective set as an index
+//   into `ObjectiveSetDefs` (a completed mission names its last set), 11 `GameStage`; 8 and 10 read as
+//   `bNeedsRewards` and `bHeardKickoff` (UNVERIFIED pairing: 8 is 0 on every mission, 10 is 1 on about half), 3 and 4
+//   are 0 on every mission (taken as DLC fields, kept as they are).
+pub const MISSION_PLAYTHROUGHS: u32 = 18;
 pub const CURRENCY_ON_HAND: u32 = 6;
 pub const SKILL_DATA: u32 = 8;
 pub const RESOURCE_DATA: u32 = 11;

@@ -648,6 +648,280 @@ fn deliver_skill_tree_loads(vm: &mut Vm) -> Result<(), VmError> {
     Ok(())
 }
 
+// ------------------------------------------------------------------------------------------------- missions
+//
+// `MissionTracker.InitializeWorldMissionState(MissionList, FilteredMissions, WPC)` (NATIVE_SAVE_LOAD.md, BL2_MMO fork;
+// every rule UNVERIFIED in game), the steps ported:
+// 2. every record reset (status NotStarted, empty progress, no sets, flags cleared, `bFiltered` for a filtered
+//    definition), each definition's `bGameStageLocked` cleared and `GameStage` zeroed;
+// 3. `DependentMissions` emptied, `bDataValidated` set;
+// 4. the saved list applied in order: an entry whose definition is None or has no record is skipped; its progress must
+//    have one value per `ObjectiveDefs` entry (a Failed entry with empty progress passes too); a definition whose
+//    `Dependencies` have a record that is not initialised and Complete is deferred into `DependentMissions`, and so is
+//    one with an `ObjectiveDependency` whose owner's record is not initialised and Complete (a narrowing of the
+//    record's objective rule, which asks only for that objective: UNVERIFIED shortcut); an owner that is not a mission
+//    drops the entry;
+// 5. the apply: the definition locked at the entry's `GameStage`; status, progress, active set, sub-sets and
+//    `bHeardKickoff` copied; the record initialised; then the deferred entries tried again until none applies. The
+//    record's forward-step rule for a record already applied in this call is kept;
+// 7. every record initialised. True.
+// Not ported, counted in the run report: the activation part of the apply for Active and RequiredObjectivesComplete
+// missions (objective stat listeners, the mission weapon, starting the first set), the tracked-objective refresh,
+// re-evaluation and blocking (step 5's tail); step 6's controller helper; step 7's region stage lowering; step 8's
+// behavior replay and step 9's observer notification.
+
+/// Builds tracker `me`'s `MissionList` once (upstream's `ow_mission::mission_list::build`), on its first use.
+fn ensure_mission_list(vm: &mut Vm, me: ObjRef) -> Result<(), VmError> {
+    if vm.service::<BuiltMissionLists>().is_none() {
+        vm.add_service(BuiltMissionLists::default())?;
+    }
+    let cell = vm
+        .service::<BuiltMissionLists>()
+        .ok_or_else(|| VmError::Script { function: "GetAllMissions".into(), message: "no list service".into() })?;
+    if !cell.borrow().0.contains(&me) {
+        cell.borrow_mut().0.insert(me);
+        let mut ran = false;
+        ow_mission::mission_list::build(vm, me, &mut ran)?;
+    }
+    Ok(())
+}
+
+fn mission_status_rank(status: u8) -> u8 {
+    status
+}
+
+fn struct_field(vm: &Vm, v: &Value, name: &str) -> Option<Value> {
+    let s = v.as_struct()?;
+    let layout = vm.space.classes.struct_layout(s.ty)?;
+    let (slot, _) = layout.fields().find(|(_, d)| vm.space.names.text(d.name).eq_ignore_ascii_case(name))?;
+    s.fields.get(slot as usize).cloned()
+}
+
+fn struct_with(vm: &Vm, v: &Value, values: &[(&str, Value)]) -> Value {
+    let Some(s) = v.as_struct() else { return v.clone() };
+    let Some(layout) = vm.space.classes.struct_layout(s.ty) else { return v.clone() };
+    let mut fields = s.fields.clone();
+    for (name, x) in values {
+        if let Some((slot, _)) = layout.fields().find(|(_, d)| vm.space.names.text(d.name).eq_ignore_ascii_case(name))
+            && let Some(f) = fields.get_mut(slot as usize)
+        {
+            *f = x.clone();
+        }
+    }
+    Value::structure(s.ty, fields)
+}
+
+fn obj_value(v: Option<Value>) -> Option<ObjRef> {
+    match v {
+        Some(Value::Object(o)) => o,
+        _ => None,
+    }
+}
+
+fn prop_value(vm: &Vm, o: ObjRef, name: &str) -> Option<Value> {
+    let class = vm.space.heap.get(o).ok()?.class;
+    let p = vm.space.prop(class, name)?;
+    vm.space.read(o, PropAddr::scalar(p)).ok().cloned()
+}
+
+fn set_prop(vm: &mut Vm, o: ObjRef, name: &str, v: Value) -> Result<(), VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    if let Some(p) = vm.space.prop(class, name) {
+        vm.space.write(o, PropAddr::scalar(p), v)?;
+    }
+    Ok(())
+}
+
+fn byte_of(v: Option<Value>) -> u8 {
+    match v {
+        Some(Value::Byte(b)) => b,
+        Some(Value::Int(i)) => i as u8,
+        _ => 0,
+    }
+}
+
+fn count_note(vm: &mut Vm, what: &str) {
+    super::saves::note(vm, what);
+}
+
+fn initialize_world_mission_state(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    const COMPLETE: u8 = 4;
+    const FAILED: u8 = 5;
+    let Some(me) = c.this else { return Ok(Value::Bool(false)) };
+    let saved: Vec<Value> = match c.arg(0)? {
+        Value::Array(a) => a.to_vec(),
+        _ => Vec::new(),
+    };
+    let filtered: Vec<ObjRef> = match c.arg(1)? {
+        Value::Array(a) => a.iter().filter_map(|v| if let Value::Object(Some(o)) = v { Some(*o) } else { None }).collect(),
+        _ => Vec::new(),
+    };
+    let vm = &mut *c.vm;
+    // The list is built on first use (`GetAllMissions` above); a save restored before any such call builds it here,
+    // since the restore needs one record per mission (the record's step 4 reads the list). When the game's build runs
+    // is low confidence in NATIVE_MISSION_LIST_BUILD.md: UNVERIFIED.
+    ensure_mission_list(vm, me)?;
+    let Some(Value::Array(list)) = prop_value(vm, me, "MissionList") else { return Ok(Value::Bool(true)) };
+    // 2. The reset.
+    let mut records: Vec<Value> = Vec::with_capacity(list.len());
+    let mut defs: Vec<Option<ObjRef>> = Vec::with_capacity(list.len());
+    for r in list.iter() {
+        let Value::Struct(sv) = r else {
+            records.push(r.clone());
+            defs.push(None);
+            continue;
+        };
+        let Value::Struct(zero) = vm.space.classes.zero_value(&ow_object::layout::PropKind::Struct(sv.ty)) else { continue };
+        let def = obj_value(struct_field(vm, r, "MissionDef"));
+        let fresh = struct_with(vm, &Value::Struct(zero), &[
+            ("MissionDef", Value::Object(def)),
+            ("bFiltered", Value::Bool(def.is_some_and(|d| filtered.contains(&d)))),
+        ]);
+        records.push(fresh);
+        defs.push(def);
+    }
+    for d in defs.iter().flatten() {
+        set_prop(vm, *d, "bGameStageLocked", Value::Bool(false))?;
+        set_prop(vm, *d, "GameStage", Value::Int(0))?;
+    }
+    // 3.
+    set_prop(vm, me, "bDataValidated", Value::Bool(true))?;
+    let mut deferred: Vec<Value> = Vec::new();
+    let mut applied = 0usize;
+    let mut activation_skipped = 0usize;
+    let index_of = |defs: &[Option<ObjRef>], d: ObjRef| defs.iter().position(|x| *x == Some(d));
+    let complete = |vm: &Vm, records: &[Value], defs: &[Option<ObjRef>], d: ObjRef| -> Option<bool> {
+        let i = defs.iter().position(|x| *x == Some(d))?;
+        Some(
+            matches!(struct_field(vm, &records[i], "bInitialized"), Some(Value::Bool(true)))
+                && byte_of(struct_field(vm, &records[i], "Status")) == COMPLETE,
+        )
+    };
+    // Whether `entry` can be applied now: Some(true) apply, Some(false) defer, None drop.
+    let ready = |vm: &mut Vm, records: &[Value], defs: &[Option<ObjRef>], def: ObjRef| -> Option<bool> {
+        let _ = vm.defs.ensure_loaded(&mut vm.space, def);
+        if let Some(Value::Array(deps)) = prop_value(vm, def, "Dependencies") {
+            for dep in deps.iter() {
+                if let Value::Object(Some(d)) = dep
+                    && complete(vm, records, defs, *d) == Some(false)
+                {
+                    return Some(false);
+                }
+            }
+        }
+        if let Some(dep) = prop_value(vm, def, "ObjectiveDependency")
+            && let Some(objective) = obj_value(struct_field(vm, &dep, "Objective"))
+        {
+            let _ = vm.defs.ensure_loaded(&mut vm.space, objective);
+            let owner = vm.space.heap.get(objective).ok().and_then(|o| o.outer);
+            let mission_class = vm.space.classes.by_path("WillowGame.MissionDefinition");
+            let owner = owner.filter(|o| {
+                let class = vm.space.heap.get(*o).map(|x| x.class).ok();
+                matches!((class, mission_class), (Some(c), Some(m)) if vm.space.classes.is_child_of(c, m))
+            });
+            let Some(owner) = owner else { return None };
+            if complete(vm, records, defs, owner) != Some(true) {
+                return Some(false);
+            }
+        }
+        Some(true)
+    };
+    let apply = |vm: &mut Vm, records: &mut [Value], defs: &[Option<ObjRef>], entry: &Value, def: ObjRef, skipped: &mut usize| -> Result<bool, VmError> {
+        let Some(i) = defs.iter().position(|x| *x == Some(def)) else { return Ok(false) };
+        let status = byte_of(struct_field(vm, entry, "Status"));
+        let already = matches!(struct_field(vm, &records[i], "bInitialized"), Some(Value::Bool(true)));
+        if already {
+            let now = byte_of(struct_field(vm, &records[i], "Status"));
+            let forward = match now {
+                0 | FAILED => true,
+                COMPLETE => false,
+                _ => mission_status_rank(status) >= mission_status_rank(now),
+            };
+            if !forward {
+                return Ok(false);
+            }
+        }
+        let stage = struct_field(vm, entry, "GameStage").unwrap_or(Value::Int(0));
+        set_prop(vm, def, "bGameStageLocked", Value::Bool(true))?;
+        set_prop(vm, def, "GameStage", stage)?;
+        let mut values: Vec<(&str, Value)> = vec![("bInitialized", Value::Bool(true))];
+        for name in ["Status", "ObjectivesProgress", "ActiveObjectiveSet", "SubObjectiveSets", "bHeardKickoff"] {
+            if let Some(v) = struct_field(vm, entry, name) {
+                values.push((name, v));
+            }
+        }
+        records[i] = struct_with(vm, &records[i], &values);
+        if status == 1 || status == 2 {
+            *skipped += 1;
+        }
+        Ok(true)
+    };
+    for entry in &saved {
+        let Some(def) = obj_value(struct_field(vm, entry, "MissionDef")) else { continue };
+        if index_of(&defs, def).is_none() {
+            continue;
+        }
+        let _ = vm.defs.ensure_loaded(&mut vm.space, def);
+        let objectives = match prop_value(vm, def, "ObjectiveDefs") {
+            Some(Value::Array(a)) => a.len(),
+            _ => 0,
+        };
+        let progress = match struct_field(vm, entry, "ObjectivesProgress") {
+            Some(Value::Array(a)) => a.len(),
+            _ => 0,
+        };
+        let status = byte_of(struct_field(vm, entry, "Status"));
+        if progress != objectives && !(status == FAILED && progress == 0) {
+            continue;
+        }
+        match ready(vm, &records, &defs, def) {
+            None => continue,
+            Some(false) => {
+                deferred.push(entry.clone());
+                continue;
+            }
+            Some(true) => {}
+        }
+        if apply(vm, &mut records, &defs, entry, def, &mut activation_skipped)? {
+            applied += 1;
+            // The dependent pass: retry the deferred entries until none applies.
+            loop {
+                let mut progressed = false;
+                let mut keep = Vec::new();
+                for d in std::mem::take(&mut deferred) {
+                    let Some(dd) = obj_value(struct_field(vm, &d, "MissionDef")) else { continue };
+                    match ready(vm, &records, &defs, dd) {
+                        Some(true) => {
+                            if apply(vm, &mut records, &defs, &d, dd, &mut activation_skipped)? {
+                                applied += 1;
+                                progressed = true;
+                            }
+                        }
+                        Some(false) => keep.push(d),
+                        None => {}
+                    }
+                }
+                deferred = keep;
+                if !progressed {
+                    break;
+                }
+            }
+        }
+    }
+    // 7. Every record initialised.
+    let records: Vec<Value> = records.iter().map(|r| struct_with(vm, r, &[("bInitialized", Value::Bool(true))])).collect();
+    set_prop(vm, me, "MissionList", Value::Array(std::rc::Rc::new(records)))?;
+    set_prop(vm, me, "DependentMissions", Value::Array(std::rc::Rc::new(deferred.clone())))?;
+    count_note(vm, &format!("missions restored from the save: {applied} applied, {} waiting on dependencies", deferred.len()));
+    if activation_skipped > 0 {
+        count_note(
+            vm,
+            &format!("missions restored as active without their activation (objective listeners, mission weapon, first set): {activation_skipped}"),
+        );
+    }
+    Ok(Value::Bool(true))
+}
+
 pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     use ow_combat::hit::bind_fn;
     bind_fn(vm, "Engine.Pawn.SetDesiredRotation", set_desired_rotation)?;
@@ -1063,65 +1337,9 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         }
         Ok(Value::Object(None))
     })?;
-    // MissionTracker.InitializeWorldMissionState(MissionList, FilteredMissions, WPC): NATIVE_SAVE_LOAD.md's record, the
-    // empty-list case only: every record reset to a zero record keeping its `MissionDef` (`bFiltered` set for a filtered
-    // definition), each definition's `bGameStageLocked` cleared and `GameStage` zeroed, `DependentMissions` emptied,
-    // `bDataValidated` set, every record `bInitialized`; true. Not done: the record's behavior replay and observer
-    // notifications (steps 8 and 9). A non-empty saved list (applying saved missions) is `NotYet { NotPorted }`.
-    // UNVERIFIED in game.
-    bind_fn(vm, "WillowGame.MissionTracker.InitializeWorldMissionState", |c| {
-        let Some(me) = c.this else { return Ok(Value::Bool(false)) };
-        if matches!(c.arg(0)?, Value::Array(a) if !a.is_empty()) {
-            return Err(ow_core::NotYet::not_ported("MissionTracker.InitializeWorldMissionState with saved missions", "docs/verification/NATIVE_SAVE_LOAD.md").into());
-        }
-        let filtered: Vec<ObjRef> = match c.arg(1)? {
-            Value::Array(a) => a.iter().filter_map(|v| if let Value::Object(Some(o)) = v { Some(*o) } else { None }).collect(),
-            _ => Vec::new(),
-        };
-        let class = c.vm.space.heap.get(me)?.class;
-        let Some(p) = c.vm.space.prop(class, "MissionList") else { return Ok(Value::Bool(true)) };
-        let Value::Array(list) = c.vm.space.read(me, PropAddr::scalar(p))?.clone() else { return Ok(Value::Bool(true)) };
-        let mut out = Vec::with_capacity(list.len());
-        let mut defs = Vec::new();
-        for r in list.iter() {
-            let Value::Struct(sv) = r else { out.push(r.clone()); continue };
-            let Some(layout) = c.vm.space.classes.struct_layout(sv.ty) else { out.push(r.clone()); continue };
-            let slot = |n: &str| layout.fields().find(|(_, d)| c.vm.space.names.text(d.name).eq_ignore_ascii_case(n)).map(|(i, _)| i as usize);
-            let Value::Struct(zero) = c.vm.space.classes.zero_value(&ow_object::layout::PropKind::Struct(sv.ty)) else { continue };
-            let mut fields = zero.fields.clone();
-            let def = slot("MissionDef").and_then(|i| sv.fields.get(i).cloned());
-            if let (Some(i), Some(d)) = (slot("MissionDef"), def.clone()) {
-                fields[i] = d;
-            }
-            if let (Some(i), Some(Value::Object(Some(d)))) = (slot("bFiltered"), &def) {
-                fields[i] = Value::Bool(filtered.contains(d));
-            }
-            if let Some(i) = slot("bInitialized") {
-                fields[i] = Value::Bool(true);
-            }
-            if let Some(Value::Object(Some(d))) = def {
-                defs.push(d);
-            }
-            out.push(Value::structure(sv.ty, fields));
-        }
-        c.vm.space.write(me, PropAddr::scalar(p), Value::Array(std::rc::Rc::new(out)))?;
-        for d in defs {
-            let dc = c.vm.space.heap.get(d)?.class;
-            if let Some(q) = c.vm.space.prop(dc, "bGameStageLocked") {
-                c.vm.space.write(d, PropAddr::scalar(q), Value::Bool(false))?;
-            }
-            if let Some(q) = c.vm.space.prop(dc, "GameStage") {
-                c.vm.space.write(d, PropAddr::scalar(q), Value::Int(0))?;
-            }
-        }
-        if let Some(q) = c.vm.space.prop(class, "DependentMissions") {
-            c.vm.space.write(me, PropAddr::scalar(q), Value::Array(std::rc::Rc::new(Vec::new())))?;
-        }
-        if let Some(q) = c.vm.space.prop(class, "bDataValidated") {
-            c.vm.space.write(me, PropAddr::scalar(q), Value::Bool(true))?;
-        }
-        Ok(Value::Bool(true))
-    })?;
+    // MissionTracker.InitializeWorldMissionState(MissionList, FilteredMissions, WPC): NATIVE_SAVE_LOAD.md's record
+    // (`initialize_world_mission_state` below).
+    bind_fn(vm, "WillowGame.MissionTracker.InitializeWorldMissionState", initialize_world_mission_state)?;
     // MissionTracker.SetActiveMission(Mission, bFromActivation, WPC): not read beyond NATIVE_MISSION_SCRIPT_BRIDGE.md's
     // table; the tracked mission (`ActiveMission`) becomes `Mission`. The kickoff record, the early-exit gate and the
     // `OnActiveMissionChanged` delegates are not modelled (UNVERIFIED stand-in; the host world has no mission bridge).
@@ -1396,6 +1614,12 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     // tree is delivered inside `InitPlayerSkillTree` (above), before the spawn applies the cached save, so no load is
     // waiting: nothing is done. UNVERIFIED stand-in (the body is not read).
     bind_fn(vm, "WillowGame.WillowPlayerController.NotifyReadyToLoadPendingSavegame", |_| Ok(Value::None))?;
+    // GBXDefinition.GetFullDefinitionName(): the definition's full object path (`Package.Group.Name`), by its name;
+    // the save stores definitions by exactly that path (UNVERIFIED that the native formats it the same way).
+    bind_fn(vm, "Engine.GBXDefinition.GetFullDefinitionName", |c| {
+        let Some(me) = c.this else { return Ok(Value::string("")) };
+        Ok(Value::string(&ow_vm::path_name::path_name(c.vm, me).unwrap_or_default()))
+    })?;
     // WillowPlayerReplicationInfo.IsRemotePlayer(): in a standalone world every player is local: false (outside one,
     // NotYet).
     bind_fn(vm, "WillowGame.WillowPlayerReplicationInfo.IsRemotePlayer", |c| standalone_only(c, "IsRemotePlayer", Value::Bool(false)))?;
@@ -1404,15 +1628,7 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     // order appended to the array (as upstream's bridge answers it).
     bind_fn(vm, "WillowGame.MissionTracker.GetAllMissions", |c| {
         let Some(me) = c.this else { return Ok(Value::None) };
-        if c.vm.service::<BuiltMissionLists>().is_none() {
-            c.vm.add_service(BuiltMissionLists::default())?;
-        }
-        let cell = c.vm.service::<BuiltMissionLists>().ok_or_else(|| VmError::Script { function: "GetAllMissions".into(), message: "no list service".into() })?;
-        if !cell.borrow().0.contains(&me) {
-            cell.borrow_mut().0.insert(me);
-            let mut ran = false;
-            ow_mission::mission_list::build(c.vm, me, &mut ran)?;
-        }
+        ensure_mission_list(c.vm, me)?;
         let mut out: Vec<Value> = match c.arg(0)? {
             Value::Array(a) => a.as_ref().clone(),
             _ => Vec::new(),

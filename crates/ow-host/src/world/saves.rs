@@ -430,7 +430,7 @@ fn make_save_game(vm: &mut Vm, path: PathBuf, m: Message, id: i32) -> Result<Obj
     // The loaded save is the controller's cached one from here: `FinishSaveGameLoad` reads it back through
     // `GetCachedSaveGame` without setting it (UNVERIFIED: that the native caches it is read from that use).
     svc.borrow_mut().cached.insert(id, save);
-    svc.borrow_mut().count("made a PlayerSaveGame from a save (level, class, name, skills, ammo, slots, money; not items, weapons or missions)");
+    svc.borrow_mut().count("made a PlayerSaveGame from a save (level, class, name, skills, missions, ammo, slots, money; not items or weapons)");
     Ok(save)
 }
 
@@ -547,6 +547,8 @@ fn load_progress(vm: &mut Vm, save: ObjRef, m: &Message) -> Result<(), VmError> 
         }
         write(vm, save, "ResourceData", Value::Array(std::rc::Rc::new(items)))?;
     }
+    // Missions.
+    load_missions(vm, save, m)?;
     // Inventory slots.
     if let Some(e) = m.message(f::INVENTORY_SLOT_DATA)
         && let Some(kind) = prop_kind(vm, save, "InventorySlotData")
@@ -561,6 +563,135 @@ fn load_progress(vm: &mut Vm, save: ObjRef, m: &Message) -> Result<(), VmError> 
         }
     }
     Ok(())
+}
+
+/// The element kind of the array field `field` of struct type `ty`.
+fn member_kind(vm: &Vm, ty: ow_object::ids::StructId, field: &str) -> Option<PropKind> {
+    let layout = vm.space.classes.struct_layout(ty)?;
+    layout.fields().find(|(_, d)| vm.space.names.text(d.name).eq_ignore_ascii_case(field)).map(|(_, d)| d.kind.clone())
+}
+
+fn packed_ints(w: Option<&Wire>) -> Vec<i32> {
+    let Some(Wire::Bytes(b)) = w else { return Vec::new() };
+    let mut at = 0;
+    let mut out = Vec::new();
+    while at < b.len() {
+        match ow_save::proto::read_varint(b, &mut at) {
+            Ok(v) => out.push(signed(v)),
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+fn array_objects(vm: &Vm, o: ObjRef, name: &str) -> Vec<Option<ObjRef>> {
+    match read(vm, o, name) {
+        Some(Value::Array(a)) => a.iter().map(|v| if let Value::Object(x) = v { *x } else { None }).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// `MissionPlaythroughs` from field 18 (`ow_save::model`).
+fn load_missions(vm: &mut Vm, save: ObjRef, m: &Message) -> Result<(), VmError> {
+    use ow_save::model as f;
+    let Some(kind @ PropKind::Array(_)) = prop_kind(vm, save, "MissionPlaythroughs") else { return Ok(()) };
+    let PropKind::Array(inner) = &kind else { return Ok(()) };
+    let PropKind::Struct(pt_ty) = **inner else { return Ok(()) };
+    let Some(PropKind::Array(md_inner)) = member_kind(vm, pt_ty, "MissionData") else { return Ok(()) };
+    let md_kind = PropKind::Array(md_inner);
+    let mut playthroughs = Vec::new();
+    for (index, w) in m.all(f::MISSION_PLAYTHROUGHS).cloned().collect::<Vec<_>>().into_iter().enumerate() {
+        let Wire::Bytes(b) = w else { continue };
+        let Ok(pt) = Message::parse(&b) else { continue };
+        let mut missions = Vec::new();
+        for mw in pt.all(3).cloned().collect::<Vec<_>>() {
+            let Wire::Bytes(mb) = mw else { continue };
+            let Ok(e) = Message::parse(&mb) else { continue };
+            let def = e.text(1).and_then(|p| find_object(vm, &p));
+            let Some(def) = def else {
+                service(vm)?.borrow_mut().partial.insert((save, f::MISSION_PLAYTHROUGHS));
+                continue;
+            };
+            let sets = array_objects(vm, def, "ObjectiveSetDefs");
+            let active = e.varint(6).and_then(|i| sets.get(i as usize).copied().flatten());
+            let progress: Vec<Value> = packed_ints(e.get(5)).into_iter().map(Value::Int).collect();
+            let vals = [
+                ("MissionDef", Value::Object(Some(def))),
+                ("Status", Value::Byte(e.varint(2).unwrap_or(0) as u8)),
+                ("ObjectivesProgress", Value::Array(std::rc::Rc::new(progress))),
+                ("ActiveObjectiveSet", Value::Object(active)),
+                ("GameStage", Value::Int(e.varint(11).map_or(0, signed))),
+                ("bNeedsRewards", Value::Bool(e.varint(8).unwrap_or(0) != 0)),
+                ("bHeardKickoff", Value::Bool(e.varint(10).unwrap_or(0) != 0)),
+            ];
+            if let Some(v) = build_struct(vm, &md_kind, &vals) {
+                missions.push(v);
+            }
+        }
+        let vals = [
+            ("PlayThroughNumber", Value::Int(index as i32)),
+            ("ActiveMission", Value::string(&pt.text(2).unwrap_or_default())),
+            ("MissionData", Value::Array(std::rc::Rc::new(missions))),
+        ];
+        if let Some(v) = build_struct(vm, &kind, &vals) {
+            playthroughs.push(v);
+        }
+    }
+    write(vm, save, "MissionPlaythroughs", Value::Array(std::rc::Rc::new(playthroughs)))?;
+    Ok(())
+}
+
+/// `MissionPlaythroughs` written back into field 18: each playthrough's message starts from the file's (its other
+/// fields kept), its `ActiveMission` and missions set; each mission entry starts from the file's entry for the same
+/// mission (its unread fields kept) with the read fields set. The field is replaced only when that changes it.
+fn write_missions(vm: &Vm, save: ObjRef, m: &mut Message) {
+    use ow_save::model as f;
+    let Some(Value::Array(pts)) = read(vm, save, "MissionPlaythroughs") else { return };
+    let old: Vec<Message> = m.all(f::MISSION_PLAYTHROUGHS).filter_map(|w| if let Wire::Bytes(b) = w { Message::parse(b).ok() } else { None }).collect();
+    let mut out = Vec::new();
+    for (i, pt) in pts.iter().enumerate() {
+        let mut msg = old.get(i).cloned().unwrap_or_default();
+        let old_entries: Vec<Message> = msg.all(3).filter_map(|w| if let Wire::Bytes(b) = w { Message::parse(b).ok() } else { None }).collect();
+        let active = match struct_get(vm, pt, "ActiveMission") {
+            Some(Value::Str(s)) => s.to_string(),
+            _ => String::new(),
+        };
+        msg.set(2, Wire::Bytes(active.into_bytes()));
+        let missions = match struct_get(vm, pt, "MissionData") {
+            Some(Value::Array(a)) => a.to_vec(),
+            _ => Vec::new(),
+        };
+        let mut entries = Vec::new();
+        for md in missions {
+            let Some(path) = path_of(vm, struct_get(vm, &md, "MissionDef")) else { return };
+            let mut e = old_entries.iter().find(|x| x.text(1).as_deref() == Some(path.as_str())).cloned().unwrap_or_default();
+            let def = match struct_get(vm, &md, "MissionDef") {
+                Some(Value::Object(Some(d))) => Some(d),
+                _ => None,
+            };
+            e.set(1, Wire::Bytes(path.into_bytes()));
+            e.set(2, wire_int(struct_get(vm, &md, "Status")));
+            let mut packed = Vec::new();
+            if let Some(Value::Array(p)) = struct_get(vm, &md, "ObjectivesProgress") {
+                for v in p.iter() {
+                    ow_save::proto::write_varint(&mut packed, as_int(Some(v.clone())).unwrap_or(0) as i64 as u64);
+                }
+            }
+            e.set(5, Wire::Bytes(packed));
+            let set_index = match (def, struct_get(vm, &md, "ActiveObjectiveSet")) {
+                (Some(d), Some(Value::Object(Some(set)))) => array_objects(vm, d, "ObjectiveSetDefs").iter().position(|x| *x == Some(set)),
+                _ => None,
+            };
+            e.set(6, Wire::Varint(set_index.unwrap_or(0) as u64));
+            e.set(8, Wire::Varint(u64::from(matches!(struct_get(vm, &md, "bNeedsRewards"), Some(Value::Bool(true))))));
+            e.set(10, Wire::Varint(u64::from(matches!(struct_get(vm, &md, "bHeardKickoff"), Some(Value::Bool(true))))));
+            e.set(11, wire_int(struct_get(vm, &md, "GameStage")));
+            entries.push(Wire::Bytes(e.encode()));
+        }
+        msg.set_all(3, entries);
+        out.push(Wire::Bytes(msg.encode()));
+    }
+    set_list_if_changed(m, f::MISSION_PLAYTHROUGHS, out);
 }
 
 fn path_of(vm: &Vm, o: Option<Value>) -> Option<String> {
@@ -628,6 +759,9 @@ fn write_progress(vm: &Vm, save: ObjRef, m: &mut Message) {
         if let Some(entries) = entries {
             set_list_if_changed(m, f::RESOURCE_DATA, entries);
         }
+    }
+    if !partial(f::MISSION_PLAYTHROUGHS) {
+        write_missions(vm, save, m);
     }
     if let Some(slots) = read(vm, save, "InventorySlotData") {
         let mut e = Message::default();
@@ -809,6 +943,15 @@ pub fn local_player_line(vm: &Vm) -> Option<String> {
         int(pri, "ExpLevel"),
         int(pri, "GeneralSkillPoints")
     ))
+}
+
+/// Counts `what` in the saves report (for the natives the save load reaches outside this module).
+pub fn note(vm: &Vm, what: &str) {
+    if let Some(s) = vm.service::<Saves>()
+        && let Ok(mut s) = s.try_borrow_mut()
+    {
+        s.count(what.to_string());
+    }
 }
 
 /// The environment variable a travel's new process gets the loaded character's save file in (`travel::relaunch`).

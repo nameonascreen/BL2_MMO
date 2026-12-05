@@ -59,3 +59,17 @@ on a real save. Also ported: `PlayerSkillTree.GetSkillState` / `GetBranchState` 
 that may change a skill's state first is not run). The ammo pools' "current value changed" hook is taken as empty
 like the experience pool's (UNVERIFIED). Not working yet: the Mechromancer's class set-up stops in upstream's
 `ApplyCharacterClassStartingValues` (a pool that names one resource twice).
+
+**Later still: missions.** Field 18 (`MissionPlaythroughs`: per playthrough the mission list, each entry's definition
+path, status, objective progress, active set and game stage) is read into the `PlayerSaveGame` and written back merged
+with the original entries, only when changed. `GBXDefinition.GetFullDefinitionName` answers the object path (the form
+the save stores). `MissionTracker.InitializeWorldMissionState` with a saved list now restores it, per
+NATIVE_SAVE_LOAD.md steps 2-5 and 7: records reset, each entry checked (progress length against `ObjectiveDefs`, or
+Failed with none), entries whose `Dependencies` are not all Complete deferred into `DependentMissions` and retried after
+each apply, the definition locked at the saved game stage, the record's fields copied. Shortcuts, UNVERIFIED: an
+`ObjectiveDependency` waits for its owner mission to be Complete rather than for the one objective; the tracker's
+`MissionList` is built on first use by either this native or `GetAllMissions` (when the game builds it is low
+confidence). Not ported, counted in the run report: the activation of Active missions (objective listeners, the mission
+weapon, starting the first set), re-evaluation and blocking, the region stage lowering, the behavior replay and the
+observer notification. Seen headless on Save0006: 43 missions applied, none deferred, 3 restored as active without their
+activation, both in the lobby and in the map; the backup save still decodes byte-identical to the original.
