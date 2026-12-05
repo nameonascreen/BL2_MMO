@@ -498,6 +498,9 @@ pub struct Scene {
     /// By light component class path, first-seen order.
     pub lights: OrderedMap<String, LightCount>,
     pub terrains: OrderedMap<ExportKey, TerrainActor>,
+    /// Each level's root BSP model (its outer the persistent level), its polygons or why they did not read
+    /// ([`crate::bsp`], BL2_MMO fork).
+    pub bsp: OrderedMap<ExportKey, Result<crate::bsp::BspModel, String>>,
     /// By level index (into [`Scene::levels`]), for each level with any model export.
     pub models: OrderedMap<u32, LevelModels>,
     pub gaps: Vec<Gap>,
@@ -518,6 +521,7 @@ impl Scene {
             player_starts: OrderedMap::new(),
             lights: OrderedMap::new(),
             terrains: OrderedMap::new(),
+            bsp: OrderedMap::new(),
             models: OrderedMap::new(),
             gaps: Vec::new(),
         }
@@ -949,6 +953,16 @@ impl Loader<'_> {
                     .unwrap_or_default();
                 if class == "Engine.Model" {
                     m.models = m.models.saturating_add(1);
+                    let pkg = self.package(package);
+                    let outer = pkg.object(index)?.outer;
+                    let root = outer > 0
+                        && pkg.path_of(outer)? == "TheWorld.PersistentLevel"
+                        && self.class_of(package, outer)? == "Engine.Level";
+                    if root {
+                        let pkg = self.package(package);
+                        let read = crate::bsp::read_root_model(pkg, index).map_err(|e| e.to_string());
+                        self.scene.bsp.insert(key, read);
+                    }
                 } else {
                     m.components = m.components.saturating_add(1);
                 }

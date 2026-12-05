@@ -431,6 +431,8 @@ pub struct Batch {
 pub struct PlanStats {
     /// Terrain actors drawn as one untextured mesh each (BL2_MMO fork, [`terrain_mesh`]).
     pub terrain_meshes: usize,
+    /// Root BSP models drawn as one untextured mesh each (BL2_MMO fork, [`bsp_mesh`]).
+    pub bsp_meshes: usize,
     pub placements: usize,
     /// Hidden by their serialized flags.
     pub hidden: usize,
@@ -629,6 +631,37 @@ pub fn terrain_mesh(path: &str, field: &ow_assets::terrain::Heightfield) -> Opti
     let count = u32::try_from(indices.len()).ok()?;
     Some(MeshData {
         path: format!("{path} (terrain)"),
+        vertices,
+        indices,
+        sections: vec![SectionRange { first_index: 0, index_count: count }],
+        lightmap_uvs: false,
+    })
+}
+
+/// A root BSP model as one mesh in world space (BL2_MMO fork): each polygon's points as vertices with the plane's normal,
+/// its fan triangles reversed to the host's index convention (as `tools/bsp_decode.py` reverses them for its OBJ).
+/// UVs are zero (the texture axes are not applied). `None` for a model with no triangle or too many vertices.
+pub fn bsp_mesh(path: &str, model: &ow_assets::bsp::BspModel) -> Option<MeshData> {
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    for polygon in &model.polygons {
+        let base = u32::try_from(vertices.len()).ok()?;
+        let normal = [polygon.plane[0] as f32, polygon.plane[1] as f32, polygon.plane[2] as f32];
+        for p in &polygon.points {
+            vertices.push(Vertex { position: [p[0] as f32, p[1] as f32, p[2] as f32], normal, uv: [0.0, 0.0], lightmap_uv: [0.0, 0.0] });
+        }
+        for t in &polygon.triangles {
+            for &i in [t[0], t[2], t[1]].iter() {
+                indices.push(base + u32::try_from(i).ok()?);
+            }
+        }
+    }
+    if indices.is_empty() {
+        return None;
+    }
+    let count = u32::try_from(indices.len()).ok()?;
+    Some(MeshData {
+        path: path.to_string(),
         vertices,
         indices,
         sections: vec![SectionRange { first_index: 0, index_count: count }],
@@ -901,6 +934,19 @@ impl DrawPlan {
             let batch = BatchKey { mesh: mesh_id, section: 0, material: None, lighting: None, two_sided: true, mirrored: affine.mirrors() };
             batches.entry(batch).or_default().push(Instance::new(&affine));
             stats.terrain_meshes += 1;
+            stats.instances += 1;
+        }
+        // BSP (BL2_MMO fork, decision 2026-12-05-12): each root model is one mesh in world space, drawn untextured,
+        // opaque and lit, two-sided, like the terrain. Its materials, texture axes and light maps are not applied.
+        for (key, model) in scene.bsp.iter() {
+            let Ok(model) = model else { continue };
+            let Some(data) = bsp_mesh(&format!("BSP {}:{}", key.level, key.export), model) else { continue };
+            meshes.push(data);
+            let mesh_id = u32::try_from(meshes.len() - 1).unwrap_or(u32::MAX);
+            let batch = BatchKey { mesh: mesh_id, section: 0, material: None, lighting: None, two_sided: true, mirrored: false };
+            let Some(identity) = frame::Placement::default().affine() else { continue };
+            batches.entry(batch).or_default().push(Instance::new(&identity));
+            stats.bsp_meshes += 1;
             stats.instances += 1;
         }
         DrawPlan {

@@ -242,6 +242,14 @@ fn census_text(out: &mut String, c: &CollisionCensus) {
     for (reason, n) in c.terrains_refused.iter() {
         let _ = writeln!(out, "  terrain refused: {n} x {reason}");
     }
+    let _ = writeln!(
+        out,
+        "  BSP (BL2_MMO fork): {} root model(s) read, {} triangles placed as prisms",
+        c.bsp_models_read, c.bsp_triangles
+    );
+    for (reason, n) in c.bsp_refused.iter() {
+        let _ = writeln!(out, "  BSP refused: {n} x {reason}");
+    }
     let beyond = c
         .brushes_refused
         .get(super::collide::BrushError::OutOfBounds.to_string().as_str())

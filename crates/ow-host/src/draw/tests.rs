@@ -942,3 +942,20 @@ fn a_terrain_mesh_has_a_vertex_per_sample_and_two_triangles_per_cell() {
     let holes = ow_assets::terrain::Heightfield { flags: vec![1, 1, 1, 1, 1, 1], ..field };
     assert!(terrain_mesh("Toy.Terrain_1", &holes).is_none(), "no cell, no mesh");
 }
+
+/// BL2_MMO fork: a BSP mesh takes each polygon's points with the plane's normal and its fan triangles reversed to the
+/// host's index convention (invented values).
+#[test]
+fn a_bsp_mesh_reverses_each_fan_triangle() {
+    let polygon = ow_assets::bsp::Polygon {
+        points: vec![[0.0, 0.0, 5.0], [1.0, 0.0, 5.0], [1.0, 1.0, 5.0], [0.0, 1.0, 5.0]],
+        plane: [0.0, 0.0, 1.0, 5.0],
+        triangles: vec![[0, 1, 2], [0, 2, 3]],
+        material: 0,
+    };
+    let m = bsp_mesh("Toy BSP", &ow_assets::bsp::BspModel { polygons: vec![polygon.clone(), polygon] }).expect("a mesh");
+    assert_eq!(m.vertices.len(), 8);
+    assert_eq!(m.vertices[0].normal, [0.0, 0.0, 1.0]);
+    assert_eq!(m.indices, vec![0, 2, 1, 0, 3, 2, 4, 6, 5, 4, 7, 6]);
+    assert!(bsp_mesh("Empty", &ow_assets::bsp::BspModel { polygons: vec![] }).is_none());
+}

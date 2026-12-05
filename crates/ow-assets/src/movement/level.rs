@@ -15,10 +15,12 @@
 //!   matrix and scale, `frame::Affine::from_ue3_matrix`), then made a [`Brush`]. An affine map keeps a hull convex.
 //! - **Not yet** (each a census line, none replaced by a guess): a mesh with no body (the game's per-polygon
 //!   collision of such a mesh is not read; `prepare_level.py`'s two named triangle stand-ins are not applied),
-//!   BSP collision (`tools/bsp_decode.py` is not ported), and blocking
+//!   the BSP of volume-owned models, and blocking
 //!   volumes (`tools/collision_volumes.py` is not ported; their placement in the scene is not read either).
 //! - **Terrain** (BL2_MMO fork, decision 2026-12-05-10): each terrain actor's height field ([`crate::terrain`]); each
 //!   cell's two triangles become prisms [`TERRAIN_DEPTH`] deep. A terrain that does not read is a census line.
+//! - **BSP** (BL2_MMO fork, decision 2026-12-05-12): each level's root model ([`crate::bsp`]); each polygon's triangles
+//!   become prisms [`BSP_DEPTH`] deep behind the plane.
 
 use crate::collision::{BodyCollision, read_body_setup};
 use ow_core::{DetMap, NotYet};
@@ -35,6 +37,9 @@ use crate::scene::{MeshStatus, Pose, Scene};
 
 /// How far below a terrain triangle its collision prism reaches, uu (the host's own value, not the game's).
 pub const TERRAIN_DEPTH: f64 = 64.0;
+
+/// How far behind a BSP triangle's plane its collision prism reaches, uu (the host's own value, not the game's).
+pub const BSP_DEPTH: f64 = 16.0;
 
 /// The record a `NotYet` of this module names.
 pub const RECORD: &str = "docs/decisions/2026-11/2026-11-16-52-host-movement-and-collision-h4.md";
@@ -76,6 +81,10 @@ pub struct CollisionCensus {
     pub terrains_read: usize,
     pub terrain_cells: usize,
     pub terrains_refused: DetMap<String, usize>,
+    /// BSP (BL2_MMO fork, [`crate::bsp`]): root models read, their triangles placed as prisms, models refused by reason.
+    pub bsp_models_read: usize,
+    pub bsp_triangles: usize,
+    pub bsp_refused: DetMap<String, usize>,
     /// The parts no collision is read for yet.
     pub not_yet: Vec<(String, u64, NotYet)>,
 }
@@ -218,11 +227,43 @@ pub fn build(scene: &Scene, defs: &mut DefStore, space: &mut ObjectSpace) -> Lev
             }
         }
     }
-    let bsp: u64 = scene.models.values().map(|m| u64::from(m.models)).sum();
+    // BSP (BL2_MMO fork, decision 2026-12-05-12): each root model polygon's fan triangles, each made a prism that
+    // reaches BSP_DEPTH behind its plane (into the solid side the plane's normal faces away from). A stand-in shape: the
+    // game's BSP collision is not read. UNVERIFIED. Volume-owned models are not read.
+    for (key, model) in scene.bsp.iter() {
+        let model = match model {
+            Ok(m) => m,
+            Err(e) => {
+                bump(&mut census.bsp_refused, e.clone());
+                continue;
+            }
+        };
+        let level = scene.levels.get(key.level as usize).map(|l| l.name.clone()).unwrap_or_default();
+        census.bsp_models_read = census.bsp_models_read.saturating_add(1);
+        for polygon in &model.polygons {
+            let n = [polygon.plane[0], polygon.plane[1], polygon.plane[2]];
+            for t in &polygon.triangles {
+                census.bsp_triangles = census.bsp_triangles.saturating_add(1);
+                let top: Vec<V3> = t.iter().map(|&i| polygon.points[i]).collect();
+                let mut points = top.clone();
+                points.extend(top.iter().map(|p| [p[0] - n[0] * BSP_DEPTH, p[1] - n[1] * BSP_DEPTH, p[2] - n[2] * BSP_DEPTH]));
+                match Brush::from_hull(&points, &[], u32::MAX) {
+                    Ok(b) => {
+                        brushes.push(b);
+                        census.brushes = census.brushes.saturating_add(1);
+                        bump(&mut census.brushes_by_level, level.clone());
+                    }
+                    Err(e) => bump(&mut census.brushes_refused, format!("BSP: {e}")),
+                }
+            }
+        }
+    }
+    let volume_models: u64 =
+        scene.models.values().map(|m| u64::from(m.models)).sum::<u64>().saturating_sub(scene.bsp.len() as u64);
     census.not_yet.push((
-        "BSP collision (models)".into(),
-        bsp,
-        NotYet::not_ported("BSP collision (tools/bsp_decode.py)", RECORD),
+        "BSP collision of volume-owned models".into(),
+        volume_models,
+        NotYet::not_read("a volume-owned BSP model (its non-zero prefix)", RECORD),
     ));
     census.not_yet.push((
         "blocking volumes".into(),

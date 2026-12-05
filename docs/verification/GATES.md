@@ -461,6 +461,11 @@ expected output: `prepare_level.py` drops that box's collision (decision 2026-09
 landed play is not observed (decision 2026-11-16-52). Workspace tests 1,505 passed, 0 failed, 17
 ignored (on main 54880df plus this lane and its review r1); the walk run under the lock.
 
+**BL2_MMO fork, 2026-12-05 (headless cloud run, not the desktop; decisions 2026-12-05-10 and -12):** terrain and the
+root BSP models now collide, so the census adds "terrain (BL2_MMO fork)" and "BSP (BL2_MMO fork)" lines and the brush
+count is 15,180 (4,219 + 2 x 5,195 terrain cells + 571 BSP triangles). Walk: PASS, 3,562.2 uu, the same two named
+stalls, no start-solid tick.
+
 ### Host play mode (Rust, H4-PLAY): lane H4-PLAY, 2026-11-16
 Walking a map in the window (decision `docs/decisions/2026-11/2026-11-16-57-host-play-mode-walk-sanctuary-in-the-window-h4-play.md`).
 - **Every change to `ow-host/src/play*`, the input or step code in `app.rs`, or `movement/walk.rs`:** the workspace build
