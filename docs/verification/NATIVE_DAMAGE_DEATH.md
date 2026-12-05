@@ -329,7 +329,10 @@ shot carries is in [NATIVE_WEAPON_RULES.md](NATIVE_WEAPON_RULES.md) (element par
 
 - `ShouldDamageSourcePenetrateShields(source, instigator)`: true only for an instigating **player controller**, when the
   source class is the bullet source (or derives from it) and a random roll (percent) is at most the controller's
-  `PercentChanceInstigatedBulletDmgIgnoresShields`.
+  `PercentChanceInstigatedBulletDmgIgnoresShields`. **Read since** (2026-12-04,
+  [NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md](NATIVE_SHIELD_PENETRATION_AND_SETLOCATION.md) section 2): exact guard
+  `chance <= 0.001` returns false with no RNG call; above `0.001` rolls `rand() / 32767.0 * 100.0 <= chance`; on true,
+  stage 10 skips absorption and still calls `SetShieldStrength(S_before)`.
 - `CanDamageSourceBeAbsorbedByShields(source)`: true for bullet-derived sources and one other class (read as the rocket
   source); grenade, melee, status effect and skill damage are not "absorbed" in this sense. In the shield stage this flag
   has no numeric effect in the reading (the multiplier it feeds is 1); **open**.
@@ -415,6 +418,9 @@ Order in script after `HandleHealthDepleted` (for pawns that cannot be injured):
   (`Init_BaseEnemyExperience` x the pawn's `Attribute_ExperienceMultiplier`; the dummy's is `XPMultiplier_01_Chump`), then
   two further adjustments (level and damage-type/crit modifiers), distributed to the party with a per-player factor
   truncated to an integer. The Fire mission does not kill the dummy, so this is off the gate; the amount rule stays open.
+  *(Read in full since, 2026-12-04: [NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md](NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md)
+  section 2 details `CalculateExperiencePointsForKill`, `AwardCombatExperienceToParty`, `ExpEarn`,
+  `GetExpPointsRequiredForLevel`, `GetMaxExpLevel`, `ApplyExpPointsToExpLevel`, `ExpLevelUp`, and `OnExpLevelChange`.)*
 - **Dummy specifics:** `CharClass_TargetDummy` has health multiplier 5, `bCountsTowardDamageAndKillStats` false,
   `Flag_Skills_DisablePhaseLock` set true; hit region `HitRegion_Head` has `bCriticalHit` and region name `BanditHead`
   (bone `Head`). The slice host's 20000 health stand-in is a host choice (see section 11).

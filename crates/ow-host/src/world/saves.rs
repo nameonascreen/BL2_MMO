@@ -1106,18 +1106,8 @@ fn xp_err(message: String) -> VmError {
 /// Binds the manager natives and installs the service (module notes).
 pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     use ow_combat::hit::bind_fn;
-    // The experience pool's "current value changed" hook (NATIVE_LEVEL_UP_ATTRIBUTES.md section 4: not read) taken as
-    // empty, so loading a save can set the pool: the level is applied by script itself (`ApplyPlayerSaveGameData`)
-    // and level-ups during play come from the pool's per-frame update, not from this hook (the mission bridge's
-    // reading). UNVERIFIED, fitted: what the hook does is not read.
-    if vm.service::<ow_world::pools::ExtraEmptyHooks>().is_none() {
-        vm.add_service(ow_world::pools::ExtraEmptyHooks(vec![
-            ("ExperienceResourcePool".to_string(), "loading a save sets the experience pool".to_string()),
-            // The ammo pools' hook (not read either): loading a save sets each ammo pool to its saved amount. Taken as
-            // empty too; whatever it tells a held weapon is not done (the host loads no weapons from a save yet).
-            ("AmmoResourcePool".to_string(), "loading a save sets the ammo pools".to_string()),
-        ]))?;
-    }
+    // (The experience and ammo pools' "current value changed" hooks no longer refuse upstream, so loading a save sets
+    // those pools without the fork's per-class exemption, which the merge with upstream removed.)
     // The player profile's badass reward values (`BadassAttributeValueResolver`): the profile (`profile.bin`, beside
     // the saves) is not read yet, so every reward answers 0, a fresh profile's value. UNVERIFIED stand-in: the
     // player's own Badass Rank bonuses are not applied until the profile's reward records are read.

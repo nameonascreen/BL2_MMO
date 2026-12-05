@@ -8,7 +8,7 @@ use ow_core::{NotYet, ParityMode};
 use ow_object::ids::ObjRef;
 
 use super::RECORD;
-use crate::api::{AttrError, ContextResolver, EvalCx};
+use crate::api::{AttrError, ContextResolver, EvalCx, ReadOnlyAttrWorld};
 use crate::registry::AttributeSystem;
 
 /// `StatusEffectChanceModifierResolver` (confidence medium-low, "not read in detail"): the source if it is a
@@ -16,6 +16,17 @@ use crate::registry::AttributeSystem;
 /// recorded: `NotYet { NotRead }` for a source.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StatusEffectChance;
+
+fn status_effect_chance_resolve(source: Option<ObjRef>) -> Result<Option<ObjRef>, AttrError> {
+    match source {
+        None => Ok(None),
+        Some(_) => Err(NotYet::not_read(
+            "StatusEffectChanceModifierResolver: the status-effect proxy test and its interface call",
+            RECORD,
+        )
+        .into()),
+    }
+}
 
 impl ContextResolver for StatusEffectChance {
     fn resolve(
@@ -26,14 +37,18 @@ impl ContextResolver for StatusEffectChance {
         source: Option<ObjRef>,
         _cx: &mut EvalCx<'_>,
     ) -> Result<Option<ObjRef>, AttrError> {
-        match source {
-            None => Ok(None),
-            Some(_) => Err(NotYet::not_read(
-                "StatusEffectChanceModifierResolver: the status-effect proxy test and its interface call",
-                RECORD,
-            )
-            .into()),
-        }
+        status_effect_chance_resolve(source)
+    }
+
+    fn resolve_read_only(
+        &self,
+        _sys: &AttributeSystem,
+        _resolver: ObjRef,
+        _attr: ObjRef,
+        source: Option<ObjRef>,
+        _world: &dyn ReadOnlyAttrWorld,
+    ) -> Result<Option<ObjRef>, AttrError> {
+        status_effect_chance_resolve(source)
     }
 }
 
@@ -105,14 +120,19 @@ impl ContextResolver for Script {
 }
 
 /// `SkillAttributeContextResolver` (script-only). `Skill.GetAttributeContexts` does not call it: a chain that starts
-/// with this class means "the context is the skill" there (NATIVE_ATTRIBUTES.md section 10). Elsewhere the class's
-/// `GetAttributeContext` is the one it inherits: it declares none of its own, and the base
-/// `Engine.AttributeContextResolver.GetAttributeContext` is a script body that returns its zero value (read with
-/// `research/script_disasm.py`, BL2_MMO fork, decision 2026-12-05-08). So the answer is None, the attribute not
-/// resolving, for every source. UNVERIFIED in game. Registered as `WillowGame.SkillAttributeContextResolver`
-/// ([`super::READ_FROM_PACKAGES`]).
+/// with this class means "the context is the skill" there (NATIVE_ATTRIBUTES.md section 10). The class's own
+/// script body is not read, so the resolver is `NotYet { NotRead }` for a source. Registered as
+/// `WillowGame.SkillAttributeContextResolver` ([`super::READ_FROM_PACKAGES`]).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Skill;
+
+/// BL2_MMO fork (decision 2026-12-05-08): the class declares no `GetAttributeContext`; it inherits
+/// `Engine.AttributeContextResolver.GetAttributeContext`, a script body that returns its zero value (read with
+/// `research/script_disasm.py`). So the answer is None for every source. UNVERIFIED in game.
+fn skill_resolve(source: Option<ObjRef>) -> Result<Option<ObjRef>, AttrError> {
+    let _ = source;
+    Ok(None)
+}
 
 impl ContextResolver for Skill {
     fn resolve(
@@ -123,8 +143,18 @@ impl ContextResolver for Skill {
         source: Option<ObjRef>,
         _cx: &mut EvalCx<'_>,
     ) -> Result<Option<ObjRef>, AttrError> {
-        let _ = source;
-        Ok(None)
+        skill_resolve(source)
+    }
+
+    fn resolve_read_only(
+        &self,
+        _sys: &AttributeSystem,
+        _resolver: ObjRef,
+        _attr: ObjRef,
+        source: Option<ObjRef>,
+        _world: &dyn ReadOnlyAttrWorld,
+    ) -> Result<Option<ObjRef>, AttrError> {
+        skill_resolve(source)
     }
 }
 
@@ -140,6 +170,21 @@ impl Unread {
     pub fn new(record: &'static str) -> Self {
         Unread { record }
     }
+
+    fn refuse(
+        &self,
+        space: &ow_object::heap::ObjectSpace,
+        resolver: ObjRef,
+    ) -> Result<Option<ObjRef>, AttrError> {
+        let class = space
+            .heap
+            .get(resolver)
+            .ok()
+            .and_then(|o| space.classes.get_layout(o.class))
+            .map(|l| l.path().as_str().to_string())
+            .unwrap_or_default();
+        Err(NotYet::not_read(format!("context resolver class {class}"), self.record).into())
+    }
 }
 
 impl ContextResolver for Unread {
@@ -152,14 +197,17 @@ impl ContextResolver for Unread {
         cx: &mut EvalCx<'_>,
     ) -> Result<Option<ObjRef>, AttrError> {
         let parts = cx.world.parts();
-        let class = parts
-            .space
-            .heap
-            .get(resolver)
-            .ok()
-            .and_then(|o| parts.space.classes.get_layout(o.class))
-            .map(|l| l.path().as_str().to_string())
-            .unwrap_or_default();
-        Err(NotYet::not_read(format!("context resolver class {class}"), self.record).into())
+        self.refuse(parts.space, resolver)
+    }
+
+    fn resolve_read_only(
+        &self,
+        _sys: &AttributeSystem,
+        resolver: ObjRef,
+        _attr: ObjRef,
+        _source: Option<ObjRef>,
+        world: &dyn ReadOnlyAttrWorld,
+    ) -> Result<Option<ObjRef>, AttrError> {
+        self.refuse(world.space(), resolver)
     }
 }
