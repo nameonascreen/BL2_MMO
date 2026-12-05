@@ -259,7 +259,232 @@ fn notify_skill_event(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     use ow_combat::hit::bind_fn;
     bind_fn(vm, "WillowGame.Skill.NotifySkillEvent", notify_skill_event)?;
+    tree_states(vm)?;
+    bind_refresh(vm)?;
+    // AttributeDefinitionBase.SetAttributeBaseValue(ContextSource, BaseValue, bSuppressNotify): upstream's `set_base`
+    // (NATIVE_ATTRIBUTES.md section 1), which its own natives use but no pack binds for script.
+    bind_fn(vm, "Engine.AttributeDefinitionBase.SetAttributeBaseValue", |c| {
+        let Some(attr) = c.this else { return Ok(Value::Bool(false)) };
+        let source = match c.arg(0)? {
+            Value::Object(o) => *o,
+            _ => None,
+        };
+        let value = match c.arg(1)? {
+            Value::Float(f) => *f,
+            Value::Int(i) => *i as f32,
+            _ => 0.0,
+        };
+        let suppress = matches!(c.arg(2)?, Value::Bool(true));
+        let sys = c.vm.attrs.clone();
+        let ok = sys.set_base(attr, source, value, suppress, &mut EvalCx::new(c.vm)).map_err(attr_err)?;
+        Ok(Value::Bool(ok))
+    })?;
     bind_fn(vm, "WillowGame.Skill.AddSkillEffect", add_skill_effect)?;
     bind_fn(vm, "WillowGame.Skill.AdjustModifiers", adjust_modifiers)?;
+    Ok(())
+}
+
+// ------------------------------------------------------------------------------------------------- tree states
+//
+// `PlayerSkillTree.GetSkillState(Skill, out State)`, `GetBranchState(Branch, out State)` and `GetTierState(Branch,
+// Tier, out State)` (NATIVE_SKILLS.md section 2): upstream's readers (`ow_skills::tree::SkillTree::skill_state`,
+// `branch_state`, `tier_state`), which its pack does not bind, written into the out structs by the members the
+// packages declare (`SkillTreeSkillStateData`: SkillDefinition, ParentBranchDefinition, TierNumber, SkillGrade,
+// bIsUnlocked; the branch and tier structs alike). The answer is whether the tree knows the skill, branch or tier;
+// an out struct is left as it was when it does not. UNVERIFIED in game.
+
+fn tree_error(e: impl std::fmt::Display) -> VmError {
+    VmError::Script { function: "PlayerSkillTree state".to_string(), message: e.to_string() }
+}
+
+fn out_struct(c: &NativeCall<'_>, i: usize, values: &[(&str, Value)]) -> Option<Value> {
+    let kind = c.vm.function(c.function)?.params.get(i)?.kind.clone();
+    let PropKind::Struct(ty) = kind else { return None };
+    let Value::Struct(zero) = c.vm.space.classes.zero_value(&PropKind::Struct(ty)) else { return None };
+    let layout = c.vm.space.classes.struct_layout(ty)?;
+    let mut fields = zero.fields.clone();
+    for (name, v) in values {
+        if let Some((slot, _)) = layout.fields().find(|(_, d)| c.vm.space.names.text(d.name).eq_ignore_ascii_case(name))
+            && let Some(f) = fields.get_mut(slot as usize)
+        {
+            *f = v.clone();
+        }
+    }
+    Some(Value::structure(ty, fields))
+}
+
+fn tree_states(vm: &mut Vm) -> Result<(), VmError> {
+    use ow_combat::hit::bind_fn;
+    bind_fn(vm, "WillowGame.PlayerSkillTree.GetSkillState", |c| {
+        let (Some(tree), Value::Object(Some(skill))) = (c.this, c.arg(0)?.clone()) else { return Ok(Value::Bool(false)) };
+        let trees = ow_skills::tree::install(c.vm)?;
+        let state = {
+            let t = trees.borrow();
+            let Some(t) = t.get(tree) else { return Ok(Value::Bool(false)) };
+            let s = t.skill_state(&mut EvalCx::new(c.vm), skill).map_err(tree_error)?;
+            s.map(|s| (s, t.def().branches.get(s.branch).map(|b| b.object)))
+        };
+        let Some((s, branch)) = state else { return Ok(Value::Bool(false)) };
+        if let Some(v) = out_struct(c, 1, &[
+            ("SkillDefinition", Value::Object(Some(s.definition))),
+            ("ParentBranchDefinition", Value::Object(branch)),
+            ("TierNumber", Value::Int(s.tier as i32)),
+            ("SkillGrade", Value::Int(s.grade)),
+            ("bIsUnlocked", Value::Bool(s.unlocked)),
+        ]) {
+            c.set_out(1, v)?;
+        }
+        Ok(Value::Bool(true))
+    })?;
+    bind_fn(vm, "WillowGame.PlayerSkillTree.GetBranchState", |c| {
+        let (Some(tree), Value::Object(Some(branch))) = (c.this, c.arg(0)?.clone()) else { return Ok(Value::Bool(false)) };
+        let trees = ow_skills::tree::install(c.vm)?;
+        let state = {
+            let t = trees.borrow();
+            let Some(t) = t.get(tree) else { return Ok(Value::Bool(false)) };
+            t.branch_state(branch).map_err(tree_error)?
+        };
+        let Some(s) = state else { return Ok(Value::Bool(false)) };
+        if let Some(v) = out_struct(c, 1, &[
+            ("BranchDefinition", Value::Object(Some(branch))),
+            ("PointsSpentInBranch", Value::Int(s.points)),
+            ("MaxPointsForBranch", Value::Int(s.max_points)),
+            ("bIsUnlocked", Value::Bool(s.unlocked)),
+        ]) {
+            c.set_out(1, v)?;
+        }
+        Ok(Value::Bool(true))
+    })?;
+    bind_fn(vm, "WillowGame.PlayerSkillTree.GetTierState", |c| {
+        let (Some(tree), Value::Object(Some(branch))) = (c.this, c.arg(0)?.clone()) else { return Ok(Value::Bool(false)) };
+        let tier = match c.arg(1)? {
+            Value::Int(i) => usize::try_from(*i).unwrap_or(usize::MAX),
+            _ => return Ok(Value::Bool(false)),
+        };
+        let trees = ow_skills::tree::install(c.vm)?;
+        let state = {
+            let t = trees.borrow();
+            let Some(t) = t.get(tree) else { return Ok(Value::Bool(false)) };
+            t.tier_state(branch, tier).map_err(tree_error)?
+        };
+        let Some(s) = state else { return Ok(Value::Bool(false)) };
+        if let Some(v) = out_struct(c, 2, &[
+            ("ParentBranchDefinition", Value::Object(Some(branch))),
+            ("TierNumber", Value::Int(tier as i32)),
+            ("PointsSpentInTier", Value::Int(s.points)),
+            ("bIsUnlocked", Value::Bool(s.unlocked)),
+        ]) {
+            c.set_out(2, v)?;
+        }
+        Ok(Value::Bool(true))
+    })?;
+    Ok(())
+}
+
+// ------------------------------------------------------------------------------------------------- refresh
+//
+// The forced refresh of one skill (NATIVE_SKILLS.md 4.5, the modifier half of the per-frame refresh, which
+// `Skill.ForceRefresh` and `SkillEffectManager.RefreshSkillsForInstigator` run at once): nothing for a Deactivated
+// skill; otherwise, when Active, the non-simple modifiers removed (mode 2); each effect's contexts gathered again and
+// its modifier's `Value` recomputed from the skill's current grade; when Active, the non-simple modifiers added back
+// (mode 1); the force flag cleared and the next context update set. Not run here: the constraint check that may change
+// the skill's state first (its dispatch of Deactivate, Pause and Resume), so the state stays as it is (UNVERIFIED
+// shortcut); `RefreshSkillsAffectingInstigator` refreshes the instigator's own skills only (other instigators'
+// skills that reach it are not looked for).
+
+fn adjust(vm: &mut Vm, skill: ObjRef, mode: i32) -> Result<(), VmError> {
+    let class = vm.space.heap.get(skill)?.class;
+    let Some(f) = vm.find_method(class, "AdjustModifiers", None)? else { return Ok(()) };
+    let mode = match vm.function(f).and_then(|d| d.params.first()).map(|p| p.kind.clone()) {
+        Some(PropKind::Byte { .. }) => Value::Byte(mode as u8),
+        _ => Value::Int(mode),
+    };
+    vm.call(f, Some(skill), vec![mode, Value::Bool(true)])?;
+    Ok(())
+}
+
+/// Refreshes `skill` (module notes, "refresh").
+pub fn refresh_skill(vm: &mut Vm, skill: ObjRef) -> Result<(), VmError> {
+    let state = int_of(read(vm, skill, "SkillState"));
+    if state == 0 {
+        return Ok(());
+    }
+    if state == 1 {
+        adjust(vm, skill, 2)?;
+    }
+    let instigator = obj(read(vm, skill, "SkillInstigator"));
+    let grade = int_of(read(vm, skill, "Grade"));
+    let mut entries = match read(vm, skill, "SkillEffects") {
+        Some(Value::Array(a)) => a.to_vec(),
+        _ => Vec::new(),
+    };
+    for e in &mut entries {
+        let Some(data) = field(vm, e, "EffectData") else { continue };
+        let contexts = effect_contexts(vm, skill, instigator, &data)?;
+        let value = ow_skills::action_skill::calculate_modifier_value(vm, &data, grade, instigator)?;
+        if let Some(m) = obj(field(vm, e, "Modifier")) {
+            write(vm, m, "Value", Value::Float(value))?;
+        }
+        if let Some(s) = e.as_struct()
+            && let Some(layout) = vm.space.classes.struct_layout(s.ty)
+            && let Some((slot, _)) = layout.fields().find(|(_, d)| vm.space.names.text(d.name).eq_ignore_ascii_case("Contexts"))
+        {
+            let mut fields = s.fields.clone();
+            if let Some(f) = fields.get_mut(slot as usize) {
+                *f = Value::Array(std::rc::Rc::new(contexts.iter().map(|o| Value::Object(Some(*o))).collect()));
+            }
+            *e = Value::structure(s.ty, fields);
+        }
+    }
+    write(vm, skill, "SkillEffects", Value::Array(std::rc::Rc::new(entries)))?;
+    if state == 1 {
+        adjust(vm, skill, 1)?;
+    }
+    write(vm, skill, "bForceRefreshModifiersNextTick", Value::Bool(false))?;
+    let now = instigator
+        .and_then(|i| obj(read(vm, i, "WorldInfo")))
+        .and_then(|wi| match read(vm, wi, "TimeSeconds") {
+            Some(Value::Float(f)) => Some(f),
+            _ => None,
+        })
+        .unwrap_or(0.0);
+    let interval = obj(read(vm, skill, "Definition"))
+        .and_then(|d| match read(vm, d, "SkillEffectUpdateIterval") {
+            Some(Value::Float(f)) => Some(f),
+            _ => None,
+        })
+        .unwrap_or(0.0);
+    write(vm, skill, "NextContextUpdateTime", Value::Float(now + interval))?;
+    Ok(())
+}
+
+/// The manager's two refreshes and `Skill.ForceRefresh` (module notes, "refresh").
+pub fn bind_refresh(vm: &mut Vm) -> Result<(), VmError> {
+    use ow_combat::hit::bind_fn;
+    bind_fn(vm, "WillowGame.Skill.ForceRefresh", |c| {
+        if let Some(skill) = c.this {
+            refresh_skill(c.vm, skill)?;
+        }
+        Ok(Value::None)
+    })?;
+    for path in ["WillowGame.SkillEffectManager.RefreshSkillsForInstigator", "WillowGame.SkillEffectManager.RefreshSkillsAffectingInstigator"] {
+        bind_fn(vm, path, |c| {
+            let Some(manager) = c.this else { return Ok(Value::None) };
+            let who = match c.arg(0)? {
+                Value::Object(o) => *o,
+                _ => None,
+            };
+            let skills: Vec<ObjRef> = match read(c.vm, manager, "ActiveSkills") {
+                Some(Value::Array(a)) => a.iter().filter_map(|v| if let Value::Object(o) = v { *o } else { None }).collect(),
+                _ => Vec::new(),
+            };
+            for s in skills {
+                if obj(read(c.vm, s, "SkillInstigator")) == who {
+                    refresh_skill(c.vm, s)?;
+                }
+            }
+            Ok(Value::None)
+        })?;
+    }
     Ok(())
 }

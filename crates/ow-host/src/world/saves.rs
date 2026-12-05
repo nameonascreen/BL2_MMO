@@ -64,6 +64,9 @@ pub struct Saves {
     /// The save file a travel handed over (`SAVE_FILE_ENV`), loaded and cached for controller 0 the first time the
     /// cache is asked for, until then.
     handed_over: Option<PathBuf>,
+    /// Per loaded save, the repeated fields one of whose entries named an object the install does not hold: they are
+    /// not written back, so the file keeps them as they were (`progress`).
+    partial: BTreeSet<(ObjRef, u32)>,
     /// Per controller, the level and experience the pre-load fixup read from the save (`GetExpLevelLoadedFromSavedGame`,
     /// `GetExpPointsLoadedFromSavedGame`).
     loaded_values: BTreeMap<ObjRef, (i32, i32)>,
@@ -422,12 +425,219 @@ fn make_save_game(vm: &mut Vm, path: PathBuf, m: Message, id: i32) -> Result<Obj
         // Only the name is set; the struct's other fields keep the class defaults' zero.
         write(vm, save, "UIPreferences", v)?;
     }
+    load_progress(vm, save, &m)?;
     svc.borrow_mut().loaded.insert(save, (path, m));
     // The loaded save is the controller's cached one from here: `FinishSaveGameLoad` reads it back through
     // `GetCachedSaveGame` without setting it (UNVERIFIED: that the native caches it is read from that use).
     svc.borrow_mut().cached.insert(id, save);
-    svc.borrow_mut().count("made a PlayerSaveGame from a save (level, class and name; not skills, items or missions)");
+    svc.borrow_mut().count("made a PlayerSaveGame from a save (level, class, name, skills, ammo, slots, money; not items, weapons or missions)");
     Ok(save)
+}
+
+// ------------------------------------------------------------------------------------------------- progress
+//
+// The character's progress the save carries and this host loads (BL2_MMO fork; field meanings in `ow_save::model`):
+// the currencies, the skills, the ammo resources and the inventory slots. Each goes into the `PlayerSaveGame` field of
+// the same name, so the game's own load script applies it. Written back only when the object's value differs from the
+// file's, and not at all for a list one of whose entries named an object the install does not hold.
+
+/// The elements of the static array property `name` (`int CurrencyOnHand[13]` and the like); a dynamic array's elements
+/// when the property is one.
+fn read_elements(vm: &Vm, o: ObjRef, name: &str) -> Vec<Value> {
+    let Ok(obj) = vm.space.heap.get(o) else { return Vec::new() };
+    let Some(p) = vm.space.prop(obj.class, name) else { return Vec::new() };
+    let dim = vm.space.classes.decl(p).map_or(1, |d| d.array_dim.max(1)) as u32;
+    if let Ok(Value::Array(a)) = vm.space.read(o, PropAddr::scalar(p)) {
+        return a.to_vec();
+    }
+    (0..dim).filter_map(|i| vm.space.read(o, PropAddr::element(p, i)).ok().cloned()).collect()
+}
+
+/// Writes `values` into the static array property `name`, element by element (the extra values dropped).
+fn write_elements(vm: &mut Vm, o: ObjRef, name: &str, values: &[Value]) -> Result<(), VmError> {
+    let class = vm.space.heap.get(o)?.class;
+    let Some(p) = vm.space.prop(class, name) else { return Ok(()) };
+    let dim = vm.space.classes.decl(p).map_or(1, |d| d.array_dim.max(1)) as u32;
+    for (i, v) in values.iter().enumerate().take(dim as usize) {
+        vm.space.write(o, PropAddr::element(p, i as u32), v.clone())?;
+    }
+    Ok(())
+}
+
+fn find_object(vm: &mut Vm, path: &str) -> Option<ObjRef> {
+    let parsed = ow_core::ObjectPath::parse(path).ok()?;
+    let found = vm.defs.find(&mut vm.space, &parsed);
+    vm.log.extend(vm.defs.take_log());
+    let o = found.ok()??;
+    let _ = vm.defs.ensure_loaded(&mut vm.space, o);
+    Some(o)
+}
+
+fn signed(v: u64) -> i32 {
+    v as i64 as i32
+}
+
+fn wire_int(v: Option<Value>) -> Wire {
+    Wire::Varint(as_int(v).unwrap_or(0) as i64 as u64)
+}
+
+/// The progress fields of `m` into `save` (module notes above).
+fn load_progress(vm: &mut Vm, save: ObjRef, m: &Message) -> Result<(), VmError> {
+    use ow_save::model as f;
+    // Currencies: packed varints.
+    if let Some(Wire::Bytes(b)) = m.get(f::CURRENCY_ON_HAND) {
+        let mut at = 0;
+        let mut items = Vec::new();
+        while at < b.len() {
+            match ow_save::proto::read_varint(b, &mut at) {
+                Ok(v) => items.push(Value::Int(signed(v))),
+                Err(_) => break,
+            }
+        }
+        write_elements(vm, save, "CurrencyOnHand", &items)?;
+    }
+    // Skills.
+    if let Some(kind @ PropKind::Array(_)) = prop_kind(vm, save, "SkillData") {
+        let mut items = Vec::new();
+        for w in m.all(f::SKILL_DATA).cloned().collect::<Vec<_>>() {
+            let Wire::Bytes(b) = w else { continue };
+            let Ok(e) = Message::parse(&b) else { continue };
+            let def = e.text(1).and_then(|p| find_object(vm, &p));
+            if def.is_none() {
+                service(vm)?.borrow_mut().partial.insert((save, f::SKILL_DATA));
+                continue;
+            }
+            let vals = [
+                ("SkillDefinition", Value::Object(def)),
+                ("Grade", Value::Int(e.varint(2).map_or(0, signed))),
+                ("GradePoints", Value::Int(e.varint(3).map_or(0, signed))),
+                ("EquippedSlotIndex", Value::Int(e.varint(4).map_or(0, signed))),
+            ];
+            if let Some(v) = build_struct(vm, &kind, &vals) {
+                items.push(v);
+            }
+        }
+        write(vm, save, "SkillData", Value::Array(std::rc::Rc::new(items)))?;
+    }
+    // Ammo resources.
+    if let Some(kind @ PropKind::Array(_)) = prop_kind(vm, save, "ResourceData") {
+        let mut items = Vec::new();
+        for w in m.all(f::RESOURCE_DATA).cloned().collect::<Vec<_>>() {
+            let Wire::Bytes(b) = w else { continue };
+            let Ok(e) = Message::parse(&b) else { continue };
+            let resource = e.text(1).and_then(|p| find_object(vm, &p));
+            let pool = e.text(2).and_then(|p| find_object(vm, &p));
+            if resource.is_none() || pool.is_none() {
+                service(vm)?.borrow_mut().partial.insert((save, f::RESOURCE_DATA));
+                continue;
+            }
+            let amount = match e.get(3) {
+                Some(Wire::Fixed32(x)) => f32::from_bits(*x),
+                _ => 0.0,
+            };
+            let vals = [
+                ("ResourceDefinition", Value::Object(resource)),
+                ("ResourcePoolDefinition", Value::Object(pool)),
+                ("Amount", Value::Float(amount)),
+                ("UpgradeLevel", Value::Int(e.varint(4).map_or(0, signed))),
+            ];
+            if let Some(v) = build_struct(vm, &kind, &vals) {
+                items.push(v);
+            }
+        }
+        write(vm, save, "ResourceData", Value::Array(std::rc::Rc::new(items)))?;
+    }
+    // Inventory slots.
+    if let Some(e) = m.message(f::INVENTORY_SLOT_DATA)
+        && let Some(kind) = prop_kind(vm, save, "InventorySlotData")
+    {
+        let vals = [
+            ("InventorySlotMax_Misc", Value::Int(e.varint(1).map_or(0, signed))),
+            ("WeaponReadyMax", Value::Int(e.varint(2).map_or(0, signed))),
+            ("NumQuickSlotsFlourished", Value::Int(e.varint(3).map_or(0, signed))),
+        ];
+        if let Some(v) = build_struct(vm, &kind, &vals) {
+            write(vm, save, "InventorySlotData", v)?;
+        }
+    }
+    Ok(())
+}
+
+fn path_of(vm: &Vm, o: Option<Value>) -> Option<String> {
+    match o {
+        Some(Value::Object(Some(o))) => ow_vm::path_name::path_name(vm, o).ok(),
+        _ => None,
+    }
+}
+
+/// Replaces the repeated field `n` with `entries` when they differ from the file's (module notes above).
+fn set_list_if_changed(m: &mut Message, n: u32, entries: Vec<Wire>) {
+    let now: Vec<Wire> = m.all(n).cloned().collect();
+    if now != entries {
+        m.set_all(n, entries);
+    }
+}
+
+/// The progress fields of `save` written into `m` (module notes above).
+fn write_progress(vm: &Vm, save: ObjRef, m: &mut Message) {
+    use ow_save::model as f;
+    let partial = |n: u32| vm.service::<Saves>().is_some_and(|s| s.try_borrow().is_ok_and(|s| s.partial.contains(&(save, n))));
+    let money = read_elements(vm, save, "CurrencyOnHand");
+    if !money.is_empty() {
+        let mut packed = Vec::new();
+        for v in money.iter() {
+            ow_save::proto::write_varint(&mut packed, as_int(Some(v.clone())).unwrap_or(0) as i64 as u64);
+        }
+        if m.get(f::CURRENCY_ON_HAND) != Some(&Wire::Bytes(packed.clone())) {
+            m.set(f::CURRENCY_ON_HAND, Wire::Bytes(packed));
+        }
+    }
+    if !partial(f::SKILL_DATA)
+        && let Some(Value::Array(skills)) = read(vm, save, "SkillData")
+    {
+        let entries: Option<Vec<Wire>> = skills.iter().map(|v| {
+            let path = path_of(vm, struct_get(vm, v, "SkillDefinition"))?;
+            let mut e = Message::default();
+            e.set(1, Wire::Bytes(path.into_bytes()));
+            e.set(2, wire_int(struct_get(vm, v, "Grade")));
+            e.set(3, wire_int(struct_get(vm, v, "GradePoints")));
+            e.set(4, wire_int(struct_get(vm, v, "EquippedSlotIndex")));
+            Some(Wire::Bytes(e.encode()))
+        }).collect();
+        if let Some(entries) = entries {
+            set_list_if_changed(m, f::SKILL_DATA, entries);
+        }
+    }
+    if !partial(f::RESOURCE_DATA)
+        && let Some(Value::Array(resources)) = read(vm, save, "ResourceData")
+    {
+        let entries: Option<Vec<Wire>> = resources.iter().map(|v| {
+            let r = path_of(vm, struct_get(vm, v, "ResourceDefinition"))?;
+            let p = path_of(vm, struct_get(vm, v, "ResourcePoolDefinition"))?;
+            let amount = match struct_get(vm, v, "Amount") {
+                Some(Value::Float(x)) => x,
+                _ => 0.0,
+            };
+            let mut e = Message::default();
+            e.set(1, Wire::Bytes(r.into_bytes()));
+            e.set(2, Wire::Bytes(p.into_bytes()));
+            e.set(3, Wire::Fixed32(amount.to_bits()));
+            e.set(4, wire_int(struct_get(vm, v, "UpgradeLevel")));
+            Some(Wire::Bytes(e.encode()))
+        }).collect();
+        if let Some(entries) = entries {
+            set_list_if_changed(m, f::RESOURCE_DATA, entries);
+        }
+    }
+    if let Some(slots) = read(vm, save, "InventorySlotData") {
+        let mut e = Message::default();
+        e.set(1, wire_int(struct_get(vm, &slots, "InventorySlotMax_Misc")));
+        e.set(2, wire_int(struct_get(vm, &slots, "WeaponReadyMax")));
+        e.set(3, wire_int(struct_get(vm, &slots, "NumQuickSlotsFlourished")));
+        if m.message(f::INVENTORY_SLOT_DATA) != Some(e.clone()) {
+            m.set(f::INVENTORY_SLOT_DATA, Wire::Bytes(e.encode()));
+        }
+    }
 }
 
 /// `text` as a value of `kind` (a string or a name), when it is one of those.
@@ -461,6 +671,7 @@ fn value_text(vm: &Vm, v: &Value) -> Option<String> {
 /// The checked fields of `save` written into `m` (module notes, `SaveGame`).
 fn fill_message(vm: &Vm, save: ObjRef, m: &mut Message) {
     use ow_save::model as f;
+    write_progress(vm, save, m);
     let int = |n: &str| match read(vm, save, n) {
         Some(Value::Int(i)) => Some(i),
         _ => None,
@@ -586,8 +797,15 @@ pub fn local_player_line(vm: &Vm) -> Option<String> {
         _ => return None,
     };
     let int = |o: ObjRef, n: &str| as_int(read(vm, o, n)).unwrap_or(-1);
+    let spent = match read(vm, pc, "PlayerSkillTree") {
+        Some(Value::Object(Some(tree))) => vm
+            .service::<ow_skills::tree::Trees>()
+            .and_then(|t| t.try_borrow().ok().and_then(|t| t.get(tree).and_then(|t| t.points_spent().ok())))
+            .map_or_else(|| "none".to_string(), |n| n.to_string()),
+        _ => "none".to_string(),
+    };
     Some(format!(
-        "saves the loaded character in the map: level {}, unspent skill points {}",
+        "saves the loaded character in the map: level {}, unspent skill points {}, points in the skill tree {spent}",
         int(pri, "ExpLevel"),
         int(pri, "GeneralSkillPoints")
     ))
@@ -701,7 +919,8 @@ fn pre_load_fixup(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     if let Some(bank) = as_int(read(vm, save, "MaxBankSlots")) {
         write(vm, save, "MaxBankSlots", Value::Int(bank.clamp(6, 24)))?;
     }
-    if let Some(Value::Array(money)) = read(vm, save, "CurrencyOnHand") {
+    let money = read_elements(vm, save, "CurrencyOnHand");
+    if !money.is_empty() {
         let clamped: Vec<Value> = money
             .iter()
             .enumerate()
@@ -710,7 +929,7 @@ fn pre_load_fixup(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
                 other => other.clone(),
             })
             .collect();
-        write(vm, save, "CurrencyOnHand", Value::Array(std::rc::Rc::new(clamped)))?;
+        write_elements(vm, save, "CurrencyOnHand", &clamped)?;
     }
     let total = if level >= 5 { level - 4 } else { 0 };
     let spent: i32 = match read(vm, save, "SkillData") {
@@ -741,10 +960,12 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     // and level-ups during play come from the pool's per-frame update, not from this hook (the mission bridge's
     // reading). UNVERIFIED, fitted: what the hook does is not read.
     if vm.service::<ow_world::pools::ExtraEmptyHooks>().is_none() {
-        vm.add_service(ow_world::pools::ExtraEmptyHooks(vec![(
-            "ExperienceResourcePool".to_string(),
-            "loading a save sets the experience pool".to_string(),
-        )]))?;
+        vm.add_service(ow_world::pools::ExtraEmptyHooks(vec![
+            ("ExperienceResourcePool".to_string(), "loading a save sets the experience pool".to_string()),
+            // The ammo pools' hook (not read either): loading a save sets each ammo pool to its saved amount. Taken as
+            // empty too; whatever it tells a held weapon is not done (the host loads no weapons from a save yet).
+            ("AmmoResourcePool".to_string(), "loading a save sets the ammo pools".to_string()),
+        ]))?;
     }
     // The player profile's badass reward values (`BadassAttributeValueResolver`): the profile (`profile.bin`, beside
     // the saves) is not read yet, so every reward answers 0, a fresh profile's value. UNVERIFIED stand-in: the

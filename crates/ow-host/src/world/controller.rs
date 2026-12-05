@@ -1230,25 +1230,6 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
             Ok(Value::Object(ok.then_some(manager)))
         }));
     }
-    // SkillEffectManager.RefreshSkillsForInstigator / RefreshSkillsAffectingInstigator(Instigator) (NATIVE_SKILLS.md
-    // 4.5): a forced refresh of every active skill of that instigator (and, for the second, of other instigators'
-    // skills that reach it). With no active skill at all there is nothing to refresh and nothing changes, which is
-    // what loading a save meets (no skills are applied yet); with any active skill the refresh itself (re-gathering
-    // contexts, recomputing modifiers) is not ported, so it stops as NotYet rather than doing part of it.
-    for path in ["WillowGame.SkillEffectManager.RefreshSkillsForInstigator", "WillowGame.SkillEffectManager.RefreshSkillsAffectingInstigator"] {
-        bind_fn(vm, path, |c| {
-            let Some(me) = c.this else { return Ok(Value::None) };
-            let class = c.vm.space.heap.get(me)?.class;
-            let any = match c.vm.space.prop(class, "ActiveSkills").map(|p| c.vm.space.read(me, ow_object::ids::PropAddr::scalar(p))) {
-                Some(Ok(Value::Array(a))) => a.iter().any(|v| matches!(v, Value::Object(Some(_)))),
-                _ => false,
-            };
-            if any {
-                return Err(ow_core::NotYet::not_read("SkillEffectManager's forced refresh of active skills", "NATIVE_SKILLS.md 4.5").into());
-            }
-            Ok(Value::None)
-        })?;
-    }
     // Pawn.OnHealthPoolMaxValueModified(NewMax): the pawn's `HealthMaxVar` set to the new maximum
     // (NATIVE_COMBAT_GROUNDWORK.md names this native as where `HealthMaxVar` is refreshed; its body is not read, so
     // UNVERIFIED that it does nothing more, such as moving `HealthVar`).

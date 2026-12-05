@@ -14,6 +14,19 @@
 
 use crate::proto::Message;
 
+// BL2_MMO fork, read in both of the maintainer's saves by what the values show (each nested field in the order the
+// struct declares its members, which the values agree with):
+// - 6: `CurrencyOnHand`, packed varints, 13 of them (the currency table's size);
+// - 8: `SkillData`, one message per skill: 1 the skill definition path, 2 `Grade`, 3 `GradePoints`, 4
+//   `EquippedSlotIndex`;
+// - 11: `ResourceData`, one message per resource: 1 the resource path, 2 its pool definition path, 3 `Amount` (a
+//   32-bit float), 4 `UpgradeLevel`;
+// - 13: `InventorySlotData`: 1 `InventorySlotMax_Misc`, 2 `WeaponReadyMax`, 3 `NumQuickSlotsFlourished`.
+pub const CURRENCY_ON_HAND: u32 = 6;
+pub const SKILL_DATA: u32 = 8;
+pub const RESOURCE_DATA: u32 = 11;
+pub const INVENTORY_SLOT_DATA: u32 = 13;
+
 pub const CLASS: u32 = 1;
 pub const EXP_LEVEL: u32 = 2;
 pub const EXP_POINTS: u32 = 3;

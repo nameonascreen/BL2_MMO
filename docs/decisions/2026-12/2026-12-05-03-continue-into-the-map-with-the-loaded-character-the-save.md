@@ -47,3 +47,15 @@ is unchanged); the Badass Rank values answer a fresh profile's 0 (`ow_attr::api:
 **Changed reading in upstream code:** `WeaponResourcePoolAttributeContextResolver` on a source that is not a weapon now
 takes the `PrimaryHandResource` (the record's off-hand case is conditioned on the source weapon), instead of NotYet;
 the Badass Rank skill's ammo effects resolve from the controller. Its test changed with it. Medium confidence.
+
+**Later the same day: skills, ammo, slots and money from the save.** Fields 6 (`CurrencyOnHand`, packed), 8 (`SkillData`),
+11 (`ResourceData`) and 13 (`InventorySlotData`) are read into the `PlayerSaveGame` (meanings in `ow_save::model`,
+checked on both saves) and written back only when they changed. Seen headless: in the map the character has the save's
+level and its skill tree holds the save's points (none left unspent). The game's own backup save right after a load
+(`Save0006.sav.bak`) decodes to a message byte-identical to the original's, which checks the whole read and write path
+on a real save. Also ported: `PlayerSkillTree.GetSkillState` / `GetBranchState` / `GetTierState` (upstream's readers),
+`AttributeDefinitionBase.SetAttributeBaseValue` (upstream's `set_base`) and the forced skill refresh
+(`Skill.ForceRefresh`, `RefreshSkillsForInstigator`: the modifier half of NATIVE_SKILLS.md 4.5; the constraint check
+that may change a skill's state first is not run). The ammo pools' "current value changed" hook is taken as empty
+like the experience pool's (UNVERIFIED). Not working yet: the Mechromancer's class set-up stops in upstream's
+`ApplyCharacterClassStartingValues` (a pool that names one resource twice).
