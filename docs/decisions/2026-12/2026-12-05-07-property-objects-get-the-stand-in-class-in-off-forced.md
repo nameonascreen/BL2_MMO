@@ -25,3 +25,12 @@ object's fields.
 **Test:** `a_property_object_gets_the_stand_in_class_in_off` (ow-object, synthetic fixture): in Off an export of class
 `Core.BoolProperty` decodes to the stand-in class with no declarations, and the fixture's `Engine.StaticMesh` object
 still refuses.
+
+**Later the same day: navigation and cloth.** Three more counted host no-ops, read by their names:
+`Pylon.OnPylonStatusChange` and `GBXNavMesh.FixupOldVersions` (the host's path query reads the navigation mesh from
+the package data and keeps no engine-side network or copy) and `SkeletalMeshComponent.SetClothFrozen` (the host
+simulates no cloth). `WorldInfo.AddNavMeshToList` returns a bool, so it is not stood in for and stays unbound. A host
+no-op refused at bind time now also prints its name to stderr: before, the refusal ended the registration of every
+native bound after it without saying which entry was wrong. Bring-up failures in PandoraPark_P: 182. The WorldInfo's
+`PreBeginPlay` still stops at `DynamicLoadObject(..., class'Class')` (no Rust binding, and `Core.Class` is not
+exported); it would spawn the emitter pool, the decal manager and the particle event manager.

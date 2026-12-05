@@ -106,6 +106,24 @@ pub const NOOPS: &[(&str, Guard, &str)] = &[
          (by name and its callers, which pass the property object and True); a standalone world replicates nothing",
     ),
     (
+        "Engine.Pylon.OnPylonStatusChange",
+        Guard::Always,
+        "tells the engine's navigation network that the pylon was enabled or disabled (by name); the host's path query \
+         (crates/ow-host/src/nav.rs, a stand-in) reads the navigation mesh from the package data and keeps no pylon \
+         network",
+    ),
+    (
+        "Engine.GBXNavMesh.FixupOldVersions",
+        Guard::Always,
+        "upgrades navigation mesh data saved by older builds (by name); the host reads the shipped data in its own \
+         format (docs/verification/NAVMESH_FORMAT.md) and keeps no engine-side copy to upgrade",
+    ),
+    (
+        "Engine.SkeletalMeshComponent.SetClothFrozen",
+        Guard::Always,
+        "freezes or unfreezes the component's cloth simulation (by name); the host simulates no cloth",
+    ),
+    (
         "WillowGame.WillowPopulationPoint.InitializeRBPhys",
         Guard::Always,
         "makes the rigid bodies of the spawner's built body (by name; the pickup ruling R3 of \
@@ -407,6 +425,7 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
             if path.contains("WillowLeviathanService.") {
                 continue;
             }
+            eprintln!("host no-op refused at bind: {path} (result {:?})", decl.result.as_ref().map(|r| r.kind.kind_name()));
             return Err(VmError::Script {
                 function: path.into(),
                 message: "a host no-op must be void and take inputs only".into(),
