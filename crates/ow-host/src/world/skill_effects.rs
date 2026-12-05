@@ -113,7 +113,10 @@ fn effect_contexts(vm: &mut Vm, skill: ObjRef, instigator: Option<ObjRef>, data:
             sources.push(instigator);
         }
         if target == 5 {
-            return Err(not_ported("the instigator's pets"));
+            // The instigator's pets (`TARGET_Pets`): `WillowPawn.GetPetActors` is native and not read. This host spawns
+            // no pets (no Deathtrap, no turret, no other minion), so there is none to add. Counted on every call so the
+            // stand-in stays visible; it must become the game's gathering once pets exist. UNVERIFIED.
+            super::saves::note(vm, "skill effects that target pets found none (the host spawns no pets; GetPetActors not read)");
         }
         if let Some(extra) = obj(read(vm, skill, "AdditionalSkillTarget")) {
             sources.push(extra);

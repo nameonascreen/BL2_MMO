@@ -105,9 +105,12 @@ impl ContextResolver for Script {
 }
 
 /// `SkillAttributeContextResolver` (script-only). `Skill.GetAttributeContexts` does not call it: a chain that starts
-/// with this class means "the context is the skill" there (NATIVE_ATTRIBUTES.md section 10). The class's own
-/// script body is not read, so the resolver is `NotYet { NotRead }` for a source. Registered as
-/// `WillowGame.SkillAttributeContextResolver` ([`super::READ_FROM_PACKAGES`]).
+/// with this class means "the context is the skill" there (NATIVE_ATTRIBUTES.md section 10). Elsewhere the class's
+/// `GetAttributeContext` is the one it inherits: it declares none of its own, and the base
+/// `Engine.AttributeContextResolver.GetAttributeContext` is a script body that returns its zero value (read with
+/// `research/script_disasm.py`, BL2_MMO fork, decision 2026-12-05-08). So the answer is None, the attribute not
+/// resolving, for every source. UNVERIFIED in game. Registered as `WillowGame.SkillAttributeContextResolver`
+/// ([`super::READ_FROM_PACKAGES`]).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Skill;
 
@@ -120,14 +123,8 @@ impl ContextResolver for Skill {
         source: Option<ObjRef>,
         _cx: &mut EvalCx<'_>,
     ) -> Result<Option<ObjRef>, AttrError> {
-        match source {
-            None => Ok(None),
-            Some(_) => Err(NotYet::not_read(
-                "SkillAttributeContextResolver.GetAttributeContext (script)",
-                "NATIVE_ATTRIBUTES.md section 10",
-            )
-            .into()),
-        }
+        let _ = source;
+        Ok(None)
     }
 }
 

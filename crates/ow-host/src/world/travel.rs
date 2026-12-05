@@ -103,11 +103,16 @@ pub fn pending(vm: &Vm) -> Option<TravelTo> {
     if map.is_empty() {
         return None;
     }
-    let character = pc.and_then(|pc| match read(vm, pc, "DefaultPlayerCharacterClassName") {
-        Some(Value::Str(s)) if !s.is_empty() => Some(s.to_string()),
-        _ => None,
-    });
     let save = crate::world::saves::cached_file(vm, 0);
+    // With a loaded save, the character is the save's class (BL2_MMO fork: the new process spawns the pawn from it
+    // before the save load applies; a body built for another class would need the rebuild that is not ported).
+    let from_save = save.as_deref().and_then(crate::world::saves::class_of_file);
+    let character = from_save.or_else(|| {
+        pc.and_then(|pc| match read(vm, pc, "DefaultPlayerCharacterClassName") {
+            Some(Value::Str(s)) if !s.is_empty() => Some(s.to_string()),
+            _ => None,
+        })
+    });
     Some(TravelTo { map, character, save })
 }
 

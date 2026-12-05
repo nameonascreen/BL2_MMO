@@ -957,6 +957,14 @@ pub fn note(vm: &Vm, what: &str) {
 /// The environment variable a travel's new process gets the loaded character's save file in (`travel::relaunch`).
 pub const SAVE_FILE_ENV: &str = "OW_SAVE_FILE";
 
+/// The character class path a save file names (its summary's class), when the file reads.
+pub fn class_of_file(path: &std::path::Path) -> Option<String> {
+    let b = std::fs::read(path).ok()?;
+    let m = Message::parse(&ow_save::sav::read(&b).ok()?).ok()?;
+    let class = ow_save::model::SaveSummary::of(&m).class;
+    (!class.is_empty()).then_some(class)
+}
+
 /// The file of the save cached for controller `id`, when it came from a file.
 pub fn cached_file(vm: &Vm, id: i32) -> Option<PathBuf> {
     let svc = vm.service::<Saves>()?;
@@ -1364,6 +1372,21 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     // Whether a station belongs to a DLC that is not installed: false, as every DLC the install carries is taken as
     // installed and licensed above (UNVERIFIED stand-in; the DLC manager's records are not read).
     bind_fn(vm, "WillowGame.WillowPlayerController.IsStationToUninstalledDlc", |_| Ok(Value::Bool(false)))?;
+    // WillowPlayerController.AddExpansionSavedataToUnloadableItemData(SaveGame, optional bool) and
+    // ExtractExpansionSavedataFromUnloadableItemData(...) (NATIVE_SAVE_LOAD.md): the save format's overflow markers
+    // inside `UnloadableDlcItemData` (the second currency above 99, playthrough bookkeeping, overpower levels, a
+    // controller value whose condition is not read). This host loads the save's fields raw and writes back only the
+    // lists it models, and only when they changed, so the clamped fields and the marker entries keep the file's own
+    // values: extracting on load and adding on save would give the same bytes. Both are a pass-through, counted.
+    // Once the host changes one of the clamped values (Eridium above 99, overpower levels), this must become the real
+    // pair. UNVERIFIED.
+    for name in ["AddExpansionSavedataToUnloadableItemData", "ExtractExpansionSavedataFromUnloadableItemData"] {
+        let what = format!("{name}: a pass-through (the host keeps the save's overflow markers as the file has them)");
+        bind_fn(vm, &format!("WillowGame.WillowPlayerController.{name}"), move |c| {
+            note(c.vm, &what);
+            Ok(Value::None)
+        })?;
+    }
     // The PS3 split-screen user number: not a PS3, 0 (the value the PC path passes through unread).
     bind_fn(vm, "Engine.PlayerController.GetPS3SplitScreenUserNumber", |_| Ok(Value::Int(0)))?;
     bind_fn(vm, &format!("{M}GetHumanReadableStringFromSaveDateString"), |c| Ok(Value::string(&human_date(&str_arg(c, 0)))))?;

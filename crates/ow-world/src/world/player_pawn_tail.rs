@@ -108,6 +108,8 @@ pub const SET_UP_SKELETAL: [&str; 4] = [
     "WillowGame.CustomSkeletalMeshComponent",
     "WillowGame.GearLikenessMeshComponent",
 ];
+/// BL2_MMO fork: first native classes taken as making no body (decision 2026-12-05-08).
+pub const SET_UP_STATIC_MESH: [&str; 1] = ["Engine.StaticMeshComponent"];
 /// Any other first native class: `"<UNREAD_CLASS> <class>"` (`NotRead`).
 pub const UNREAD_CLASS: &str = "WillowPawn.InitializeRBPhysics: the rigid-body set-up of";
 /// The cloth step (`NotRead`).
@@ -246,6 +248,12 @@ fn plan(
     let native = super::render_hooks::first_native(vm, class);
     let is = |list: &[&str]| native.as_deref().is_some_and(|n| list.iter().any(|p| n.eq_ignore_ascii_case(p)));
     if is(&SET_UP_NOTHING) {
+        return Ok(());
+    }
+    // BL2_MMO fork (decision 2026-12-05-08): a `StaticMeshComponent` is not in the record's table. Its set-up would make
+    // a rigid body in a physics layer the host does not keep; any script-visible write it also makes is not read. It
+    // is taken as making nothing (this walk is write-free, so it is not logged here). UNVERIFIED.
+    if is(&SET_UP_STATIC_MESH) {
         return Ok(());
     }
     if !is(&SET_UP_SKELETAL) {

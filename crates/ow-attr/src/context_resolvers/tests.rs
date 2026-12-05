@@ -904,12 +904,10 @@ fn the_unported_resolvers_say_what_they_wait_for() {
             assert_eq!(walk(&s.sys, &[], Some(player), &mut s.w), Ok(None));
         }
     }
-    // The skill resolver, through `standard` at its path.
+    // The skill resolver, through `standard` at its path: the inherited base script answers None for any source
+    // (BL2_MMO fork, decision 2026-12-05-08).
     let r = registered(&mut s, "WillowGame.SkillAttributeContextResolver", vec![]);
-    assert_eq!(
-        missing(walk(&s.sys, &[Some(r)], Some(player), &mut s.w)),
-        Missing::NotRead
-    );
+    assert_eq!(walk(&s.sys, &[Some(r)], Some(player), &mut s.w), Ok(None));
     assert_eq!(walk(&s.sys, &[Some(r)], None, &mut s.w), Ok(None));
 }
 
@@ -1387,10 +1385,8 @@ fn each_path_read_from_the_packages_reaches_its_resolver() {
         Ok(Some(item))
     );
     s.w.defs = None;
-    // Skill: its script body is not read.
+    // Skill: the inherited base script answers None, even for a source the other resolvers resolve (BL2_MMO fork,
+    // decision 2026-12-05-08).
     let r = registered(&mut s, READ_FROM_PACKAGES[4], vec![]);
-    assert_eq!(
-        missing(walk(&s.sys, &[Some(r)], Some(player), &mut s.w)),
-        Missing::NotRead
-    );
+    assert_eq!(walk(&s.sys, &[Some(r)], Some(player), &mut s.w), Ok(None));
 }
