@@ -275,6 +275,9 @@ AI-assisted (Claude Code). BL2_MMO fork. Decisions 2026-12-05-03 (addenda) to 20
 - **Terrain, BSP and blocking volumes** collide (ports of our own `tools/terrain_decode.py`, `tools/bsp_decode.py` and
   `tools/collision_volumes.py`), and terrain and BSP are drawn (terrain with its first layer's material, BSP
   untextured). The H4 walk still passes unchanged.
-- **Not yet:** items, enemies (population spawning), mission activation and progress, the rebuild of map-saved body
-  compositions, the item variant of `RecomputeAttributeBaseValues`, the Badass Rank values from the profile. Every
-  rule above is UNVERIFIED in the running game.
+- Later still: map-saved body compositions rebuild when their old entries hold nothing (decision 2026-12-05-15; the
+  resurrect stations and most interactive objects now build their bodies), BSP is drawn with its materials and
+  texture axes (decision 2026-12-05-16), and PandoraPark_P's bring-up failures are down to 110.
+- **Not yet:** items, enemies (population spawning), mission activation and progress, rebuilds whose old entries hold
+  a component, `Actor.SetCollisionAndCollisionType`, the item variant of `RecomputeAttributeBaseValues`, the Badass
+  Rank values from the profile. Every rule above is UNVERIFIED in the running game.
