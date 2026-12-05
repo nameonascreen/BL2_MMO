@@ -644,35 +644,57 @@ pub fn terrain_mesh_scaled(path: &str, field: &ow_assets::terrain::Heightfield, 
     })
 }
 
-/// A root BSP model as one mesh in world space (BL2_MMO fork): each polygon's points as vertices with the plane's normal,
-/// its fan triangles reversed to the host's index convention (as `tools/bsp_decode.py` reverses them for its OBJ).
-/// UVs are zero (the texture axes are not applied). `None` for a model with no triangle or too many vertices.
-pub fn bsp_mesh(path: &str, model: &ow_assets::bsp::BspModel) -> Option<MeshData> {
+/// The texel scale of BSP texture coordinates (`tools/prepare_bsp.py` policy `bsp_surface_axes_v1`).
+pub const BSP_TEXEL_SCALE: f64 = 128.0;
+
+/// A root BSP model as one mesh in world space (BL2_MMO fork): each polygon's points as vertices with the plane's normal
+/// and UVs `((P - Base) . TextureU, (P - Base) . TextureV) / 128` (docs/verification/BSP_TEXTURE_AXES.md), its fan
+/// triangles reversed to the host's index convention (as `tools/bsp_decode.py` reverses them for its OBJ). One section
+/// per distinct material path (`BspModel::material_paths`, `None` for a polygon without one), in first-use order; the
+/// second value is each section's material path. `None` for a model with no triangle or too many vertices.
+pub fn bsp_mesh(path: &str, model: &ow_assets::bsp::BspModel) -> Option<(MeshData, Vec<Option<String>>)> {
     let mut vertices = Vec::new();
-    let mut indices = Vec::new();
-    for polygon in &model.polygons {
+    let mut by_material: Vec<(Option<String>, Vec<u32>)> = Vec::new();
+    for (k, polygon) in model.polygons.iter().enumerate() {
         let base = u32::try_from(vertices.len()).ok()?;
         let normal = [polygon.plane[0] as f32, polygon.plane[1] as f32, polygon.plane[2] as f32];
+        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
         for p in &polygon.points {
-            vertices.push(Vertex { position: [p[0] as f32, p[1] as f32, p[2] as f32], normal, uv: [0.0, 0.0], lightmap_uv: [0.0, 0.0] });
+            let d = [p[0] - polygon.base[0], p[1] - polygon.base[1], p[2] - polygon.base[2]];
+            let uv = [(dot(d, polygon.texture_u) / BSP_TEXEL_SCALE) as f32, (dot(d, polygon.texture_v) / BSP_TEXEL_SCALE) as f32];
+            vertices.push(Vertex { position: [p[0] as f32, p[1] as f32, p[2] as f32], normal, uv, lightmap_uv: uv });
         }
+        let material = model.material_paths.get(k).cloned().flatten();
+        let slot = match by_material.iter().position(|(m, _)| *m == material) {
+            Some(i) => i,
+            None => {
+                by_material.push((material, Vec::new()));
+                by_material.len() - 1
+            }
+        };
         for t in &polygon.triangles {
             for &i in [t[0], t[2], t[1]].iter() {
-                indices.push(base + u32::try_from(i).ok()?);
+                by_material[slot].1.push(base + u32::try_from(i).ok()?);
             }
         }
+    }
+    let mut indices = Vec::new();
+    let mut sections = Vec::new();
+    let mut materials = Vec::new();
+    for (m, list) in by_material {
+        if list.is_empty() {
+            continue;
+        }
+        let first = u32::try_from(indices.len()).ok()?;
+        let count = u32::try_from(list.len()).ok()?;
+        indices.extend(list);
+        sections.push(SectionRange { first_index: first, index_count: count });
+        materials.push(m);
     }
     if indices.is_empty() {
         return None;
     }
-    let count = u32::try_from(indices.len()).ok()?;
-    Some(MeshData {
-        path: path.to_string(),
-        vertices,
-        indices,
-        sections: vec![SectionRange { first_index: 0, index_count: count }],
-        lightmap_uvs: false,
-    })
+    Some((MeshData { path: path.to_string(), vertices, indices, sections, lightmap_uvs: false }, materials))
 }
 
 /// The world transform of a placement pose (module documentation), or `None` where the boundary refuses it.
@@ -952,18 +974,34 @@ impl DrawPlan {
             stats.terrain_meshes += 1;
             stats.instances += 1;
         }
-        // BSP (BL2_MMO fork, decision 2026-12-05-12): each root model is one mesh in world space, drawn untextured,
-        // opaque and lit, two-sided, like the terrain. Its materials, texture axes and light maps are not applied.
+        // BSP (BL2_MMO fork, decisions 2026-12-05-12 and -16): each root model is one mesh in world space, one section
+        // per material with UVs from the surfaces' texture axes, two-sided. Light maps are not applied.
         for (key, model) in scene.bsp.iter() {
             let Ok(model) = model else { continue };
-            let Some(data) = bsp_mesh(&format!("BSP {}:{}", key.level, key.export), model) else { continue };
+            let Some((data, materials)) = bsp_mesh(&format!("BSP {}:{}", key.level, key.export), model) else { continue };
             meshes.push(data);
             let mesh_id = u32::try_from(meshes.len() - 1).unwrap_or(u32::MAX);
-            let batch = BatchKey { mesh: mesh_id, section: 0, material: None, lighting: None, two_sided: true, mirrored: false };
             let Some(identity) = frame::Placement::default().affine() else { continue };
-            batches.entry(batch).or_default().push(Instance::new(&identity));
+            for (section, path) in materials.iter().enumerate() {
+                let material = path.as_ref().and_then(|path| {
+                    let sm = scene.materials.get(path.as_str())?;
+                    Some(*slot_ids.entry(path.clone()).or_insert_with(|| {
+                        slots.push(MaterialSlot::new(path, sm, library));
+                        u32::try_from(slots.len() - 1).unwrap_or(u32::MAX)
+                    }))
+                });
+                let batch = BatchKey {
+                    mesh: mesh_id,
+                    section: u32::try_from(section).unwrap_or(u32::MAX),
+                    material,
+                    lighting: None,
+                    two_sided: true,
+                    mirrored: false,
+                };
+                batches.entry(batch).or_default().push(Instance::new(&identity));
+                stats.instances += 1;
+            }
             stats.bsp_meshes += 1;
-            stats.instances += 1;
         }
         DrawPlan {
             meshes,

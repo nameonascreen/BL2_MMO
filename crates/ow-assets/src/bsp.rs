@@ -19,7 +19,8 @@
 //! the surface's own normal (floats 0..3) within 0.001; the node's plane and the surface's plane must agree (dot
 //! at least 0.999, every point within 0.02 of the surface plane); the polygon must be planar, convex and ordered with
 //! its plane, every point within 0.02 of the node plane. It becomes a triangle fan from its first point, leaving out
-//! zero-area triangles. Anything else refuses the whole model. The surface's int 0 is kept as the material reference.
+//! zero-area triangles. Anything else refuses the whole model. The surface's int 0 is kept as the material reference,
+//! and ints 2, 4 and 5 as the texture base point and axes (each must index its pool, as the tool checks).
 
 use std::fmt;
 
@@ -44,12 +45,19 @@ pub struct Polygon {
     pub triangles: Vec<[usize; 3]>,
     /// The surface's material reference (into the model's package).
     pub material: i32,
+    /// The surface's texture base point and U and V axes (surface ints 2, 4 and 5 into the point and vector pools;
+    /// docs/verification/BSP_TEXTURE_AXES.md).
+    pub base: [f64; 3],
+    pub texture_u: [f64; 3],
+    pub texture_v: [f64; 3],
 }
 
 /// A root model's polygons, by node.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BspModel {
     pub polygons: Vec<Polygon>,
+    /// Each polygon's material as a scene material path, filled by the scene loader (empty from the reader).
+    pub material_paths: Vec<Option<String>>,
 }
 
 /// Why a model was not read.
@@ -246,9 +254,14 @@ pub fn read_root_model(package: &Package, index: i32) -> Result<BspModel, BspErr
         {
             return Err(BspError::Bad("node and surface planes that disagree"));
         }
-        polygons.push(Polygon { points: polygon, plane: *plane, triangles, material: s_ints[0] });
+        let point_at = |i: i32| usize::try_from(i).ok().and_then(|i| points.get(i)).copied();
+        let vector_at = |i: i32| usize::try_from(i).ok().and_then(|i| vectors.get(i)).copied();
+        let (Some(base), Some(texture_u), Some(texture_v)) = (point_at(s_ints[2]), vector_at(s_ints[4]), vector_at(s_ints[5])) else {
+            return Err(BspError::Bad("an invalid surface texture reference"));
+        };
+        polygons.push(Polygon { points: polygon, plane: *plane, triangles, material: s_ints[0], base, texture_u, texture_v });
     }
-    Ok(BspModel { polygons })
+    Ok(BspModel { polygons, material_paths: Vec::new() })
 }
 
 #[cfg(test)]

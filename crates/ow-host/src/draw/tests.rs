@@ -943,19 +943,29 @@ fn a_terrain_mesh_has_a_vertex_per_sample_and_two_triangles_per_cell() {
     assert!(terrain_mesh("Toy.Terrain_1", &holes).is_none(), "no cell, no mesh");
 }
 
-/// BL2_MMO fork: a BSP mesh takes each polygon's points with the plane's normal and its fan triangles reversed to the
-/// host's index convention (invented values).
+/// BL2_MMO fork: a BSP mesh takes each polygon's points with the plane's normal, UVs from the texture axes over 128,
+/// its fan triangles reversed to the host's index convention, and one section per material (invented values).
 #[test]
 fn a_bsp_mesh_reverses_each_fan_triangle() {
     let polygon = ow_assets::bsp::Polygon {
-        points: vec![[0.0, 0.0, 5.0], [1.0, 0.0, 5.0], [1.0, 1.0, 5.0], [0.0, 1.0, 5.0]],
+        points: vec![[0.0, 0.0, 5.0], [128.0, 0.0, 5.0], [128.0, 128.0, 5.0], [0.0, 128.0, 5.0]],
         plane: [0.0, 0.0, 1.0, 5.0],
         triangles: vec![[0, 1, 2], [0, 2, 3]],
         material: 0,
+        base: [0.0, 0.0, 0.0],
+        texture_u: [1.0, 0.0, 0.0],
+        texture_v: [0.0, 1.0, 0.0],
     };
-    let m = bsp_mesh("Toy BSP", &ow_assets::bsp::BspModel { polygons: vec![polygon.clone(), polygon] }).expect("a mesh");
+    let model = ow_assets::bsp::BspModel {
+        polygons: vec![polygon.clone(), polygon],
+        material_paths: vec![Some("Toy.MatA".to_string()), None],
+    };
+    let (m, materials) = bsp_mesh("Toy BSP", &model).expect("a mesh");
     assert_eq!(m.vertices.len(), 8);
     assert_eq!(m.vertices[0].normal, [0.0, 0.0, 1.0]);
+    assert_eq!(m.vertices[2].uv, [1.0, 1.0]);
     assert_eq!(m.indices, vec![0, 2, 1, 0, 3, 2, 4, 6, 5, 4, 7, 6]);
-    assert!(bsp_mesh("Empty", &ow_assets::bsp::BspModel { polygons: vec![] }).is_none());
+    assert_eq!(materials, vec![Some("Toy.MatA".to_string()), None]);
+    assert_eq!(m.sections.len(), 2);
+    assert!(bsp_mesh("Empty", &ow_assets::bsp::BspModel { polygons: vec![], material_paths: vec![] }).is_none());
 }

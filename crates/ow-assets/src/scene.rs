@@ -968,7 +968,15 @@ impl Loader<'_> {
                         && self.class_of(package, outer)? == "Engine.Level";
                     if root {
                         let pkg = self.package(package);
-                        let read = crate::bsp::read_root_model(pkg, index).map_err(|e| e.to_string());
+                        let mut read = crate::bsp::read_root_model(pkg, index).map_err(|e| e.to_string());
+                        if let Ok(model) = &mut read {
+                            let refs: Vec<i32> = model.polygons.iter().map(|p| p.material).collect();
+                            let mut paths = Vec::with_capacity(refs.len());
+                            for r in refs {
+                                paths.push(self.section_material(package, r).ok().flatten());
+                            }
+                            model.material_paths = paths;
+                        }
                         self.scene.bsp.insert(key, read);
                     }
                 } else {
