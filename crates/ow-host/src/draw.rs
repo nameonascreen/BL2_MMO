@@ -396,6 +396,9 @@ pub struct Instance {
     pub world: Mat4,
     pub normal: [[f32; 3]; 3],
     pub light: InstanceLight,
+    /// Lane V2-FOLIAGE hook: the mesh-local Z range a wind material sways over, and a spare float (the normal
+    /// columns' padding in the instance buffer; zeros: no sway). `crate::foliage`.
+    pub wind: [f32; 3],
 }
 
 impl Instance {
@@ -404,6 +407,7 @@ impl Instance {
             world: affine.to_engine(),
             normal: normal_matrix(affine),
             light: InstanceLight::default(),
+            wind: [0.0; 3],
         }
     }
 }
@@ -603,6 +607,8 @@ pub struct DrawPlan {
     pub normals: crate::material::normal::PlanNormals,
     /// Lane V2-MOVERS hook: the start visibility's counts and the movers kept for animation ([`movers`]).
     pub movers: movers::PlanMovers,
+    /// Lane V2-FOLIAGE hook: foliage cull entries, wind by slot and counts (`crate::foliage`).
+    pub foliage: crate::foliage::PlanFoliage,
 }
 
 /// A terrain's height field as one mesh in its actor's local space (BL2_MMO fork): one vertex per sample at
@@ -801,8 +807,12 @@ impl DrawPlan {
         let mut slots: Vec<MaterialSlot> = Vec::new();
         let mut slot_ids: DetMap<String, u32> = DetMap::new();
         let mut batches: DetMap<BatchKey, Vec<Instance>> = DetMap::new();
+        // Lane V2-FOLIAGE hook: the library's foliage inputs, and what the plan counts of them.
+        let foliage_inputs = library.map(|l| &l.foliage);
+        let mut foliage = crate::foliage::PlanFoliage::default();
         for (key, p) in scene.placements.iter() {
             stats.placements += 1;
+            let is_foliage = foliage.read(foliage_inputs, scene, p); // Lane V2-FOLIAGE hook
             // Lane V2-MOVERS hook: the start visibility (serialized flags, level visibility, Toggle Hidden at load); a
             // mover hidden at start is uploaded as a zero matrix in play, for the world to show.
             let start_hidden = match movers::start_state(visibility, key, p) {
@@ -810,11 +820,13 @@ impl DrawPlan {
                 movers::StartState::Hidden(why) => {
                     plan_movers.count_hidden(why);
                     stats.hidden += 1;
+                    foliage.stats.hidden += usize::from(is_foliage); // Lane V2-FOLIAGE hook
                     continue;
                 }
                 movers::StartState::HiddenMover(why) => {
                     plan_movers.count_hidden(why);
                     stats.hidden += 1;
+                    foliage.stats.hidden += usize::from(is_foliage); // Lane V2-FOLIAGE hook
                     true
                 }
             };
@@ -850,10 +862,12 @@ impl DrawPlan {
             };
             let Some(mesh_id) = mesh_id else {
                 stats.no_mesh += 1;
+                foliage.stats.no_mesh += usize::from(is_foliage); // Lane V2-FOLIAGE hook
                 continue;
             };
             let Some(affine) = world_affine(&p.pose) else {
                 stats.bad_transform += 1;
+                foliage.stats.bad_transform += usize::from(is_foliage); // Lane V2-FOLIAGE hook
                 continue;
             };
             stats.drawn += usize::from(!start_hidden);
@@ -866,6 +880,13 @@ impl DrawPlan {
                 instance.world = movers::zero_instance().world;
             }
             let mesh = &meshes[mesh_id as usize];
+            // Lane V2-FOLIAGE hook: the wind's height range and the cull distance of a drawn foliage placement (a
+            // mover hidden at start is the world's to show, so it is counted as a mover and never culled).
+            let as_mover = start_hidden || movers::is_mover(p);
+            let placed = foliage.placement(foliage_inputs, scene, key, p, is_foliage, as_mover, mesh, &affine, &mut instance);
+            if start_hidden && is_foliage {
+                foliage.stats.drawn -= 1; // counted under hidden above
+            }
             let lighting_id = match lighting.and_then(|l| l.components.get(key)) {
                 Some(light) => {
                     let mut slot = LightingSlot::default();
@@ -977,6 +998,7 @@ impl DrawPlan {
                         && m.diffuse.is_empty()
                 }) {
                     stats.blended_skipped += 1;
+                    foliage.skipped_section(&placed); // Lane V2-FOLIAGE hook
                     continue;
                 }
                 let two_sided = library
@@ -994,6 +1016,9 @@ impl DrawPlan {
                 };
                 let list = batches.entry(batch).or_default();
                 plan_movers.slot(mover, batch, list.len()); // Lane V2-MOVERS hook
+                // Lane V2-FOLIAGE hook: counted, and registered for culling at its index in the batch.
+                let drawn_as = made.map_or((Blend::Opaque, DEFAULT_CLIP), |m| (m.blend, m.clip));
+                foliage.section(&placed, batch, list.len(), &instance, drawn_as);
                 list.push(instance);
                 stats.instances += 1;
             }
@@ -1073,7 +1098,9 @@ impl DrawPlan {
         }
         // Lane V1-NORMAL hook: tangents by mesh and normal maps by slot.
         let normals = crate::material::normal::PlanNormals::build(scene, library, &slots, &meshes);
+        foliage.finish(foliage_inputs, &slots); // Lane V2-FOLIAGE hook
         DrawPlan {
+            foliage,
             normals,
             meshes,
             slots,

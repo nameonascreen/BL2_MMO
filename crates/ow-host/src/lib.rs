@@ -28,6 +28,8 @@ pub mod colour;
 pub mod post;
 // Lane V2-TERRAINLAYERS: terrain drawing beyond the height-field mesh.
 pub mod terrain;
+// Lane V2-FOLIAGE: foliage cull distances and wind sway.
+pub mod foliage;
 
 /// The code packages every Borderlands 2 install holds in its cooked folder. Only their presence is checked; nothing
 /// is read from them here.

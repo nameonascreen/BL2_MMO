@@ -1130,12 +1130,13 @@ impl Drawer for PlayDrawer {
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
         size: (u32, u32),
-        _dt: Duration,
+        dt: Duration,
     ) -> Result<(), String> {
         self.size = Some(size);
         let view = self.view.ok_or("the simulation gave no view")?;
         let vp = view_projection(&view, size.0, size.1).ok_or("the view's matrices are not finite")?;
         let renderer = self.renderer.as_mut().ok_or("the scene is not attached")?;
+        renderer.advance_time(dt.as_secs_f64()); // Lane V2-FOLIAGE hook: the wind's clock
         if let Some(animator) = &mut self.movers {
             // Lane V2-MOVERS hook.
             animator.apply(&mut crate::draw::movers::RenderSink { renderer, queue, missed: 0 });

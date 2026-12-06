@@ -13,9 +13,9 @@
 //! levels' packages: the capture runs no world, so no pawn it would spawn is drawn), in the bind pose.
 //!
 //! **Frames.** Each view is encoded `frames` times into an offscreen target of the file's size and the last one is
-//! read back ([`SceneRenderer::capture`]). The renderer takes no time input yet, so today the frames before the last
-//! only warm the renderer; a lane that adds anything animated should advance it by [`FRAME_SECONDS`] per frame from 0
-//! at each view's first frame, never by the wall clock, so captures stay deterministic.
+//! read back ([`SceneRenderer::capture`]). The renderer's clock (lane V2-FOLIAGE: the wind sway reads it) is set to
+//! [`FRAME_SECONDS`] per frame from 0 at each view's first frame, never from the wall clock, so captures stay
+//! deterministic.
 //!
 //! **The views file** is a small TOML subset ([`parse_views`]): top-level `map`, `width`, `height`, `frames`, then one
 //! `[[view]]` table per view with `name`, `position = [x, y, z]` (uu, the map's world space) and either
@@ -576,6 +576,18 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
         library.outline.summary()
     );
     println!("capture terrain upload: {}", renderer.terrain_layers.upload);
+    // Lane V2-FOLIAGE hook: the placement kinds, what the foliage reads, draws and skips.
+    println!("capture foliage {}", library.foliage.kinds.summary());
+    println!("capture foliage {}", library.foliage.summary());
+    for line in library.foliage.details(&library) {
+        println!("capture foliage material {line}");
+    }
+    println!("capture foliage {}", plan.foliage.summary());
+    println!(
+        "capture foliage upload: {} cull entries uploaded, {} in batches not uploaded",
+        renderer.foliage.len(),
+        renderer.foliage.not_uploaded
+    );
     // Lane V1-NORMAL hook: what the normal maps read, draw and skip.
     let ns = &plan.normals.stats;
     println!(
@@ -616,6 +628,8 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
                          renderer: &mut SceneRenderer|
          -> Result<(), String> {
             pawns.snapshot(std::time::Duration::from_secs_f64(FRAME_SECONDS * f64::from(index)));
+            // Lane V2-FOLIAGE hook: the wind's clock, FRAME_SECONDS per frame from 0 at each view's first frame.
+            renderer.set_time(f64::from(index) * FRAME_SECONDS);
             pawns.prepare(&queue, encoder, &view_proj, &lighting)?;
             renderer.encode_with(&device, &queue, encoder, target, set.size, &view_proj, eye, &mut |pass| {
                 pawns.draw(pass)
@@ -634,6 +648,13 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
         if let Some(e) = take_errors(&errors).first() {
             return Err(format!("view {}: the device reported an error: {e}", view.name));
         }
+        // Lane V2-FOLIAGE hook: what the cull distances removed at this view.
+        println!(
+            "capture foliage view {}: {} of {} foliage section instances culled by distance",
+            view.name,
+            renderer.foliage.culled,
+            renderer.foliage.len()
+        );
         let png = ow_assets::png::encode(width, height, &rgba).map_err(|e| e.to_string())?;
         let path: PathBuf = args.out.join(format!("{}.png", view.name));
         std::fs::write(&path, &png).map_err(|e| format!("{}: {e}", path.display()))?;

@@ -142,6 +142,9 @@ struct Material {
     sky: vec4<f32>,
     // x sky, y the strip row the clouds take their colour from
     flags: vec4<f32>,
+    // Lane V2-FOLIAGE hook: (amplitude, frequency, wavelength, kind) and (direction, secondary) (crate::foliage).
+    wind: vec4<f32>,
+    wind_dir: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -204,7 +207,8 @@ struct VertexOut {
 fn vs_main(v: VertexIn) -> VertexOut {
     let model = mat4x4<f32>(v.m0, v.m1, v.m2, v.m3);
     var out: VertexOut;
-    out.clip = globals.view_proj * (model * vec4<f32>(v.position, 1.0));
+    // Lane V2-FOLIAGE hook: the material's wind sway (crate::foliage), its height range in the normal columns' w.
+    out.clip = globals.view_proj * foliage_wind(model, v.position, v.n0.w, v.n1.w);
     let normal_matrix = mat3x3<f32>(v.n0.xyz, v.n1.xyz, v.n2.xyz);
     out.normal = normal_matrix * v.normal;
     out.uv = v.uvs.xy;
@@ -311,8 +315,9 @@ fn matrix_bytes(m: &Mat4, out: &mut Vec<u8>) {
 /// `light`/`shadow` false drop the instance's light map or shadow map (their textures did not decode).
 fn instance_bytes(i: &Instance, light: bool, shadow: bool, out: &mut Vec<u8>) {
     matrix_bytes(&i.world, out);
-    for col in &i.normal {
-        for v in col.iter().chain(&[0.0]) {
+    // Lane V2-FOLIAGE hook: each column's padding carries the instance's wind range (crate::foliage).
+    for (col, pad) in i.normal.iter().zip(i.wind) {
+        for v in col.iter().chain(&[pad]) {
             out.extend_from_slice(&v.to_le_bytes());
         }
     }
@@ -352,7 +357,8 @@ pub fn capture_order(format: wgpu::TextureFormat) -> Option<bool> {
 }
 
 /// The per-frame uniforms for `view_proj` and `lighting`.
-fn globals_bytes(view_proj: &Mat4, lighting: &Lighting) -> Vec<u8> {
+/// Lane V2-FOLIAGE hook: `params.y` is the renderer's time, seconds.
+fn globals_bytes(view_proj: &Mat4, lighting: &Lighting, time: f32) -> Vec<u8> {
     let mut out = Vec::with_capacity(GLOBALS_BYTES as usize);
     matrix_bytes(view_proj, &mut out);
     for v3 in [
@@ -360,7 +366,7 @@ fn globals_bytes(view_proj: &Mat4, lighting: &Lighting) -> Vec<u8> {
         lighting.sun,
         lighting.sky_upper,
         lighting.sky_lower,
-        [lighting.exposure, 0.0, 0.0],
+        [lighting.exposure, time, 0.0],
     ] {
         for v in v3.iter().chain(&[0.0]) {
             out.extend_from_slice(&v.to_le_bytes());
@@ -538,8 +544,8 @@ impl Pass {
     }
 }
 
-/// Bytes of one material uniform: colour, parameters, sky inputs, flags.
-const MATERIAL_BYTES: u64 = 64;
+/// Bytes of one material uniform: colour, parameters, sky inputs, flags, and (lane V2-FOLIAGE) the wind's two vec4s.
+const MATERIAL_BYTES: u64 = 64 + crate::foliage::WIND_BYTES as u64;
 
 /// A slot's uniform (the shader's `Material`).
 fn material_bytes(slot: Option<&MaterialSlot>, pass: Pass) -> Vec<u8> {
@@ -617,6 +623,9 @@ pub struct SceneRenderer {
     pub terrain_layers: crate::terrain::layers::TerrainLayersGpu,
     /// Lane V1-NORMAL hook: normal maps by slot and tangent buffers by mesh (crate::material::normal).
     pub normals: crate::material::normal::NormalMaps,
+    /// Lane V2-FOLIAGE hook: the foliage cull list (crate::foliage) and the clock the wind reads, seconds.
+    pub foliage: crate::foliage::FoliageGpu,
+    time: f64,
 }
 
 /// Texture views by object path, each decoded once in its own colour space (`crate::colour`, lane V0-COLOUR), with
@@ -657,9 +666,10 @@ impl SceneRenderer {
         // Lane V0-COLOUR hook: the colour prelude for this target format.
         // Lane V1-NORMAL hook: the normal perturbation function after the scene shader.
         let scene_source = format!(
-            "{}{SHADER}{}",
+            "{}{SHADER}{}{}",
             crate::colour::shader_prelude(format),
-            crate::material::normal::SHADER
+            crate::material::normal::SHADER,
+            crate::foliage::SHADER // Lane V2-FOLIAGE hook
         );
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("scene shader"),
@@ -700,7 +710,8 @@ impl SceneRenderer {
                     count: None,
                 },
                 texture_entry(2),
-                uniform(3, wgpu::ShaderStages::FRAGMENT),
+                // Lane V2-FOLIAGE hook: the vertex stage reads the material's wind.
+                uniform(3, wgpu::ShaderStages::VERTEX_FRAGMENT),
                 wgpu::BindGroupLayoutEntry {
                     binding: 4,
                     visibility: wgpu::ShaderStages::FRAGMENT,
@@ -1001,6 +1012,8 @@ impl SceneRenderer {
             // Lane V1-NORMAL hook: the slot's normal map and its form.
             let (normal, form) = normals.slot(index);
             crate::material::normal::set_form(&mut params, form);
+            // Lane V2-FOLIAGE hook: the slot's wind.
+            crate::foliage::set_wind(&mut params, plan.foliage.wind.get(index).and_then(Option::as_ref));
             if let Some(sky) = &slot.sky {
                 // Each in the space its package gives it (crate::colour): on Sanctuary both sRGB (no SRGB tag).
                 let strip = fetch(&sky.strip, &mut upload);
@@ -1273,7 +1286,15 @@ impl SceneRenderer {
             })
         });
 
+        // Lane V2-FOLIAGE hook: the cull entries at their instance-buffer offsets.
+        let foliage = crate::foliage::FoliageGpu::new(&plan.foliage, &|key, index| {
+            let b = batches.iter().find(|b| b.key == *key)?;
+            (index < b.instances).then(|| b.instance_offset + u64::from(index) * INSTANCE_BYTES)
+        });
+
         Ok(SceneRenderer {
+            foliage,
+            time: 0.0,
             format,
             pipelines,
             globals,
@@ -1307,19 +1328,32 @@ impl SceneRenderer {
         if index >= b.instances {
             return false;
         }
-        let mut bytes = Vec::with_capacity(112);
+        let mut bytes = Vec::with_capacity(64);
         matrix_bytes(&instance.world, &mut bytes);
-        for col in &instance.normal {
-            for v in col.iter().chain(&[0.0]) {
-                bytes.extend_from_slice(&v.to_le_bytes());
-            }
+        let at = b.instance_offset + u64::from(index) * INSTANCE_BYTES;
+        queue.write_buffer(buffer, at, &bytes);
+        // Lane V2-FOLIAGE hook: the normal columns without their padding, which keeps the uploaded wind range.
+        for (k, col) in instance.normal.iter().enumerate() {
+            let col: Vec<u8> = col.iter().flat_map(|v| v.to_le_bytes()).collect();
+            queue.write_buffer(buffer, at + 64 + 16 * k as u64, &col);
         }
-        queue.write_buffer(buffer, b.instance_offset + u64::from(index) * INSTANCE_BYTES, &bytes);
         let w = &instance.world.cols[3];
         if let Some(o) = b.origins.get_mut(index as usize) {
             *o = [w[0], w[1], w[2]];
         }
         true
+    }
+
+    /// Lane V2-FOLIAGE hook: sets the clock the wind reads, seconds (the capture's fixed frame step).
+    pub fn set_time(&mut self, seconds: f64) {
+        self.time = seconds;
+    }
+
+    /// Lane V2-FOLIAGE hook: advances the clock by a frame's interval, seconds (the play and viewer loops).
+    pub fn advance_time(&mut self, seconds: f64) {
+        if seconds.is_finite() && seconds > 0.0 {
+            self.time += seconds;
+        }
     }
 
     /// The number of instanced draws a frame issues for opaque, masked and sky batches; blended batches are drawn
@@ -1414,7 +1448,11 @@ impl SceneRenderer {
         eye: [f32; 3],
         world: &mut dyn FnMut(&mut wgpu::RenderPass<'_>),
     ) {
-        queue.write_buffer(&self.globals, 0, &globals_bytes(view_proj, &self.lighting));
+        queue.write_buffer(&self.globals, 0, &globals_bytes(view_proj, &self.lighting, self.time as f32));
+        // Lane V2-FOLIAGE hook: foliage beyond its cull distance from `eye` is hidden, and shown again within it.
+        if let Some(buffer) = &self.instances {
+            self.foliage.cull(eye, &mut |offset, bytes| queue.write_buffer(buffer, offset, bytes));
+        }
         let depth = self.depth_view(device, size.0, size.1);
         // Lane V5-OUTLINE hook: the outline's mask target and uniform for this frame (`None`: no ink is drawn).
         let mask = self.outline.prepare(device, queue, &depth, size, view_proj);
@@ -1988,6 +2026,7 @@ impl Drawer for SceneDrawer {
             .view_projection(size.0, size.1)
             .ok_or("the camera's matrices are not finite")?;
         let renderer = self.renderer.as_mut().ok_or("the scene is not attached")?;
+        renderer.advance_time(dt.as_secs_f64()); // Lane V2-FOLIAGE hook: the wind's clock
         renderer.encode(
             device,
             queue,
