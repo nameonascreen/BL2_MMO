@@ -271,6 +271,8 @@ pub fn enable(vm: &mut Vm) -> Result<(), VmError> {
     ];
     if vm.parity == ParityMode::Off {
         natives.push((AMMO_DROPS_MULTIPLIER, Rc::new(ammo_drops_multiplier_native)));
+        // BL2_MMO fork (decision 2026-12-06-03): the script-callable native over the same rule the pool roll uses.
+        natives.push((DEFINITION_FOR_GRADE, Rc::new(definition_for_grade_native)));
     }
     let mut bound = Vec::new();
     for (path, f) in natives {
@@ -600,6 +602,23 @@ fn definition_of(vm: &mut Vm, reference: Option<Value>) -> Result<Option<ObjRef>
         Some(Value::Class(Some(_)) | Value::Object(Some(_)))
     );
     Ok(has.then_some(definition))
+}
+
+/// The script native's path (BL2_MMO fork, decision 2026-12-06-03).
+pub const DEFINITION_FOR_GRADE: &str = "WillowGame.InventoryBalanceDefinition.GetInventoryDefinitionForManufacturerGrade";
+
+/// `InventoryBalanceDefinition.GetInventoryDefinitionForManufacturerGrade(Manufacturer, ManufacturerGradeIndex)` as a
+/// script native (BL2_MMO fork, decision 2026-12-06-03): [`inventory_definition_for`] on the receiver, the rule of
+/// NATIVE_LOOT.md the pool roll already follows. A None manufacturer answers None. UNVERIFIED.
+fn definition_for_grade_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let Some(balance) = c.this else { return Ok(Value::Object(None)) };
+    let Value::Object(Some(manufacturer)) = c.arg(0)?.clone() else { return Ok(Value::Object(None)) };
+    let word = match c.arg(1)? {
+        Value::Int(i) => *i,
+        _ => 0,
+    };
+    let mut active = Vec::new();
+    Ok(Value::Object(inventory_definition_for(c.vm, balance, manufacturer, word, &mut active)?))
 }
 
 /// `GetInventoryDefinitionForManufacturerGrade` (C++ `inventoryDefinitionFor`): this balance's own entry for the
