@@ -738,8 +738,16 @@ fn what_section_c_does_not_read_is_not_yet() {
     t.call(INITIALIZE_PROVIDER, None, vec![h.clone(), p.clone()]).unwrap();
     assert_eq!(not_yet(t.call(INITIALIZE_PROVIDER, None, vec![h.clone(), p.clone()])), Missing::NotRead);
     let side = t.name("Side");
+    // BL2_MMO fork (decision 2026-12-05-61): a None provider changes the sequence of that name on every provider of
+    // the consumer that has one (here the registered provider's `Side`, off at spawn, toggled on).
+    let is_on = |t: &mut _, h: &Value, p: &Value, n: &Value| -> Value {
+        let t: &mut Toy = t;
+        t.call(IS_SEQUENCE_ENABLED, None, vec![h.clone(), p.clone(), n.clone()]).unwrap()
+    };
+    assert_eq!(is_on(&mut t, &h, &p, &side), Value::Bool(false));
     let none_provider = vec![h.clone(), Value::Object(None), side.clone(), Value::Byte(2)];
-    assert_eq!(not_yet(t.call(CHANGE_SEQUENCE, None, none_provider)), Missing::NotRead);
+    t.call(CHANGE_SEQUENCE, None, none_provider).unwrap();
+    assert_eq!(is_on(&mut t, &h, &p, &side), Value::Bool(true), "toggled on through the None provider");
     let go = t.name("Go");
     // Off reads Parameters (lane IMPL-ACTIVATE-EVENT-PARAMETERS): a value that is not an array is the port's own
     // Script refusal.

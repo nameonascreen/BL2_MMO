@@ -155,6 +155,7 @@ pub fn register_packs(world: &mut World) -> Result<(), VmError> {
     super::region_stage::register(&mut world.vm)?;
     super::actor_natives::register(&mut world.vm)?;
     super::intrinsic_props::register(&mut world.vm)?;
+    super::touch::register(&mut world.vm)?;
     Ok(())
 }
 

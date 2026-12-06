@@ -240,7 +240,13 @@ impl InputCollector {
             KeyCode::KeyS => self.held.back = down,
             KeyCode::KeyA => self.held.left = down,
             KeyCode::KeyD => self.held.right = down,
-            KeyCode::KeyE => self.held.up = down,
+            KeyCode::KeyE => {
+                self.held.up = down;
+                // BL2_MMO fork: E also uses what the player is at (world/touch.rs).
+                if press {
+                    crate::world::touch::request_use();
+                }
+            }
             KeyCode::KeyQ => self.held.down = down,
             KeyCode::ShiftLeft | KeyCode::ShiftRight => self.held.fast = down,
             KeyCode::Space if press => self.jump = true,
@@ -614,6 +620,14 @@ impl Simulation for PlayWorld {
                 }
                 if !self.player_synced && let Some(p) = frame.player {
                     self.mover.location = p.location;
+                    // BL2_MMO fork: a headless test input, `OW_SPAWN_AT=x,y,z`, puts the player there instead (for
+                    // walking into a chosen trigger without a long script).
+                    if let Ok(at) = std::env::var("OW_SPAWN_AT") {
+                        let v: Vec<f64> = at.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+                        if v.len() == 3 {
+                            self.mover.location = [v[0], v[1], v[2]];
+                        }
+                    }
                     self.mover.view.yaw = p.yaw;
                     self.mover.velocity = [0.0; 3];
                     self.player_synced = true;

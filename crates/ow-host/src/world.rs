@@ -383,6 +383,11 @@ fn serve(
             apply_player_pose(&mut world.vm, pose);
         }
         step(&mut world, &mut frame, dt);
+        // BL2_MMO fork: the player's pawn's touches (world/touch.rs, a host stand-in).
+        let touch_pawn = player_pawn(&world.vm).map(|(_, p)| p);
+        if let Err(e) = touch::step(&mut world.vm, touch_pawn) {
+            frame.kismet.push(format!("touch (host stand-in) step stopped: {e}"));
+        }
         if frame.travel.is_none() {
             frame.travel = travel::pending(&world.vm);
         }
@@ -562,6 +567,21 @@ fn step(world: &mut World, frame: &mut WorldFrame, dt: f32) {
                 && let Ok(f) = f.try_borrow()
             {
                 frame.kismet.extend(f.lines());
+            }
+            if let Some(t) = world.vm.service::<touch::Touches>()
+                && let Ok(t) = t.try_borrow()
+            {
+                frame.kismet.extend(t.lines());
+            }
+            if let Some(t) = world.vm.service::<ow_behavior::kernel::natives::DefinitionEvents>()
+                && let Ok(t) = t.try_borrow()
+            {
+                frame.kismet.extend(t.0.iter().map(|(k, n)| format!("definition event {k} x{n}")));
+            }
+            if let Some(t) = world.vm.service::<ow_behavior::kernel::ScriptBehaviors>()
+                && let Ok(t) = t.try_borrow()
+            {
+                frame.kismet.extend(t.0.iter().map(|(k, n)| format!("script behavior (fork) {k} x{n}")));
             }
             if let Ok(mut s) = slot.try_borrow_mut() {
                 s.0 = Some(k);
@@ -1312,6 +1332,7 @@ pub mod player_stats;
 pub mod region_stage;
 pub mod actor_natives;
 pub mod intrinsic_props;
+pub mod touch;
 
 #[cfg(test)]
 mod tests;

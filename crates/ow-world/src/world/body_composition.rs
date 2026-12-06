@@ -1485,14 +1485,13 @@ fn attach_to_actor(vm: &mut Vm, owner: ObjRef, component: ObjRef) -> Result<(), 
 
 /// Whether owner class `class` has the replayer: a `WillowPawn`, or a class implementing `IBodyCompositionInstance`
 /// (looked for in the three packages that could declare it; none found reads as not implemented).
+/// BL2_MMO fork (decision 2026-12-05-61): only a `WillowPawn` owner takes the replay this port has (section 4.5 is
+/// the pawn's `PostInitBodyComposition`). Another class that implements `IBodyCompositionInstance` (the interactive
+/// objects, perches, population points) has a replay of its own that is not ported, and gets none here. The answer
+/// was the interface table's read-only lookup before, which said no until that interface's code happened to be loaded
+/// and yes after, so the same object was built two ways depending on load order; it no longer depends on it.
 fn has_replayer(vm: &Vm, class: ClassId) -> bool {
-    if is_a(vm, class, "WillowGame.WillowPawn") {
-        return true;
-    }
-    ["WillowGame.IBodyCompositionInstance", "GearboxFramework.IBodyCompositionInstance", "Engine.IBodyCompositionInstance"]
-        .iter()
-        .filter_map(|p| vm.space.classes.by_path(p))
-        .any(|i| vm.implements_read_only(class, i).ok().flatten() == Some(true))
+    is_a(vm, class, "WillowGame.WillowPawn")
 }
 
 /// The script callers whose destinations are fields of the owner, mode 0 (the note's section 1): `Perch.InitBody`,

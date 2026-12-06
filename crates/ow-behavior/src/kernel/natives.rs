@@ -236,6 +236,9 @@ pub struct Kernel {
     /// to it, in link order. Native state, shared by every consumer of the condition's definition; one kernel per
     /// world plays the instance tag's part (NATIVE_BEHAVIOR_KERNEL_PASS2.md section 4, commit step A).
     condition_links: DetMap<ObjRef, Vec<pass2::Record>>,
+    /// BL2_MMO fork (decision 2026-12-05-61): sequence changes aimed at a provider whose behavior was running at the
+    /// time (lent out of its slot), as `(PID, binding id, sequence name, action)`, applied once it is back.
+    deferred: Vec<(i32, u64, String, String)>,
 }
 
 impl Default for Kernel {
@@ -259,6 +262,7 @@ impl Default for Kernel {
             object_variables_free_list: Vec::new(),
             sequence_owner_cleanups: DetMap::new(),
             condition_links: DetMap::new(),
+            deferred: Vec::new(),
         }
     }
 }
@@ -310,9 +314,33 @@ impl NativePack for Pack {
             bind(vm, FORCE_UNREGISTER, Rc::new(force_unregister))?;
             // WillowWeapon.OnCreate (NATIVE_WEAPON_ON_CREATE.md; lane IMPL-WEAPON-ONCREATE).
             bind(vm, ON_CREATE, Rc::new(on_create))?;
+            // BL2_MMO fork: the other consumers' GetBehaviorConsumerHandle, the pawn's rule (the object's own
+            // ConsumerHandle) on each class that declares the native (keep-existing: one already bound stays).
+            for path in [
+                "WillowGame.WillowInteractiveObject.GetBehaviorConsumerHandle",
+                "WillowGame.BehaviorVolume.GetBehaviorConsumerHandle",
+                "WillowGame.Perch.GetBehaviorConsumerHandle",
+                "WillowGame.WillowItem.GetBehaviorConsumerHandle",
+                "WillowGame.WillowWeapon.GetBehaviorConsumerHandle",
+                "WillowGame.WillowProjectile.GetBehaviorConsumerHandle",
+                "WillowGame.WillowVehicle.GetBehaviorConsumerHandle",
+                "WillowGame.MissionTracker.GetBehaviorConsumerHandle",
+                "WillowGame.ChallengeManager.GetBehaviorConsumerHandle",
+                "WillowGame.BlackMarketUpgradeManager.GetBehaviorConsumerHandle",
+                "WillowGame.ActionSkill.GetBehaviorConsumerHandle",
+                "WillowGame.Skill.GetBehaviorConsumerHandle",
+                "WillowGame.InterpTrackInstBehaviors.GetBehaviorConsumerHandle",
+            ] {
+                bind(vm, path, Rc::new(consumer_handle))?;
+            }
             // BL2_MMO fork: the definitions' spawn events (NATIVE_BEHAVIOR_POPULATION.md section F, and by analogy).
             for path in DEFINITION_ON_SPAWNED {
                 bind(vm, path, Rc::new(definition_on_spawned))?;
+            }
+            // BL2_MMO fork: the definitions' touch and entry events, each the event its native is named for, on the
+            // definition's own provider (by analogy with the spawn events; UNVERIFIED names).
+            for (path, event) in DEFINITION_EVENTS {
+                bind(vm, path, Rc::new(move |c: &mut NativeCall<'_>| definition_event(c, event)))?;
             }
             // WillowPawn.InitializeBehaviorProviders (NATIVE_INITIALIZE_BEHAVIOR_PROVIDERS.md; lane
             // IMPL-INITIALIZE-BEHAVIOR-PROVIDERS).
@@ -1110,6 +1138,16 @@ fn broadcast_every_provider(vm: &mut Vm, pid: i32, name: &str) -> Result<(), VmE
 /// A handle the kernel does not own, a definition with no provider, or a provider not registered for that consumer
 /// fires nothing. **UNVERIFIED** (the analogy above, and the record's rule itself, in the running game).
 fn definition_on_spawned(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    definition_event(c, "OnSpawned")
+}
+
+/// The event names each touched provider holds, for checking a fork event name against the data (BL2_MMO fork; a VM
+/// service the host may install and report).
+#[derive(Debug, Default)]
+pub struct DefinitionEvents(pub DetMap<String, u64>);
+
+/// [`definition_on_spawned`]'s rule for event `event` (BL2_MMO fork).
+pub fn definition_event(c: &mut NativeCall<'_>, event: &str) -> Result<Value, VmError> {
     let Some(definition) = c.this else { return Ok(Value::None) };
     let handle = if c.has(0) { c.arg(0)?.clone() } else { Value::None };
     let Some(pid) = handle_pid(c.vm, &handle) else { return Ok(Value::None) };
@@ -1133,7 +1171,26 @@ fn definition_on_spawned(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let marks = |vm: &Vm| (vm.space.heap.committed_writes(), vm.rng.draws(), vm.defs.load_transitions());
     let before = marks(c.vm);
     for slot in slots {
-        let fired = lend(c.vm, pid, slot, |vm, p| p.fire_event(vm, "OnSpawned", &DetMap::new(), -1, &[]).map_err(to_vm));
+        if let Some(seen) = c.vm.service::<DefinitionEvents>() {
+            let names: Vec<String> = {
+                let k = kernel(c.vm)?;
+                let k = borrow(&k)?;
+                k.processes
+                    .get(&pid)
+                    .and_then(|proc| proc.providers.get(slot))
+                    .and_then(|b| b.provider.as_ref())
+                    .map(|p| p.data().sequences.iter().flat_map(|s| s.events.iter().map(|e| e.name.clone())).collect())
+                    .unwrap_or_default()
+            };
+            let has = names.iter().any(|n| n.eq_ignore_ascii_case(event));
+            if let Ok(mut seen) = seen.try_borrow_mut() {
+                *seen.0.entry(format!("{event} asked, provider has it: {has}")).or_insert(0) += 1;
+                for n in names {
+                    *seen.0.entry(format!("provider event name {n}")).or_insert(0) += 1;
+                }
+            }
+        }
+        let fired = lend(c.vm, pid, slot, |vm, p| p.fire_event(vm, event, &DetMap::new(), -1, &[]).map_err(to_vm));
         match fired {
             Ok(()) => {}
             Err(VmError::NotYet(n)) if marks(c.vm) != before => return Err(n.after_partial_writes().into()),
@@ -1142,6 +1199,16 @@ fn definition_on_spawned(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     }
     Ok(Value::None)
 }
+
+/// The other definition events [`definition_event`] answers, with their event names (BL2_MMO fork).
+const DEFINITION_EVENTS: [(&str, &str); 6] = [
+    ("WillowGame.InteractiveObjectDefinition.OnUsedBy", "OnUsedBy"),
+    ("WillowGame.InteractiveObjectDefinition.OnSecondaryUsedBy", "OnSecondaryUsedBy"),
+    ("WillowGame.InteractiveObjectDefinition.OnTouch", "OnTouch"),
+    ("WillowGame.InteractiveObjectDefinition.OnUnTouch", "OnUnTouch"),
+    ("WillowGame.BehaviorVolumeDefinition.OnEntry", "OnEntry"),
+    ("WillowGame.BehaviorVolumeDefinition.OnExit", "OnExit"),
+];
 
 /// The spawn-event natives [`definition_on_spawned`] answers (BL2_MMO fork).
 const DEFINITION_ON_SPAWNED: [&str; 5] = [
@@ -1435,6 +1502,10 @@ fn provider_into(vm: &mut Vm, pid: i32, definition: ObjRef) -> Result<Value, VmE
         drop(guard);
     }
     result?;
+    // BL2_MMO fork: changes pass 1's own events aimed at this provider while it was out of its slot.
+    if vm.parity == ParityMode::Off {
+        drain_deferred(vm)?;
+    }
     // Pass 2, after all of pass 1 (NATIVE_BEHAVIOR_KERNEL_PASS2.md section 2.1), with the provider in its slot. Pass 1
     // has written by then (its enable bits, the provider's slot), though not every write moves #518's counters, so a
     // refusal from the commit is always marked "stopped after partial writes" (the hub's ruling on review of #775,
@@ -1447,37 +1518,96 @@ fn provider_into(vm: &mut Vm, pid: i32, definition: ObjRef) -> Result<Value, VmE
 }
 
 // ChangeBehaviorSequenceActivationStatus(ConsumerHandle, Provider, SequenceName, Action), on a kernel process.
+//
+// BL2_MMO fork (decision 2026-12-05-61), in Off: a None provider (what `Behavior_ChangeAnyBehaviorSequenceState`
+// passes) changes the sequence of that name on every provider of the consumer that has one, in registration order (by
+// the behavior's name, "any" provider; the record's lookup is not read, UNVERIFIED). A target provider whose behavior
+// is running (lent out of its slot, as when a sequence's own enabled event changes a sibling sequence) gets the change
+// once it is back in its slot (`drain_deferred`), instead of the re-entrancy refusal.
 fn change_sequence(c: &mut NativeCall<'_>, pid: i32) -> Result<Value, VmError> {
-    if provider_arg(c)?.is_none() {
-        return Err(NotYet::not_read(
-            "ChangeBehaviorSequenceActivationStatus with a None provider (the lookup is not read)",
-            RECORD_SECTION_C,
-        )
-        .into());
-    }
     let name = text(c.vm, c.arg(2)?);
     let action = action_name(c)?;
-    let Some(slot) = registered(c, pid)? else {
-        return Err(NotYet::not_read(
-            "ChangeBehaviorSequenceActivationStatus for a provider the consumer has not registered",
-            RECORD_SECTION_C,
-        )
-        .into());
+    let targets: Vec<(u64, bool)> = if provider_arg(c)?.is_none() {
+        let k = kernel(c.vm)?;
+        let k = borrow(&k)?;
+        k.processes
+            .get(&pid)
+            .map(|p| {
+                p.providers
+                    .iter()
+                    .filter(|b| b.sequence_names.iter().any(|n| n.eq_ignore_ascii_case(&name)))
+                    .map(|b| (b.binding_id, b.provider.is_some()))
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        let Some(slot) = registered(c, pid)? else {
+            return Err(NotYet::not_read(
+                "ChangeBehaviorSequenceActivationStatus for a provider the consumer has not registered",
+                RECORD_SECTION_C,
+            )
+            .into());
+        };
+        let k = kernel(c.vm)?;
+        let k = borrow(&k)?;
+        k.processes
+            .get(&pid)
+            .and_then(|p| p.providers.get(slot))
+            .map(|b| vec![(b.binding_id, b.provider.is_some())])
+            .unwrap_or_default()
     };
-    lend(c.vm, pid, slot, |vm, p| {
-        let enable = match action.as_str() {
+    for (binding_id, present) in targets {
+        if present {
+            apply_change(c.vm, pid, binding_id, &name, &action)?;
+        } else {
+            let k = kernel(c.vm)?;
+            borrow(&k)?.deferred.push((pid, binding_id, name.clone(), action.clone()));
+        }
+    }
+    Ok(Value::None)
+}
+
+/// One sequence change on the provider of binding `binding_id` of process `pid`, lent for it.
+fn apply_change(vm: &mut Vm, pid: i32, binding_id: u64, name: &str, action: &str) -> Result<(), VmError> {
+    let slot = {
+        let k = kernel(vm)?;
+        let k = borrow(&k)?;
+        k.processes.get(&pid).and_then(|p| p.providers.iter().position(|b| b.binding_id == binding_id))
+    };
+    let Some(slot) = slot else { return Ok(()) };
+    lend(vm, pid, slot, |vm, p| {
+        let enable = match action {
             "change_enable" => true,
             "change_disable" => false,
-            "change_toggle" => !p.sequence_enabled(&name),
+            "change_toggle" => !p.sequence_enabled(name),
             other => {
                 return Err(error(format!(
                     "ChangeBehaviorSequenceActivationStatus: unknown action {other}"
                 )));
             }
         };
-        p.set_sequence_enabled(vm, &name, enable).map_err(to_vm)?;
-        Ok(Value::None)
+        p.set_sequence_enabled(vm, name, enable).map_err(to_vm)?;
+        Ok(())
     })
+}
+
+/// Applies the deferred changes whose provider is back in its slot (BL2_MMO fork), oldest first.
+fn drain_deferred(vm: &mut Vm) -> Result<(), VmError> {
+    loop {
+        let next = {
+            let k = kernel(vm)?;
+            let mut k = borrow(&k)?;
+            let ready = k.deferred.iter().position(|(pid, binding, _, _)| {
+                k.processes
+                    .get(pid)
+                    .and_then(|p| p.providers.iter().find(|b| b.binding_id == *binding))
+                    .is_some_and(|b| b.provider.is_some())
+            });
+            ready.map(|i| k.deferred.remove(i))
+        };
+        let Some((pid, binding, name, action)) = next else { return Ok(()) };
+        apply_change(vm, pid, binding, &name, &action)?;
+    }
 }
 
 /// The action argument's enum value name (lower case), named from the declaration's enum, never by position.
@@ -1903,6 +2033,10 @@ fn lend<T>(
     };
     let result = f(vm, restore.provider.as_mut().expect("provider held"));
     drop(restore);
+    // BL2_MMO fork: changes aimed at this provider while it was lent (decision 2026-12-05-61).
+    if result.is_ok() && vm.parity == ParityMode::Off {
+        drain_deferred(vm)?;
+    }
     result
 }
 

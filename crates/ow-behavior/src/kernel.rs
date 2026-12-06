@@ -460,7 +460,15 @@ impl Provider {
     fn handler_for(&self, vm: &Vm, class: &str) -> Result<Handler, NotYet> {
         match self.local.get(class) {
             Ok(h) => Ok(h),
-            Err(_) => registry::lookup(vm, class),
+            Err(_) => match registry::lookup(vm, class) {
+                Ok(h) => Ok(h),
+                // BL2_MMO fork (decision 2026-12-05-61): with the host's switch installed, a class no handler covers
+                // whose `ApplyBehaviorToContext` is script runs that script ([`script_behavior_fallback`]).
+                Err(n) => match script_behavior_fallback(vm, class) {
+                    Some(h) => Ok(h),
+                    None => Err(n),
+                },
+            },
         }
     }
 
@@ -1755,3 +1763,72 @@ impl Provider {
 pub(crate) mod fixtures;
 #[cfg(test)]
 mod tests;
+
+/// BL2_MMO fork (decision 2026-12-05-61): the switch for [`script_behavior_fallback`], a VM service the fork's host
+/// installs (upstream's tests and CLI do not, so an unregistered class stays `NotYet`), with the classes it ran.
+#[derive(Debug, Default)]
+pub struct ScriptBehaviors(pub DetMap<String, u64>);
+
+/// A handler that runs behavior class `class`'s own script `ApplyBehaviorToContext` once per context (the behavior's
+/// Context link, else the consumer), `ContextObject` and `SelfObject` (the consumer) set and every other parameter at
+/// its zero value, collecting the output links it activates. `None` without the switch, for a class whose function is
+/// native or missing, or for a provider with no consumer. As the project's script-behavior handlers do
+/// (`ow-mission`'s director chain, `ow-skills`' skill behaviors), generalised. UNVERIFIED: the instigator, the other
+/// participant and the kernel information the script may read are zero.
+fn script_behavior_fallback(vm: &Vm, class: &str) -> Option<Handler> {
+    let switch = vm.service::<ScriptBehaviors>()?;
+    let id = vm.space.classes.by_path(class)?;
+    let name = class.to_string();
+    Some(Handler::run(move |vm, p, b, _event| {
+        let state = vm.space.heap.get(p.behavior(b).object).map_err(|e| BehaviorError::Vm(e.into()))?.state;
+        let f = vm.find_method(id, "ApplyBehaviorToContext", state).map_err(BehaviorError::Vm)?;
+        let Some(f) = f.filter(|f| vm.function(*f).is_some_and(|d| !d.is_native())) else {
+            // As an unsupported class: the error recorded, the branch stopped (no output), nothing raised.
+            p.errors.push(format!("unsupported behavior class {name} (its ApplyBehaviorToContext is native or missing)"));
+            return Ok(Vec::new());
+        };
+        let Some(consumer) = p.consumer() else {
+            return Err(BehaviorError::Vm(ow_vm::error::VmError::NotYet(NotYet::not_read(
+                format!("{name}: a script behavior on a provider with no consumer"),
+                registry::RECORD,
+            ))));
+        };
+        let object = p.behavior(b).object;
+        let contexts = p.contexts_for(vm, b, consumer).map_err(BehaviorError::Vm)?;
+        let params = vm.function(f).map(|d| d.params.clone()).unwrap_or_default();
+        let (ran, ids) = crate::kernel::natives::collect(vm, |vm| -> Result<(), ow_vm::error::VmError> {
+            for &context in &contexts {
+                let args = params
+                    .iter()
+                    .map(|param| {
+                        let n = vm.space.names.text(param.name);
+                        if n.eq_ignore_ascii_case("ContextObject") {
+                            Value::Object(Some(context))
+                        } else if n.eq_ignore_ascii_case("SelfObject") {
+                            Value::Object(Some(consumer))
+                        } else {
+                            vm.space.classes.zero_value(&param.kind)
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                vm.call(f, Some(object), args)?;
+            }
+            Ok(())
+        })
+        .map_err(BehaviorError::Vm)?;
+        if let Err(e) = ran {
+            // A failing script stops its branch as an unsupported class does (the error recorded, nothing raised);
+            // what it wrote before failing stays (UNVERIFIED stand-in).
+            let text = e.to_string().chars().take(200).collect::<String>();
+            p.errors.push(format!("script behavior {name} stopped: {text}"));
+            if let Ok(mut s) = switch.try_borrow_mut() {
+                *s.0.entry(format!("{name} stopped: {text}")).or_insert(0) += 1;
+            }
+            return Ok(Vec::new());
+        }
+        if let Ok(mut s) = switch.try_borrow_mut() {
+            *s.0.entry(name.clone()).or_insert(0) += 1;
+        }
+        Ok(ids)
+    }))
+}

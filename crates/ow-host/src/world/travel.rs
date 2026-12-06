@@ -76,6 +76,34 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         }
         Ok(Value::None)
     })?;
+    // WillowGameInfo.TravelToStation(StationDefinition, optional bool) (BL2_MMO fork, no record): the destination
+    // station's level (`TravelStationDefinition.StationLevelName`, its definition loaded first) is asked for as a
+    // travel, as `SeamlessTravel` is (the host restarts on that map; the arrival is the station leading back to the map
+    // left, `ow_assets::movement::sanctuary::travel_arrival`). The level transitions' and the fast travel's script ends
+    // here (`InitiateTravel`). The station itself, the loading screen and the co-op countdown are not modelled.
+    // UNVERIFIED.
+    ow_combat::hit::bind_fn(vm, "WillowGame.WillowGameInfo.TravelToStation", |c| {
+        let Value::Object(Some(station)) = c.arg(0)?.clone() else { return Ok(Value::None) };
+        if c.vm.defs.is_unloaded(&c.vm.space, station) {
+            let _ = c.vm.defs.ensure_loaded(&mut c.vm.space, station);
+            let log = c.vm.defs.take_log();
+            c.vm.log.extend(log);
+        }
+        let level = match read(c.vm, station, "StationLevelName") {
+            Some(Value::Name(n)) => c.vm.space.names.text(n).to_string(),
+            Some(Value::Str(s)) => s.to_string(),
+            _ => String::new(),
+        };
+        if level.is_empty() || level.eq_ignore_ascii_case("None") {
+            return Err(ow_core::NotYet::not_read("WillowGameInfo.TravelToStation: a station without a level name", "docs/fork/FORK_NOTES.md").into());
+        }
+        if let Some(cell) = c.vm.service::<PersistentMap>() {
+            let mut m = cell.borrow_mut();
+            m.0 = Some(level.clone());
+            m.1 = Some(level);
+        }
+        Ok(Value::None)
+    })?;
     // Actor.GetPackageGuid(PackageName): not read; the travel tells clients the map's package GUID, and this standalone
     // world has no clients: the zero GUID (UNVERIFIED stand-in).
     ow_combat::hit::bind_fn(vm, "Engine.Actor.GetPackageGuid", |c| {
