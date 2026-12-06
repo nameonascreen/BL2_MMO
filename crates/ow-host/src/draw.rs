@@ -584,6 +584,8 @@ pub struct DrawPlan {
     /// Sorted by [`BatchKey`].
     pub batches: Vec<Batch>,
     pub stats: PlanStats,
+    /// Lane V5-OUTLINE hook: the library's outline inputs (`crate::post::outline`); not read without a library.
+    pub outline: crate::post::outline::OutlineInputs,
 }
 
 /// A terrain's height field as one mesh in its actor's local space (BL2_MMO fork): one vertex per sample at
@@ -1012,6 +1014,7 @@ impl DrawPlan {
                 .map(|(key, instances)| Batch { key, instances })
                 .collect(),
             stats,
+            outline: library.map(|l| l.outline.clone()).unwrap_or_default(),
         }
     }
 }

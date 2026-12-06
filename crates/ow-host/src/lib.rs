@@ -23,6 +23,8 @@ pub mod camera;
 pub mod material;
 pub mod lighting;
 pub mod lightmap;
+// Lane V5-OUTLINE: post-process passes (BL2's ink outlines).
+pub mod post;
 
 /// The code packages every Borderlands 2 install holds in its cooked folder. Only their presence is checked; nothing
 /// is read from them here.

@@ -81,6 +81,7 @@ use crate::draw::{
 use crate::frame::Mat4;
 use crate::lighting::SceneLights;
 use crate::material::{Blend, SKY_HORIZON_ROW};
+use crate::post::outline::{self, OutlinePass};
 
 /// The front face of a draw whose transform does not mirror (module documentation).
 pub const FRONT_FACE: wgpu::FrontFace = wgpu::FrontFace::Ccw;
@@ -254,6 +255,18 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         return vec4<f32>(rgb, base.a);
     }
     return vec4<f32>(rgb, 1.0);
+}
+
+// Lane V5-OUTLINE hook: the edge-detection opt-out mask (crate::post::outline). An opted-out opaque or masked
+// material's visible pixels, drawn after the scene pass with the depth test GreaterEqual and no depth write; masked
+// materials discard as fs_main does.
+@fragment
+fn fs_mask(in: VertexOut) -> @location(0) vec4<f32> {
+    let base = textureSample(colour, colour_sampler, in.uv) * material.color;
+    if (material.params.z > 0.5 && base.a < material.params.x) {
+        discard;
+    }
+    return vec4<f32>(1.0, 0.0, 0.0, 1.0);
 }
 "#;
 
@@ -560,6 +573,11 @@ pub struct SceneRenderer {
     batches: Vec<GpuBatch>,
     depth: Option<(wgpu::TextureView, u32, u32)>,
     pub upload: UploadStats,
+    // Lane V5-OUTLINE hook: BL2's ink outlines (crate::post::outline), the mask pipelines of opted-out batches by
+    // (two-sided, mirrored), and whether each material slot opts out.
+    outline: OutlinePass,
+    mask_pipelines: DetMap<(bool, bool), wgpu::RenderPipeline>,
+    edge_disabled: Vec<bool>,
 }
 
 /// Texture views by (object path, sRGB), each decoded once, with whether every texel of the largest uploaded level
@@ -664,7 +682,8 @@ impl SceneRenderer {
             ],
             immediate_size: 0,
         });
-        let pipeline = |pass: Pass, two_sided: bool, mirrored: bool| {
+        // `mask` (lane V5-OUTLINE hook): the outline opt-out mask's variant, `fs_mask` into the mask format.
+        let pipeline = |pass: Pass, two_sided: bool, mirrored: bool, mask: bool| {
             let front_face = if mirrored {
                 MIRRORED_FRONT_FACE
             } else {
@@ -692,6 +711,7 @@ impl SceneRenderer {
                 },
             };
             let (write, compare) = match pass {
+                _ if mask => (false, wgpu::CompareFunction::GreaterEqual),
                 Pass::Opaque => (true, wgpu::CompareFunction::Greater),
                 Pass::Sky => (false, wgpu::CompareFunction::Always),
                 _ => (false, wgpu::CompareFunction::Greater),
@@ -743,11 +763,11 @@ impl SceneRenderer {
                 multisample: Default::default(),
                 fragment: Some(wgpu::FragmentState {
                     module: &shader,
-                    entry_point: Some("fs_main"),
+                    entry_point: Some(if mask { "fs_mask" } else { "fs_main" }),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format,
-                        blend: Some(blend),
+                        format: if mask { outline::MASK_FORMAT } else { format },
+                        blend: Some(if mask { wgpu::BlendState::REPLACE } else { blend }),
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
                 }),
@@ -1056,6 +1076,7 @@ impl SceneRenderer {
         let mut instance_data = Vec::new();
         let mut batches = Vec::with_capacity(plan.batches.len());
         let mut pipelines = DetMap::new();
+        let mut mask_pipelines = DetMap::new();
         for b in &plan.batches {
             let Some(range) = plan
                 .meshes
@@ -1087,7 +1108,13 @@ impl SceneRenderer {
             let pipeline_key = (pass, b.key.two_sided, b.key.mirrored);
             pipelines
                 .entry(pipeline_key)
-                .or_insert_with(|| pipeline(pass, b.key.two_sided, b.key.mirrored));
+                .or_insert_with(|| pipeline(pass, b.key.two_sided, b.key.mirrored, false));
+            // Lane V5-OUTLINE hook: a mask pipeline for an opted-out batch drawn before the outline pass.
+            if pass == Pass::Opaque && slot.is_some_and(|s| plan.outline.is_disabled(&s.path)) {
+                mask_pipelines
+                    .entry((b.key.two_sided, b.key.mirrored))
+                    .or_insert_with(|| pipeline(Pass::Opaque, b.key.two_sided, b.key.mirrored, true));
+            }
             let instance_offset = instance_data.len() as u64;
             let (light_ok, shadow_ok) = b
                 .key
@@ -1142,6 +1169,9 @@ impl SceneRenderer {
             batches,
             depth: None,
             upload,
+            outline: OutlinePass::new(device, format, &plan.outline),
+            mask_pipelines,
+            edge_disabled: plan.slots.iter().map(|s| plan.outline.is_disabled(&s.path)).collect(),
         })
     }
 
@@ -1149,6 +1179,24 @@ impl SceneRenderer {
     /// one instance at a time ([`SceneRenderer::blended_instances`]).
     pub fn draw_calls(&self) -> usize {
         self.batches.iter().filter(|b| !b.pass.blended()).count()
+    }
+
+    /// Lane V5-OUTLINE hook: whether the outline pass draws, and the opaque or masked batches drawn into its opt-out
+    /// mask.
+    pub fn outline_counts(&self) -> (bool, usize) {
+        let masked = self
+            .batches
+            .iter()
+            .filter(|b| {
+                b.pass == Pass::Opaque
+                    && b.key
+                        .material
+                        .and_then(|m| self.edge_disabled.get(m as usize))
+                        .copied()
+                        .unwrap_or(false)
+            })
+            .count();
+        (self.outline.active(), masked)
     }
 
     /// Blended instances, each its own draw in back-to-front order.
@@ -1178,7 +1226,8 @@ impl SceneRenderer {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: DEPTH_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            // TEXTURE_BINDING: read by the outline pass (lane V5-OUTLINE hook).
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
         let view = texture.create_view(&Default::default());
@@ -1220,37 +1269,8 @@ impl SceneRenderer {
     ) {
         queue.write_buffer(&self.globals, 0, &globals_bytes(view_proj, &self.lighting));
         let depth = self.depth_view(device, size.0, size.1);
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("scene"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(CLEAR),
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &depth,
-                depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(0.0),
-                    store: wgpu::StoreOp::Discard,
-                }),
-                stencil_ops: None,
-            }),
-            ..Default::default()
-        });
-        let Some(instances) = &self.instances else {
-            world(&mut pass);
-            return;
-        };
-        pass.set_bind_group(0, &self.globals_group, &[]);
-        // The instance buffer is bound once and each batch addressed by its first instance; the pipeline, bind
-        // groups and mesh buffers are set only when they change from the previous draw (batches are sorted by mesh,
-        // then material, then lighting, so consecutive draws often share them).
-        pass.set_vertex_buffer(1, instances.slice(..));
-        let mut bound = Bound::default();
+        // Lane V5-OUTLINE hook: the outline's mask target and uniform for this frame (`None`: no ink is drawn).
+        let mask = self.outline.prepare(device, queue, &depth, size, view_proj);
         let draw = |pass: &mut wgpu::RenderPass<'_>,
                     bound: &mut Bound,
                     b: &GpuBatch,
@@ -1304,26 +1324,163 @@ impl SceneRenderer {
                     base + range.start..base + range.end,
                 );
             };
+        // The scene pass: the sky, the opaque and masked batches, then the caller's world objects. The pass ends
+        // there (lane V5-OUTLINE hook) so the outline can read its depth before the blended instances are drawn.
         let mut blended = Vec::new();
-        for (i, b) in self.batches.iter().enumerate() {
-            if b.pass.blended() {
-                for (k, origin) in b.origins.iter().enumerate() {
-                    blended.push((i, u32::try_from(k).unwrap_or(u32::MAX), *origin));
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("scene"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(CLEAR),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(0.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            if let Some(instances) = &self.instances {
+                pass.set_bind_group(0, &self.globals_group, &[]);
+                // The instance buffer is bound once and each batch addressed by its first instance; the pipeline,
+                // bind groups and mesh buffers are set only when they change from the previous draw (batches are
+                // sorted by mesh, then material, then lighting, so consecutive draws often share them).
+                pass.set_vertex_buffer(1, instances.slice(..));
+                let mut bound = Bound::default();
+                for (i, b) in self.batches.iter().enumerate() {
+                    if b.pass.blended() {
+                        for (k, origin) in b.origins.iter().enumerate() {
+                            blended.push((i, u32::try_from(k).unwrap_or(u32::MAX), *origin));
+                        }
+                    } else {
+                        draw(&mut pass, &mut bound, b, 0..b.instances);
+                    }
                 }
-            } else {
-                draw(&mut pass, &mut bound, b, 0..b.instances);
             }
+            // The world objects drawn by the caller (encode_with).
+            world(&mut pass);
         }
-        // The world objects drawn by the caller (encode_with), then the scene's bindings set again and the bound
-        // state forgotten, so the next batch rebinds everything it needs.
-        world(&mut pass);
+        // Lane V5-OUTLINE hook: the opted-out materials' mask, then the ink, before translucency (the effect's
+        // SDPG_WorldPreAlphaPostProcess; crate::post::outline).
+        if let Some(mask) = &mask {
+            self.encode_outline_mask(encoder, mask, &depth);
+            self.outline.encode(encoder, target);
+        }
+        let Some(instances) = &self.instances else {
+            return;
+        };
+        if blended.is_empty() {
+            return;
+        }
+        // The blended instances, back to front, over the scene and its ink, depth-tested against the scene's depth.
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("scene translucency"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth,
+                depth_ops: None,
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
         pass.set_bind_group(0, &self.globals_group, &[]);
         pass.set_vertex_buffer(1, instances.slice(..));
-        bound = Bound::default();
+        let mut bound = Bound::default();
         for (i, k) in back_to_front(&blended, eye) {
             if let Some(b) = self.batches.get(i) {
                 draw(&mut pass, &mut bound, b, k..k + 1);
             }
+        }
+    }
+
+    /// Lane V5-OUTLINE hook: draws every opted-out opaque or masked batch into `mask` (cleared first), depth-tested
+    /// against the frame's `depth` (read only), for the outline pass ([`crate::post::outline`]).
+    fn encode_outline_mask(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        mask: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
+    ) {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("outline mask"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: mask,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth,
+                depth_ops: None,
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        let Some(instances) = &self.instances else {
+            return;
+        };
+        if self.mask_pipelines.is_empty() {
+            return;
+        }
+        pass.set_bind_group(0, &self.globals_group, &[]);
+        pass.set_vertex_buffer(1, instances.slice(..));
+        for b in &self.batches {
+            let Some(material) = b.key.material.map(|m| m as usize) else {
+                continue;
+            };
+            if b.pass != Pass::Opaque || !self.edge_disabled.get(material).copied().unwrap_or(false) {
+                continue;
+            }
+            let (Some(mesh), Some(pipeline), Some(group), Ok(base)) = (
+                self.meshes.get(b.key.mesh as usize),
+                self.mask_pipelines.get(&(b.key.two_sided, b.key.mirrored)),
+                self.material_groups.get(material),
+                u32::try_from(b.instance_offset / INSTANCE_BYTES),
+            ) else {
+                continue;
+            };
+            let lighting = b.key.lighting.map(|l| l as usize);
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(1, group, &[]);
+            pass.set_bind_group(
+                2,
+                lighting
+                    .and_then(|l| self.lighting_groups.get(l))
+                    .unwrap_or(&self.default_lighting),
+                &[],
+            );
+            let vertex_light = lighting
+                .and_then(|l| self.vertex_lights.get(l))
+                .and_then(Option::as_ref)
+                .unwrap_or(&self.zero_light);
+            pass.set_vertex_buffer(2, vertex_light.slice(..));
+            pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+            pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+            pass.draw_indexed(
+                b.first_index..b.first_index + b.index_count,
+                0,
+                base..base + b.instances,
+            );
         }
     }
 

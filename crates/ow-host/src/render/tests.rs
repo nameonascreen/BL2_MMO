@@ -99,6 +99,7 @@ fn plan(mesh: MeshData, scale3d: [f32; 3], two_sided: bool) -> (DrawPlan, Affine
             instances: vec![Instance::new(&affine)],
         }],
         stats: Default::default(),
+        outline: Default::default(),
     };
     (plan, affine)
 }
@@ -448,6 +449,7 @@ fn centre_sorted_from(
         lightings: Vec::new(),
         batches,
         stats: Default::default(),
+        outline: Default::default(),
     };
     let colours = colours.to_vec();
     let mut source = |path: &str| -> Result<TextureAsset, String> {

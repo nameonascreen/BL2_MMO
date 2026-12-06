@@ -228,6 +228,8 @@ pub struct MaterialLibrary {
     pub materials: OrderedMap<String, MaterialInfo>,
     /// Textures named only by a cooked list, by object path.
     pub textures: OrderedMap<String, SceneTexture>,
+    /// Lane V5-OUTLINE hook: the edge-detection settings and the materials that opt out (`crate::post::outline`).
+    pub outline: crate::post::outline::OutlineInputs,
 }
 
 impl MaterialLibrary {
@@ -258,6 +260,8 @@ impl MaterialLibrary {
             };
             library.materials.insert(path.clone(), info);
         }
+        // Lane V5-OUTLINE hook.
+        library.outline = crate::post::outline::OutlineInputs::read(defs, space, scene);
         library
     }
 
