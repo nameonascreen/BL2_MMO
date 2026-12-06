@@ -1124,10 +1124,29 @@ fn broadcast_every_provider(vm: &mut Vm, pid: i32, name: &str) -> Result<(), VmE
         k.processes.get(&pid).map_or(0, |p| p.providers.len())
     };
     for slot in 0..count {
+        // BL2_MMO fork (decision 2026-12-06-04), in Off: a provider whose behavior is running (lent out of its slot,
+        // as when one of its own sequences broadcasts) gets the event once it is back in its slot, through the same
+        // queue as the deferred sequence changes (`drain_deferred`), instead of the re-entrancy refusal. UNVERIFIED.
+        let lent = {
+            let k = kernel(vm)?;
+            let k = borrow(&k)?;
+            k.processes
+                .get(&pid)
+                .and_then(|p| p.providers.get(slot))
+                .and_then(|b| b.provider.is_none().then_some(b.binding_id))
+        };
+        if let Some(binding_id) = lent.filter(|_| vm.parity == ow_core::ParityMode::Off) {
+            let k = kernel(vm)?;
+            borrow(&k)?.deferred.push((pid, binding_id, name.to_string(), FIRE_EVENT.to_string()));
+            continue;
+        }
         lend(vm, pid, slot, |vm, p| p.fire_event(vm, name, &DetMap::new(), -1, &[]).map_err(to_vm))?;
     }
     Ok(())
 }
+
+/// The deferred-queue action that fires an event instead of changing a sequence (BL2_MMO fork).
+const FIRE_EVENT: &str = "fire_event";
 
 /// A definition's spawn event (BL2_MMO fork, AI-assisted Claude Code; Off only):
 /// - `AIClassDefinition.OnSpawned(Consumer)` and `AIDefinition.OnSpawned(Consumer)`, by NATIVE_BEHAVIOR_POPULATION.md
@@ -1611,7 +1630,8 @@ fn change_sequence(c: &mut NativeCall<'_>, pid: i32) -> Result<Value, VmError> {
     Ok(Value::None)
 }
 
-/// One sequence change on the provider of binding `binding_id` of process `pid`, lent for it.
+/// One sequence change on the provider of binding `binding_id` of process `pid`, lent for it (or, for the action
+/// [`FIRE_EVENT`], the deferred event `name` fired on it).
 fn apply_change(vm: &mut Vm, pid: i32, binding_id: u64, name: &str, action: &str) -> Result<(), VmError> {
     let slot = {
         let k = kernel(vm)?;
@@ -1619,6 +1639,9 @@ fn apply_change(vm: &mut Vm, pid: i32, binding_id: u64, name: &str, action: &str
         k.processes.get(&pid).and_then(|p| p.providers.iter().position(|b| b.binding_id == binding_id))
     };
     let Some(slot) = slot else { return Ok(()) };
+    if action == FIRE_EVENT {
+        return lend(vm, pid, slot, |vm, p| p.fire_event(vm, name, &DetMap::new(), -1, &[]).map_err(to_vm));
+    }
     lend(vm, pid, slot, |vm, p| {
         let enable = match action {
             "change_enable" => true,
