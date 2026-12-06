@@ -116,6 +116,18 @@ pub const REBUILD: &str =
     "InitializeBodyComposition: rebuilding an existing body composition (the old entries' teardown and replay)";
 pub const CLIENT_APPLY: &str = "InitializeBodyComposition: the client-side apply of a replicated state";
 pub const OBJECT_TEMPLATES: &str = "InitializeBodyComposition: object and template attachments";
+/// BL2_MMO fork: an attachment based on an actor spawned from a template (its attach is not read).
+pub const ACTOR_TEMPLATE_CHILD: &str = "InitializeBodyComposition: an attachment based on a spawned actor template";
+/// BL2_MMO fork: an actor template attachment based on a component (the actor's attach to it is not read).
+pub const ACTOR_TEMPLATE_ON_COMPONENT: &str = "InitializeBodyComposition: an actor template based on a component";
+
+/// BL2_MMO fork (decision 2026-12-05-58), the stand-in for `IDT_ActorTemplate` (7), which the note says spawns and did
+/// not read further (section 4.4): the actor is spawned from the attachment's `Object` (its class, that object as the
+/// template, the body's owner as owner, at the owner's location and rotation, through the ported encroachment check),
+/// and an entry is appended with `Name`, `Type`, `BodyCompositionIndex` and `ComponentData` copied, `Object` the
+/// spawned actor and `DeleteByOwner` set (as the note gives `IDT_Object`'s entry). No replay runs for it, and nothing
+/// may be based on it ([`ACTOR_TEMPLATE_CHILD`]). A spawn that makes no actor appends nothing. UNVERIFIED.
+pub const ACTOR_TEMPLATE_RULE: &str = "decision 2026-12-05-58";
 pub const HIT_REGION: &str = "InitializeBodyComposition: registering a hit region";
 pub const ACTOR_SOCKETS: &str = "InitializeBodyComposition: an actor's own named socket components";
 pub const SCRIPT_CALL: &str = "InitializeBodyComposition called from script (its destinations)";
@@ -234,6 +246,8 @@ enum Kind {
     Custom,
     Plain,
     ObjectOrTemplate,
+    /// `IDT_ActorTemplate` (7): an actor spawned from the attachment's template (BL2_MMO fork, [`ACTOR_TEMPLATE_RULE`]).
+    ActorTemplate,
     Unknown(u8),
 }
 
@@ -247,7 +261,8 @@ fn kind_of(vm: &Vm, type_enum: Option<ow_object::ids::EnumId>, n: u8) -> Kind {
         Some("IDT_Switch") => Kind::Switch,
         Some("IDT_CustomHead" | "IDT_CustomSkin") => Kind::Custom,
         Some("IDT_Bool" | "IDT_Int" | "IDT_Float" | "IDT_Vector" | "IDT_String" | "IDT_Actor") => Kind::Plain,
-        Some("IDT_Object" | "IDT_ActorTemplate" | "IDT_PickupTemplate") => Kind::ObjectOrTemplate,
+        Some("IDT_ActorTemplate") => Kind::ActorTemplate,
+        Some("IDT_Object" | "IDT_PickupTemplate") => Kind::ObjectOrTemplate,
         _ => Kind::Unknown(n),
     }
 }
@@ -526,6 +541,8 @@ enum Made {
     Switch { parent: Parent },
     /// A custom head or skin: an entry, but not made.
     Custom,
+    /// BL2_MMO fork: an actor spawned from a template ([`ACTOR_TEMPLATE_RULE`]).
+    Actor { template: ObjRef, class: ClassId },
 }
 
 /// The preflight's result.
@@ -965,11 +982,26 @@ pub fn plan(vm: &Vm, i: &Inputs) -> Result<Option<Plan>, VmError> {
                     *parent
                 }
                 Some(Made::Component { .. }) => Parent::Component(b),
+                Some(Made::Actor { .. }) => return Err(not_read(ACTOR_TEMPLATE_CHILD)),
             },
         };
         match a.kind {
             Kind::Plain => made.push(Made::No),
             Kind::ObjectOrTemplate => return Err(not_read(OBJECT_TEMPLATES)),
+            Kind::ActorTemplate => {
+                if parent != Parent::Owner {
+                    return Err(not_read(ACTOR_TEMPLATE_ON_COMPONENT));
+                }
+                let Some(template) = object_of(&field(vm, &a.data, "Object", "InstanceDataUnion")?) else {
+                    made.push(Made::No);
+                    continue;
+                };
+                if vm.defs.is_unloaded(&vm.space, template) {
+                    return Err(not_read(lazy_template(&crate::world::pawn_meshes::handle_path(vm, template))));
+                }
+                let class = vm.space.heap.get(template)?.class;
+                made.push(Made::Actor { template, class });
+            }
             Kind::Unknown(t) => return Err(not_read(unknown_type(t))),
             Kind::Switch => made.push(Made::Switch { parent }),
             Kind::Custom => made.push(Made::Custom),
@@ -1205,6 +1237,18 @@ fn writes(vm: &mut Vm, owner: ObjRef, set: Value, replicated: Value, plan: &Plan
             Made::Custom => {
                 let e = entry_from(vm, plan, &a.data, &["Name", "Type", "BodyCompositionIndex"])?;
                 append(vm, owner, plan.set_name, &mut set, e)?;
+            }
+            Made::Actor { template, class } => {
+                let req = crate::actors::SpawnRequest::new(Some(*class))
+                    .with_owner(Some(owner))
+                    .with_template(Some(*template))
+                    .with_no_collision_fail(false);
+                if let Some(actor) = crate::actors::spawn(vm, owner, &req)? {
+                    let mut e = entry_from(vm, plan, &a.data, &["Name", "Type", "BodyCompositionIndex", "ComponentData"])?;
+                    set_field(vm, &mut e, "Object", Value::Object(Some(actor)), "InstanceDataUnion")?;
+                    set_field(vm, &mut e, "DeleteByOwner", Value::Bool(true), "InstanceDataUnion")?;
+                    append(vm, owner, plan.set_name, &mut set, e)?;
+                }
             }
             Made::Component { template, class, collision, post, socket, link } => {
                 let made = make_component(vm, owner, *template)?;
@@ -1515,6 +1559,19 @@ pub fn native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
                 && c.vm.defs.is_unloaded(&c.vm.space, t)
             {
                 let _ = c.vm.defs.ensure_loaded(&mut c.vm.space, t);
+                let log = c.vm.defs.take_log();
+                c.vm.log.extend(log);
+            }
+            // BL2_MMO fork: an actor template attachment's template (`Data.Object`), which the spawn reads
+            // (decision 2026-12-05-58).
+            let object = field(c.vm, &item, "Data", "BodyInstanceDataUnion")
+                .and_then(|d| field(c.vm, &d, "Object", "InstanceDataUnion"))
+                .ok()
+                .and_then(|v| object_of(&v));
+            if let Some(o) = object
+                && c.vm.defs.is_unloaded(&c.vm.space, o)
+            {
+                let _ = c.vm.defs.ensure_loaded(&mut c.vm.space, o);
                 let log = c.vm.defs.take_log();
                 c.vm.log.extend(log);
             }

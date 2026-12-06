@@ -87,6 +87,9 @@ const COMPONENT: u8 = 5;
 const SWITCH: u8 = 9;
 const HEAD: u8 = 11;
 const ACTOR_TEMPLATE: u8 = 7;
+/// `IDT_PickupTemplate`: still refused as an object or template attachment (BL2_MMO fork: the actor template is the
+/// one now spawned, decision 2026-12-05-58).
+const PICKUP_TEMPLATE: u8 = 10;
 
 const FLAGS: [&str; 5] = ["CollideActors", "BlockActors", "BlockRigidBody", "BlockNonZeroExtent", "BlockZeroExtent"];
 
@@ -1259,7 +1262,7 @@ fn the_named_refusals_are_write_free() {
         let thing = make(&mut e.vm, object, "Thing");
         let (list, want_kind, want): (Vec<Value>, &str, String) = match case {
             "rebuild" | "client" => (vec![attachment(&mut e, A { template: Some(cyl), ..A::default() })], "NotRead", String::new()),
-            "template" => (vec![attachment(&mut e, A { ty: ACTOR_TEMPLATE, ..A::default() })], "NotRead", OBJECT_TEMPLATES.into()),
+            "template" => (vec![attachment(&mut e, A { ty: PICKUP_TEMPLATE, ..A::default() })], "NotRead", OBJECT_TEMPLATES.into()),
             "hit" => (vec![attachment(&mut e, A { template: Some(cyl), hit_region: Some(thing), ..A::default() })], "NotRead", HIT_REGION.into()),
             "actor socket" => (vec![attachment(&mut e, A { template: Some(cyl), socket: "Hips", ..A::default() })], "NotRead", ACTOR_SOCKETS.into()),
             _ => {
@@ -2067,7 +2070,7 @@ fn hook_2_s_plan_is_not_applied_before_a_later_refusal() {
     let rc = e.reattach_cylinder;
     let t = make(&mut e.vm, rc, "Cyl_Template");
     let a0 = attachment(&mut e, A { template: Some(t), ..A::default() });
-    let a1 = attachment(&mut e, A { ty: ACTOR_TEMPLATE, ..A::default() });
+    let a1 = attachment(&mut e, A { ty: PICKUP_TEMPLATE, ..A::default() });
     let p = pawn_with(&mut e, vec![a0, a1]);
     controller_for(&mut e, p);
     assert!(hook_2_plan(&e, p, t).unwrap(), "attachment 0's hook 2 plans its write");
@@ -2914,4 +2917,17 @@ fn a_rebuild_over_a_kept_component_replaces_the_entry_and_leaves_the_component()
     let cd = field(&e.vm, first, "ComponentData", "t").unwrap();
     assert_ne!(field(&e.vm, &cd, "Component", "t").unwrap(), Value::Object(Some(kept)), "a new component");
     assert_eq!(e.vm.space.heap.get(kept).unwrap().slots, slots_before, "the kept component untouched");
+}
+
+/// BL2_MMO fork (decision 2026-12-05-58): an actor template based on a component (the actor's attach to it is not
+/// read) is refused in the preflight, write-free (invented values).
+#[test]
+fn an_actor_template_based_on_a_component_is_refused_write_free() {
+    let mut e = env();
+    let template = make(&mut e.vm, e.cylinder, "Cyl_Template");
+    let a0 = attachment(&mut e, A { template: Some(template), collision: 2, ..A::default() });
+    let a1 = attachment(&mut e, A { ty: ACTOR_TEMPLATE, base: 0, ..A::default() });
+    let p = pawn_with(&mut e, vec![a0, a1]);
+    let (missing, what) = refused(&mut e, p);
+    assert_eq!((missing, what.as_str()), (Missing::NotRead, ACTOR_TEMPLATE_ON_COMPONENT));
 }

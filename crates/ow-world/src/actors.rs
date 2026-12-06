@@ -1325,8 +1325,7 @@ fn after_insertion(
         // by the spawn's post-insertion boundary; no encroachment goes on to PostBeginPlay.
         // BL2_MMO fork: the counted fallback for a pawn (crate::fork_spawn, step 3).
         if let Err(e) = crate::placement::after_pre_begin_play(vm, actor, req.no_collision_fail, &placed, &rotated) {
-            let class = vm.space.heap.get(actor)?.class;
-            crate::fork_spawn::take(vm, class, "the encroachment check", e)?;
+            crate::fork_spawn::take_for(vm, actor, "the encroachment check", e)?;
         }
     }
     // The world's pawn list (decision 2026-11-19-92; NATIVE_ACTOR_DESTROY_CONTROLLER.md section 4): the pawn's join
@@ -1345,11 +1344,10 @@ fn after_insertion(
         return Ok(None);
     }
     if needs_base_search(&vm.space, actor)? {
-        // BL2_MMO fork: the counted fallback for a pawn (crate::fork_spawn, step 4).
-        let class = vm.space.heap.get(actor)?.class;
-        crate::fork_spawn::take(
+        // BL2_MMO fork: the counted fallback for a pawn, or an actor that blocks nothing (crate::fork_spawn, step 4).
+        crate::fork_spawn::take_for(
             vm,
-            class,
+            actor,
             "the base search",
             collision("the base search of an actor that its begin-play events made need one"),
         )?;

@@ -45,6 +45,26 @@ pub fn applies(vm: &Vm, class: ClassId) -> bool {
             .any(|path| vm.space.classes.by_path(path).is_some_and(|p| vm.space.classes.is_child_of(class, p)))
 }
 
+/// [`take`] for a step after the actor was made (the encroachment check, the base search), which also applies to an
+/// actor that blocks nothing and moves through nothing: `bBlockActors` and `bCollideWorld` both clear (BL2_MMO fork,
+/// decision 2026-12-05-58: the touch-only actors a body composition spawns from templates, such as damage areas; like
+/// the interaction proxy above, it blocks nothing, so no encroachment or base can come of it). UNVERIFIED.
+pub fn take_for(vm: &Vm, actor: ow_object::ids::ObjRef, step: &str, e: VmError) -> Result<(), VmError> {
+    let class = vm.space.heap.get(actor)?.class;
+    let off = vm.parity == ow_core::ParityMode::Off && vm.service::<SpawnFallbacks>().is_some();
+    let flag = |n: &str| crate::actors::flag(&vm.space, actor, n).unwrap_or(true);
+    if off && !applies(vm, class) && matches!(e, VmError::NotYet(_)) && !flag("bBlockActors") && !flag("bCollideWorld") {
+        let path = vm.space.classes.get_layout(class).map(|l| l.path().to_string()).unwrap_or_default();
+        if let Some(s) = vm.service::<SpawnFallbacks>()
+            && let Ok(mut s) = s.try_borrow_mut()
+        {
+            *s.0.entry(format!("{step} on {path} (blocks nothing)")).or_default() += 1;
+        }
+        return Ok(());
+    }
+    take(vm, class, step, e)
+}
+
 /// Takes the fallback for `step` when it applies and `e` is a `NotYet`; otherwise `e` back.
 pub fn take(vm: &Vm, class: ClassId, step: &str, e: VmError) -> Result<(), VmError> {
     if !applies(vm, class) || !matches!(e, VmError::NotYet(_)) {
