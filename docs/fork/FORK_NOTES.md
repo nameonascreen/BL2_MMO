@@ -383,3 +383,16 @@ AI-assisted (Claude Code). Decisions 69 and 70.
   native, with no record yet.
 - **Headless bring-up failures now:** 0 on seven maps; Ice_P 1 (a body-composition rebuild over old entries). Every
   rule above is UNVERIFIED in the running game.
+
+## 2026-12-06 (overnight): the behaviors the maps run
+
+AI-assisted (Claude Code). Decisions 2026-12-06-01 to -03.
+
+- **Function value resolvers and fast travel** (01): `ObjectFunctionAttributeValueResolver` calls its function on the
+  context (a new `AttrWorld::script_function_value`); stations' `GetIsRegistered` reads the replication info's list.
+- **Sanctuary's behaviors** (02): pawn switches and icons, game stage and level fields, skel control strength,
+  material vector parameters, sound and V2 markers, the flag interfaces, and the loot pool natives bound in the host.
+  Glacial's run has no stopped behavior; Sanctuary's stopped classes went from 13 to 5.
+- **Item spawn** (03): `GetInventoryDefinitionForManufacturerGrade` as a script native over NATIVE_LOOT.md's rule.
+  Spawned items next need `GetInventoryPartListCollection`, which has no record.
+- Every rule above is UNVERIFIED in the running game.
