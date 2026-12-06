@@ -201,7 +201,13 @@ fn scene_window(
     let baked = SceneLighting::read(&defs, &scene, lights.sun.as_ref().and_then(|s| s.light_guid));
     let materials_read = started.elapsed();
     let before = DrawPlan::build(&scene).stats;
-    let plan = DrawPlan::build_lit(&scene, Some(&library), Some(&baked));
+    // Lane V2-MOVERS hook: the start visibility (level visibility, Toggle Hidden at load).
+    let start = ow_host::draw::movers::read_start_visibility(&install.cooked, &scene);
+    let visibility = ow_host::draw::movers::Visibility::new(start, false);
+    let plan = DrawPlan::build_visible(&scene, Some(&library), Some(&baked), Some(&visibility));
+    for line in plan.movers.lines.iter().chain([&plan.movers.summary()]) {
+        println!("{line}");
+    }
     let planned = started.elapsed();
     let s = plan.stats;
     println!(
@@ -642,7 +648,13 @@ fn play(
         }
         Some(layer)
     };
-    let plan = DrawPlan::build_lit(&scene, Some(&library), Some(&baked));
+    // Lane V2-MOVERS hook: the start visibility, and the movers kept for the world to move.
+    let start = ow_host::draw::movers::read_start_visibility(&install.cooked, &scene);
+    let visibility = ow_host::draw::movers::Visibility::new(start, world.is_some());
+    let plan = DrawPlan::build_visible(&scene, Some(&library), Some(&baked), Some(&visibility));
+    for line in plan.movers.lines.iter().chain([&plan.movers.summary()]) {
+        println!("{line}");
+    }
     println!(
         "draw plan: {} drawn, {} batches, {} section instances; eye {} uu above the pawn's centre, vertical FOV {} \
          degrees, step {} s, at most {} steps a frame",
@@ -671,7 +683,8 @@ fn play(
         Rc::clone(&draw),
     )
     .with_arms(arms)
-    .with_pawns(pawns);
+    .with_pawns(pawns)
+    .with_movers(Rc::clone(&stats)); // Lane V2-MOVERS hook
     let mut sim = PlayWorld::new(collision.world, mover, script, Rc::clone(&stats)).with_gun(gun, labels, !scripted);
     if let Some((link, pawns)) = world {
         sim = sim.with_world(link, pawns);

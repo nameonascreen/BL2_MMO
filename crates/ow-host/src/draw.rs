@@ -595,6 +595,8 @@ pub struct DrawPlan {
     pub terrain_layers: crate::terrain::layers::PlanLayers,
     /// Lane V1-NORMAL hook: each mesh's tangents and each slot's normal map (`crate::material::normal`).
     pub normals: crate::material::normal::PlanNormals,
+    /// Lane V2-MOVERS hook: the start visibility's counts and the movers kept for animation ([`movers`]).
+    pub movers: movers::PlanMovers,
 }
 
 /// A terrain's height field as one mesh in its actor's local space (BL2_MMO fork): one vertex per sample at
@@ -770,6 +772,21 @@ impl DrawPlan {
         library: Option<&MaterialLibrary>,
         lighting: Option<&SceneLighting>,
     ) -> DrawPlan {
+        Self::build_visible(scene, library, lighting, None)
+    }
+
+    /// Lane V2-MOVERS hook: [`DrawPlan::build_lit`] with the start visibility and the movers of `visibility`
+    /// ([`movers`]); `None` keeps the serialized flags alone.
+    pub fn build_visible(
+        scene: &Scene,
+        library: Option<&MaterialLibrary>,
+        lighting: Option<&SceneLighting>,
+        visibility: Option<&movers::Visibility>,
+    ) -> DrawPlan {
+        let mut plan_movers = movers::PlanMovers::default();
+        if let Some(v) = visibility {
+            plan_movers.lines = v.start.lines.clone();
+        }
         let mut stats = PlanStats::default();
         let mut lightings: Vec<LightingSlot> = Vec::new();
         let mut lighting_ids: DetMap<LightingKey, u32> = DetMap::new();
@@ -780,10 +797,21 @@ impl DrawPlan {
         let mut batches: DetMap<BatchKey, Vec<Instance>> = DetMap::new();
         for (key, p) in scene.placements.iter() {
             stats.placements += 1;
-            if p.is_hidden() {
-                stats.hidden += 1;
-                continue;
-            }
+            // Lane V2-MOVERS hook: the start visibility (serialized flags, level visibility, Toggle Hidden at load); a
+            // mover hidden at start is uploaded as a zero matrix in play, for the world to show.
+            let start_hidden = match movers::start_state(visibility, key, p) {
+                movers::StartState::Drawn => false,
+                movers::StartState::Hidden(why) => {
+                    plan_movers.count_hidden(why);
+                    stats.hidden += 1;
+                    continue;
+                }
+                movers::StartState::HiddenMover(why) => {
+                    plan_movers.count_hidden(why);
+                    stats.hidden += 1;
+                    true
+                }
+            };
             let mesh_id = match mesh_ids.get(&p.mesh) {
                 Some(id) => *id,
                 None => {
@@ -822,10 +850,15 @@ impl DrawPlan {
                 stats.bad_transform += 1;
                 continue;
             };
-            stats.drawn += 1;
+            stats.drawn += usize::from(!start_hidden);
             let mirrored = affine.mirrors();
             stats.mirrored += usize::from(mirrored);
             let mut instance = Instance::new(&affine);
+            // Lane V2-MOVERS hook: the mover entry this placement's instances are recorded under.
+            let mover = plan_movers.begin(visibility, scene, key, p, start_hidden, mirrored);
+            if start_hidden {
+                instance.world = movers::zero_instance().world;
+            }
             let mesh = &meshes[mesh_id as usize];
             let lighting_id = match lighting.and_then(|l| l.components.get(key)) {
                 Some(light) => {
@@ -953,7 +986,9 @@ impl DrawPlan {
                     two_sided,
                     mirrored,
                 };
-                batches.entry(batch).or_default().push(instance);
+                let list = batches.entry(batch).or_default();
+                plan_movers.slot(mover, batch, list.len()); // Lane V2-MOVERS hook
+                list.push(instance);
                 stats.instances += 1;
             }
         }
@@ -1044,9 +1079,13 @@ impl DrawPlan {
             stats,
             outline: library.map(|l| l.outline.clone()).unwrap_or_default(),
             terrain_layers,
+            movers: plan_movers,
         }
     }
 }
+
+/// Lane V2-MOVERS: start visibility and animated movers.
+pub mod movers;
 
 #[cfg(test)]
 mod tests;

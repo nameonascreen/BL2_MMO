@@ -248,6 +248,7 @@ fn two_layers_blend_by_their_weights_when_drawn() {
         outline: Default::default(),
         terrain_layers: PlanLayers { blends: vec![blend], stats },
         normals: Default::default(),
+        movers: Default::default(), // Lane V2-MOVERS
     };
     let mut none = |_: &str| -> Result<TextureAsset, String> { Err("no texture".into()) };
     let mut r = SceneRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, &plan, Lighting::viewer(), &mut none)

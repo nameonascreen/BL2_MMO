@@ -860,6 +860,14 @@ pub fn world_text(w: &WorldStats) -> String {
         w.last.pawns.len(),
         w.digest.0
     );
+    // Lane V2-MOVERS hook: the world's mover actors as the drawer reads them.
+    let _ = writeln!(
+        out,
+        "play world movers: {} mover actors read back, {} hidden, {} changed pose or visibility since the first tick",
+        w.last.movers.len(),
+        w.last.movers.iter().filter(|m| m.hidden).count(),
+        w.last.movers_changed
+    );
     if let Some(t) = &w.last.travel {
         let _ = writeln!(out, "play world travel asked: to {} (character {})", t.map, t.character.as_deref().unwrap_or("not named"));
     }
@@ -940,6 +948,11 @@ pub struct PlayDrawer {
     pawns: Option<crate::anim::pawns::PawnLayer>,
     /// The target format, for screenshots that draw the arms too.
     format: Option<wgpu::TextureFormat>,
+    /// Lane V2-MOVERS hook: the movers drawn at the world's poses (`crate::draw::movers`), the run's stats they are
+    /// read from, and whether their summary was printed.
+    movers: Option<crate::draw::movers::MoverAnimator>,
+    mover_source: Option<Rc<RefCell<PlayStats>>>,
+    movers_reported: bool,
 }
 
 impl PlayDrawer {
@@ -971,7 +984,16 @@ impl PlayDrawer {
             arms: None,
             pawns: None,
             format: None,
+            movers: None,
+            mover_source: None,
+            movers_reported: false,
         }
+    }
+
+    /// Lane V2-MOVERS hook: draws the plan's movers at the poses of the world whose last frame `stats` holds.
+    pub fn with_movers(mut self, stats: Rc<RefCell<PlayStats>>) -> PlayDrawer {
+        self.mover_source = Some(stats);
+        self
     }
 
     /// Draws the first-person arms too (lane H6-SKIN).
@@ -1051,6 +1073,10 @@ impl Drawer for PlayDrawer {
     fn attach(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Result<(), String> {
         let started = Instant::now();
         let plan = self.plan.take().ok_or("the scene is attached already")?;
+        // Lane V2-MOVERS hook.
+        if self.mover_source.is_some() {
+            self.movers = Some(crate::draw::movers::MoverAnimator::new(&plan.movers));
+        }
         let renderer = SceneRenderer::new(device, queue, format, &plan, self.lighting, &mut self.textures)?;
         if let Some(arms) = &mut self.arms {
             arms.attach(device, format)?;
@@ -1087,6 +1113,12 @@ impl Drawer for PlayDrawer {
         }
         self.finished = snapshot.finished;
         self.shot = snapshot.shot;
+        // Lane V2-MOVERS hook: the world's latest mover poses, applied when the next frame is encoded.
+        if let (Some(animator), Some(stats)) = (&mut self.movers, &self.mover_source)
+            && let Some(w) = stats.borrow().world.as_ref()
+        {
+            animator.hear(&w.last.movers);
+        }
     }
 
     fn mouse_motion(&mut self, _dx: f64, _dy: f64) {}
@@ -1104,6 +1136,10 @@ impl Drawer for PlayDrawer {
         let view = self.view.ok_or("the simulation gave no view")?;
         let vp = view_projection(&view, size.0, size.1).ok_or("the view's matrices are not finite")?;
         let renderer = self.renderer.as_mut().ok_or("the scene is not attached")?;
+        if let Some(animator) = &mut self.movers {
+            // Lane V2-MOVERS hook.
+            animator.apply(&mut crate::draw::movers::RenderSink { renderer, queue, missed: 0 });
+        }
         let lighting = self.lighting;
         draw_world(device, queue, encoder, target, size, &vp, view.eye, &lighting, renderer, &mut self.arms, &mut self.pawns)?;
         if let Some(overlay) = &self.overlay {
@@ -1125,6 +1161,14 @@ impl Drawer for PlayDrawer {
             report.draw.size = self.size;
         }
         self.last_present = Some(now);
+        // Lane V2-MOVERS hook: the movers' summary once the run finishes.
+        if self.finished
+            && !self.movers_reported
+            && let Some(animator) = &self.movers
+        {
+            println!("{}", animator.summary());
+            self.movers_reported = true;
+        }
         match self.start_shot.take() {
             Some((frame, path)) if start_shot_due(frame, self.presented, self.finished) => {
                 let shot = self.shoot(device, queue, &path);

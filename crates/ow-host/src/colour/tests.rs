@@ -284,6 +284,7 @@ fn drawn(format: wgpu::TextureFormat, diffuse: TextureAsset, vertex_red: Option<
         outline: Default::default(),
         terrain_layers: Default::default(),
         normals: Default::default(),
+        movers: Default::default(), // Lane V2-MOVERS
         batches: vec![Batch {
             key: BatchKey {
                 mesh: 0,

@@ -1268,7 +1268,8 @@ impl SceneRenderer {
             device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("instances"),
                 contents: &instance_data,
-                usage: wgpu::BufferUsages::VERTEX,
+                // Lane V2-MOVERS hook: COPY_DST, so a mover's instance can be rewritten (`write_instance`).
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             })
         });
 
@@ -1295,6 +1296,30 @@ impl SceneRenderer {
             terrain_layers,
             normals,
         })
+    }
+
+    /// Lane V2-MOVERS hook: rewrites the world and normal matrices of instance `index` of the batch `key`
+    /// (`crate::draw::movers`); its baked lighting is kept. `false` when the batch was not uploaded (a skipped slot) or
+    /// the index is past it.
+    pub fn write_instance(&mut self, queue: &wgpu::Queue, key: &BatchKey, index: u32, instance: &Instance) -> bool {
+        let Some(buffer) = &self.instances else { return false };
+        let Some(b) = self.batches.iter_mut().find(|b| b.key == *key) else { return false };
+        if index >= b.instances {
+            return false;
+        }
+        let mut bytes = Vec::with_capacity(112);
+        matrix_bytes(&instance.world, &mut bytes);
+        for col in &instance.normal {
+            for v in col.iter().chain(&[0.0]) {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        queue.write_buffer(buffer, b.instance_offset + u64::from(index) * INSTANCE_BYTES, &bytes);
+        let w = &instance.world.cols[3];
+        if let Some(o) = b.origins.get_mut(index as usize) {
+            *o = [w[0], w[1], w[2]];
+        }
+        true
     }
 
     /// The number of instanced draws a frame issues for opaque, masked and sky batches; blended batches are drawn

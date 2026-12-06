@@ -519,7 +519,13 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
     let library = MaterialLibrary::read(&mut defs, &mut space, &scene);
     let lights = SceneLights::read(&mut defs, &mut space, &scene);
     let baked = SceneLighting::read(&defs, &scene, lights.sun.as_ref().and_then(|s| s.light_guid));
-    let plan = DrawPlan::build_lit(&scene, Some(&library), Some(&baked));
+    // Lane V2-MOVERS hook: the start visibility (level visibility, Toggle Hidden at load); captures are static.
+    let start = crate::draw::movers::read_start_visibility(&install.cooked, &scene);
+    let visibility = crate::draw::movers::Visibility::new(start, false);
+    let plan = DrawPlan::build_visible(&scene, Some(&library), Some(&baked), Some(&visibility));
+    for line in plan.movers.lines.iter().chain([&plan.movers.summary()]) {
+        println!("capture {line}");
+    }
     let lighting = Lighting::from_scene(&lights);
     println!(
         "capture {map}: {} placements, {} drawn, {} batches; {} views at {}x{}, {} frames each",
