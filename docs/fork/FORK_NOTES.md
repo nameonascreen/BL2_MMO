@@ -370,3 +370,16 @@ AI-assisted (Claude Code). Decisions 67 and 68.
 - **Headless bring-up failures now:** 0 on Sanctuary_P (save), Glacial_P, SouthernShelf_P, Dam_P, Frost_P, Grass_P
   and Interlude_P; Ice_P 3 (two volumes that load short, one encroachment check). Every rule above is UNVERIFIED in
   the running game.
+
+## 2026-12-06 (after midnight): behavior contexts, AI holds, Ice
+
+AI-assisted (Claude Code). Decisions 69 and 70.
+
+- **Behavior contexts and AI holds** (69): `GetBehaviorContextInterface` from NATIVE_BEHAVIOR_CONTEXT.md; the AI hold
+  natives read the installed `AIHoldData`'s `HoldTag` (the record names it `Tag`).
+- **Ice** (70): the collision setters load a component the store has not loaded (the two dynamic blocking volumes'
+  `CollisionComponent`) and refuse a short one with `NotRead`; spawned interactive objects take the spawn fallback.
+- **The NPCs' AI** waits on native analysis: `GearboxAIFactory.GetRuleEngineFromTemplate` and the rule engine are all
+  native, with no record yet.
+- **Headless bring-up failures now:** 0 on seven maps; Ice_P 1 (a body-composition rebuild over old entries). Every
+  rule above is UNVERIFIED in the running game.
