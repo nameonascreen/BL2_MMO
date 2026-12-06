@@ -327,3 +327,19 @@ AI-assisted (Claude Code). Decisions 59 to 61.
   script. **Walking up to a level exit and pressing E travels** (headless: Glacial_P to SouthernShelf_P). Paid objects
   (vending machines, the slot machines) answer "not yet".
 - Bring-up failures unchanged (Sanctuary_P 31, Glacial_P 3). Every rule above is UNVERIFIED in the running game.
+
+## 2026-12-05 (late night): fast-travel stations, mission pickups, the use prompt
+
+AI-assisted (Claude Code). Decisions 62 to 64.
+
+- **Multi-condition sequences** (62): a `BehaviorSequenceEnableByMultipleConditions` combines its members by its
+  and/or operator and is re-evaluated on mission changes; a per-instance objective of a mission not started takes the
+  verdict. Southern Shelf's fast-travel stations finish their set-up; Dam_P's bring-up is clean.
+- **Mission pickups spawn** (63): the item natives a pickup spawner reaches, the pickup's spawn and physics
+  stand-ins, `SetCollision` changes followed by the host's touch step. Sanctuary's 14 mission pickups now spawn.
+- **The use prompt** (64): an E key cap under the crosshair while the player touches something usable.
+- **Headless bring-up failures now:** Sanctuary_P (save) 13, Glacial_P 1, Dam_P 0, SouthernShelf_P 6, Ice_P 5,
+  Frost_P 7, Grass_P 11.
+- **Still open:** Sanctuary's placed AI pawns share their archetype's components (the loader's instancing for placed
+  actors is not ported), so 7 of them stop in `InitializeRBPhysics`; pickups do not fall; paid objects (vending
+  machines) answer "not yet". Every rule above is UNVERIFIED in the running game.
