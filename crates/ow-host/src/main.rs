@@ -96,6 +96,11 @@ fn main() -> ExitCode {
             Ok(()) => ow_host::capture::run(&capture),
             Err(code) => code,
         },
+        // Hook (lane V0-TEXFMT): the texture census.
+        Command::TextureCensus(census) => match check(&census.game) {
+            Ok(()) => ow_host::texture_census::run(&census),
+            Err(code) => code,
+        },
         _ => ExitCode::from(2),
     }
 }

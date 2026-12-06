@@ -371,6 +371,9 @@ pub struct UploadStats {
     pub textures: usize,
     /// Candidate textures that did not decode, or had no mip the device takes (each skipped for the next).
     pub textures_failed: usize,
+    /// Lane V0-TEXFMT hook: textures uploaded without their top mip (a streamed mip whose cache bytes could not be
+    /// had; `ow-host --texture-census` lists why), counted among [`UploadStats::textures`].
+    pub textures_lower_mip: usize,
     pub texture_bytes: u64,
     /// Materials drawn with a later candidate because a better one failed.
     pub fallbacks: usize,
@@ -871,6 +874,8 @@ impl SceneRenderer {
                         .collect();
                     upload.texture_bytes += levels.iter().map(|l| l.2.len() as u64).sum::<u64>();
                     upload.textures += 1;
+                    // Lane V0-TEXFMT hook: drawn from a lower mip than the texture's top one.
+                    upload.textures_lower_mip += usize::from(!t.has_top_mip());
                     let opaque = levels
                         .first()
                         .is_some_and(|l| l.2.chunks_exact(4).all(|p| p[3] == 255));

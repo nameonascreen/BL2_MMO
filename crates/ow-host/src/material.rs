@@ -530,12 +530,14 @@ pub fn decode_texture(
         .holder
         .as_ref()
         .ok_or_else(|| format!("no installed package holds {path}"))?;
-    ow_assets::texture::read_texture(
+    // Lane V0-TEXFMT hook: as `Scene::decode_texture`, a streamed mip whose cache bytes cannot be had is left out.
+    ow_assets::texture::read_texture_with(
         defs.packages().get(holder.package),
         holder.export,
         ow_object::prefix::PropertyPrefix::Ordinary.bytes(),
         &ow_package::props::NoArrayTypes,
         &scene.assets.tfc_root,
+        ow_assets::texture::Missing::Skip,
     )
     .map_err(|e| e.to_string())
 }
