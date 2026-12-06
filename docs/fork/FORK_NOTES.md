@@ -281,3 +281,34 @@ AI-assisted (Claude Code). BL2_MMO fork. Decisions 2026-12-05-03 (addenda) to 20
 - **Not yet:** items, enemies (population spawning), mission activation and progress, rebuilds whose old entries hold
   a component, `Actor.SetCollisionAndCollisionType`, the item variant of `RecomputeAttributeBaseValues`, the Badass
   Rank values from the profile. Every rule above is UNVERIFIED in the running game.
+
+## 2026-12-05 (evening): the menu in the window, travel, and the interactive objects
+
+AI-assisted (Claude Code). BL2_MMO fork. Decisions 2026-12-05-53 to 2026-12-05-58.
+
+- **Upstream merged again** (decision 53); the README is upstream's.
+- **The front end in the window:** menu movies started before the window's device are queued and play once it exists;
+  while a UI movie is shown the mouse is the menu's (moves and left clicks go to the topmost movie, nothing fires).
+  A travel's new process is detached from the console when its output goes to a file, so a batch file's console
+  closing does not end it.
+- **Travel into maps with no player start** (decision 57): the scene collects its travel stations and the level each
+  leads to; with no player start the spawn is in front of the station leading back to the map left (`OW_TRAVEL_FROM`),
+  then the script world's own start decides. Frost_P loads.
+- **The interactive objects finish their set-up** (chests, switches, vending machines, stations):
+  - the VM answers reads of an intrinsic class's property through host readers (`StaticMesh.BodySetup` from the mesh
+    reader's native layout);
+  - pass 2 of the behavior kernel finds its conditions loaded;
+  - the definitions' spawn events (`AIClassDefinition`/`AIDefinition.OnSpawned` by NATIVE_BEHAVIOR_POPULATION.md
+    section F; the interactive object, projectile and vehicle `OnSpawn` by analogy);
+  - `GetRegionGameStage` over upstream's port; `SetCollisionAndCollisionType`, `SetTickGroup`,
+    `GetRootBodyInstance`, the stations' definition getters, the tracker's level transitions and mission directors;
+  - body-composition rebuilds over components their owner keeps (`DeleteByOwner` clear);
+  - **actor template attachments spawn** (the fire barrels' damage areas), and the fork's spawn fallback also covers
+    an actor that blocks nothing at the encroachment check and base search.
+- **Headless bring-up failures now:** Sanctuary_P (save) 31, Glacial_P 3, IceCanyon_P 4, Dam_P 10, SouthernShelf_P 14,
+  Frost_P 19, Ice_P 20, Grass_P 29.
+- **Not yet, and no record to code from:** `WillowItem.BuildCompositeMesh`, `BehaviorSequenceEnableByMultipleConditions`
+  and per-instance objectives in pass 2, `CopyAnimTree`'s link fix-up, `IDT_Object` and `IDT_PickupTemplate`
+  attachments, `ActorComponent.WorldBodyAttachComponent`. Items and weapons from the save still wait on the maintainer's
+  decision about a serial-format reference. Terrain is drawn without its light maps. Every rule above is UNVERIFIED in
+  the running game.
