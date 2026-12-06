@@ -71,6 +71,11 @@
 //! - `WillowAIPawn.SetSecondaryCollisionEnabled(bEnabled)` (BL2_MMO fork, decision 2026-12-05-66): each component
 //!   in the pawn's `SecondaryCylinders` gets `CollideActors` := bEnabled. What else the game changes (blocking, the
 //!   collision hash) is not read; the host's touch and collision do not use these cylinders. UNVERIFIED.
+//! - `BehaviorHelpers.ResolveBehaviorProviderDefinitionReference(SourceBehavior, ProviderReference, PathName)`
+//!   (BL2_MMO fork, decision 2026-12-05-68): `ProviderReference` when it is set; otherwise the object at the path
+//!   `PathName` spells (`Object.NameBasedObjectPath`: its `PathComponentNames` joined with ".", or with ":" before a
+//!   component whose bit in `IsSubobjectMask` is set when the "." form finds nothing), through the definition store,
+//!   which loads it. None when nothing is found. UNVERIFIED (the native and the mask's meaning are not read).
 //! - `StaticMeshComponent.SetStaticMesh(NewMesh, optional bForce)` (stock UE3, no record): `StaticMesh` := `NewMesh`,
 //!   answering true; the same mesh again without `bForce` writes nothing and answers false. The engine's reattach of
 //!   the component (its render and collision state) has no counterpart here: the host draws and collides from the
@@ -107,6 +112,7 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     ow_combat::hit::bind_fn(vm, "Engine.DynamicPylon.RebuildDynamicEdges", |_| Ok(Value::None))?;
     ow_combat::hit::bind_fn(vm, "WillowGame.WillowMind.InitNavigationHandle", |_| Ok(Value::None))?;
     ow_combat::hit::bind_fn(vm, "WillowGame.WillowPawn.ShouldCloak", |_| Ok(Value::Bool(false)))?;
+    ow_combat::hit::bind_fn(vm, "GearboxFramework.BehaviorHelpers.ResolveBehaviorProviderDefinitionReference", resolve_provider_reference)?;
     ow_combat::hit::bind_fn(vm, "WillowGame.WillowAIPawn.SetSecondaryCollisionEnabled", |c| {
         let Some(me) = c.this else { return Ok(Value::None) };
         let enabled = matches!(c.arg(0)?, Value::Bool(true));
@@ -368,6 +374,53 @@ fn director_list(c: &mut NativeCall<'_>, add: bool) -> Result<Value, VmError> {
         c.vm.space.write(me, PropAddr::scalar(p), Value::array(list))?;
     }
     Ok(Value::None)
+}
+
+fn resolve_provider_reference(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    if let Value::Object(Some(o)) = c.arg(1)?.clone() {
+        return Ok(Value::Object(Some(o)));
+    }
+    let Value::Struct(path) = c.arg(2)?.clone() else { return Ok(Value::Object(None)) };
+    let Some(layout) = c.vm.space.classes.struct_layout(path.ty) else { return Ok(Value::Object(None)) };
+    let get = |n: &str| {
+        layout
+            .fields()
+            .find(|(_, d)| c.vm.space.names.text(d.name).eq_ignore_ascii_case(n))
+            .and_then(|(i, _)| path.fields.get(i as usize).cloned())
+    };
+    let names: Vec<String> = match get("PathComponentNames") {
+        Some(Value::Array(list)) => list
+            .iter()
+            .filter_map(|v| if let Value::Name(n) = v { Some(c.vm.space.names.text(*n).to_string()) } else { None })
+            .collect(),
+        _ => Vec::new(),
+    };
+    if names.is_empty() {
+        return Ok(Value::Object(None));
+    }
+    let mask = match get("IsSubobjectMask") {
+        Some(Value::Int(m)) => m as u32,
+        _ => 0,
+    };
+    let mut candidates = vec![names.join(".")];
+    if mask != 0 {
+        let mut s = names[0].clone();
+        for (i, n) in names.iter().enumerate().skip(1) {
+            s.push(if i < 32 && (mask >> i) & 1 == 1 { ':' } else { '.' });
+            s.push_str(n);
+        }
+        candidates.push(s);
+    }
+    for text in candidates {
+        let Ok(p) = ow_core::ObjectPath::parse(&text) else { continue };
+        let found = c.vm.defs.find(&mut c.vm.space, &p);
+        let log = c.vm.defs.take_log();
+        c.vm.log.extend(log);
+        if let Ok(Some(o)) = found {
+            return Ok(Value::Object(Some(o)));
+        }
+    }
+    Ok(Value::Object(None))
 }
 
 fn mission_dependencies_met(c: &mut NativeCall<'_>) -> Result<Value, VmError> {

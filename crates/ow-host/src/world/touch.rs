@@ -156,6 +156,77 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         })?;
         Ok(Value::None)
     })?;
+    // WillowInteractiveObject.ChangeInstanceDataSwitch(Switch, NewValue) (no record; decision 2026-12-05-68): the first
+    // instance-data entry named `Switch` gets `Int` := NewValue, the field the body composition's switch test reads
+    // (decision 58's walk). The body composition is not rebuilt (the host draws the placements loaded with the map),
+    // and replication is not modelled. No entry of that name: nothing. UNVERIFIED.
+    ow_combat::hit::bind_fn(vm, "WillowGame.WillowInteractiveObject.ChangeInstanceDataSwitch", |c| {
+        let Some(me) = c.this else { return Ok(Value::None) };
+        let Value::Name(want) = c.arg(0)?.clone() else { return Ok(Value::None) };
+        let value = i32::try_from(byte_arg(c.arg(1)?)).unwrap_or(0);
+        edit_instance_data(c.vm, me, |vm, entry| {
+            if struct_field(vm, entry, "Name") != Some(Value::Name(want)) {
+                return false;
+            }
+            set_struct_field(vm, entry, "Int", Value::Int(value))
+        })?;
+        Ok(Value::None)
+    })?;
+    // WillowInteractiveObject.SetInteractionIcon(Icon, UsedType) (no record; decision 2026-12-05-68): the object's
+    // `InteractionIconOverride` entry for the use type (primary 0, secondary 1) := Icon, when the field is an array or
+    // a static array of objects. The host's use prompt does not show icons yet. UNVERIFIED.
+    ow_combat::hit::bind_fn(vm, "WillowGame.WillowInteractiveObject.SetInteractionIcon", |c| {
+        let Some(me) = c.this else { return Ok(Value::None) };
+        let icon = c.arg(0)?.clone();
+        let index = byte_arg(c.arg(1)?) as usize;
+        let class = c.vm.space.heap.get(me)?.class;
+        let Some(p) = c.vm.space.prop(class, "InteractionIconOverride") else { return Ok(Value::None) };
+        let dim = c.vm.space.classes.decl(p).map(|d| d.array_dim).unwrap_or(1) as usize;
+        if dim > 1 {
+            if index < dim {
+                c.vm.space.write(me, PropAddr::element(p, index as u32), icon)?;
+            }
+            return Ok(Value::None);
+        }
+        match c.vm.space.read(me, PropAddr::scalar(p))?.clone() {
+            Value::Array(list) => {
+                let mut list = list.as_ref().clone();
+                while list.len() <= index {
+                    list.push(Value::Object(None));
+                }
+                list[index] = icon;
+                c.vm.space.write(me, PropAddr::scalar(p), Value::array(list))?;
+            }
+            Value::Object(_) if index == 0 => {
+                c.vm.space.write(me, PropAddr::scalar(p), icon)?;
+            }
+            _ => {}
+        }
+        Ok(Value::None)
+    })?;
+    // WillowAIPawn.SetUsable(bUsable, Component, UsabilityType) (no record; decision 2026-12-05-68): the pawn's
+    // instance-data entry holding the component (`InstanceDataState.Data`) gets `ComponentData.bIsUsable` (primary) or
+    // `bIsSecondaryUsable` := bUsable, as `SetUsabilityForComponent` does on interactive objects. With no component, or
+    // no entry holding it, nothing (the pawn-level usability is not read). UNVERIFIED.
+    ow_combat::hit::bind_fn(vm, "WillowGame.WillowAIPawn.SetUsable", |c| {
+        let Some(me) = c.this else { return Ok(Value::None) };
+        let usable = matches!(c.arg(0)?, Value::Bool(true));
+        let Some(component) = object_arg(c.arg(1)?) else { return Ok(Value::None) };
+        let flag_name = if byte_arg(c.arg(2)?) == 1 { "bIsSecondaryUsable" } else { "bIsUsable" };
+        edit_instance_data_in(c.vm, me, "InstanceDataState", |vm, entry| {
+            let Some(cd) = struct_field(vm, entry, "ComponentData") else { return false };
+            if struct_field(vm, &cd, "Component") != Some(Value::Object(Some(component))) {
+                return false;
+            }
+            let mut cd = cd;
+            set_struct_field(vm, &mut cd, flag_name, Value::Bool(usable)) && set_struct_field(vm, entry, "ComponentData", cd)
+        })?;
+        Ok(Value::None)
+    })?;
+    // WorldSoundManager.StaticRegisterEventSource(...) (no record; decision 2026-12-05-68): nothing. The host has no
+    // audio yet, so there is no sound manager to register an ambient source with; the answer is None and the sound is
+    // not played. UNVERIFIED.
+    ow_combat::hit::bind_fn(vm, "Engine.WorldSoundManager.StaticRegisterEventSource", |_| Ok(Value::Object(None)))?;
     // WillowPlayerController.PayForUsedObject(UsedObject, UsabilityType) (no record): nothing for an object that costs
     // nothing; one that costs stays `NotYet` (the currency debit is not read). UNVERIFIED.
     ow_combat::hit::bind_fn(vm, "WillowGame.WillowPlayerController.PayForUsedObject", |c| {
@@ -584,8 +655,19 @@ fn set_struct_field(vm: &Vm, v: &mut Value, n: &str, new: Value) -> bool {
 
 /// Runs `edit` on each entry of `o`'s `InstanceState.Data`, in order, until one answers true (it changed that
 /// entry); the state is written back once when one did.
-fn edit_instance_data(vm: &mut Vm, o: ObjRef, mut edit: impl FnMut(&Vm, &mut Value) -> bool) -> Result<bool, VmError> {
-    let Some(mut state) = read(vm, o, "InstanceState") else { return Ok(false) };
+fn edit_instance_data(vm: &mut Vm, o: ObjRef, edit: impl FnMut(&Vm, &mut Value) -> bool) -> Result<bool, VmError> {
+    edit_instance_data_in(vm, o, "InstanceState", edit)
+}
+
+/// [`edit_instance_data`] on the instance-data state held in field `state_field` (`InstanceState` on interactive
+/// objects, `InstanceDataState` on pawns).
+fn edit_instance_data_in(
+    vm: &mut Vm,
+    o: ObjRef,
+    state_field: &str,
+    mut edit: impl FnMut(&Vm, &mut Value) -> bool,
+) -> Result<bool, VmError> {
+    let Some(mut state) = read(vm, o, state_field) else { return Ok(false) };
     let Some(Value::Array(data)) = struct_field(vm, &state, "Data") else { return Ok(false) };
     let mut data: Vec<Value> = data.as_ref().clone();
     let mut changed = false;
@@ -599,7 +681,7 @@ fn edit_instance_data(vm: &mut Vm, o: ObjRef, mut edit: impl FnMut(&Vm, &mut Val
         return Ok(false);
     }
     let class = vm.space.heap.get(o)?.class;
-    let Some(p) = vm.space.prop(class, "InstanceState") else { return Ok(false) };
+    let Some(p) = vm.space.prop(class, state_field) else { return Ok(false) };
     vm.space.write(o, PropAddr::scalar(p), state)?;
     Ok(true)
 }
