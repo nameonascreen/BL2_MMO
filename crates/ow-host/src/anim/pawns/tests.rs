@@ -162,6 +162,7 @@ fn wall() -> DrawPlan {
             instances: vec![Instance::new(&affine)],
         }],
         stats: Default::default(),
+        outline: Default::default(),
     }
 }
 

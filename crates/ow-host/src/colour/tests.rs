@@ -281,6 +281,7 @@ fn drawn(format: wgpu::TextureFormat, diffuse: TextureAsset, vertex_red: Option<
         meshes: vec![mesh],
         slots: vec![slot],
         lightings,
+        outline: Default::default(),
         batches: vec![Batch {
             key: BatchKey {
                 mesh: 0,

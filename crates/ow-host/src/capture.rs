@@ -547,6 +547,12 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
         "capture upload: {} meshes, {} textures ({} failed), {} materials grey, {} lighting slots",
         u.meshes, u.textures, u.textures_failed, u.grey_materials, u.lightings
     );
+    // Lane V5-OUTLINE hook: what the ink outlines read and draw.
+    let (inked, masked) = renderer.outline_counts();
+    println!(
+        "capture outline: {}; drawn {inked}, {masked} batches masked",
+        library.outline.summary()
+    );
     if let Some(e) = take_errors(&errors).first() {
         return Err(format!("the device reported an error during upload: {e}"));
     }
