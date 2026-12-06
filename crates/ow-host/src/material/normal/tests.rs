@@ -222,6 +222,7 @@ fn lit_red(device: &wgpu::Device, queue: &wgpu::Queue, normal_x: Option<f32>) ->
         outline: Default::default(),
         terrain_layers: Default::default(),
         normals,
+        movers: Default::default(), // Lane V2-MOVERS
     };
     let x = normal_x.unwrap_or(0.0);
     let mut source = |_: &str| Ok::<_, String>(texture_of("PF_A8R8G8B8", &[255, 128, pack(x), 255].repeat(16)));
