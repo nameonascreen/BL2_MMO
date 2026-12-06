@@ -22,9 +22,10 @@
 //!   chain whose base is [`SKY_MASTER`], the `Transition_Track` strip and the `clouds` texture, and the scalars
 //!   `Time_of_Day`, `sky_brightness`, `p_CouldBrightness` and `cloud_cap_opacity`.
 //!
-//! **Not ported**: the tool's inspected, path-specific rules (its `REGULAR_DIFFUSE_FALLBACKS`,
+//! **Not ported as tables**: the tool's inspected, path-specific rules (its `REGULAR_DIFFUSE_FALLBACKS`,
 //! `INSPECTED_COLOR_FALLBACKS`, the glacier surface, scene recipes, tints and emissive calibrations). They name
-//! single Sanctuary materials from screenshot inspection; such a material is drawn as the general rules leave it.
+//! single Sanctuary materials from screenshot inspection. Lane V0-GREY ported the two diffuse inferences behind them
+//! as package rules ([`diffuse_rules`]); the recipes, tints and calibrations stay unported.
 //! The tool's `DiffuseColor` rule also needs the input to be serialized; the definition store applies class
 //! defaults, so an unserialized input reads as an unconnected one here, with the default's black constant, where the
 //! tool takes no rule (UNVERIFIED difference; one Sanctuary material takes the rule in the tool).
@@ -110,6 +111,11 @@ pub enum DiffuseSource {
     CookedDif(String),
     /// The sole non-auxiliary `Texture2D` of the cooked list (opaque or masked materials only).
     CookedSole(String),
+    /// Lane V0-GREY: the first unclaimed `_Dif` of a cooked list with several (`diffuse_rules`, rule 2).
+    CookedFirstDif(String),
+    /// Lane V0-GREY: a colour/luminosity master's same-package, same-named sibling material and the texture it is drawn
+    /// with (`diffuse_rules`, rule 1).
+    Sibling { material: String, texture: String },
     /// An unconnected `DiffuseColor` input's constant, as linear colour: its `Color` bytes through
     /// [`crate::lighting::linear_color`], as UE3's `FLinearColor` converts an `FColor` (UNVERIFIED for BL2; the tool
     /// takes the bytes over 255).
@@ -124,7 +130,9 @@ impl DiffuseSource {
         match self {
             DiffuseSource::Unnamed(t)
             | DiffuseSource::CookedDif(t)
-            | DiffuseSource::CookedSole(t) => Some(t),
+            | DiffuseSource::CookedSole(t)
+            | DiffuseSource::CookedFirstDif(t) => Some(t),
+            DiffuseSource::Sibling { texture, .. } => Some(texture),
             _ => None,
         }
     }
@@ -136,6 +144,8 @@ impl DiffuseSource {
             DiffuseSource::Unnamed(_) => "unnamed sample parameter",
             DiffuseSource::CookedDif(_) => "sole cooked _Dif texture",
             DiffuseSource::CookedSole(_) => "sole cooked texture",
+            DiffuseSource::CookedFirstDif(_) => "first unclaimed cooked _Dif texture",
+            DiffuseSource::Sibling { .. } => "same-named sibling material's diffuse",
             DiffuseSource::Constant(_) => "unconnected DiffuseColor constant",
             DiffuseSource::None => "none",
         }
@@ -260,6 +270,8 @@ impl MaterialLibrary {
             };
             library.materials.insert(path.clone(), info);
         }
+        // Lane V0-GREY hook: rule 1's siblings, once every material is read.
+        diffuse_rules::resolve_siblings(&mut library, scene);
         // Lane V5-OUTLINE hook.
         library.outline = crate::post::outline::OutlineInputs::read(defs, space, scene);
         library
@@ -296,6 +308,8 @@ impl Reader<'_> {
             }
         };
         info.diffuse = diffuse_source(material, &info, &|t| self.texture_class(t));
+        // Lane V0-GREY hook: the package rules of `diffuse_rules`.
+        diffuse_rules::refine(material, &mut info, &|t| self.texture_class(t));
         // `unconnected_diffuse_constant`, last: an opaque material with no diffuse and an empty cooked list.
         if info.diffuse == DiffuseSource::None
             && info.blend == Blend::Opaque
@@ -799,6 +813,9 @@ fn sky_inputs(material: &SceneMaterial, info: &MaterialInfo) -> Option<SkyInputs
         cloud_cap_opacity: finite(info.scalar("cloud_cap_opacity"))?,
     })
 }
+
+// Lane V0-GREY.
+pub mod diffuse_rules;
 
 #[cfg(test)]
 mod tests;
