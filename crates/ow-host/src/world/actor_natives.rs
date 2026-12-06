@@ -101,6 +101,31 @@
 //!   - `MaterialInterface.GetVectorParameterValue(ParameterName, out OutValue)`: the first `VectorParameterValues`
 //!     entry with that `ParameterName` along the instance and its `Parent` chain; true with the value, false
 //!     otherwise (a base material's expressions are not read).
+//! - Decision 2026-12-06-05, each UNVERIFIED and with no record:
+//!   - `WillowInteractiveObject.GetSMComponent()`: its own `SMComponent`;
+//!   - `Actor.GetWorldBodyAttachmentLocationAndRotation(Name, out Location, out Rotation)`: the actor's `Location` and
+//!     `Rotation` (no world bodies or attachment points in the host), answering true;
+//!   - `ExplosionDefinition.DidAnExplosionForThisInstigatorJustGoOff(Context, Location)`: true when an explosion
+//!     for the same context was already asked about at the same world time (the second and later asks of one moment),
+//!     else false, the ask then remembered (by the name, a once-per-moment guard; its window is not read);
+//!   - `BehaviorKernel.PublishObjectOutputVariable(KernelInfo, Output)`: nothing. The script-behavior fallback
+//!     (decision 2026-12-05-61) passes an empty kernel information, so there is no running thread whose output
+//!     variable it could publish; a behavior downstream that reads it sees its old value;
+//!   - `Emitter.SetTemplate(NewTemplate, bDestroyOnFinish)` (stock UE3 by its name): the emitter's
+//!     `ParticleSystemComponent.Template` := NewTemplate and its `bDestroyOnSystemFinish` := bDestroyOnFinish; the
+//!     host draws no particles, so nothing plays;
+//!   - `Actor.SetDrawScale(NewScale)` / `SetDrawScale3D(NewScale3D)` (stock UE3): `DrawScale` / `DrawScale3D` := the
+//!     argument; the engine's component update after it has no counterpart (the host draws the placements loaded
+//!     with the map);
+//!   - `Actor.WorldBodyAttachActor(Other, Translation, Rotation, BoneName)`: the other actor moved to this actor's
+//!     `Location` (the bone placement and the base link are not made; the host has no bone transforms), answering
+//!     true;
+//!   - `DamagePipeline.SetBarrelSourceTime(Time)` and `SetPlantSourceTime(Time)`: nothing (the barrel and planted-
+//!     explosive chains' damage timing is not read);
+//!   - `FastTravelStationsLookup.AddStationToNameListInOrder(Station, out Names)`: the list left as it is (the
+//!     fast-travel menu's ordered names are not built yet);
+//!   - `MissionTracker.FastTravelStationRegistered()` and `WillowPlayerStats.IncrementIntStat(Stat, Amount)`:
+//!     nothing (no mission notification or player statistics in this host yet).
 //! - `StaticMeshComponent.SetStaticMesh(NewMesh, optional bForce)` (stock UE3, no record): `StaticMesh` := `NewMesh`,
 //!   answering true; the same mesh again without `bForce` writes nothing and answers false. The engine's reattach of
 //!   the component (its render and collision state) has no counterpart here: the host draws and collides from the
@@ -154,6 +179,89 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         Ok(Value::None)
     })?;
     ow_combat::hit::bind_fn(vm, "GearboxFramework.BehaviorHelpers.IsBehaviorsV2", |_| Ok(Value::Bool(false)))?;
+    ow_combat::hit::bind_fn(vm, "WillowGame.WillowInteractiveObject.GetSMComponent", |c| {
+        let Some(me) = c.this else { return Ok(Value::Object(None)) };
+        Ok(match read(c.vm, me, "SMComponent") {
+            Some(v @ Value::Object(_)) => v,
+            _ => Value::Object(None),
+        })
+    })?;
+    ow_combat::hit::bind_fn(vm, "Engine.Actor.GetWorldBodyAttachmentLocationAndRotation", |c| {
+        let Some(me) = c.this else { return Ok(Value::Bool(false)) };
+        if c.has(1) && let Some(l) = read(c.vm, me, "Location") {
+            c.set_out(1, l)?;
+        }
+        if c.has(2) && let Some(r) = read(c.vm, me, "Rotation") {
+            c.set_out(2, r)?;
+        }
+        Ok(Value::Bool(true))
+    })?;
+    if vm.service::<ExplosionMoments>().is_none() {
+        vm.add_service(ExplosionMoments::default())?;
+    }
+    ow_combat::hit::bind_fn(vm, "WillowGame.ExplosionDefinition.DidAnExplosionForThisInstigatorJustGoOff", |c| {
+        let context = match c.arg(0)? {
+            Value::Object(o) => *o,
+            _ => None,
+        };
+        // The moment: the context's world's `TimeSeconds` (0 without one).
+        let now = context
+            .and_then(|o| match read(c.vm, o, "WorldInfo") {
+                Some(Value::Object(Some(w))) => match read(c.vm, w, "TimeSeconds") {
+                    Some(Value::Float(t)) => Some(t),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .unwrap_or(0.0);
+        let Some(cell) = c.vm.service::<ExplosionMoments>() else { return Ok(Value::Bool(false)) };
+        let mut m = cell.borrow_mut();
+        if m.at != now {
+            m.at = now;
+            m.seen.clear();
+        }
+        if m.seen.contains(&context) {
+            return Ok(Value::Bool(true));
+        }
+        m.seen.push(context);
+        Ok(Value::Bool(false))
+    })?;
+    ow_combat::hit::bind_fn(vm, "GearboxFramework.BehaviorKernel.PublishObjectOutputVariable", |_| Ok(Value::None))?;
+    ow_combat::hit::bind_fn(vm, "WillowGame.MissionTracker.FastTravelStationRegistered", |_| Ok(Value::None))?;
+    ow_combat::hit::bind_fn(vm, "WillowGame.WillowPlayerStats.IncrementIntStat", |_| Ok(Value::None))?;
+    ow_combat::hit::bind_fn(vm, "WillowGame.FastTravelStationsLookup.AddStationToNameListInOrder", |_| Ok(Value::None))?;
+    for (key, field) in [("Engine.Actor.SetDrawScale", "DrawScale"), ("Engine.Actor.SetDrawScale3D", "DrawScale3D")] {
+        ow_combat::hit::bind_fn(vm, key, move |c| {
+            let Some(me) = c.this else { return Ok(Value::None) };
+            let v = c.arg(0)?.clone();
+            write(c.vm, me, field, v)?;
+            Ok(Value::None)
+        })?;
+    }
+    ow_combat::hit::bind_fn(vm, "Engine.Actor.WorldBodyAttachActor", |c| {
+        let (Some(me), Value::Object(Some(other))) = (c.this, c.arg(0)?.clone()) else { return Ok(Value::Bool(false)) };
+        if let Some(l) = read(c.vm, me, "Location") {
+            write(c.vm, other, "Location", l)?;
+        }
+        Ok(Value::Bool(true))
+    })?;
+    ow_combat::hit::bind_fn(vm, "Engine.DamagePipeline.SetBarrelSourceTime", |_| Ok(Value::None))?;
+    ow_combat::hit::bind_fn(vm, "Engine.DamagePipeline.SetPlantSourceTime", |_| Ok(Value::None))?;
+    ow_combat::hit::bind_fn(vm, "Engine.Emitter.SetTemplate", |c| {
+        let Some(me) = c.this else { return Ok(Value::None) };
+        let template = c.arg(0)?.clone();
+        let destroy = c.has(1) && matches!(c.arg(1)?, Value::Bool(true));
+        if let Some(Value::Object(Some(psc))) = read(c.vm, me, "ParticleSystemComponent") {
+            if c.vm.defs.is_unloaded(&c.vm.space, psc) {
+                let _ = c.vm.defs.ensure_loaded(&mut c.vm.space, psc);
+                let log = c.vm.defs.take_log();
+                c.vm.log.extend(log);
+            }
+            write(c.vm, psc, "Template", template)?;
+        }
+        write(c.vm, me, "bDestroyOnSystemFinish", Value::Bool(destroy))?;
+        Ok(Value::None)
+    })?;
     for field in ["GameStage", "AwesomeLevel", "ExpLevel"] {
         ow_combat::hit::bind_fn(vm, &format!("Engine.WillowInventory.Get{field}"), move |c| {
             let Some(me) = c.this else { return Ok(Value::Int(0)) };
@@ -684,6 +792,13 @@ fn item_composite_mesh(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         }
         _ => Err(NotYet::not_read("WillowItem.BuildCompositeMesh: an item definition that does not read", RECORD).into()),
     }
+}
+
+/// The explosion asks of the current world moment (module documentation, decision 2026-12-06-05), a host service.
+#[derive(Debug, Default)]
+pub struct ExplosionMoments {
+    at: f32,
+    seen: Vec<Option<ObjRef>>,
 }
 
 /// The head of the vehicle combat areas' list (module documentation), a host service.

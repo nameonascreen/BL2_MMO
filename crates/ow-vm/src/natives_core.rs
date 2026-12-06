@@ -1246,7 +1246,33 @@ fn rotators(vm: &mut Vm) -> Result<(), VmError> {
     })?;
     reg(vm, "Object.GetUnAxes(rotator,vector,vector,vector)", |c| {
         axes(c, true)
-    })
+    })?;
+    // BL2_MMO fork (AI-assisted, Claude Code; decision 2026-12-06-05): the vector-by-rotator operators, stock UE3
+    // (`A >> B` turns local `A` into world space by `B`'s axes; `A << B` is the inverse), over the same matrix as
+    // GetAxes. UNVERIFIED against the game (yaw-only results are exact, as for GetAxes).
+    fn turn(c: &mut NativeCall<'_>, inverse: bool) -> Result<Value, VmError> {
+        let k = std::f64::consts::PI / 32768.0;
+        let v = [comp(c, 0, "X")?, comp(c, 0, "Y")?, comp(c, 0, "Z")?];
+        let pitch = comp(c, 1, "Pitch")? * k;
+        let yaw = comp(c, 1, "Yaw")? * k;
+        let roll = comp(c, 1, "Roll")? * k;
+        let (cp, sp) = (cos_f64(pitch), sin_f64(pitch));
+        let (cy, sy) = (cos_f64(yaw), sin_f64(yaw));
+        let (cr, sr) = (cos_f64(roll), sin_f64(roll));
+        let m = [
+            [cp * cy, cp * sy, sp],
+            [sr * sp * cy - cr * sy, sr * sp * sy + cr * cy, -sr * cp],
+            [-(cr * sp * cy + sr * sy), cy * sr - cr * sp * sy, cr * cp],
+        ];
+        let out = if inverse {
+            [0, 1, 2].map(|i| v[0] * m[i][0] + v[1] * m[i][1] + v[2] * m[i][2])
+        } else {
+            [0, 1, 2].map(|j| v[0] * m[0][j] + v[1] * m[1][j] + v[2] * m[2][j])
+        };
+        make_vector(c.vm, out)
+    }
+    reg(vm, "Object.>>(vector,rotator)", |c| turn(c, false))?;
+    reg(vm, "Object.<<(vector,rotator)", |c| turn(c, true))
 }
 
 fn objects(vm: &mut Vm, states: Rc<dyn StateLookup>) -> Result<(), VmError> {
@@ -2982,6 +3008,22 @@ mod tests {
             ),
             h.rotator(-25536, 5, -1)
         );
+    }
+
+    /// BL2_MMO fork (decision 2026-12-06-05): `>>` turns a local vector into world space by the rotator's axes, and
+    /// `<<` turns it back.
+    #[test]
+    fn vector_by_rotator_operators() {
+        let mut h = off();
+        let x = h.vector(1.0, 0.0, 0.0);
+        let quarter = h.rotator(0, 16384, 0);
+        let (turned, _) = h.call_out("Object.>>(vector,rotator)", vec![x.clone(), quarter.clone()], &[]);
+        let Value::Struct(sv) = &turned else { panic!("{turned:?}") };
+        let near = |v: &Value, want: f32| matches!(v, Value::Float(f) if (f - want).abs() < 1e-4);
+        assert!(near(&sv.fields[0], 0.0) && near(&sv.fields[1], 1.0) && near(&sv.fields[2], 0.0), "{turned:?}");
+        let (back, _) = h.call_out("Object.<<(vector,rotator)", vec![turned, quarter], &[]);
+        let Value::Struct(sv) = &back else { panic!("{back:?}") };
+        assert!(near(&sv.fields[0], 1.0) && near(&sv.fields[1], 0.0) && near(&sv.fields[2], 0.0), "{back:?}");
     }
 
     #[test]
