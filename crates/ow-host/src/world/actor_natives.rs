@@ -45,6 +45,18 @@
 //!   item and part definitions' natives of those names (and `OnEquipped`/`OnUnequipped`) use the same rule.
 //!   `ClientInitializeFromItemDefinition` registers those definitions' providers before `OnCreate`. The `Providers`
 //!   argument and the pickup are not read (no behavior variable is set from them). UNVERIFIED.
+//! - `ActorComponent.WorldBodyAttachComponent(Component, optional Translation, optional Rotation, optional BoneName)`
+//!   (BL2_MMO fork, decision 2026-12-05-65): the component attached for the receiver's owner. When the attached
+//!   component's `Owner` is None it becomes the receiver's `Owner`; then, with an owner, the pair goes into the attach
+//!   record (`ow_world::actors::publish_attach`). Answers true. The bone or socket placement is not computed (the host
+//!   has no bone transforms, and the callers attach particle effects the host does not draw). UNVERIFIED.
+//! - `DynamicPylon.RebuildDynamicEdges()` (BL2_MMO fork, decision 2026-12-05-65): nothing. It rebuilds a moving
+//!   navigation mesh's links to the static meshes around it; the host's AI does not path over the engine's navigation
+//!   meshes yet. UNVERIFIED.
+//! - `MissionTracker.MissionDependenciesMet(InMission)` (BL2_MMO fork, decision 2026-12-05-65): true when every
+//!   mission in the mission's `Dependencies` is Complete by the mission-condition answers (no answers: none is) and
+//!   its `ObjectiveDependency` names no objective; an objective dependency is taken as not met (the objective's state
+//!   is not read here). A mission the store has not loaded is loaded first. UNVERIFIED.
 //! - `StaticMeshComponent.SetStaticMesh(NewMesh, optional bForce)` (stock UE3, no record): `StaticMesh` := `NewMesh`,
 //!   answering true; the same mesh again without `bForce` writes nothing and answers false. The engine's reattach of
 //!   the component (its render and collision state) has no counterpart here: the host draws and collides from the
@@ -77,6 +89,9 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     ow_combat::hit::bind_fn(vm, "WillowGame.WillowItem.BuildCompositeMesh", item_composite_mesh)?;
     ow_combat::hit::bind_fn(vm, "WillowGame.WillowItem.BuildItemMaterial", |_| Ok(Value::Object(None)))?;
     ow_combat::hit::bind_fn(vm, "WillowGame.WillowItem.InitUIStats", |_| Ok(Value::None))?;
+    ow_combat::hit::bind_fn(vm, "Engine.ActorComponent.WorldBodyAttachComponent", world_body_attach)?;
+    ow_combat::hit::bind_fn(vm, "Engine.DynamicPylon.RebuildDynamicEdges", |_| Ok(Value::None))?;
+    ow_combat::hit::bind_fn(vm, "WillowGame.MissionTracker.MissionDependenciesMet", mission_dependencies_met)?;
     for (path, event) in [
         ("WillowGame.WillowItem.OnCreate", "OnCreate"),
         ("WillowGame.WillowItem.OnPickupAssociated", "OnPickupAssociated"),
@@ -125,6 +140,12 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     })?;
     ow_combat::hit::bind_fn(vm, "WillowGame.MissionDefinition.CanBeFailed", |c| {
         let Some(me) = c.this else { return Ok(Value::Bool(false)) };
+        // A mission the store has not loaded is loaded first (a definition read, as the item definitions are).
+        if c.vm.defs.is_unloaded(&c.vm.space, me) {
+            let _ = c.vm.defs.ensure_loaded(&mut c.vm.space, me);
+            let log = c.vm.defs.take_log();
+            c.vm.log.extend(log);
+        }
         match read(c.vm, me, "bCanBeFailed") {
             Some(Value::Bool(b)) => Ok(Value::Bool(b)),
             _ => Err(NotYet::not_read("MissionDefinition.CanBeFailed: a mission without bCanBeFailed", RECORD).into()),
@@ -290,6 +311,54 @@ fn director_list(c: &mut NativeCall<'_>, add: bool) -> Result<Value, VmError> {
         c.vm.space.write(me, PropAddr::scalar(p), Value::array(list))?;
     }
     Ok(Value::None)
+}
+
+fn mission_dependencies_met(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let Value::Object(Some(mission)) = c.arg(0)?.clone() else { return Ok(Value::Bool(false)) };
+    let load = |vm: &mut Vm, o: ObjRef| {
+        if vm.defs.is_unloaded(&vm.space, o) {
+            let _ = vm.defs.ensure_loaded(&mut vm.space, o);
+            let log = vm.defs.take_log();
+            vm.log.extend(log);
+        }
+    };
+    load(c.vm, mission);
+    if let Some(Value::Struct(dep)) = read(c.vm, mission, "ObjectiveDependency")
+        && dep.fields.iter().any(|v| matches!(v, Value::Object(Some(_))))
+    {
+        return Ok(Value::Bool(false));
+    }
+    let deps: Vec<ObjRef> = match read(c.vm, mission, "Dependencies") {
+        Some(Value::Array(list)) => list.iter().filter_map(|v| if let Value::Object(Some(o)) = v { Some(*o) } else { None }).collect(),
+        _ => Vec::new(),
+    };
+    if deps.is_empty() {
+        return Ok(Value::Bool(true));
+    }
+    let Some(answers) = ow_vm::mission_conditions::answers(c.vm)? else { return Ok(Value::Bool(false)) };
+    for d in deps {
+        load(c.vm, d);
+        if !answers.mission_complete(c.vm, d)? {
+            return Ok(Value::Bool(false));
+        }
+    }
+    Ok(Value::Bool(true))
+}
+
+fn world_body_attach(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let Some(me) = c.this else { return Ok(Value::Bool(false)) };
+    let Value::Object(Some(component)) = c.arg(0)?.clone() else { return Ok(Value::Bool(false)) };
+    let owner = match read(c.vm, me, "Owner") {
+        Some(Value::Object(Some(o))) => o,
+        _ => return Ok(Value::Bool(true)),
+    };
+    if matches!(read(c.vm, component, "Owner"), Some(Value::Object(None))) {
+        write(c.vm, component, "Owner", Value::Object(Some(owner)))?;
+    }
+    if matches!(read(c.vm, component, "Owner"), Some(Value::Object(Some(o))) if o == owner) {
+        ow_world::actors::publish_attach(c.vm, component, owner)?;
+    }
+    Ok(Value::Bool(true))
 }
 
 fn item_event(c: &mut NativeCall<'_>, event: &str) -> Result<Value, VmError> {

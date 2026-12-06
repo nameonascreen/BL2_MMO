@@ -665,7 +665,13 @@ fn set_collision(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     // installed), `bCollideActors` is written like the other two. The host has no collision hash; its touch step reads
     // `bCollideActors` live each step, so the touches and untouches follow on the next step rather than at once.
     // UNVERIFIED.
+    // Only for an actor whose slots are all present (a short stand-in keeps the refusal).
+    let full = {
+        let o = c.vm.space.heap.get(me)?;
+        c.vm.space.classes.get_layout(o.class).is_some_and(|l| o.slots.len() >= l.slot_count() as usize)
+    };
     let fork = c.vm.parity == ow_core::ParityMode::Off
+        && full
         && c.vm.service::<ow_world::fork_spawn::SpawnFallbacks>().is_some();
     if new_col != cur_col && !fork {
         return Err(NotYet::not_read(

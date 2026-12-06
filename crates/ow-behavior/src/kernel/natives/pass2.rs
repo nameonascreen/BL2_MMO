@@ -353,7 +353,15 @@ fn record_enabled(vm: &Vm, record: &Record) -> Result<Option<bool>, VmError> {
 }
 
 /// The waypoint test (preflight step 9, and a re-evaluation): `known` the states of the condition's records.
+///
+/// BL2_MMO fork (AI-assisted, Claude Code; decision 2026-12-05-65): in a fork host (its spawn-fallback service
+/// installed) the waypoint is not made and nothing is refused: the hooks only add or remove a HUD waypoint on the
+/// consumer (NATIVE_BEHAVIOR_POPULATION.md section B: "they do not veto"), and the host has no mission HUD yet.
+/// UNVERIFIED.
 fn waypoint(vm: &Vm, condition: ObjRef, verdict: bool, known: &[bool]) -> Result<(), VmError> {
+    if vm.parity == ow_core::ParityMode::Off && vm.service::<ow_world::fork_spawn::SpawnFallbacks>().is_some() {
+        return Ok(());
+    }
     if boolean(vm, condition, "bCreateWaypoint")? && known.iter().any(|&state| state != verdict) {
         return Err(not_read(WAYPOINT));
     }
@@ -386,7 +394,7 @@ fn linked_states(vm: &Vm, condition: ObjRef) -> Result<Vec<bool>, VmError> {
 
 /// BL2_MMO fork (AI-assisted, Claude Code), `ParityMode::Off`: the conditions of a multi-condition `m`
 /// (`EnableConditions`), each resident and either a mission condition (its fields declared) or a multi-condition
-/// itself. An empty list, an unloaded member or another class is `NotRead`. UNVERIFIED: the class's natives are not
+/// itself. An unloaded member or another class is `NotRead`. UNVERIFIED: the class's natives are not
 /// read; only its two fields are (NATIVE_BEHAVIOR_POPULATION.md section B names it as "an array of conditions plus an
 /// all/any mode").
 fn multi_members(vm: &Vm, m: ObjRef) -> Result<Vec<ObjRef>, VmError> {
@@ -411,11 +419,8 @@ fn multi_members(vm: &Vm, m: ObjRef) -> Result<Vec<ObjRef>, VmError> {
         }
         out.push(*c);
     }
-    if out.is_empty() {
-        return Err(not_read(
-            "pass 2 of IntializeBehaviorProviderForConsumer: a multi-condition with no conditions",
-        ));
-    }
+    // An empty list is allowed (decision 2026-12-05-65): it names no mission, so the plan only links it, and its
+    // verdict, asked only when nested, is the operator's identity ("and" true, "or" false). UNVERIFIED.
     Ok(out)
 }
 
