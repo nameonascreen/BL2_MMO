@@ -177,7 +177,18 @@ fn attached(vm: &Vm, pawn: ObjRef, template: bool, entry: ObjRef) -> Result<Opti
     if template {
         return Ok(Some(bool_of(&read(vm, entry, "bAttached", RB)?, "bAttached", RB)?));
     }
-    Ok(if crate::actors::attached_to(vm, entry, pawn)? { Some(true) } else { None })
+    if crate::actors::attached_to(vm, entry, pawn)? {
+        return Ok(Some(true));
+    }
+    // BL2_MMO fork (AI-assisted, Claude Code; decision 2026-12-05-66): in a fork host (its spawn-fallback service
+    // installed), a live entry outside the attach record is taken as not attached, so it is skipped instead of refused.
+    // Seen on Sanctuary's placed `WillowAIPawn`s, whose entries are their archetype's own components (the loader's
+    // instancing for placed actors is not ported, and nothing attached them for the pawn). Their rigid-body set-up is
+    // then not made; the host keeps no physics bodies anyway. UNVERIFIED.
+    if vm.parity == ow_core::ParityMode::Off && vm.service::<crate::fork_spawn::SpawnFallbacks>().is_some() {
+        return Ok(Some(false));
+    }
+    Ok(None)
 }
 
 /// The refusal for an entry by its attached state (`Ok` for a template entry not attached).
@@ -248,6 +259,16 @@ fn plan(
     let native = super::render_hooks::first_native(vm, class);
     let is = |list: &[&str]| native.as_deref().is_some_and(|n| list.iter().any(|p| n.eq_ignore_ascii_case(p)));
     if is(&SET_UP_NOTHING) {
+        return Ok(());
+    }
+    // BL2_MMO fork (decision 2026-12-05-66): in a fork host, a component that is not a `PrimitiveComponent`, or is a
+    // socket or particle system component (no shape to make a body from, like the shapeless classes the table already
+    // lists), makes nothing. UNVERIFIED.
+    if vm.parity == ow_core::ParityMode::Off
+        && vm.service::<crate::fork_spawn::SpawnFallbacks>().is_some()
+        && (vm.space.classes.by_path("Engine.PrimitiveComponent").is_some_and(|p| !vm.space.classes.is_child_of(class, p))
+            || is(&["Engine.SocketComponent", "Engine.ParticleSystemComponent"]))
+    {
         return Ok(());
     }
     // BL2_MMO fork (decision 2026-12-05-08): a `StaticMeshComponent` is not in the record's table. Its set-up would make

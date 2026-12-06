@@ -388,7 +388,11 @@ pub fn light_environment(vm: &Vm, pawn: ObjRef, template: ObjRef, class: ClassId
     }
     // Section 7.1 step 2 (lane IMPL-HOOK3-ARRAY-CHECK): a made static mesh component's first-LOD lightmap test reads
     // `LODData`, which the port does not decode.
-    if is_a(vm, class, STATIC_MESH) {
+    // BL2_MMO fork (AI-assisted, Claude Code; decision 2026-12-05-66): in a fork host (its spawn-fallback service
+    // installed), a made component is taken to hold no first-LOD lightmap (it is made at run time from a template, and
+    // baked lightmaps belong to placed meshes), so it goes on to the planner like any other mesh component.
+    // UNVERIFIED.
+    if is_a(vm, class, STATIC_MESH) && vm.service::<crate::fork_spawn::SpawnFallbacks>().is_none() {
         return Err(NotYet::not_read(STATIC_LIGHTMAP, RECORD).into());
     }
     // Step 3: `SetLightEnvironment(Pawn.LightEnvironment)`'s planner, on the slots the attach produces (`Owner` the

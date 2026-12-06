@@ -67,6 +67,8 @@ fn set_base_value(c: &mut NativeCall<'_>) -> Result<bool, VmError> {
     // The preflight: read-only, nothing loaded.
     let data = ow_attr::eval::init_data(&c.vm.space, &base)?;
     for o in [Some(dest), data.base_value_attribute, data.initialization_definition].into_iter().flatten() {
+        // BL2_MMO fork (decision 2026-12-05-66): a fork host loads it first.
+        crate::levelup::fork_load(c.vm, o);
         if c.vm.defs.is_unloaded(&c.vm.space, o) {
             return Err(NotYet::not_read(UNLOADED, RECORD).into());
         }
@@ -75,7 +77,12 @@ fn set_base_value(c: &mut NativeCall<'_>) -> Result<bool, VmError> {
     // The rest of the preflight (review r1 of #572): every definition the call reaches, loading nothing, so a refusal
     // known before any write (a multi-context destination, a lazy or unimplemented resolver) comes before the
     // evaluation can draw or load.
-    attrs.preflight_set_base_value(dest, &data, &mut EvalCx::new(c.vm))?;
+    // BL2_MMO fork (AI-assisted, Claude Code; decision 2026-12-05-66): a fork host (its spawn-fallback service
+    // installed) skips this load-free preflight, and the evaluation loads what it reaches; a refusal it meets after a
+    // write is marked as after partial writes below. UNVERIFIED.
+    if c.vm.service::<crate::fork_spawn::SpawnFallbacks>().is_none() {
+        attrs.preflight_set_base_value(dest, &data, &mut EvalCx::new(c.vm))?;
+    }
     let start = counters(c.vm);
     let result = (|| -> Result<bool, VmError> {
         let mut cx = EvalCx::new(c.vm);

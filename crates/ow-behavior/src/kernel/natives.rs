@@ -345,6 +345,8 @@ impl NativePack for Pack {
             // WillowPawn.InitializeBehaviorProviders (NATIVE_INITIALIZE_BEHAVIOR_PROVIDERS.md; lane
             // IMPL-INITIALIZE-BEHAVIOR-PROVIDERS).
             bind(vm, INITIALIZE_BEHAVIOR_PROVIDERS, Rc::new(pawn_providers::native))?;
+            // WillowAIPawn.InitializeBehaviorProviders (NATIVE_BEHAVIOR_POPULATION.md section F; BL2_MMO fork).
+            bind(vm, "WillowGame.WillowAIPawn.InitializeBehaviorProviders", Rc::new(pawn_providers::native_ai))?;
             // Running behavior lists outside the kernel (NATIVE_RUN_BEHAVIORS.md; decision 2026-11-19-54).
             super::run::register(vm)?;
             // The behavior-variable setters (NATIVE_SET_BEHAVIOR_VARIABLE.md; decision 2026-11-19-159).

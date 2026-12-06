@@ -278,9 +278,15 @@ fn sequences(vm: &Vm, d: ObjRef) -> Result<Vec<Value>, VmError> {
 
 /// The preflight (module documentation): `Ok(None)` for nothing to do. Reads only.
 fn preflight(vm: &Vm, pawn: ObjRef) -> Result<Option<Plan>, VmError> {
+    preflight_with(vm, pawn, false, &[])
+}
+
+/// [`preflight`], with `ai` the AI pawn's rule ([`native_ai`]): step 1 skipped, and `extra` (the AI class's and AI
+/// definition's provider definitions) listed after the body class's.
+fn preflight_with(vm: &Vm, pawn: ObjRef, ai: bool, extra: &[ObjRef]) -> Result<Option<Plan>, VmError> {
     let class = vm.space.heap.get(pawn)?.class;
     // 1.
-    if is_named(vm, class, AI_PAWN_CLASS) {
+    if !ai && is_named(vm, class, AI_PAWN_CLASS) {
         return Err(NotYet::not_read(AI_PAWN, RECORD_PAWN_PROVIDERS).into());
     }
     // 2.
@@ -301,13 +307,14 @@ fn preflight(vm: &Vm, pawn: ObjRef) -> Result<Option<Plan>, VmError> {
         Value::Object(o) => *o,
         other => return Err(bad(format!("BodyClass holds {}, not an object", other.kind_name()))),
     };
-    let listed = match body {
+    let mut listed = match body {
         Some(body) => {
             let instance = vm.space.read(pawn, PropAddr::scalar(instance_prop))?.clone();
             listed(vm, body, &instance)?
         }
         None => Vec::new(),
     };
+    listed.extend(extra.iter().map(|&d| Some(d)));
     let mut kept = Vec::new();
     for d in listed.into_iter().flatten() {
         resident(vm, d, NOT_LOADED)?;
@@ -349,6 +356,55 @@ fn marks(vm: &Vm) -> (u64, u64, u64) {
 pub(super) fn native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let pawn = c.this.ok_or_else(|| bad("called without a pawn".to_string()))?;
     let Some(plan) = preflight(c.vm, pawn)? else {
+        return Ok(Value::None);
+    };
+    let before = marks(c.vm);
+    match commit(c.vm, pawn, plan) {
+        Err(VmError::NotYet(n)) if marks(c.vm) != before => Err(n.after_partial_writes().into()),
+        other => other,
+    }
+}
+
+/// `WillowAIPawn.InitializeBehaviorProviders()` in Off, from NATIVE_BEHAVIOR_POPULATION.md section F (BL2_MMO fork,
+/// AI-assisted, Claude Code; decision 2026-12-05-66). Nothing for a pawn with no `Controller` (the record: authority
+/// copies run it only when the pawn already has one). Otherwise the `WillowPawn` part, whose exact contents the record
+/// leaves open, is taken as [`native`]'s rule (the body class first, as the record orders it), then the provider of
+/// `AIClass.BehaviorProviderDefinition`, then that of `AIClass.AIDef.BehaviorProviderDefinition`, each by the kernel
+/// registration. The AI class, its AI definition, their provider definitions and those definitions' conditions are
+/// loaded first (data coming in, as pass 2's preload). UNVERIFIED in game.
+pub(super) fn native_ai(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let pawn = c.this.ok_or_else(|| bad("called without a pawn".to_string()))?;
+    let field = |vm: &Vm, o: ObjRef, name: &str| -> Option<ObjRef> {
+        let class = vm.space.heap.get(o).ok()?.class;
+        let p = vm.space.prop(class, name)?;
+        match vm.space.read(o, PropAddr::scalar(p)).ok()? {
+            Value::Object(x) => *x,
+            _ => None,
+        }
+    };
+    let load = |vm: &mut Vm, o: ObjRef| {
+        if vm.defs.is_unloaded(&vm.space, o) {
+            let _ = vm.defs.ensure_loaded(&mut vm.space, o);
+            let log = vm.defs.take_log();
+            vm.log.extend(log);
+        }
+    };
+    if field(c.vm, pawn, "Controller").is_none() {
+        return Ok(Value::None);
+    }
+    let mut extra = Vec::new();
+    if let Some(ai_class) = field(c.vm, pawn, "AIClass") {
+        load(c.vm, ai_class);
+        let ai_def = field(c.vm, ai_class, "AIDef");
+        for owner in std::iter::once(ai_class).chain(ai_def) {
+            load(c.vm, owner);
+            if let Some(d) = field(c.vm, owner, "BehaviorProviderDefinition") {
+                super::pass2::preload(c.vm, d)?;
+                extra.push(d);
+            }
+        }
+    }
+    let Some(plan) = preflight_with(c.vm, pawn, true, &extra)? else {
         return Ok(Value::None);
     };
     let before = marks(c.vm);

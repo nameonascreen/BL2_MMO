@@ -190,6 +190,20 @@ fn mind_bad(message: impl Into<String>) -> VmError {
     VmError::Script { function: "WillowMind.RecalculateAttributeInitializedState".to_string(), message: message.into() }
 }
 
+/// BL2_MMO fork (AI-assisted, Claude Code; decision 2026-12-05-66): in a fork host (its spawn-fallback service
+/// installed), loads `o` when the store has not loaded it (a definition read coming in, as pass 2's preload), so the
+/// residency checks after it find it. Elsewhere nothing. UNVERIFIED: the game has these objects in memory.
+pub(crate) fn fork_load(vm: &mut Vm, o: ObjRef) {
+    if vm.parity == ow_core::ParityMode::Off
+        && vm.service::<crate::fork_spawn::SpawnFallbacks>().is_some()
+        && vm.defs.is_unloaded(&vm.space, o)
+    {
+        let _ = vm.defs.ensure_loaded(&mut vm.space, o);
+        let log = vm.defs.take_log();
+        vm.log.extend(log);
+    }
+}
+
 fn mind_resident(vm: &Vm, o: ObjRef) -> Result<(), VmError> {
     let x = vm.space.heap.get(o)?;
     let short = vm.space.classes.get_layout(x.class).is_some_and(|l| x.slots.len() < l.slot_count() as usize);
@@ -225,6 +239,9 @@ fn init_data_resident(
     resident: fn(&Vm, ObjRef) -> Result<(), VmError>,
 ) -> Result<ow_attr::api::InitData, VmError> {
     let data = ow_attr::eval::init_data(&vm.space, v)?;
+    for o in [data.base_value_attribute, data.initialization_definition].into_iter().flatten() {
+        fork_load(vm, o);
+    }
     if let Some(attr) = data.base_value_attribute {
         resident(vm, attr)?;
         let attrs = vm.attrs.clone();
@@ -344,6 +361,8 @@ fn plan_mind_part(vm: &mut Vm, mind: ObjRef) -> Result<Option<MindPart>, VmError
     let class = object(&vm.space, mind, "AIClass")?;
     let pawn = object(&vm.space, mind, "MyWillowPawn")?;
     let (Some(class), Some(pawn)) = (class, pawn) else { return Ok(None) };
+    fork_load(vm, class);
+    fork_load(vm, pawn);
     mind_resident(vm, class)?;
     mind_resident(vm, pawn)?;
     let mut writes = Vec::new();
@@ -360,6 +379,7 @@ fn plan_mind_part(vm: &mut Vm, mind: ObjRef) -> Result<Option<MindPart>, VmError
         return Err(mind_bad("StatusEffectComp is not declared as an object"));
     }
     if let Value::Object(Some(component)) = vm.space.read(pawn, ow_object::ids::PropAddr::scalar(p))?.clone() {
+        fork_load(vm, component);
         mind_resident(vm, component)?;
         for name in RESISTANCES {
             let data = init_data_of(vm, class, &format!("Base{name}ResistanceModifier"))?;

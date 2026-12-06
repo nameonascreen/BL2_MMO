@@ -216,7 +216,15 @@ struct Plan {
 
 /// The preflight past the gates (module documentation). Reads only.
 fn plan(vm: &Vm, pawn: ObjRef) -> Result<Plan, VmError> {
-    let archetype = crate::hit::archetype_of(vm, pawn)?.ok_or_else(|| VmError::from(NotYet::not_read(NO_ARCHETYPE, RECORD)))?;
+    // BL2_MMO fork (AI-assisted, Claude Code; decision 2026-12-05-66): in a fork host (its spawn-fallback service
+    // installed), a pawn with no archetype record (a placed pawn, or one the world spawned) stands for its own
+    // archetype: its collision flags are kept as they are and its own `bCollideWorld` is written back. UNVERIFIED.
+    let fork = vm.parity == ParityMode::Off && vm.service::<ow_world::fork_spawn::SpawnFallbacks>().is_some();
+    let archetype = match crate::hit::archetype_of(vm, pawn)? {
+        Some(a) => a,
+        None if fork => pawn,
+        None => return Err(NotYet::not_read(NO_ARCHETYPE, RECORD).into()),
+    };
     resident(vm, archetype)?;
     let mode = default_physics(vm, pawn)?;
     ow_world::world::set_physics::preflight_check(vm, pawn, mode)?;

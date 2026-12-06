@@ -337,7 +337,9 @@ fn preflight(vm: &Vm, actor: ObjRef, mode: u8) -> Result<Option<Plan>, VmError> 
     let layers = layers(vm, actor)?;
     // Step 1, the AI layer, before `Physics` is read (review r1 of #696, item 4).
     if layers.ai {
-        if mode == PHYS_NAV_MESH_WALKING {
+        // BL2_MMO fork (AI-assisted, Claude Code; decision 2026-12-05-66): in a fork host (its spawn-fallback service
+        // installed) the nav-mesh check is not made and the mode change goes on by the transitions below. UNVERIFIED.
+        if mode == PHYS_NAV_MESH_WALKING && vm.service::<crate::fork_spawn::SpawnFallbacks>().is_none() {
             return Err(NotYet::not_read(NAV_MESH, RECORD).into());
         }
         if mode == PHYS_RIGID_BODY && !flag(vm, actor, "bTearOff")? && !authority(vm, actor)? {

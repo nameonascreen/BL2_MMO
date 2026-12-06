@@ -57,6 +57,20 @@
 //!   mission in the mission's `Dependencies` is Complete by the mission-condition answers (no answers: none is) and
 //!   its `ObjectiveDependency` names no objective; an objective dependency is taken as not met (the objective's state
 //!   is not read here). A mission the store has not loaded is loaded first. UNVERIFIED.
+//! - `WillowMind.InitNavigationHandle()` (BL2_MMO fork, decision 2026-12-05-66): nothing. It makes the mind's
+//!   navigation-mesh path handle; the host's AI does not path over the engine's navigation meshes yet, so the handle
+//!   stays as it was. UNVERIFIED.
+//! - `Controller.SetFocalPoint(FP, optional bOffsetFromBase)` (stock UE3, no record; decision 2026-12-05-66): the
+//!   controller's `FocalPosition.Position` := FP and its `Base` := None. With `bOffsetFromBase` and a pawn on a base,
+//!   UE3 keeps the point relative to that base; that case is taken as world-space too. UNVERIFIED.
+//! - `GearboxGlobals.GetGearboxAIFactory()` (BL2_MMO fork, decision 2026-12-05-66): the globals' `TheAIFactory` as
+//!   it stands. The game presumably makes the factory when there is none; that is not read, so with none
+//!   `GearboxMind.Possess` makes no rule engine and the AI stands without its rules. UNVERIFIED.
+//! - `WillowPawn.ShouldCloak(Reason)` (BL2_MMO fork, decision 2026-12-05-66): false; nothing cloaks in this host
+//!   (the cloak rule is not read). UNVERIFIED.
+//! - `WillowAIPawn.SetSecondaryCollisionEnabled(bEnabled)` (BL2_MMO fork, decision 2026-12-05-66): each component
+//!   in the pawn's `SecondaryCylinders` gets `CollideActors` := bEnabled. What else the game changes (blocking, the
+//!   collision hash) is not read; the host's touch and collision do not use these cylinders. UNVERIFIED.
 //! - `StaticMeshComponent.SetStaticMesh(NewMesh, optional bForce)` (stock UE3, no record): `StaticMesh` := `NewMesh`,
 //!   answering true; the same mesh again without `bForce` writes nothing and answers false. The engine's reattach of
 //!   the component (its render and collision state) has no counterpart here: the host draws and collides from the
@@ -91,6 +105,49 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     ow_combat::hit::bind_fn(vm, "WillowGame.WillowItem.InitUIStats", |_| Ok(Value::None))?;
     ow_combat::hit::bind_fn(vm, "Engine.ActorComponent.WorldBodyAttachComponent", world_body_attach)?;
     ow_combat::hit::bind_fn(vm, "Engine.DynamicPylon.RebuildDynamicEdges", |_| Ok(Value::None))?;
+    ow_combat::hit::bind_fn(vm, "WillowGame.WillowMind.InitNavigationHandle", |_| Ok(Value::None))?;
+    ow_combat::hit::bind_fn(vm, "WillowGame.WillowPawn.ShouldCloak", |_| Ok(Value::Bool(false)))?;
+    ow_combat::hit::bind_fn(vm, "WillowGame.WillowAIPawn.SetSecondaryCollisionEnabled", |c| {
+        let Some(me) = c.this else { return Ok(Value::None) };
+        let enabled = matches!(c.arg(0)?, Value::Bool(true));
+        if let Some(Value::Array(list)) = read(c.vm, me, "SecondaryCylinders") {
+            for v in list.iter() {
+                if let Value::Object(Some(o)) = v {
+                    write(c.vm, *o, "CollideActors", Value::Bool(enabled))?;
+                }
+            }
+        }
+        Ok(Value::None)
+    })?;
+    ow_combat::hit::bind_fn(vm, "GearboxFramework.GearboxGlobals.GetGearboxAIFactory", |c| {
+        let Some(me) = c.this else { return Ok(Value::Object(None)) };
+        Ok(match read(c.vm, me, "TheAIFactory") {
+            Some(v @ Value::Object(_)) => v,
+            _ => Value::Object(None),
+        })
+    })?;
+    ow_combat::hit::bind_fn(vm, "Engine.Controller.SetFocalPoint", |c| {
+        let Some(me) = c.this else { return Ok(Value::None) };
+        let fp = c.arg(0)?.clone();
+        let Some(mut pos) = read(c.vm, me, "FocalPosition") else { return Ok(Value::None) };
+        if let Value::Struct(sv) = &mut pos
+            && let Some(layout) = c.vm.space.classes.struct_layout(sv.ty)
+        {
+            let index = |n: &str| {
+                layout.fields().find(|(_, d)| c.vm.space.names.text(d.name).eq_ignore_ascii_case(n)).map(|(i, _)| i as usize)
+            };
+            let (p, b) = (index("Position"), index("Base"));
+            let sv = std::rc::Rc::make_mut(sv);
+            if let Some(slot) = p.and_then(|i| sv.fields.get_mut(i)) {
+                *slot = fp;
+            }
+            if let Some(slot) = b.and_then(|i| sv.fields.get_mut(i)) {
+                *slot = Value::Object(None);
+            }
+        }
+        write(c.vm, me, "FocalPosition", pos)?;
+        Ok(Value::None)
+    })?;
     ow_combat::hit::bind_fn(vm, "WillowGame.MissionTracker.MissionDependenciesMet", mission_dependencies_met)?;
     for (path, event) in [
         ("WillowGame.WillowItem.OnCreate", "OnCreate"),
