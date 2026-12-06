@@ -544,8 +544,8 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
     let mut renderer = SceneRenderer::new(&device, &queue, FORMAT, &plan, lighting, &mut source)?;
     let u = renderer.upload;
     println!(
-        "capture upload: {} meshes, {} textures ({} failed), {} materials grey, {} lighting slots",
-        u.meshes, u.textures, u.textures_failed, u.grey_materials, u.lightings
+        "capture upload: {} meshes, {} textures ({} failed, {} from a lower mip), {} materials grey, {} lighting slots",
+        u.meshes, u.textures, u.textures_failed, u.textures_lower_mip, u.grey_materials, u.lightings
     );
     // Lane V5-OUTLINE hook: what the ink outlines read and draw.
     let (inked, masked) = renderer.outline_counts();

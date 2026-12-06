@@ -3,6 +3,10 @@
 //! records, inline or TFC-streamed bulk data, LZO-compressed bulk through `ow_container::decode_package`, and the
 //! decode to RGBA8.
 //!
+//! Lane V0-TEXFMT adds [`read_texture_with`] and [`Missing`]: a reader that leaves out a streamed mip whose texture
+//! cache bytes cannot be had (the cache file absent, say) and keeps the mips it could read, listing the rest in
+//! [`TextureAsset::unavailable`]; and [`format_tag`] for a census. The strict readers keep the C++ behaviour.
+//!
 //! This file also holds what `mesh.rs` shares with it: [`AssetError`] and the bounds-checked readers the C++ file
 //! keeps in its anonymous namespace (`count`, `real`, `u16`, `bulkArraySkip`, `write`).
 //!
@@ -423,6 +427,61 @@ pub struct TextureAsset {
     pub compression: Option<String>,
     /// The `LODGroup` tag's enum value name (`TEXTUREGROUP_WorldNormalMap`, say).
     pub lod_group: Option<String>,
+    /// Lane V0-TEXFMT: the mips with data whose stored bytes could not be had, in serialized order, each with why.
+    /// Always empty from the strict readers ([`read_texture`], [`read_lighting_texture`]), which fail instead; the
+    /// [`Missing::Skip`] readers keep the mips they could read and list the rest here.
+    pub unavailable: Vec<UnavailableMip>,
+}
+
+impl TextureAsset {
+    /// Whether the first mip with data (the largest the texture serializes) is among [`TextureAsset::mips`], that is,
+    /// the texture decoded at its full resolution.
+    pub fn has_top_mip(&self) -> bool {
+        match (self.mips.first(), self.unavailable.first()) {
+            (Some(m), Some(u)) => m.index < u.index,
+            (Some(_), None) => true,
+            (None, _) => false,
+        }
+    }
+}
+
+/// Lane V0-TEXFMT: a mip record with data whose stored bytes could not be had (see [`Missing::Skip`]).
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnavailableMip {
+    /// The mip's position among the serialized records.
+    pub index: usize,
+    pub flags: u32,
+    pub width: u32,
+    pub height: u32,
+    /// The texture cache the record names (empty for an inline record).
+    pub cache_name: String,
+    /// Why: one of the TFC errors ([`AssetError::TfcOpen`] when the cache file is not in the install, say).
+    pub reason: AssetError,
+}
+
+/// Lane V0-TEXFMT: what a reader does with a streamed mip whose cache bytes cannot be had.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Missing {
+    /// Fail the whole texture with the TFC error (the C++ importer's behaviour; [`read_texture`]).
+    Fail,
+    /// Leave the mip out, list it in [`TextureAsset::unavailable`], and keep the mips that could be read; the read
+    /// still fails ([`AssetError::NoResidentMip`]) when none could. Only the errors of getting the cache bytes are
+    /// skipped (the cache name refused, the file missing, the range outside it, the read failing, too large): a
+    /// payload that was had and does not decode still fails the texture, as it means the layout was misread.
+    Skip,
+}
+
+/// Whether `e` is an error of getting a streamed mip's cache bytes (the ones [`Missing::Skip`] skips).
+fn is_cache_error(e: &AssetError) -> bool {
+    matches!(
+        e,
+        AssetError::TfcName
+            | AssetError::TfcOpen
+            | AssetError::TfcRange
+            | AssetError::TfcTooLarge
+            | AssetError::TfcRead
+    )
 }
 
 /// The tags [`texture_properties`] reads.
@@ -471,6 +530,34 @@ pub fn read_texture(
         tfc_root,
         &class,
         None,
+        Missing::Fail,
+    )
+}
+
+/// Lane V0-TEXFMT: [`read_texture`] with a choice of what a streamed mip whose cache bytes cannot be had does
+/// ([`Missing`]). With [`Missing::Fail`] it is [`read_texture`].
+pub fn read_texture_with(
+    package: &Package,
+    index: i32,
+    property_offset: usize,
+    typer: &dyn ArrayTyper,
+    tfc_root: &Path,
+    missing: Missing,
+) -> Result<TextureAsset, AssetError> {
+    let class = class_name(package, index)?;
+    check(
+        class == "Texture2D" || class == "TerrainWeightMapTexture",
+        AssetError::NotTexture,
+    )?;
+    read_mips(
+        package,
+        index,
+        property_offset,
+        typer,
+        tfc_root,
+        &class,
+        None,
+        missing,
     )
 }
 
@@ -507,11 +594,14 @@ pub fn read_lighting_texture(
         tfc_root,
         &class,
         Some(trailer),
+        Missing::Fail,
     )
 }
 
 /// The tags, mip records and resident mips of texture export `index` of class `class`; with `trailer`, the payload
-/// must end that many bytes after the records.
+/// must end that many bytes after the records. `missing` says what a streamed mip whose cache bytes cannot be had
+/// does.
+#[allow(clippy::too_many_arguments)]
 fn read_mips(
     package: &Package,
     index: i32,
@@ -520,6 +610,7 @@ fn read_mips(
     tfc_root: &Path,
     class: &str,
     trailer: Option<usize>,
+    missing: Missing,
 ) -> Result<TextureAsset, AssetError> {
     let (native_at, object_end) = walk_properties(package, index, property_offset, typer)?;
     let mut r = package.reader();
@@ -577,6 +668,7 @@ fn read_mips(
         srgb: tags.srgb,
         compression: tags.compression,
         lod_group: tags.lod_group,
+        unavailable: Vec::new(),
     };
     let tfc = TfcStore::new(tfc_root);
     let mut total_decoded = 0usize;
@@ -585,7 +677,21 @@ fn read_mips(
             continue;
         }
         let mut payload = if record.flags & BULK_STREAMED != 0 {
-            tfc.read(&asset.cache_name, record.offset, record.stored_bytes)?
+            match tfc.read(&asset.cache_name, record.offset, record.stored_bytes) {
+                Ok(bytes) => bytes,
+                Err(e) if missing == Missing::Skip && is_cache_error(&e) => {
+                    asset.unavailable.push(UnavailableMip {
+                        index: record.index,
+                        flags: record.flags,
+                        width: record.width,
+                        height: record.height,
+                        cache_name: asset.cache_name.clone(),
+                        reason: e,
+                    });
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
         } else {
             let stored = record.stored_bytes as usize;
             check(
@@ -626,6 +732,19 @@ fn read_mips(
     }
     check(!asset.mips.is_empty(), AssetError::NoResidentMip)?;
     Ok(asset)
+}
+
+/// Lane V0-TEXFMT: the `Format` tag of texture export `index` as the package stores it (`PF_DXT1`, say; empty when
+/// absent), read by the same tag walk as the readers, for a census that names the format of a texture that did not
+/// decode.
+pub fn format_tag(
+    package: &Package,
+    index: i32,
+    property_offset: usize,
+) -> Result<String, AssetError> {
+    let (_, object_end) = props::property_range(package, index, property_offset)?;
+    let mut r = package.reader();
+    Ok(texture_properties(package, &mut r, index, property_offset, object_end)?.format)
 }
 
 /// Writes `mip` as an RGBA PNG (C++ `writeTexturePng`).
@@ -1001,6 +1120,64 @@ mod tests {
             AssetError::TerrainFormat.to_string(),
             "TerrainWeightMapTexture importer supports PF_G8 only"
         );
+    }
+
+    /// Lane V0-TEXFMT: a streamed top mip whose cache file is absent fails the strict read and is left out, with its
+    /// reason, by the [`Missing::Skip`] read, which keeps the inline mips (invented values).
+    #[test]
+    fn a_missing_cache_leaves_the_streamed_mips_out_when_asked() {
+        let red: &[u8] = &[0x00, 0xf8, 0, 0, 0, 0, 0, 0];
+        let streamed = [0u8; 32];
+        let package = texture_package(
+            "Texture2D",
+            "PF_DXT1",
+            &[(&streamed, BULK_STREAMED, 8, 8), (red, 0, 4, 4), (red, 0, 2, 2)],
+        );
+        let root = std::env::temp_dir().join(format!("ow-assets-no-tfc-{}", std::process::id()));
+        let with = |missing| {
+            read_texture_with(&package, 1, 4, &SchemaTyper::new_empty(), &root, missing)
+        };
+        assert_eq!(with(Missing::Fail), Err(AssetError::TfcOpen));
+        assert_eq!(read(&package), Err(AssetError::TfcOpen));
+        let asset = with(Missing::Skip).unwrap();
+        assert_eq!(asset.mips.iter().map(|m| m.index).collect::<Vec<_>>(), [1, 2]);
+        assert_eq!(asset.unavailable.len(), 1);
+        let u = &asset.unavailable[0];
+        assert_eq!(
+            (u.index, u.width, u.height, u.cache_name.as_str(), &u.reason),
+            (0, 8, 8, "TestCache", &AssetError::TfcOpen)
+        );
+        assert!(!asset.has_top_mip());
+
+        // Nothing readable is still no resident mip; a fully inline texture has its top mip.
+        let only = texture_package("Texture2D", "PF_DXT1", &[(&streamed, BULK_STREAMED, 8, 8)]);
+        assert_eq!(
+            read_texture_with(&only, 1, 4, &SchemaTyper::new_empty(), &root, Missing::Skip),
+            Err(AssetError::NoResidentMip)
+        );
+        let inline = texture_package("Texture2D", "PF_DXT1", &[(red, 0, 4, 4)]);
+        let asset =
+            read_texture_with(&inline, 1, 4, &SchemaTyper::new_empty(), &root, Missing::Skip)
+                .unwrap();
+        assert!(asset.has_top_mip() && asset.unavailable.is_empty());
+
+        // A payload that was had and does not decode still fails the texture.
+        let bad = texture_package(
+            "Texture2D",
+            "PF_DXT1",
+            &[(&streamed, BULK_STREAMED, 8, 8), (&red[..4], 0, 4, 4)],
+        );
+        assert_eq!(
+            read_texture_with(&bad, 1, 4, &SchemaTyper::new_empty(), &root, Missing::Skip),
+            Err(AssetError::DxtSize)
+        );
+    }
+
+    #[test]
+    fn the_format_tag_reads_without_decoding() {
+        let gray: &[u8] = &[0, 37, 128, 255];
+        let package = texture_package("Texture2D", "PF_Unknown", &[(gray, 0, 2, 2)]);
+        assert_eq!(format_tag(&package, 1, 4).unwrap(), "PF_Unknown");
     }
 
     #[test]

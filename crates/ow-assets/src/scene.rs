@@ -65,7 +65,7 @@ use std::fmt;
 use std::path::PathBuf;
 
 use crate::mesh::{MeshAsset, read_mesh};
-use crate::texture::{AssetError, TextureAsset, read_texture};
+use crate::texture::{AssetError, Missing, TextureAsset, read_texture_with};
 use ow_core::units::Rotator;
 use ow_core::{DetMap, DetSet, NotYet, OrderedMap, PackageName};
 use ow_defs::DefStore;
@@ -587,8 +587,8 @@ impl Scene {
         Ok(loader.scene)
     }
 
-    /// Decodes texture `path` (a key of [`Scene::textures`]) with `ow_assets::texture::read_texture`, from 4 bytes in,
-    /// its streamed mips from [`Scene::assets`]. A texture with no holder, or of a class outside [`TEXTURE_CLASSES`]
+    /// Decodes texture `path` (a key of [`Scene::textures`]) with `ow_assets::texture::read_texture_with`
+    /// (`Missing::Skip`), from 4 bytes in, its streamed mips from [`Scene::assets`]. A texture with no holder, or of a class outside [`TEXTURE_CLASSES`]
     /// (a `TextureCube`, say), is `NotYet`.
     ///
     /// `defs` must be the store the scene was loaded with: a holder's package id means nothing in another store,
@@ -609,13 +609,17 @@ impl Scene {
         if !TEXTURE_CLASSES.contains(&texture.class.as_str()) {
             return Err(TextureError::NotYet(texture_class_not_yet()));
         }
-        read_texture(
+        // Lane V0-TEXFMT hook: a streamed mip whose cache bytes cannot be had is left out (listed in the asset's
+        // `unavailable`) and the texture draws from the mips that were read, as the game draws from its resident
+        // mips until the streamed ones arrive (UNVERIFIED as to the game's own choice of mip).
+        read_texture_with(
             defs.packages().get(holder.package),
             holder.export,
             // An ordinary object's prefix, as the tool passes it (`--property-offset 4`).
             PropertyPrefix::Ordinary.bytes(),
             &NoArrayTypes,
             &self.assets.tfc_root,
+            Missing::Skip,
         )
         .map_err(TextureError::Refused)
     }
