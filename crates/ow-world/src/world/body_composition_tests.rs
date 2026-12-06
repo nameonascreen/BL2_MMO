@@ -1271,7 +1271,8 @@ fn the_named_refusals_are_write_free() {
         let p = pawn_with(&mut e, list);
         let want = match case {
             "rebuild" => {
-                // An old entry that holds a component (BL2_MMO fork: one that holds nothing no longer refuses).
+                // An old entry that holds a component the owner deletes (BL2_MMO fork: one that holds nothing, or a
+                // component with DeleteByOwner clear, no longer refuses; decisions 2026-12-05-15 and -56).
                 let mut set = prop(&e.vm, p, "InstanceDataState");
                 let union = e.union;
                 let mut entry = e.vm.space.classes.struct_defaults(union).unwrap();
@@ -1279,6 +1280,7 @@ fn the_named_refusals_are_write_free() {
                 let mut cd = field(&e.vm, &entry, "ComponentData", "t").unwrap();
                 set_field(&e.vm, &mut cd, "Component", Value::Object(Some(old)), "t").unwrap();
                 set_field(&e.vm, &mut entry, "ComponentData", cd, "t").unwrap();
+                set_field(&e.vm, &mut entry, "DeleteByOwner", Value::Bool(true), "t").unwrap();
                 set_field(&e.vm, &mut set, "Data", Value::array(vec![entry]), "t").unwrap();
                 put(&mut e.vm, p, "InstanceDataState", set);
                 REBUILD.to_string()
@@ -2884,4 +2886,32 @@ fn a_rebuild_over_entries_that_hold_nothing_replaces_them() {
     let set = prop(&e.vm, p, "InstanceDataState");
     let data = field(&e.vm, &set, "Data", "t").unwrap();
     assert_eq!(data.elements().map(|d| d.len()), Some(1), "the two old entries replaced by the one new entry");
+}
+
+/// BL2_MMO fork (decision 2026-12-05-56): an old entry holding a component with `DeleteByOwner` clear is replaced by
+/// the rebuild, and the component itself is left as it was (invented values).
+#[test]
+fn a_rebuild_over_a_kept_component_replaces_the_entry_and_leaves_the_component() {
+    let mut e = env();
+    let template = make(&mut e.vm, e.cylinder, "Cyl_Template");
+    let a = attachment(&mut e, A { template: Some(template), collision: 2, ..A::default() });
+    let p = pawn_with(&mut e, vec![a]);
+    let mut set = prop(&e.vm, p, "InstanceDataState");
+    let mut entry = e.vm.space.classes.struct_defaults(e.union).unwrap();
+    let kept = make(&mut e.vm, e.cylinder, "Kept_Component");
+    let mut cd = field(&e.vm, &entry, "ComponentData", "t").unwrap();
+    set_field(&e.vm, &mut cd, "Component", Value::Object(Some(kept)), "t").unwrap();
+    set_field(&e.vm, &mut entry, "ComponentData", cd, "t").unwrap();
+    set_field(&e.vm, &mut entry, "DeleteByOwner", Value::Bool(false), "t").unwrap();
+    set_field(&e.vm, &mut set, "Data", Value::array(vec![entry]), "t").unwrap();
+    put(&mut e.vm, p, "InstanceDataState", set);
+    let slots_before = e.vm.space.heap.get(kept).unwrap().slots.clone();
+    run(&mut e, p).unwrap();
+    let set = prop(&e.vm, p, "InstanceDataState");
+    let data = field(&e.vm, &set, "Data", "t").unwrap();
+    assert_eq!(data.elements().map(|d| d.len()), Some(1), "the old entry replaced by the one new entry");
+    let first = &data.elements().unwrap()[0];
+    let cd = field(&e.vm, first, "ComponentData", "t").unwrap();
+    assert_ne!(field(&e.vm, &cd, "Component", "t").unwrap(), Value::Object(Some(kept)), "a new component");
+    assert_eq!(e.vm.space.heap.get(kept).unwrap().slots, slots_before, "the kept component untouched");
 }

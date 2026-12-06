@@ -17,6 +17,11 @@
 //! - `TravelStation.GetTravelStationDefinition()` and its `FastTravelStation` and `LevelTravelStation` overrides: the
 //!   station's own `TravelDefinition` (the field each override's class declares), None for a class without one (the
 //!   base, which `ResurrectTravelStation` uses). A getter by its name and the fields beside it.
+//! - `MissionTracker.RegisterLevelTransition(LevelTransition, TargetLevel)`: the pair is appended to the tracker's
+//!   `LevelTransitions` (an array of `LevelTransitionData { LevelTransition, TargetLevel }`, the struct whose members
+//!   are the native's two parameters by name), once: a pair already listed is not added again (UNVERIFIED). The level
+//!   travel stations call it from `PostBeginPlay`; mission waypoints toward another level read the list.
+//! - `MissionDefinition.CanBeFailed()`: the mission's `bCanBeFailed` (a getter by its name and the field beside it).
 //! - `BehaviorVolume.IsWaterVolume()`: the volume's `bWaterVolume` (the stock `PhysicsVolume` field it inherits), by
 //!   the name. A class without that field keeps the gap (`NotYet`).
 
@@ -32,6 +37,14 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     ow_combat::hit::bind_fn(vm, "Engine.Actor.SetCollisionAndCollisionType", set_collision_and_collision_type)?;
     ow_combat::hit::bind_fn(vm, "WillowGame.BehaviorVolume.IsWaterVolume", is_water_volume)?;
     ow_combat::hit::bind_fn(vm, "Engine.PrimitiveComponent.GetRootBodyInstance", |_| Ok(Value::Object(None)))?;
+    ow_combat::hit::bind_fn(vm, "WillowGame.MissionTracker.RegisterLevelTransition", register_level_transition)?;
+    ow_combat::hit::bind_fn(vm, "WillowGame.MissionDefinition.CanBeFailed", |c| {
+        let Some(me) = c.this else { return Ok(Value::Bool(false)) };
+        match read(c.vm, me, "bCanBeFailed") {
+            Some(Value::Bool(b)) => Ok(Value::Bool(b)),
+            _ => Err(NotYet::not_read("MissionDefinition.CanBeFailed: a mission without bCanBeFailed", RECORD).into()),
+        }
+    })?;
     for path in [
         "WillowGame.TravelStation.GetTravelStationDefinition",
         "WillowGame.FastTravelStation.GetTravelStationDefinition",
@@ -110,4 +123,43 @@ fn is_water_volume(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         Some(Value::Bool(b)) => Ok(Value::Bool(b)),
         _ => Err(NotYet::not_read("BehaviorVolume.IsWaterVolume: a volume without bWaterVolume", RECORD).into()),
     }
+}
+
+fn register_level_transition(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let Some(me) = c.this else { return Ok(Value::None) };
+    let transition = c.arg(0)?.clone();
+    let level = c.arg(1)?.clone();
+    let class = c.vm.space.heap.get(me)?.class;
+    let Some(p) = c.vm.space.prop(class, "LevelTransitions") else {
+        return Err(NotYet::not_read("MissionTracker.RegisterLevelTransition: a tracker without LevelTransitions", RECORD).into());
+    };
+    let Some(ow_object::layout::PropKind::Array(inner)) = c.vm.space.classes.decl(p).map(|d| d.kind.clone()) else {
+        return Err(NotYet::not_read("MissionTracker.RegisterLevelTransition: LevelTransitions is not an array", RECORD).into());
+    };
+    let ow_object::layout::PropKind::Struct(ty) = *inner else {
+        return Err(NotYet::not_read("MissionTracker.RegisterLevelTransition: LevelTransitions holds no structs", RECORD).into());
+    };
+    let Value::Struct(zero) = c.vm.space.classes.zero_value(&ow_object::layout::PropKind::Struct(ty)) else {
+        return Ok(Value::None);
+    };
+    let Some(layout) = c.vm.space.classes.struct_layout(ty) else { return Ok(Value::None) };
+    let slot = |name: &str| {
+        layout.fields().find(|(_, d)| c.vm.space.names.text(d.name).eq_ignore_ascii_case(name)).map(|(i, _)| i as usize)
+    };
+    let (Some(ts), Some(ls)) = (slot("LevelTransition"), slot("TargetLevel")) else {
+        return Err(NotYet::not_read("MissionTracker.RegisterLevelTransition: LevelTransitionData's members", RECORD).into());
+    };
+    let mut fields = zero.fields.clone();
+    fields[ts] = transition;
+    fields[ls] = level;
+    let entry = Value::structure(ty, fields);
+    let mut list = match c.vm.space.read(me, PropAddr::scalar(p))? {
+        Value::Array(items) => items.as_ref().clone(),
+        _ => Vec::new(),
+    };
+    if !list.contains(&entry) {
+        list.push(entry);
+        c.vm.space.write(me, PropAddr::scalar(p), Value::array(list))?;
+    }
+    Ok(Value::None)
 }

@@ -1135,12 +1135,18 @@ pub fn plan(vm: &Vm, i: &Inputs) -> Result<Option<Plan>, VmError> {
 }
 
 
-/// Whether every entry of the set's `Data` holds no component (`ComponentData.Component`) and no `Object`.
+/// Whether no entry of the set's `Data` holds something the teardown would release: an `Object`, or a component
+/// (`ComponentData.Component`) whose entry has `DeleteByOwner` set. BL2_MMO fork (decision 2026-12-05-56): a
+/// component entry with `DeleteByOwner` clear is a component the owner does not delete, so it is left as it is and only
+/// the entry goes (UNVERIFIED: the per-entry step "involves the entry's component and its `DeleteByOwner` flag", the
+/// note's section 2, step 2; what it does with a clear flag is read from the flag's meaning).
 fn old_entries_hold_nothing(vm: &Vm, set: &Value) -> Result<bool, VmError> {
     let data = field(vm, set, "Data", "InstanceDataSet")?;
     for e in data.elements().unwrap_or(&[]) {
         let cd = field(vm, e, "ComponentData", "InstanceDataUnion")?;
-        if object_of(&field(vm, &cd, "Component", "ComponentData")?).is_some() {
+        if object_of(&field(vm, &cd, "Component", "ComponentData")?).is_some()
+            && field(vm, e, "DeleteByOwner", "InstanceDataUnion")?.truth(&vm.space.names)
+        {
             return Ok(false);
         }
         if let Ok(o) = field(vm, e, "Object", "InstanceDataUnion")

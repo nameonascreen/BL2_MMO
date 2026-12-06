@@ -70,18 +70,22 @@ type Write = (PropAddr, Value);
 
 /// The preflight and the plan: every write, in order, read-only (nothing is written or loaded here).
 fn plan(vm: &Vm, weapon: ObjRef) -> Result<Vec<Write>, VmError> {
-    let what = RECOMPUTE_BASE_VALUES;
+    plan_with(vm, weapon, RECOMPUTE_BASE_VALUES, APPLIED_EFFECTS)
+}
+
+/// [`plan`] for native `what`, with `applied_effects` as the array emptied after the attributes.
+fn plan_with(vm: &Vm, weapon: ObjRef, what: &str, applied_effects: &str) -> Result<Vec<Write>, VmError> {
     let class = vm.space.heap.get(weapon)?.class;
     let classes = &vm.space.classes;
     let empty = Value::Array(Rc::new(Vec::new()));
     // The applied-effect records: a dynamic array the class declares.
     let applied = vm
         .space
-        .prop(class, APPLIED_EFFECTS)
-        .ok_or_else(|| bad(what, format!("the weapon's class declares no {APPLIED_EFFECTS}")))?;
+        .prop(class, applied_effects)
+        .ok_or_else(|| bad(what, format!("the weapon's class declares no {applied_effects}")))?;
     match classes.decl(applied).map(|d| &d.kind) {
         Some(PropKind::Array(_)) => {}
-        _ => return Err(bad(what, format!("{APPLIED_EFFECTS} is not a dynamic array"))),
+        _ => return Err(bad(what, format!("{applied_effects} is not a dynamic array"))),
     }
     let mut writes = Vec::new();
     let props = classes.props(class).map_err(|e| bad(what, format!("the weapon's class layout: {e:?}")))?;
@@ -140,8 +144,28 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         recompute(c.vm, weapon)?;
         Ok(Value::None)
     });
-    vm.register_native(RECOMPUTE_BASE_VALUES, f)
+    vm.register_native(RECOMPUTE_BASE_VALUES, f)?;
+    // BL2_MMO fork (AI-assisted, Claude Code): `WillowItem.RecomputeAttributeBaseValues()`. The record reads it as a
+    // thin call through the item's virtual table whose body was not reached (section 3). Bound to the weapon's rule
+    // over the item's own stack attributes, with the item's `ItemAttributeModifiers` (the counterpart of
+    // `WeaponAttributeModifiers`) as the array emptied after them. **UNVERIFIED**: the item body is a stand-in by
+    // analogy.
+    let item: NativeFn = Rc::new(|c: &mut NativeCall<'_>| {
+        let item = c.this.ok_or_else(|| bad(RECOMPUTE_ITEM_BASE_VALUES, "called without an item"))?;
+        let writes = plan_with(c.vm, item, RECOMPUTE_ITEM_BASE_VALUES, "ItemAttributeModifiers")?;
+        for (a, v) in writes {
+            c.vm.space.write(item, a, v)?;
+        }
+        Ok(Value::None)
+    });
+    if vm.find_function("WillowGame.WillowItem.RecomputeAttributeBaseValues").is_ok() {
+        vm.register_native(RECOMPUTE_ITEM_BASE_VALUES, item)?;
+    }
+    Ok(())
 }
+
+/// The item variant's native key (BL2_MMO fork).
+pub const RECOMPUTE_ITEM_BASE_VALUES: &str = "WillowItem.RecomputeAttributeBaseValues()";
 
 #[cfg(test)]
 #[path = "rebase_tests.rs"]
