@@ -26,6 +26,8 @@ pub mod lightmap;
 pub mod colour;
 // Lane V5-OUTLINE: post-process passes (BL2's ink outlines).
 pub mod post;
+// Lane V2-TERRAINLAYERS: terrain drawing beyond the height-field mesh.
+pub mod terrain;
 
 /// The code packages every Borderlands 2 install holds in its cooked folder. Only their presence is checked; nothing
 /// is read from them here.

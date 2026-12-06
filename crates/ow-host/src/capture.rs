@@ -532,6 +532,11 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
         set.frames
     );
     survey(&scene);
+    // Lane V2-TERRAINLAYERS hook: the terrains, their layers and blends.
+    for line in crate::terrain::layers::survey(&scene, &plan) {
+        println!("capture terrain: {line}");
+    }
+    println!("capture terrain layers: {}", plan.terrain_layers.stats);
     let (device, queue, adapter, errors) = headless_device()?;
     println!("capture adapter: {adapter}");
     let mut source = |path: &str| {
@@ -553,6 +558,7 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
         "capture outline: {}; drawn {inked}, {masked} batches masked",
         library.outline.summary()
     );
+    println!("capture terrain upload: {}", renderer.terrain_layers.upload);
     if let Some(e) = take_errors(&errors).first() {
         return Err(format!("the device reported an error during upload: {e}"));
     }

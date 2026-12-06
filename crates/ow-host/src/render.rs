@@ -591,6 +591,8 @@ pub struct SceneRenderer {
     outline: OutlinePass,
     mask_pipelines: DetMap<(bool, bool), wgpu::RenderPipeline>,
     edge_disabled: Vec<bool>,
+    /// Lane V2-TERRAINLAYERS hook: the blended terrains (crate::terrain::layers).
+    pub terrain_layers: crate::terrain::layers::TerrainLayersGpu,
 }
 
 /// Texture views by object path, each decoded once in its own colour space (`crate::colour`, lane V0-COLOUR), with
@@ -628,12 +630,11 @@ impl SceneRenderer {
                 Ok(())
             }
         };
+        // Lane V0-COLOUR hook: the colour prelude for this target format.
+        let scene_source = format!("{}{SHADER}", crate::colour::shader_prelude(format));
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("scene shader"),
-            // Lane V0-COLOUR hook: the colour prelude for this target format.
-            source: wgpu::ShaderSource::Wgsl(
-                format!("{}{SHADER}", crate::colour::shader_prelude(format)).into(),
-            ),
+            source: wgpu::ShaderSource::Wgsl(scene_source.as_str().into()),
         });
         let uniform = |binding, visibility| wgpu::BindGroupLayoutEntry {
             binding,
@@ -702,6 +703,33 @@ impl SceneRenderer {
             ],
             immediate_size: 0,
         });
+        // The vertex buffers: vertices, instances, per-vertex light (lane V2-TERRAINLAYERS: shared with the terrain pass).
+        let vertex_attributes = wgpu::vertex_attr_array![
+            0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 10 => Float32x2
+        ];
+        let instance_attributes = wgpu::vertex_attr_array![
+            3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4,
+            7 => Float32x4, 8 => Float32x4, 9 => Float32x4,
+            11 => Float32x4, 12 => Float32x4, 13 => Float32x4, 14 => Float32x4
+        ];
+        let light_attributes = wgpu::vertex_attr_array![15 => Uint32x2];
+        let vertex_buffers = [
+            Some(wgpu::VertexBufferLayout {
+                array_stride: VERTEX_BYTES as u64,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &vertex_attributes,
+            }),
+            Some(wgpu::VertexBufferLayout {
+                array_stride: INSTANCE_BYTES,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &instance_attributes,
+            }),
+            Some(wgpu::VertexBufferLayout {
+                array_stride: VERTEX_LIGHT_BYTES,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &light_attributes,
+            }),
+        ];
         // `mask` (lane V5-OUTLINE hook): the outline opt-out mask's variant, `fs_mask` into the mask format.
         let pipeline = |pass: Pass, two_sided: bool, mirrored: bool, mask: bool| {
             let front_face = if mirrored {
@@ -743,29 +771,7 @@ impl SceneRenderer {
                     module: &shader,
                     entry_point: Some("vs_main"),
                     compilation_options: Default::default(),
-                    buffers: &[
-                        Some(wgpu::VertexBufferLayout {
-                            array_stride: VERTEX_BYTES as u64,
-                            step_mode: wgpu::VertexStepMode::Vertex,
-                            attributes: &wgpu::vertex_attr_array![
-                                0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 10 => Float32x2
-                            ],
-                        }),
-                        Some(wgpu::VertexBufferLayout {
-                            array_stride: INSTANCE_BYTES,
-                            step_mode: wgpu::VertexStepMode::Instance,
-                            attributes: &wgpu::vertex_attr_array![
-                                3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4,
-                                7 => Float32x4, 8 => Float32x4, 9 => Float32x4,
-                                11 => Float32x4, 12 => Float32x4, 13 => Float32x4, 14 => Float32x4
-                            ],
-                        }),
-                        Some(wgpu::VertexBufferLayout {
-                            array_stride: VERTEX_LIGHT_BYTES,
-                            step_mode: wgpu::VertexStepMode::Vertex,
-                            attributes: &wgpu::vertex_attr_array![15 => Uint32x2],
-                        }),
-                    ],
+                    buffers: &vertex_buffers,
                 },
                 primitive: wgpu::PrimitiveState {
                     topology: wgpu::PrimitiveTopology::TriangleList,
@@ -1063,6 +1069,21 @@ impl SceneRenderer {
             }));
         }
         upload.lightings = lighting_groups.len();
+        // Lane V2-TERRAINLAYERS hook: the terrain layer blends and their pass (crate::terrain::layers).
+        let terrain_layers = crate::terrain::layers::TerrainLayersGpu::new(
+            device,
+            queue,
+            &crate::terrain::layers::Shared {
+                format,
+                scene_source: &scene_source,
+                layouts: [&globals_layout, &material_layout, &lighting_layout],
+                buffers: &vertex_buffers,
+                front_face: (FRONT_FACE, MIRRORED_FRONT_FACE),
+                depth_format: DEPTH_FORMAT,
+            },
+            plan,
+            textures,
+        );
         let longest = plan
             .meshes
             .iter()
@@ -1202,6 +1223,7 @@ impl SceneRenderer {
             outline: OutlinePass::new(device, format, &plan.outline),
             mask_pipelines,
             edge_disabled: plan.slots.iter().map(|s| plan.outline.is_disabled(&s.path)).collect(),
+            terrain_layers,
         })
     }
 
@@ -1313,7 +1335,14 @@ impl SceneRenderer {
                     return;
                 };
                 let pipeline_key = (b.pass, b.key.two_sided, b.key.mirrored);
-                if bound.pipeline != Some(pipeline_key) {
+                // Lane V2-TERRAINLAYERS hook: a blended terrain draws with the terrain pass and its layer group.
+                if let Some((terrain, layers)) =
+                    self.terrain_layers.binding(b.key.mesh, b.key.two_sided, b.key.mirrored)
+                {
+                    pass.set_pipeline(terrain);
+                    pass.set_bind_group(3, layers, &[]);
+                    bound.pipeline = None;
+                } else if bound.pipeline != Some(pipeline_key) {
                     pass.set_pipeline(pipeline);
                     bound.pipeline = Some(pipeline_key);
                 }

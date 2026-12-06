@@ -586,6 +586,8 @@ pub struct DrawPlan {
     pub stats: PlanStats,
     /// Lane V5-OUTLINE hook: the library's outline inputs (`crate::post::outline`); not read without a library.
     pub outline: crate::post::outline::OutlineInputs,
+    /// Lane V2-TERRAINLAYERS hook: each terrain mesh's layer blend (`crate::terrain::layers`).
+    pub terrain_layers: crate::terrain::layers::PlanLayers,
 }
 
 /// A terrain's height field as one mesh in its actor's local space (BL2_MMO fork): one vertex per sample at
@@ -949,8 +951,10 @@ impl DrawPlan {
             }
         }
         // Terrain (BL2_MMO fork, decision 2026-12-05-11): each actor whose height field reads is one mesh under its
-        // actor's pose, drawn untextured, opaque and lit (no material slot), two-sided. A stand-in visual: the
-        // game's layer blending, UVs and light maps are not read. UNVERIFIED.
+        // actor's pose, drawn opaque and lit, two-sided. A stand-in visual: light maps are not read. UNVERIFIED.
+        // Lane V2-TERRAINLAYERS: a terrain whose weights read is drawn by the terrain pass with every layer blended
+        // (crate::terrain::layers); the first layer's slot below stays its fallback.
+        let mut terrain_layers = crate::terrain::layers::PlanLayers::default();
         for (_, t) in scene.terrains.iter() {
             let Ok(field) = &t.field else { continue };
             let pose = frame::Placement::new(t.pose.location, t.pose.rotation, t.pose.draw_scale, t.pose.draw_scale3d);
@@ -971,6 +975,20 @@ impl DrawPlan {
                     u32::try_from(slots.len() - 1).unwrap_or(u32::MAX)
                 }))
             });
+            // Lane V2-TERRAINLAYERS hook: every layer's material as a slot, and the blend the terrain pass draws.
+            let blend = crate::terrain::layers::plan_blend(
+                t,
+                mesh_id,
+                &mut |path| {
+                    let sm = scene.materials.get(path)?;
+                    Some(*slot_ids.entry(path.to_string()).or_insert_with(|| {
+                        slots.push(MaterialSlot::new(path, sm, library));
+                        u32::try_from(slots.len() - 1).unwrap_or(u32::MAX)
+                    }))
+                },
+                &mut terrain_layers.stats,
+            );
+            terrain_layers.blends.extend(blend);
             let batch = BatchKey { mesh: mesh_id, section: 0, material, lighting: None, two_sided: true, mirrored: affine.mirrors() };
             batches.entry(batch).or_default().push(Instance::new(&affine));
             stats.terrain_meshes += 1;
@@ -1015,6 +1033,7 @@ impl DrawPlan {
                 .collect(),
             stats,
             outline: library.map(|l| l.outline.clone()).unwrap_or_default(),
+            terrain_layers,
         }
     }
 }

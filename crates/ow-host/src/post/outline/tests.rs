@@ -184,6 +184,7 @@ fn scene(opt_out: bool) -> DrawPlan {
             disabled: if opt_out { vec!["Mats.Square".into()] } else { Vec::new() },
             ..OutlineInputs::default()
         },
+        terrain_layers: Default::default(),
     }
 }
 

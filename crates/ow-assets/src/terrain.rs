@@ -9,7 +9,8 @@
 //! the actor's tags start at the placed-actor prefix (26 bytes, as for the navigation mesh); right after the `None` tag
 //! come a count and that many `u16` heights, then a count and that many flag bytes. Both counts must equal
 //! `(NumPatchesX + 1) x (NumPatchesY + 1)` (the tagged ints, each above 0), and the arrays must fit the export. Any other
-//! shape is refused, never guessed. What follows the flags (alpha maps, weighted materials) is not read.
+//! shape is refused, never guessed. What follows the flags (alpha maps, weighted materials) is read separately by
+//! [`read_weighted_maps`] (lane V2-TERRAINLAYERS).
 //!
 //! **The samples** are row-major along +X, then +Y. Sample `(x, y)` sits at `(x, y, (h - 32768) / 128)` in the actor's
 //! local space (patch units), which the actor's pose (`DrawScale3D` x `DrawScale`, then `Rotation`, then `Location`)
@@ -174,6 +175,143 @@ pub fn read_terrain(package: &Package, index: i32) -> Result<Heightfield, Terrai
     Ok(Heightfield { width, height, heights, flags })
 }
 
+// Lane V2-TERRAINLAYERS (decision `2026-12-06-*-terrain-layers-*`): the cooked weighted materials after the flags.
+
+/// One cooked weighted material: its per-sample weights and what they pair with (package references in the terrain's
+/// own file).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WeightedMap {
+    /// `width x height` weight bytes, row-major (+X, then +Y), on the weight grid.
+    pub data: Vec<u8>,
+    /// The `TerrainMaterial` the weights belong to.
+    pub material: i32,
+    /// The `TerrainWeightMapTexture` paired with it (entry `i` of the second list pairs with weight `i`).
+    pub texture: i32,
+}
+
+/// A terrain's weighted materials (`tools/terrain_decode.py` `decode_alpha_maps` and `decode_weighted_materials`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WeightedMaps {
+    /// `WeightmapTesselationLevel` (default 1): weight sample `(x, y)` sits at patch `(x, y) / tessellation`.
+    pub tessellation: usize,
+    /// The weight grid: `NumPatchesX x tessellation + 1` by `NumPatchesY x tessellation + 1`.
+    pub width: usize,
+    pub height: usize,
+    /// How many per-layer alpha maps came first (0 when the tail does not start with them); not read further.
+    pub alpha_maps: usize,
+    pub maps: Vec<WeightedMap>,
+}
+
+/// The most weighted materials the reader takes (the tool's bound).
+pub const MAX_WEIGHTED: usize = 64;
+
+/// Reads the weighted materials of export `index`, a `Terrain` with `layers` entries in `Layers`. The tool's layout,
+/// observed on the eight installed Sanctuary terrains (2026-09-22) and **UNVERIFIED** elsewhere: after the flags,
+/// optionally a `u32` equal to `layers` and that many (`u32` count = the weight grid, the bytes) alpha maps; then a
+/// `u32` entry count (1 to [`MAX_WEIGHTED`]), each entry a `u32` count = the weight grid, the bytes, then `i32` SizeX,
+/// SizeY (the grid), the owner (this export) and a non-zero `TerrainMaterial` reference; then a `u32` equal to the
+/// entry count and that many positive `TerrainWeightMapTexture` references. Any other shape is refused.
+pub fn read_weighted_maps(package: &Package, index: i32, layers: usize) -> Result<WeightedMaps, TerrainError> {
+    let object = package.object(index)?;
+    let class = if object.class == 0 { String::new() } else { package.object(object.class)?.name.clone() };
+    if class != "Terrain" {
+        return Err(TerrainError::NotTerrain(class));
+    }
+    let tagged = props::read_tagged(package, index, PLACED_ACTOR_PREFIX, &NoArrayTypes)?;
+    let int = |name: &str| {
+        tagged.entries.iter().find(|e| e.name == name && e.index == 0).map(|e| match e.value {
+            PropValue::Int(v) if v > 0 => usize::try_from(v).ok(),
+            _ => None,
+        })
+    };
+    let (Some(Some(px)), Some(Some(py))) = (int("NumPatchesX"), int("NumPatchesY")) else {
+        return Err(TerrainError::BadDimensions);
+    };
+    let tessellation = match int("WeightmapTesselationLevel") {
+        None => 1,
+        Some(Some(t)) => t,
+        Some(None) => return Err(TerrainError::BadDimensions),
+    };
+    let samples = (px + 1).checked_mul(py + 1).ok_or(TerrainError::TooLarge(usize::MAX))?;
+    let (gw, gh) = (
+        px.checked_mul(tessellation).and_then(|v| v.checked_add(1)).ok_or(TerrainError::TooLarge(usize::MAX))?,
+        py.checked_mul(tessellation).and_then(|v| v.checked_add(1)).ok_or(TerrainError::TooLarge(usize::MAX))?,
+    );
+    let grid = gw.checked_mul(gh).ok_or(TerrainError::TooLarge(usize::MAX))?;
+    if samples > MAX_SAMPLES || grid > MAX_SAMPLES {
+        return Err(TerrainError::TooLarge(samples.max(grid)));
+    }
+    let (begin, end) = props::property_range(package, index, PLACED_ACTOR_PREFIX)?;
+    let base = begin - PLACED_ACTOR_PREFIX;
+    let end = end.min(package.data.len());
+    // The tail starts after the heights and flags read_terrain reads (counts checked there; skipped here).
+    let tail = base + tagged.end + 8 + 3 * samples;
+    let data: &[u8] = &package.data;
+    let u32_at = |at: usize| -> Option<u32> {
+        (at.checked_add(4)? <= end.min(data.len())).then(|| u32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]))
+    };
+    let i32_at = |at: usize| u32_at(at).map(|v| v as i32);
+    // The optional alpha maps.
+    let mut alpha = None;
+    if u32_at(tail).is_some_and(|n| n as usize == layers) {
+        let mut at = tail + 4;
+        let mut ok = true;
+        for _ in 0..layers {
+            if u32_at(at).is_none_or(|n| n as usize != grid) || at + 4 + grid > end {
+                ok = false;
+                break;
+            }
+            at += 4 + grid;
+        }
+        if ok {
+            alpha = Some(at);
+        }
+    }
+    let mut at = alpha.unwrap_or(tail);
+    let entries = u32_at(at).ok_or(TerrainError::Truncated)? as usize;
+    if !(1..=MAX_WEIGHTED).contains(&entries) {
+        return Err(TerrainError::CountMismatch("weighted material", entries as i64));
+    }
+    at += 4;
+    let mut maps = Vec::with_capacity(entries);
+    for _ in 0..entries {
+        let n = u32_at(at).ok_or(TerrainError::Truncated)?;
+        if n as usize != grid {
+            return Err(TerrainError::CountMismatch("weight", i64::from(n)));
+        }
+        if at + 4 + grid + 16 > end {
+            return Err(TerrainError::Truncated);
+        }
+        let bytes = data[at + 4..at + 4 + grid].to_vec();
+        let at2 = at + 4 + grid;
+        let (sx, sy, owner, material) = (i32_at(at2), i32_at(at2 + 4), i32_at(at2 + 8), i32_at(at2 + 12));
+        if sx != i32::try_from(gw).ok() || sy != i32::try_from(gh).ok() {
+            return Err(TerrainError::CountMismatch("weight size", i64::from(sx.unwrap_or(-1))));
+        }
+        if owner != Some(index) || material.is_none_or(|m| m == 0) {
+            return Err(TerrainError::CountMismatch("weight owner", i64::from(owner.unwrap_or(-1))));
+        }
+        maps.push(WeightedMap { data: bytes, material: material.unwrap_or(0), texture: 0 });
+        at = at2 + 16;
+    }
+    let n = u32_at(at).ok_or(TerrainError::Truncated)? as usize;
+    if n != entries {
+        return Err(TerrainError::CountMismatch("weight texture", n as i64));
+    }
+    at += 4;
+    if at + 4 * entries > end {
+        return Err(TerrainError::Truncated);
+    }
+    for (k, map) in maps.iter_mut().enumerate() {
+        let t = i32_at(at + 4 * k).unwrap_or(0);
+        if t <= 0 {
+            return Err(TerrainError::CountMismatch("weight texture reference", i64::from(t)));
+        }
+        map.texture = t;
+    }
+    Ok(WeightedMaps { tessellation, width: gw, height: gh, alpha_maps: if alpha.is_some() { layers } else { 0 }, maps })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,5 +356,88 @@ mod tests {
         // Flipped: both share (1, 0) and (0, 1).
         assert!(u0.contains(&f.local(1, 0)) && u0.contains(&f.local(0, 1)));
         assert!(u1.contains(&f.local(1, 0)) && u1.contains(&f.local(0, 1)));
+    }
+}
+
+// Lane V2-TERRAINLAYERS: the weighted-material reader on an invented terrain (AGENTS.md rule 9).
+#[cfg(test)]
+mod weighted_tests {
+    use super::*;
+    use ow_package::testkit::PackageBuilder;
+
+    /// An invented 1 x 1-patch terrain (2 x 2 samples) with tessellation 2 (a 3 x 3 weight grid), `alpha` alpha maps
+    /// for its two layers, and two weighted materials: `tail` edits the bytes after the flags.
+    fn package(alpha: bool, edit: impl Fn(&mut Vec<u8>)) -> Package {
+        let mut b = PackageBuilder::new_empty();
+        b.names(["None"]);
+        let mut payload = vec![0u8; PLACED_ACTOR_PREFIX];
+        payload.extend(b.int_tag("NumPatchesX", 1));
+        payload.extend(b.int_tag("NumPatchesY", 1));
+        payload.extend(b.int_tag("WeightmapTesselationLevel", 2));
+        payload.extend(b.none());
+        let u32s = |t: &mut Vec<u8>, v: u32| t.extend_from_slice(&v.to_le_bytes());
+        u32s(&mut payload, 4);
+        payload.extend([0u8; 8]);
+        u32s(&mut payload, 4);
+        payload.extend([0u8; 4]);
+        let mut tail = Vec::new();
+        if alpha {
+            u32s(&mut tail, 2);
+            for _ in 0..2 {
+                u32s(&mut tail, 9);
+                tail.extend([7u8; 9]);
+            }
+        }
+        u32s(&mut tail, 2);
+        for (k, material) in [(0u8, -2i32), (1, -3)] {
+            u32s(&mut tail, 9);
+            tail.extend((0..9u8).map(|i| i * 10 + k));
+            for v in [3i32, 3, 1, material] {
+                tail.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        u32s(&mut tail, 2);
+        for t in [2i32, 3] {
+            tail.extend_from_slice(&t.to_le_bytes());
+        }
+        edit(&mut tail);
+        payload.extend(tail);
+        let cls = b.add_import("Core", "Class", 0, "Terrain");
+        b.add_import("Engine", "TerrainMaterial", 0, "TMat_A");
+        b.add_import("Engine", "TerrainMaterial", 0, "TMat_B");
+        let wcls = b.add_import("Core", "Class", 0, "TerrainWeightMapTexture");
+        b.add_export(cls, "Terrain_0", payload);
+        b.add_export(wcls, "TerrainWeightMapTexture_0", vec![0u8; 4]);
+        b.add_export(wcls, "TerrainWeightMapTexture_1", vec![0u8; 4]);
+        Package::from_decoded(Default::default(), "probe".into(), b.build()).unwrap()
+    }
+
+    #[test]
+    fn invented_weighted_materials_read_back_with_and_without_alpha_maps() {
+        for alpha in [true, false] {
+            let w = read_weighted_maps(&package(alpha, |_| {}), 1, 2).unwrap();
+            assert_eq!((w.tessellation, w.width, w.height), (2, 3, 3));
+            assert_eq!(w.alpha_maps, if alpha { 2 } else { 0 });
+            assert_eq!(w.maps.len(), 2);
+            assert_eq!(w.maps[1].data, (0..9u8).map(|i| i * 10 + 1).collect::<Vec<_>>());
+            assert_eq!((w.maps[0].material, w.maps[0].texture), (-2, 2));
+            assert_eq!((w.maps[1].material, w.maps[1].texture), (-3, 3));
+        }
+    }
+
+    #[test]
+    fn other_shapes_are_refused() {
+        // A weight count that is not the grid.
+        let bad_count = package(false, |t| t[4] = 8);
+        assert!(matches!(read_weighted_maps(&bad_count, 1, 2), Err(TerrainError::CountMismatch("weight", 8))));
+        // A texture list whose count differs from the entries.
+        let bad_list = package(false, |t| {
+            let at = t.len() - 12;
+            t[at] = 3;
+        });
+        assert!(read_weighted_maps(&bad_list, 1, 2).is_err());
+        // Cut short.
+        let short = package(false, |t| t.truncate(t.len() - 2));
+        assert!(matches!(read_weighted_maps(&short, 1, 2), Err(TerrainError::Truncated)));
     }
 }

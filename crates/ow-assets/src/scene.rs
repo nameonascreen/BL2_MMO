@@ -461,6 +461,67 @@ pub struct TerrainActor {
     /// material's mapping scale when it is a pure axis-aligned `LocalToMapping` (`tools/prepare_terrain.py`
     /// `mapping_scale`), for the host's single-layer approximation (BL2_MMO fork).
     pub layer_material: Option<(String, Option<[f64; 2]>)>,
+    /// Lane V2-TERRAINLAYERS: every entry of `Layers`, in order, with each of its setup's materials.
+    pub layers: Vec<TerrainLayerInfo>,
+    /// Lane V2-TERRAINLAYERS: the cooked weighted materials ([`crate::terrain::read_weighted_maps`]), each paired with
+    /// its terrain material and weight map texture by path, or why they did not read.
+    pub weights: Result<TerrainWeights, String>,
+}
+
+/// One entry of a terrain's `Layers` (lane V2-TERRAINLAYERS).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TerrainLayerInfo {
+    pub name: String,
+    pub hidden: bool,
+    /// Its `Setup`'s `Materials`, in order (entries whose `Material` is not a loadable object are left out).
+    pub materials: Vec<TerrainLayerMaterial>,
+}
+
+/// One `TerrainLayerSetup.Materials` entry (lane V2-TERRAINLAYERS).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TerrainLayerMaterial {
+    /// The `TerrainMaterial`'s object path.
+    pub terrain_material: String,
+    /// Its `Material` as a key of [`Scene::materials`] that read, if any.
+    pub material: Option<String>,
+    /// Its `LocalToMapping` as rows `XPlane`, `YPlane`, `ZPlane`, `WPlane` (each `X Y Z W`), when every entry reads.
+    pub local_to_mapping: Option<[[f64; 4]; 4]>,
+    /// Its mapping properties, each `None` where it does not read.
+    pub mapping: TerrainMapping,
+}
+
+/// A `TerrainMaterial`'s mapping properties (lane V2-TERRAINLAYERS).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TerrainMapping {
+    /// `MappingType`'s enum value name (`TMT_XY`, say), from the enum the property is declared with.
+    pub kind: Option<String>,
+    pub scale: Option<f32>,
+    /// Degrees.
+    pub rotation: Option<f32>,
+    pub pan_u: Option<f32>,
+    pub pan_v: Option<f32>,
+}
+
+/// A terrain's weighted materials, paired by path (lane V2-TERRAINLAYERS).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TerrainWeights {
+    pub tessellation: usize,
+    /// The weight grid.
+    pub width: usize,
+    pub height: usize,
+    pub alpha_maps: usize,
+    pub weights: Vec<TerrainWeight>,
+}
+
+/// One weighted material (lane V2-TERRAINLAYERS).
+#[derive(Debug, Clone, PartialEq)]
+pub struct TerrainWeight {
+    /// The `TerrainMaterial`'s path (as [`TerrainLayerMaterial::terrain_material`] spells it).
+    pub terrain_material: String,
+    /// The paired `TerrainWeightMapTexture`'s path.
+    pub texture: String,
+    /// `width x height` weight bytes on the weight grid.
+    pub data: Vec<u8>,
 }
 
 /// A level's BSP: its model exports, named but not decoded.
@@ -1311,11 +1372,44 @@ impl Loader<'_> {
         }
         let field = crate::terrain::read_terrain(pkg, key.export).map_err(|e| e.to_string());
         let layer_material = self.terrain_layer_material(o);
+        // Lane V2-TERRAINLAYERS hook: every layer, and the weighted materials paired by path.
+        let layers = self.terrain_layers(o);
+        let weights = crate::terrain::read_weighted_maps(self.package(package), key.export, layers.len())
+            .map_err(|e| e.to_string())
+            .and_then(|w| {
+                let pkg = self.package(package);
+                let mut weights = Vec::with_capacity(w.maps.len());
+                let mut textures = Vec::with_capacity(w.maps.len());
+                for m in w.maps {
+                    let terrain_material = full_path(pkg, m.material).map_err(|e| e.to_string())?;
+                    let texture = full_path(pkg, m.texture).map_err(|e| e.to_string())?;
+                    let class = pkg.object(m.texture).map_err(|e| e.to_string())?.class;
+                    let class = if class == 0 { String::new() } else { full_path(pkg, class).map_err(|e| e.to_string())? };
+                    let holder = Holder { package, file: pkg.name.clone(), export: m.texture };
+                    textures.push((texture.clone(), SceneTexture { class, holder: Some(holder) }));
+                    weights.push(TerrainWeight { terrain_material, texture, data: m.data });
+                }
+                // The weight map textures (exports of the terrain's file), for the host to decode.
+                for (path, texture) in textures {
+                    if !self.scene.textures.contains_key(path.as_str()) {
+                        self.scene.textures.insert(path, texture);
+                    }
+                }
+                Ok(TerrainWeights {
+                    tessellation: w.tessellation,
+                    width: w.width,
+                    height: w.height,
+                    alpha_maps: w.alpha_maps,
+                    weights,
+                })
+            });
         self.scene.terrains.insert(
             key,
             TerrainActor {
                 field,
                 layer_material,
+                layers,
+                weights,
                 path: path.to_string(),
                 pose,
                 components,
@@ -1483,6 +1577,77 @@ impl Loader<'_> {
             }
         }
         None
+    }
+
+    /// Lane V2-TERRAINLAYERS: every entry of terrain `terrain`'s `Layers` (its `Name`, `Hidden` and its `Setup`'s
+    /// `Materials`), each material's `Material` read as a scene material. A layer whose setup does not load keeps no
+    /// materials; nothing is skipped silently: the host counts layers without a usable material.
+    fn terrain_layers(&mut self, terrain: ObjRef) -> Vec<TerrainLayerInfo> {
+        let layers = match read(self.space, terrain, "Layers") {
+            Ok(Some(Value::Array(a))) => a.to_vec(),
+            _ => return Vec::new(),
+        };
+        let mut out = Vec::with_capacity(layers.len());
+        for layer in &layers {
+            let name = match struct_field(self.space, layer, "Name") {
+                Some(Value::Str(s)) => s.to_string(),
+                _ => String::new(),
+            };
+            let hidden = matches!(struct_field(self.space, layer, "Hidden"), Some(Value::Bool(true)));
+            let mut info = TerrainLayerInfo { name, hidden, materials: Vec::new() };
+            let setup = match struct_field(self.space, layer, "Setup").cloned() {
+                Some(Value::Object(Some(setup))) if self.defs.ensure_loaded(self.space, setup).is_ok() => Some(setup),
+                _ => None,
+            };
+            let materials = match setup.map(|s| read(self.space, s, "Materials")) {
+                Some(Ok(Some(Value::Array(a)))) => a.to_vec(),
+                _ => Vec::new(),
+            };
+            for entry in &materials {
+                let Some(Value::Object(Some(tm))) = struct_field(self.space, entry, "Material").cloned() else { continue };
+                if self.defs.ensure_loaded(self.space, tm).is_err() {
+                    continue;
+                }
+                let Ok((terrain_material, _)) = self.locate(tm) else { continue };
+                let material = match read_object(self.space, tm, "Material") {
+                    Ok(Some(m)) => self.material(m).ok().filter(|path| {
+                        self.scene.materials.get(path.as_str()).is_some_and(|m| matches!(m.status, MaterialStatus::Read))
+                    }),
+                    _ => None,
+                };
+                let local_to_mapping = self.local_to_mapping(tm);
+                let float = |name: &str| match read(self.space, tm, name) {
+                    Ok(Some(Value::Float(f))) if f.is_finite() => Some(*f),
+                    _ => None,
+                };
+                let mapping = TerrainMapping {
+                    kind: enum_value_name(self.space, tm, "MappingType"),
+                    scale: float("MappingScale"),
+                    rotation: float("MappingRotation"),
+                    pan_u: float("MappingPanU"),
+                    pan_v: float("MappingPanV"),
+                };
+                info.materials.push(TerrainLayerMaterial { terrain_material, material, local_to_mapping, mapping });
+            }
+            out.push(info);
+        }
+        out
+    }
+
+        /// Lane V2-TERRAINLAYERS: a terrain material's `LocalToMapping`, rows `XPlane` to `WPlane`, when all 16 read finite.
+    fn local_to_mapping(&self, tm: ObjRef) -> Option<[[f64; 4]; 4]> {
+        let m = read(self.space, tm, "LocalToMapping").ok()??;
+        let mut out = [[0.0; 4]; 4];
+        for (row, name) in out.iter_mut().zip(["XPlane", "YPlane", "ZPlane", "WPlane"]) {
+            let p = struct_field(self.space, m, name)?;
+            for (slot, axis) in row.iter_mut().zip(["X", "Y", "Z", "W"]) {
+                *slot = match struct_field(self.space, p, axis)? {
+                    Value::Float(f) if f.is_finite() => f64::from(*f),
+                    _ => return None,
+                };
+            }
+        }
+        Some(out)
     }
 
     /// `tools/prepare_terrain.py` `mapping_scale`: a terrain material's `LocalToMapping` when it is a pure axis-aligned
@@ -1991,6 +2156,20 @@ pub fn read_float(space: &ObjectSpace, o: ObjRef, name: &str) -> Result<f32, Str
 }
 
 /// Field `name` of struct value `v`, or `None`.
+/// Lane V2-TERRAINLAYERS: the value name of enum property `name` of `o`, from the enum the property is declared
+/// with; `None` where it is not a declared enum byte.
+fn enum_value_name(space: &ObjectSpace, o: ObjRef, name: &str) -> Option<String> {
+    let class = space.heap.get(o).ok()?.class;
+    let p = space.prop(class, name)?;
+    let Ok(Some(Value::Byte(n))) = read(space, o, name) else { return None };
+    let Some(ow_object::layout::PropKind::Byte { enum_: Some(e) }) = space.classes.decl(p).map(|d| &d.kind) else {
+        return None;
+    };
+    let values = space.classes.enum_layout(*e)?.values();
+    let value = values.get(usize::from(*n))?;
+    Some(space.names.text(*value).to_string())
+}
+
 pub fn struct_field<'v>(space: &ObjectSpace, v: &'v Value, name: &str) -> Option<&'v Value> {
     let s = v.as_struct()?;
     let layout = space.classes.struct_layout(s.ty)?;
