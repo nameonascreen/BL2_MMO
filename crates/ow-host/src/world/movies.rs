@@ -1371,7 +1371,43 @@ fn counted(c: &mut NativeCall<'_>, what: &str) -> Result<Value, VmError> {
 /// `ContextObject`; 3 and anything else give None. A non-empty `InstancedDataContextName` (the instance-data path) is
 /// not ported. The behaviors the menus run go through it (`Behavior_GFxMoviePlay`).
 fn behavior_context(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
-    let d = c.arg(0)?.clone();
+    behavior_context_at(c, 0)
+}
+
+/// `BehaviorBase.GetBehaviorContextInterface(InterfaceClass, ContextData, Self, Instigator, Other, EventData, out
+/// ContextObject)` (NATIVE_BEHAVIOR_CONTEXT.md, "Siblings sharing the resolver"; BL2_MMO fork, decision
+/// 2026-12-05-69): the first object as [`behavior_context`] resolves it (its arguments one place later); when its
+/// class implements `InterfaceClass`, the out `ContextObject` is that object and the answer is it as the interface.
+/// With no object, or one without the interface, both are empty (the record's reading). UNVERIFIED.
+fn behavior_context_interface(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let resolved = match behavior_context_at(c, 1)? {
+        Value::Object(o) => o,
+        _ => None,
+    };
+    let iface = match c.arg(0)?.clone() {
+        Value::Class(k) => k,
+        Value::Object(Some(o)) => {
+            let path = ow_vm::path_name::path_name(c.vm, o).unwrap_or_default();
+            c.vm.space.classes.by_path(&path)
+        }
+        _ => None,
+    };
+    let found = match (resolved, iface) {
+        (Some(o), Some(iface)) => {
+            let class = c.vm.space.heap.get(o)?.class;
+            c.vm.implements(class, iface).then_some(o)
+        }
+        _ => None,
+    };
+    if c.has(6) {
+        c.set_out(6, Value::Object(found))?;
+    }
+    Ok(Value::Interface(found))
+}
+
+/// [`behavior_context`]'s rule with the context data at argument `at` and the three objects after it.
+fn behavior_context_at(c: &mut NativeCall<'_>, at: usize) -> Result<Value, VmError> {
+    let d = c.arg(at)?.clone();
     let Value::Struct(sv) = &d else { return Ok(Value::Object(None)) };
     let fields = struct_fields(c.vm, sv.ty);
     let field = |n: &str| fields.iter().find(|(x, _)| x.eq_ignore_ascii_case(n)).and_then(|(_, i)| sv.fields.get(*i)).cloned();
@@ -1389,9 +1425,9 @@ fn behavior_context(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         _ => None,
     };
     let base = match selector {
-        0 => arg_object(c, 1),
-        1 => arg_object(c, 2),
-        2 => arg_object(c, 3),
+        0 => arg_object(c, at + 1),
+        1 => arg_object(c, at + 2),
+        2 => arg_object(c, at + 3),
         4 => match field("ContextObject") {
             Some(Value::Object(o)) => o,
             _ => None,
@@ -1412,6 +1448,7 @@ fn behavior_context(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     use ow_combat::hit::bind_fn;
     bind_fn(vm, "Engine.BehaviorBase.GetBehaviorContext", behavior_context)?;
+    bind_fn(vm, "Engine.BehaviorBase.GetBehaviorContextInterface", behavior_context_interface)?;
     bind_fn(vm, "WillowGame.WillowGlobals.GetDefaultPlayerSaveGame", super::character::default_player_save_game)?;
     bind_fn(vm, "WillowGame.WillowGlobals.GetUISortedValidPlayerNameIdentifiers", super::character::ui_sorted_player_name_identifiers)?;
     bind_fn(vm, "WillowGame.WillowPlayerController.GenerateSaveGameGuid", super::character::generate_save_game_guid)?;

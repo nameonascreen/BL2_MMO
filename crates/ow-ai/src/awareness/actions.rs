@@ -1162,7 +1162,9 @@ fn hold_body(list: &'static str, add: bool) -> NativeFn {
         };
         let mut items = array(c.vm, me, list)?;
         let same = |vm: &Vm, v: &Value| {
-            field(vm, v, "HoldName").as_ref() == Some(&name) && object_of(field(vm, v, "Tag")) == tag
+            // BL2_MMO fork (decision 2026-12-05-69): the installed struct names the tag `HoldTag`.
+            field(vm, v, "HoldName").as_ref() == Some(&name)
+                && object_of(field(vm, v, "Tag").or_else(|| field(vm, v, "HoldTag"))) == tag
         };
         let at = items.iter().position(|v| same(c.vm, v));
         if add {
@@ -1184,7 +1186,9 @@ fn hold_body(list: &'static str, add: bool) -> NativeFn {
                     .ok_or_else(|| error(format!("the component has no {list} array")))?;
             let mut entry = c.vm.space.classes.default_value(&entry_kind).map_err(ow_object::heap::HeapError::from)?;
             set_field(c.vm, &mut entry, "HoldName", name.clone());
-            set_field(c.vm, &mut entry, "Tag", Value::Object(tag));
+            if !set_field(c.vm, &mut entry, "Tag", Value::Object(tag)) {
+                set_field(c.vm, &mut entry, "HoldTag", Value::Object(tag));
+            }
             items.push(entry);
         } else if let Some(i) = at {
             items.remove(i);

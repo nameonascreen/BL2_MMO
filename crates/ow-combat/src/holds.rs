@@ -398,9 +398,16 @@ fn find(
     let items = read_list(vm, me, list)?;
     let at = items.iter().position(|v| {
         field(vm, v, "HoldName").as_ref() == Some(name)
-            && field(vm, v, "Tag") == Some(Value::Object(Some(tag)))
+            && hold_tag(vm, v) == Some(Value::Object(Some(tag)))
     });
     Ok((items, at))
+}
+
+/// An `AIHoldData` entry's tag: its `Tag` (the record's name, which the test fixtures use), else its `HoldTag`, the
+/// name the installed `GearboxFramework.AIComponent.AIHoldData` declares (BL2_MMO fork, decision 2026-12-05-69; the
+/// record names the field after the native's parameter).
+fn hold_tag(vm: &Vm, v: &Value) -> Option<Value> {
+    field(vm, v, "Tag").or_else(|| field(vm, v, "HoldTag"))
 }
 
 /// A new `AIHoldData` entry of the component's `list` (the array's element type, defaults, then the pair).
@@ -428,7 +435,9 @@ fn entry(vm: &mut Vm, me: ObjRef, list: &str, name: Value, tag: ObjRef) -> Resul
         .classes
         .default_value(&kind)
         .map_err(ow_object::heap::HeapError::from)?;
-    if !set_field(vm, &mut v, "HoldName", name) || !set_field(vm, &mut v, "Tag", Value::Object(Some(tag))) {
+    let tagged = set_field(vm, &mut v, "Tag", Value::Object(Some(tag)))
+        || set_field(vm, &mut v, "HoldTag", Value::Object(Some(tag)));
+    if !set_field(vm, &mut v, "HoldName", name) || !tagged {
         return Err(error(format!(
             "the entries of {list} have no HoldName and Tag"
         )));
@@ -552,10 +561,11 @@ fn ai_hold_data_slots(vm: &Vm, ty: ow_object::ids::StructId, unit: &str, field: 
         .names
         .find("HoldName")
         .ok_or_else(|| error(format!("{unit}: {WILLOW_COMPONENT}.{field} struct declares no HoldName")))?;
-    let tag_id = vm
-        .space
-        .names
-        .find("Tag")
+    // BL2_MMO fork (decision 2026-12-05-69): the installed struct names the tag `HoldTag`.
+    let tag_id = ["Tag", "HoldTag"]
+        .iter()
+        .filter_map(|n| vm.space.names.find(n))
+        .find(|id| layout.field(*id).is_some())
         .ok_or_else(|| error(format!("{unit}: {WILLOW_COMPONENT}.{field} struct declares no Tag")))?;
     let (name_slot, name_decl) = layout
         .field(hold_name_id)
