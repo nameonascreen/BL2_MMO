@@ -18,7 +18,7 @@ use crate::sim::ShotView;
 /// How long the impact marker stays, simulation steps (2 s at 1/60 s).
 pub const MARKER_STEPS: u64 = 120;
 /// How many rectangles one frame may draw.
-pub const MAX_RECTS: usize = 16;
+pub const MAX_RECTS: usize = 32;
 
 /// A filled rectangle: pixels `x0..x1` by `y0..y1` (top left origin) in an sRGB colour.
 #[non_exhaustive]
@@ -43,6 +43,32 @@ const BARREL: [u8; 4] = [40, 41, 44, 255];
 const FLASH: [u8; 4] = [255, 214, 90, 255];
 const HIT: [u8; 4] = [230, 40, 40, 255];
 const NOT_YET: [u8; 4] = [255, 150, 30, 255];
+
+/// BL2_MMO fork (AI-assisted, Claude Code): the use prompt, a key cap with an "E" below the crosshair, drawn while the
+/// player touches something usable (`crate::world::touch::usable_nearby`). The host's own placeholder, not the game's
+/// HUD prompt.
+pub fn use_prompt(width: u32, height: u32, shown: bool) -> Vec<Rect> {
+    if !shown || width == 0 || height == 0 {
+        return Vec::new();
+    }
+    let (cx, cy) = (width as f32 / 2.0, height as f32 / 2.0 + 48.0);
+    let (half, t) = (14.0, 2.0);
+    let mut out = vec![
+        // The key cap: a dark square with a light outline.
+        Rect::new(cx - half, cy - half, cx + half, cy + half, [20, 20, 22, 200]),
+        Rect::new(cx - half, cy - half, cx + half, cy - half + t, WHITE),
+        Rect::new(cx - half, cy + half - t, cx + half, cy + half, WHITE),
+        Rect::new(cx - half, cy - half, cx - half + t, cy + half, WHITE),
+        Rect::new(cx + half - t, cy - half, cx + half, cy + half, WHITE),
+    ];
+    // The letter E: a stem and three bars.
+    let (l, r, top, bottom) = (cx - 6.0, cx + 6.0, cy - 8.0, cy + 8.0);
+    out.push(Rect::new(l, top, l + 3.0, bottom, WHITE));
+    out.push(Rect::new(l, top, r, top + 3.0, WHITE));
+    out.push(Rect::new(l, cy - 1.5, r - 2.0, cy + 1.5, WHITE));
+    out.push(Rect::new(l, bottom - 3.0, r, bottom, WHITE));
+    out
+}
 
 /// The overlay of a `width` x `height` frame (module documentation).
 pub fn rects(width: u32, height: u32, shot: Option<&ShotView>, view_proj: &Mat4) -> Vec<Rect> {
@@ -271,5 +297,15 @@ mod tests {
         let mut short = vec![0u8; 3];
         paint(&mut short, 4, 4, &[Rect::new(0.0, 0.0, 4.0, 4.0, WHITE)]);
         assert_eq!(short, vec![0, 0, 0]);
+    }
+
+    #[test]
+    fn the_use_prompt_shows_only_when_asked_and_inside_the_frame() {
+        assert!(use_prompt(640, 360, false).is_empty());
+        assert!(use_prompt(0, 360, true).is_empty());
+        let r = use_prompt(640, 360, true);
+        assert_eq!(r.len(), 9);
+        assert!(r.iter().all(|x| x.x0 >= 0.0 && x.x1 <= 640.0 && x.y0 >= 0.0 && x.y1 <= 360.0 && x.y0 > 180.0));
+        assert!(rects(640, 360, None, &vp()).len() + r.len() <= MAX_RECTS);
     }
 }

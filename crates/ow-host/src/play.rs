@@ -1002,7 +1002,9 @@ impl PlayDrawer {
             _ => renderer.capture(device, queue, size, &vp, eye)?,
         };
         // The capture draws the scene (with the pawns and the arms) only: the overlay is painted onto it.
-        crate::overlay::paint(&mut rgba, size.0, size.1, &crate::overlay::rects(size.0, size.1, self.shot.as_ref(), &vp));
+        let mut rects = crate::overlay::rects(size.0, size.1, self.shot.as_ref(), &vp);
+        rects.extend(crate::overlay::use_prompt(size.0, size.1, crate::world::touch::usable_nearby()));
+        crate::overlay::paint(&mut rgba, size.0, size.1, &rects);
         let png = ow_assets::png::encode(size.0, size.1, &rgba).map_err(|e| e.to_string())?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -1105,7 +1107,9 @@ impl Drawer for PlayDrawer {
         let lighting = self.lighting;
         draw_world(device, queue, encoder, target, size, &vp, view.eye, &lighting, renderer, &mut self.arms, &mut self.pawns)?;
         if let Some(overlay) = &self.overlay {
-            overlay.encode(queue, encoder, target, size, &crate::overlay::rects(size.0, size.1, self.shot.as_ref(), &vp));
+            let mut rects = crate::overlay::rects(size.0, size.1, self.shot.as_ref(), &vp);
+            rects.extend(crate::overlay::use_prompt(size.0, size.1, crate::world::touch::usable_nearby()));
+            overlay.encode(queue, encoder, target, size, &rects);
         }
         Ok(())
     }

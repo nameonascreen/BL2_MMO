@@ -138,6 +138,24 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         }
         Ok(Value::Bool(false))
     })?;
+    // WillowInteractiveObject.SetUsabilityForComponent(bUsable, Component, UsabilityType) (no record): the writing side
+    // of IsComponentUsable above: the instance-data entry that holds the component gets `ComponentData.bIsUsable`
+    // (primary) or `bIsSecondaryUsable` (secondary) := bUsable. No entry holding it: nothing. UNVERIFIED.
+    ow_combat::hit::bind_fn(vm, "WillowGame.WillowInteractiveObject.SetUsabilityForComponent", |c| {
+        let Some(me) = c.this else { return Ok(Value::None) };
+        let usable = matches!(c.arg(0)?, Value::Bool(true));
+        let Some(component) = object_arg(c.arg(1)?) else { return Ok(Value::None) };
+        let flag_name = if byte_arg(c.arg(2)?) == 1 { "bIsSecondaryUsable" } else { "bIsUsable" };
+        edit_instance_data(c.vm, me, |vm, entry| {
+            let Some(cd) = struct_field(vm, entry, "ComponentData") else { return false };
+            if struct_field(vm, &cd, "Component") != Some(Value::Object(Some(component))) {
+                return false;
+            }
+            let mut cd = cd;
+            set_struct_field(vm, &mut cd, flag_name, Value::Bool(usable)) && set_struct_field(vm, entry, "ComponentData", cd)
+        })?;
+        Ok(Value::None)
+    })?;
     // WillowPlayerController.PayForUsedObject(UsedObject, UsabilityType) (no record): nothing for an object that costs
     // nothing; one that costs stays `NotYet` (the currency debit is not read). UNVERIFIED.
     ow_combat::hit::bind_fn(vm, "WillowGame.WillowPlayerController.PayForUsedObject", |c| {
@@ -285,6 +303,14 @@ fn event(vm: &mut Vm, o: ObjRef, name: &str, args: Vec<Value>) {
     }
 }
 
+/// Whether the player touched something usable at the last step (the window's use prompt reads it).
+static USABLE_NEARBY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the player touched something usable at the last touch step (BL2_MMO fork): the use prompt's input.
+pub fn usable_nearby() -> bool {
+    USABLE_NEARBY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Use requests from the window (the E key) not yet carried out (BL2_MMO fork).
 static USE_REQUESTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -354,6 +380,7 @@ pub fn step(vm: &mut Vm, pawn: Option<ObjRef>) -> Result<(), VmError> {
         let mut t = cell.borrow_mut();
         t.pawn = None;
         t.touching = DetSet::new();
+        USABLE_NEARBY.store(false, std::sync::atomic::Ordering::Relaxed);
         return Ok(());
     };
     let Some(me) = cylinder(vm, pawn, true) else { return Ok(()) };
@@ -420,6 +447,18 @@ pub fn step(vm: &mut Vm, pawn: Option<ObjRef>) -> Result<(), VmError> {
         list_edit(vm, pawn, a, false)?;
         event(vm, pawn, "UnTouch", vec![Value::Object(Some(a))]);
     }
+    let nearby = match vm.find_class("WillowGame.IUsable") {
+        Ok(usable) => {
+            let classes: Vec<_> = now
+                .iter()
+                .filter(|&&a| a != pawn && !ow_world::actors::is_destroyed(&vm.space, a).unwrap_or(true))
+                .filter_map(|&a| vm.space.heap.get(a).ok().map(|x| x.class))
+                .collect();
+            classes.into_iter().any(|c| vm.implements(c, usable))
+        }
+        Err(_) => false,
+    };
+    USABLE_NEARBY.store(nearby, std::sync::atomic::Ordering::Relaxed);
     if USE_REQUESTS.swap(0, std::sync::atomic::Ordering::Relaxed) > 0 {
         perform_use(vm, pawn, me.0);
     }
@@ -516,6 +555,53 @@ fn volume_planes(vm: &Vm, a: ObjRef) -> Option<Vec<([f64; 3], f64)>> {
         out.push(([0.0; 3], 0.0));
     }
     (!out.is_empty()).then_some(out)
+}
+
+/// Field `n` of struct value `v`, by name.
+fn struct_field(vm: &Vm, v: &Value, n: &str) -> Option<Value> {
+    let Value::Struct(sv) = v else { return None };
+    let layout = vm.space.classes.struct_layout(sv.ty)?;
+    let (i, _) = layout.fields().find(|(_, d)| vm.space.names.text(d.name).eq_ignore_ascii_case(n))?;
+    sv.fields.get(i as usize).cloned()
+}
+
+/// Sets field `n` of struct value `v` to `new`; false when the struct has no such field.
+fn set_struct_field(vm: &Vm, v: &mut Value, n: &str, new: Value) -> bool {
+    let Value::Struct(sv) = v else { return false };
+    let Some(layout) = vm.space.classes.struct_layout(sv.ty) else { return false };
+    let Some((i, _)) = layout.fields().find(|(_, d)| vm.space.names.text(d.name).eq_ignore_ascii_case(n)) else {
+        return false;
+    };
+    let sv = std::rc::Rc::make_mut(sv);
+    match sv.fields.get_mut(i as usize) {
+        Some(slot) => {
+            *slot = new;
+            true
+        }
+        None => false,
+    }
+}
+
+/// Runs `edit` on each entry of `o`'s `InstanceState.Data`, in order, until one answers true (it changed that
+/// entry); the state is written back once when one did.
+fn edit_instance_data(vm: &mut Vm, o: ObjRef, mut edit: impl FnMut(&Vm, &mut Value) -> bool) -> Result<bool, VmError> {
+    let Some(mut state) = read(vm, o, "InstanceState") else { return Ok(false) };
+    let Some(Value::Array(data)) = struct_field(vm, &state, "Data") else { return Ok(false) };
+    let mut data: Vec<Value> = data.as_ref().clone();
+    let mut changed = false;
+    for e in data.iter_mut() {
+        if edit(vm, e) {
+            changed = true;
+            break;
+        }
+    }
+    if !changed || !set_struct_field(vm, &mut state, "Data", Value::array(data)) {
+        return Ok(false);
+    }
+    let class = vm.space.heap.get(o)?.class;
+    let Some(p) = vm.space.prop(class, "InstanceState") else { return Ok(false) };
+    vm.space.write(o, PropAddr::scalar(p), state)?;
+    Ok(true)
 }
 
 fn object_arg(v: &Value) -> Option<ObjRef> {
