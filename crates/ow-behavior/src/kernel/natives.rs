@@ -310,8 +310,10 @@ impl NativePack for Pack {
             bind(vm, FORCE_UNREGISTER, Rc::new(force_unregister))?;
             // WillowWeapon.OnCreate (NATIVE_WEAPON_ON_CREATE.md; lane IMPL-WEAPON-ONCREATE).
             bind(vm, ON_CREATE, Rc::new(on_create))?;
-            // BL2_MMO fork: InteractiveObjectDefinition.OnSpawn, by analogy with OnCreate (UNVERIFIED).
-            bind(vm, "WillowGame.InteractiveObjectDefinition.OnSpawn", Rc::new(interactive_object_on_spawn))?;
+            // BL2_MMO fork: the definitions' spawn events (NATIVE_BEHAVIOR_POPULATION.md section F, and by analogy).
+            for path in DEFINITION_ON_SPAWNED {
+                bind(vm, path, Rc::new(definition_on_spawned))?;
+            }
             // WillowPawn.InitializeBehaviorProviders (NATIVE_INITIALIZE_BEHAVIOR_PROVIDERS.md; lane
             // IMPL-INITIALIZE-BEHAVIOR-PROVIDERS).
             bind(vm, INITIALIZE_BEHAVIOR_PROVIDERS, Rc::new(pawn_providers::native))?;
@@ -1097,28 +1099,58 @@ fn broadcast_every_provider(vm: &mut Vm, pid: i32, name: &str) -> Result<(), VmE
     Ok(())
 }
 
-/// `InteractiveObjectDefinition.OnSpawn(BehaviorConsumerHandle)` (BL2_MMO fork, AI-assisted Claude Code; Off only).
-/// No record reads this native. It is coded by analogy with [`on_create`]'s record (a definition's native given the
-/// consumer handle, whose whole effect is the kernel's broadcast of one event to every provider of the consumer): the
-/// handle argument's process, when the kernel owns it, gets the event `OnSpawned` (the spawn event name the decoded
-/// behavior data uses, BEHAVIOR_DATA_DECODE.md section 2) on every provider, filter -1, no payload. A handle the
-/// kernel does not hold, or owned elsewhere, fires nothing. **UNVERIFIED** (the event name and the whole rule).
-fn interactive_object_on_spawn(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+/// A definition's spawn event (BL2_MMO fork, AI-assisted Claude Code; Off only):
+/// - `AIClassDefinition.OnSpawned(Consumer)` and `AIDefinition.OnSpawned(Consumer)`, by NATIVE_BEHAVIOR_POPULATION.md
+///   section F: each fires the behavior event `OnSpawned` (link filter -1, no payload) on that consumer, for the
+///   definition's own provider only (the one its `BehaviorProviderDefinition` names), through the normal event
+///   activation;
+/// - `InteractiveObjectDefinition.OnSpawn`, `ProjectileDefinition.OnSpawn` and `VehicleClassDefinition.OnSpawn`
+///   (`(BehaviorConsumerHandle)`, no record): the same rule by analogy with the AI definitions' record.
+///
+/// A handle the kernel does not own, a definition with no provider, or a provider not registered for that consumer
+/// fires nothing. **UNVERIFIED** (the analogy above, and the record's rule itself, in the running game).
+fn definition_on_spawned(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let Some(definition) = c.this else { return Ok(Value::None) };
     let handle = if c.has(0) { c.arg(0)?.clone() } else { Value::None };
     let Some(pid) = handle_pid(c.vm, &handle) else { return Ok(Value::None) };
-    let k = kernel(c.vm)?;
-    let owner = borrow(&k)?.owners.get(&pid).copied();
-    if !matches!(owner, Some(Owner::Kernel)) {
+    let class = c.vm.space.heap.get(definition)?.class;
+    let Some(p) = c.vm.space.prop(class, "BehaviorProviderDefinition") else { return Ok(Value::None) };
+    let Value::Object(Some(provider_def)) = c.vm.space.read(definition, PropAddr::scalar(p))?.clone() else {
         return Ok(Value::None);
-    }
+    };
+    let path = stock_path(c.vm, provider_def).map_err(to_vm)?;
+    let k = kernel(c.vm)?;
+    let slots: Vec<usize> = {
+        let k = borrow(&k)?;
+        if !matches!(k.owners.get(&pid), Some(Owner::Kernel)) {
+            return Ok(Value::None);
+        }
+        k.processes
+            .get(&pid)
+            .map(|proc| proc.providers.iter().enumerate().filter(|(_, b)| b.path == path).map(|(i, _)| i).collect())
+            .unwrap_or_default()
+    };
     let marks = |vm: &Vm| (vm.space.heap.committed_writes(), vm.rng.draws(), vm.defs.load_transitions());
     let before = marks(c.vm);
-    match broadcast_every_provider(c.vm, pid, "OnSpawned") {
-        Ok(()) => Ok(Value::None),
-        Err(VmError::NotYet(n)) if marks(c.vm) != before => Err(n.after_partial_writes().into()),
-        Err(e) => Err(e),
+    for slot in slots {
+        let fired = lend(c.vm, pid, slot, |vm, p| p.fire_event(vm, "OnSpawned", &DetMap::new(), -1, &[]).map_err(to_vm));
+        match fired {
+            Ok(()) => {}
+            Err(VmError::NotYet(n)) if marks(c.vm) != before => return Err(n.after_partial_writes().into()),
+            Err(e) => return Err(e),
+        }
     }
+    Ok(Value::None)
 }
+
+/// The spawn-event natives [`definition_on_spawned`] answers (BL2_MMO fork).
+const DEFINITION_ON_SPAWNED: [&str; 5] = [
+    "WillowGame.AIClassDefinition.OnSpawned",
+    "GearboxFramework.AIDefinition.OnSpawned",
+    "WillowGame.InteractiveObjectDefinition.OnSpawn",
+    "WillowGame.ProjectileDefinition.OnSpawn",
+    "WillowGame.VehicleClassDefinition.OnSpawn",
+];
 
 /// `WillowWeapon.OnCreate(optional array Providers)` in Off (NATIVE_WEAPON_ON_CREATE.md section 4, lane
 /// IMPL-WEAPON-ONCREATE). **UNVERIFIED in the running game.**

@@ -431,6 +431,14 @@ pub struct PlayerStart {
     pub pose: ActorPose,
 }
 
+/// A placed travel station (BL2_MMO fork): its pose, class, and the level it leads to when it is a level-travel
+/// station whose definitions read.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TravelStationPlace {
+    pub station: PlayerStart,
+    pub destination_level: Option<String>,
+}
+
 /// How many light components of one class the levels hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LightCount {
@@ -499,6 +507,10 @@ pub struct Scene {
     pub materials: OrderedMap<String, SceneMaterial>,
     pub textures: OrderedMap<String, SceneTexture>,
     pub player_starts: OrderedMap<ExportKey, PlayerStart>,
+    /// Placed travel stations (`WillowGame.TravelStation` and its subclasses), with the level a level-travel station
+    /// leads to (its `TravelDefinition.DestinationStationDefinition.StationLevelName`) where that reads (BL2_MMO fork:
+    /// a spawn for a map entered by travel, which has no player start; [`TravelStationPlace`]).
+    pub travel_stations: OrderedMap<ExportKey, TravelStationPlace>,
     /// By light component class path, first-seen order.
     pub lights: OrderedMap<String, LightCount>,
     pub terrains: OrderedMap<ExportKey, TerrainActor>,
@@ -526,6 +538,7 @@ impl Scene {
             materials: OrderedMap::new(),
             textures: OrderedMap::new(),
             player_starts: OrderedMap::new(),
+            travel_stations: OrderedMap::new(),
             lights: OrderedMap::new(),
             terrains: OrderedMap::new(),
             bsp: OrderedMap::new(),
@@ -870,6 +883,8 @@ impl Loader<'_> {
         let player_start = self.base_class("Engine.PlayerStart")?;
         let light = self.base_class("Engine.LightComponent")?;
         let terrain = self.base_class("Engine.Terrain")?;
+        // BL2_MMO fork: the travel stations (absent where the install's classes lack the class).
+        let travel_station = self.base_class("WillowGame.TravelStation").ok();
 
         // Collection tails first: they pose components that come before them in export order.
         let mut collections = Collections::default();
@@ -949,6 +964,19 @@ impl Loader<'_> {
                 self.scene
                     .player_starts
                     .insert(key, PlayerStart { path, class, pose });
+            } else if let Some(ts) = travel_station
+                && self.is_child(&class, ts)?
+            {
+                // A station that does not read is left out (its load or pose failing is no scene error).
+                if let Ok(o) = self.defs.load_export(self.space, package, index, PropertyPrefix::PlacedActor)
+                    && let Ok(pose) = actor_pose(self.space, o)
+                {
+                    let destination_level = self.station_destination(o);
+                    self.scene.travel_stations.insert(
+                        key,
+                        TravelStationPlace { station: PlayerStart { path, class, pose }, destination_level },
+                    );
+                }
             } else if self.is_child(&class, terrain)? {
                 self.terrain(level, key, &path)?;
             } else if class == "Engine.Model" || class == "Engine.ModelComponent" {
@@ -1743,6 +1771,23 @@ impl Loader<'_> {
     /// The layout of a class the scene needs (`Engine.PlayerStart`, say). A store failure is the scene's error, never
     /// an empty result: without the class, no export could be recognised as one of its kind. Cached: the store's
     /// lookup by path is not, and the material walk asks for two of these per material.
+    /// A level-travel station's destination level: `TravelDefinition` -> `DestinationStationDefinition` ->
+    /// `StationLevelName`, each definition loaded through the store; `None` where any step does not read.
+    fn station_destination(&mut self, station: ObjRef) -> Option<String> {
+        let def = read_object(self.space, station, "TravelDefinition").ok()??;
+        self.defs.ensure_loaded(self.space, def).ok()?;
+        let dest = read_object(self.space, def, "DestinationStationDefinition").ok()??;
+        self.defs.ensure_loaded(self.space, dest).ok()?;
+        match read(self.space, dest, "StationLevelName").ok()?? {
+            Value::Name(n) => {
+                let text = self.space.names.text(*n).to_string();
+                (!text.is_empty() && !text.eq_ignore_ascii_case("None")).then_some(text)
+            }
+            Value::Str(s) if !s.is_empty() => Some(s.to_string()),
+            _ => None,
+        }
+    }
+
     fn base_class(&mut self, path: &str) -> Result<ClassId, SceneError> {
         if let Some(&c) = self.bases.get(path) {
             return Ok(c);

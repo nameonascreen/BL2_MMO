@@ -33,6 +33,9 @@ pub struct TravelTo {
     /// The save file of the character the first local player has loaded (BL2_MMO fork, `saves::cached_file`): the
     /// new process loads it again, as the game keeps the loaded save across a travel.
     pub save: Option<std::path::PathBuf>,
+    /// The map this process loaded, which the travel leaves (BL2_MMO fork: the destination's arrival station is the
+    /// one leading back to it, `ow_assets::movement::sanctuary::travel_arrival`).
+    pub from: Option<String>,
 }
 
 /// Binds `SetPersistentMap` and installs the kept name.
@@ -113,7 +116,8 @@ pub fn pending(vm: &Vm) -> Option<TravelTo> {
             _ => None,
         })
     });
-    Some(TravelTo { map, character, save })
+    let from = vm.service::<LoadedMap>().map(|m| m.borrow().0.clone()).filter(|m| !m.is_empty());
+    Some(TravelTo { map, character, save, from })
 }
 
 /// Starts this program again on the travel's map (the same arguments, `--map` replaced or added, `OW_CHARACTER` set
@@ -129,6 +133,10 @@ pub fn relaunch(t: &TravelTo) -> Result<(), String> {
     if let Some(f) = &t.save {
         cmd.env(crate::world::saves::SAVE_FILE_ENV, f);
     }
+    match &t.from {
+        Some(from) => cmd.env(ow_assets::movement::sanctuary::TRAVEL_FROM_ENV, from),
+        None => cmd.env_remove(ow_assets::movement::sanctuary::TRAVEL_FROM_ENV),
+    };
     // BL2_MMO fork, Windows: when this run's output goes to a file (a batch file's log), the new process is detached
     // from the console, so closing the console after this process exits does not end it; it keeps writing to the same
     // file. With the output on a console it stays attached (a detached process has no console to print to).

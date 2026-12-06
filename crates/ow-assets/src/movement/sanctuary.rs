@@ -117,8 +117,16 @@ pub fn load_at(cooked: &Path, map: &str, file: Option<&Path>) -> Result<Loaded, 
 /// Maya at the scene's first player start, facing its yaw, lifted out of solid when she starts in it (a host
 /// stand-in, [`Mover::lift_out_of_solid`]); the spawn lines go to `out`.
 pub fn spawn(scene: &Scene, world: &CollisionWorld, out: &mut String) -> Result<Mover, String> {
-    let Some(start) = scene.player_starts.values().next() else {
-        return Err("the scene has no player start".into());
+    let arrival;
+    let start = match scene.player_starts.values().next() {
+        Some(s) => s,
+        None => match travel_arrival(scene, &std::env::var(TRAVEL_FROM_ENV).unwrap_or_default()) {
+            Some(a) => {
+                arrival = a;
+                &arrival
+            }
+            None => return Err("the scene has no player start".into()),
+        },
     };
     let l = start.pose.location;
     let location = [f64::from(l[0]), f64::from(l[1]), f64::from(l[2])];
@@ -144,6 +152,32 @@ pub fn spawn(scene: &Scene, world: &CollisionWorld, out: &mut String) -> Result<
         }
     }
     Ok(mover)
+}
+
+/// The environment variable a travel sets to the map it left (BL2_MMO fork, `ow-host`'s travel relaunch).
+pub const TRAVEL_FROM_ENV: &str = "OW_TRAVEL_FROM";
+
+/// How far in front of an arrival station the player is placed, along its facing (BL2_MMO fork stand-in).
+const ARRIVAL_AHEAD: f32 = 300.0;
+
+/// A spawn for a map with no player start (BL2_MMO fork; the game's maps entered by travel have none): the placed
+/// level-travel station that leads back to map `from` (what [`TRAVEL_FROM_ENV`] names), else the first level-travel station,
+/// else the first travel station; the player stands [`ARRIVAL_AHEAD`] uu in front of it, facing away from it. A host
+/// stand-in, UNVERIFIED: the game's own arrival point (the station's `TeleportDest`, its offset, and how the travel
+/// names the destination station) is not read.
+pub fn travel_arrival(scene: &Scene, from: &str) -> Option<crate::scene::PlayerStart> {
+    let stations: Vec<&crate::scene::TravelStationPlace> = scene.travel_stations.values().collect();
+    let pick = stations
+        .iter()
+        .find(|s| !from.is_empty() && s.destination_level.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(from)))
+        .or_else(|| stations.iter().find(|s| s.destination_level.is_some()))
+        .or_else(|| stations.first())?;
+    let mut place = pick.station.clone();
+    let yaw = f64::from(place.pose.rotation.yaw) * std::f64::consts::PI / 32768.0;
+    place.pose.location[0] += (ARRIVAL_AHEAD as f64 * yaw.cos()) as f32;
+    place.pose.location[1] += (ARRIVAL_AHEAD as f64 * yaw.sin()) as f32;
+    place.path = format!("{} (arrival in front of a travel station, host stand-in)", place.path);
+    Some(place)
 }
 
 /// The walk's time step: the simulation's fixed step.
@@ -325,4 +359,35 @@ fn walk_text(out: &mut String, r: &WalkReport, dt: f64) {
         r.ticks,
         r.digest.0
     );
+}
+
+#[cfg(test)]
+mod travel_arrival_tests {
+    use super::*;
+    use crate::scene::{ActorPose, ExportKey, PlayerStart, SceneAssets, TravelStationPlace};
+
+    fn station(export: i32, x: f32, destination: Option<&str>) -> (ExportKey, TravelStationPlace) {
+        let pose = ActorPose { location: [x, 0.0, 0.0], rotation: Default::default(), draw_scale: 1.0, draw_scale3d: [1.0; 3] };
+        let place = TravelStationPlace {
+            station: PlayerStart { path: format!("Toy.Station_{export}"), class: "Toy.LevelStation".into(), pose },
+            destination_level: destination.map(str::to_string),
+        };
+        (ExportKey { level: 0, export }, place)
+    }
+
+    /// BL2_MMO fork: the arrival prefers the station leading back to the map left, then a level-travel station, then
+    /// any station, and stands in front of it along its facing (invented names and places).
+    #[test]
+    fn the_arrival_is_the_station_back_to_the_map_left() {
+        let mut scene = Scene::empty("ToyMap", SceneAssets::new("."));
+        assert!(travel_arrival(&scene, "Elsewhere").is_none(), "no station, no arrival");
+        for (k, v) in [station(1, 100.0, None), station(2, 200.0, Some("ToyA")), station(3, 300.0, Some("ToyB"))] {
+            scene.travel_stations.insert(k, v);
+        }
+        let back = travel_arrival(&scene, "toyb").unwrap();
+        assert!(back.path.starts_with("Toy.Station_3"), "{}", back.path);
+        assert_eq!(back.pose.location, [300.0 + ARRIVAL_AHEAD, 0.0, 0.0], "in front, yaw 0 faces +X");
+        assert!(travel_arrival(&scene, "Unknown").unwrap().path.starts_with("Toy.Station_2"), "first level station");
+        assert!(travel_arrival(&scene, "").unwrap().path.starts_with("Toy.Station_2"));
+    }
 }

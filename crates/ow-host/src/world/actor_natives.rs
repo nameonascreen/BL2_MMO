@@ -21,6 +21,9 @@
 //!   `LevelTransitions` (an array of `LevelTransitionData { LevelTransition, TargetLevel }`, the struct whose members
 //!   are the native's two parameters by name), once: a pair already listed is not added again (UNVERIFIED). The level
 //!   travel stations call it from `PostBeginPlay`; mission waypoints toward another level read the list.
+//! - `MissionTracker.RegisterMissionDirector(MissionDirector)` and `UnregisterMissionDirector(MissionDirector)`: the
+//!   director is added to the tracker's `MissionDirectors` (once) or removed from it. The minimap and the mission
+//!   markers read the list (UNVERIFIED: the list's other bookkeeping, if any, is not read).
 //! - `MissionDefinition.CanBeFailed()`: the mission's `bCanBeFailed` (a getter by its name and the field beside it).
 //! - `BehaviorVolume.IsWaterVolume()`: the volume's `bWaterVolume` (the stock `PhysicsVolume` field it inherits), by
 //!   the name. A class without that field keeps the gap (`NotYet`).
@@ -38,6 +41,8 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     ow_combat::hit::bind_fn(vm, "WillowGame.BehaviorVolume.IsWaterVolume", is_water_volume)?;
     ow_combat::hit::bind_fn(vm, "Engine.PrimitiveComponent.GetRootBodyInstance", |_| Ok(Value::Object(None)))?;
     ow_combat::hit::bind_fn(vm, "WillowGame.MissionTracker.RegisterLevelTransition", register_level_transition)?;
+    ow_combat::hit::bind_fn(vm, "WillowGame.MissionTracker.RegisterMissionDirector", |c| director_list(c, true))?;
+    ow_combat::hit::bind_fn(vm, "WillowGame.MissionTracker.UnregisterMissionDirector", |c| director_list(c, false))?;
     ow_combat::hit::bind_fn(vm, "WillowGame.MissionDefinition.CanBeFailed", |c| {
         let Some(me) = c.this else { return Ok(Value::Bool(false)) };
         match read(c.vm, me, "bCanBeFailed") {
@@ -159,6 +164,49 @@ fn register_level_transition(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     };
     if !list.contains(&entry) {
         list.push(entry);
+        c.vm.space.write(me, PropAddr::scalar(p), Value::array(list))?;
+    }
+    Ok(Value::None)
+}
+
+fn director_list(c: &mut NativeCall<'_>, add: bool) -> Result<Value, VmError> {
+    let Some(me) = c.this else { return Ok(Value::None) };
+    let director = c.arg(0)?.clone();
+    if matches!(director, Value::Interface(None) | Value::Object(None) | Value::None) {
+        return Ok(Value::None);
+    }
+    let class = c.vm.space.heap.get(me)?.class;
+    let Some(p) = c.vm.space.prop(class, "MissionDirectors") else {
+        return Err(NotYet::not_read("MissionTracker: a tracker without MissionDirectors", RECORD).into());
+    };
+    let mut list = match c.vm.space.read(me, PropAddr::scalar(p))? {
+        Value::Array(items) => items.as_ref().clone(),
+        _ => Vec::new(),
+    };
+    // As the array's element kind: an interface list holds interface values (the argument may come as an object).
+    let director = match (c.vm.space.classes.decl(p).map(|d| d.kind.clone()), director) {
+        (Some(ow_object::layout::PropKind::Array(inner)), Value::Object(o))
+            if matches!(*inner, ow_object::layout::PropKind::Interface { .. }) =>
+        {
+            Value::Interface(o)
+        }
+        (Some(ow_object::layout::PropKind::Array(inner)), Value::Interface(o))
+            if matches!(*inner, ow_object::layout::PropKind::Object { .. }) =>
+        {
+            Value::Object(o)
+        }
+        (_, d) => d,
+    };
+    let same = |v: &Value| ow_object::value::same_value(v, &director);
+    let before = list.len();
+    if add {
+        if !list.iter().any(same) {
+            list.push(director);
+        }
+    } else {
+        list.retain(|v| !same(v));
+    }
+    if list.len() != before {
         c.vm.space.write(me, PropAddr::scalar(p), Value::array(list))?;
     }
     Ok(Value::None)
