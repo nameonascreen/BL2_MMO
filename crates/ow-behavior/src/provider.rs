@@ -212,6 +212,9 @@ pub struct Variable {
     pub word: i32,
     /// Object variables: the live object an event payload published (not a stock path).
     pub live: Option<ObjRef>,
+    /// BL2_MMO fork (decision 2026-12-06-06): every 4-byte word of the decoded value (empty when not decoded), for the
+    /// math variables, whose value is three words (BEHAVIOR_DATA_DECODE.md, fitted).
+    pub words: Vec<i32>,
 }
 
 /// One behavior of a sequence (`BehaviorData2`).
@@ -586,6 +589,7 @@ fn decode_sequence(
             object: String::new(),
             word: 0,
             live: None,
+            words: Vec::new(),
         });
     }
 
@@ -762,6 +766,12 @@ fn decode_values(vm: &Vm, out: &mut ProviderData) {
                 variable.word =
                     i32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
             }
+            variable.words = (0..size / 4)
+                .map(|k| {
+                    let o = at + 4 * k;
+                    i32::from_le_bytes([bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]])
+                })
+                .collect();
             if variable.var_type == "BVAR_Object" && variable.word != 0 {
                 match tail.data.path_of(variable.word) {
                     Ok(path) => variable.object = path,

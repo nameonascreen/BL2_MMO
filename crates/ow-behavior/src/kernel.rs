@@ -208,6 +208,9 @@ pub struct RunInfo {
     /// Seconds to wait before running again; negative means finished.
     pub wait: f64,
     pub state: Option<Rc<dyn Any>>,
+    /// BL2_MMO fork (decision 2026-12-06-06): a latent run whose links start only when it finishes (the script
+    /// behaviors that ask a wait through their kernel information, as `Behavior_Delay` does), not when it starts.
+    pub links_after_wait: bool,
 }
 
 impl Default for RunInfo {
@@ -217,6 +220,7 @@ impl Default for RunInfo {
             has_linked_outputs: false,
             wait: -1.0,
             state: None,
+            links_after_wait: false,
         }
     }
 }
@@ -1076,6 +1080,90 @@ impl Provider {
         Ok(())
     }
 
+    /// BL2_MMO fork (AI-assisted, Claude Code; decision 2026-12-06-06), with the host's `ScriptBehaviors` switch
+    /// installed: each Input link into a float, int or bool property of the behavior takes the value of its first
+    /// linked variable, before the run, as a linked object variable already does for a context input
+    /// (NATIVE_SKILL_BEHAVIOURS.md section 0.3: "a behavior property that is linked to a behavior variable takes the
+    /// variable's value instead of its own property"). The value ([`Provider::numeric_value`]): a Float, Int or Bool
+    /// variable's decoded word; a BinaryMath variable's two operands and operation (fitted, UNVERIFIED). A variable
+    /// with no value leaves the property as it is. The written property is pushed to `saved` for a failed run. A resumed
+    /// latent run binds nothing (its first run's values stay).
+    fn bind_numeric_inputs(
+        &mut self,
+        vm: &mut Vm,
+        id: BehaviorId,
+        saved: &mut Vec<(PropId, Value)>,
+    ) -> Result<(), BehaviorError> {
+        // A resumed latent run keeps the values its first run bound (a random operand is drawn once per run).
+        if vm.service::<ScriptBehaviors>().is_none() || !self.run.initial_run {
+            return Ok(());
+        }
+        let behavior = self.behavior(id).clone();
+        for link in behavior.variables.iter().filter(|l| l.link_type == "BVARLINK_Input") {
+            let Some(&index) = link.variables.first() else { continue };
+            let class = vm.space.heap.get(behavior.object)?.class;
+            let Some(p) = vm.space.prop(class, &link.property) else { continue };
+            let Some(kind) = vm.space.classes.decl(p).map(|d| d.kind.clone()) else { continue };
+            if !matches!(kind, ow_object::layout::PropKind::Float | ow_object::layout::PropKind::Int | ow_object::layout::PropKind::Bool) {
+                continue;
+            }
+            let Some(x) = self.numeric_value(vm, id.sequence, index, 0) else { continue };
+            let value = match kind {
+                ow_object::layout::PropKind::Float => Value::Float(x),
+                ow_object::layout::PropKind::Int => Value::Int(x as i32),
+                _ => Value::Bool(x != 0.0),
+            };
+            let old = vm.space.read(behavior.object, PropAddr::scalar(p))?.clone();
+            if !saved.iter().any(|(q, _)| *q == p) {
+                saved.push((p, old));
+            }
+            vm.space.write(behavior.object, PropAddr::scalar(p), value)?;
+        }
+        Ok(())
+    }
+
+    /// The number variable `index` of sequence `s` holds (BL2_MMO fork, decision 2026-12-06-06), `None` for a variable
+    /// with no number or a malformed one:
+    /// - `BVAR_Float`: its word as float bits; `BVAR_Int`: the word; `BVAR_Bool`: 1 or 0;
+    /// - `BVAR_BinaryMath`: three words (BEHAVIOR_DATA_DECODE.md, fitted). Words 0 and 1 name the two operand variables
+    ///   by a packed range, read as the count in the low 16 bits and the first index in the high 16 bits (the one
+    ///   use read, the Happy Pig steam vent's `[1, 65537, 2000007]`, names variables 0 and 1, two floats); each
+    ///   operand is its range's first variable, evaluated the same way. Word 2 minus 2000002 is the operation in the
+    ///   `EBinaryMathOperation` order NATIVE_SKILL_BEHAVIOURS.md section 0.3 matched: Add 0, Sub 1, Mul 2, Div 3
+    ///   (0 for a divisor below 1e-8), Pow 4, Rand 5 (uniform between the two, from the engine-seeded generator). A
+    ///   range whose index is outside the sequence, or another code, is `None`. **Fitted and UNVERIFIED.**
+    fn numeric_value(&self, vm: &mut Vm, s: usize, index: usize, depth: u32) -> Option<f32> {
+        if depth > 8 {
+            return None;
+        }
+        let variable = self.data.sequences.get(s)?.variables.get(index)?.clone();
+        match variable.var_type.as_str() {
+            "BVAR_Float" => Some(f32::from_bits(variable.word as u32)),
+            "BVAR_Int" => Some(variable.word as f32),
+            "BVAR_Bool" => Some(if variable.word != 0 { 1.0 } else { 0.0 }),
+            "BVAR_BinaryMath" => {
+                let [w0, w1, code] = variable.words.as_slice() else { return None };
+                let operand = |w: i32| -> Option<usize> {
+                    let count = (w & 0xFFFF) as usize;
+                    let first = ((w as u32) >> 16) as usize;
+                    (count >= 1).then_some(first)
+                };
+                let a = self.numeric_value(vm, s, operand(*w0)?, depth + 1)?;
+                let b = self.numeric_value(vm, s, operand(*w1)?, depth + 1)?;
+                match code - 2_000_002 {
+                    0 => Some(a + b),
+                    1 => Some(a - b),
+                    2 => Some(a * b),
+                    3 => Some(if b.abs() < 1e-8 { 0.0 } else { a / b }),
+                    4 => Some(ow_core::num::pow_f64(f64::from(a), f64::from(b)) as f32),
+                    5 => Some(a + (b - a) * ow_core::rand::frand_f32(vm.rng.engine_seeded())),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
     /// After a failed run: the properties the bind wrote get back the values `saved` holds, last saved first. The
     /// writes put back a value the same slot held a moment before, so they meet the slot's checks; should one fail
     /// all the same, the run's own error is the one returned and the rest are still restored.
@@ -1679,12 +1767,16 @@ impl Provider {
             has_linked_outputs: length > 0,
             wait: -1.0,
             state,
+            links_after_wait: false,
         };
         // The bind writes into the shared behavior definition: whatever fails after the first write (the bind
         // itself, the handler, the description, the clear), the properties it wrote get their earlier values back
         // before the error is returned, so a failed run leaves the definition as it found it.
         let mut saved = Vec::new();
-        let result = match self.bind_context_inputs(vm, id, &mut saved) {
+        let result = match self
+            .bind_context_inputs(vm, id, &mut saved)
+            .and_then(|()| self.bind_numeric_inputs(vm, id, &mut saved))
+        {
             Ok(()) => self.call_handler(vm, handler, id, &event, &class, &name),
             Err(e) => Err(e),
         };
@@ -1697,6 +1789,18 @@ impl Provider {
         };
         let wait = self.run.wait;
         let state = self.run.state.take();
+        let links_after_wait = self.run.links_after_wait;
+        if links_after_wait && kernel_resume_at(self.now, wait).is_some() {
+            // The behavior waits first; its links start when a later run finishes it (decision 2026-12-06-06).
+            self.work.push(Work::Wait {
+                wait,
+                s,
+                b,
+                event: event.clone(),
+                state,
+            });
+            return Ok(());
+        }
         if default_output {
             ids.push(-1);
         }
@@ -1775,6 +1879,26 @@ pub struct ScriptBehaviors(pub DetMap<String, u64>);
 /// native or missing, or for a provider with no consumer. As the project's script-behavior handlers do
 /// (`ow-mission`'s director chain, `ow-skills`' skill behaviors), generalised. UNVERIFIED: the instigator, the other
 /// participant and the kernel information the script may read are zero.
+/// Field `name` of the kernel-information struct value `v` (BL2_MMO fork).
+fn info_field(vm: &Vm, v: &Value, name: &str) -> Option<Value> {
+    let Value::Struct(sv) = v else { return None };
+    let layout = vm.space.classes.struct_layout(sv.ty)?;
+    let (i, _) = layout.fields().find(|(_, d)| vm.space.names.text(d.name).eq_ignore_ascii_case(name))?;
+    sv.fields.get(i as usize).cloned()
+}
+
+/// Sets field `name` of the struct value `v` when it has one (BL2_MMO fork).
+fn set_info_field(vm: &Vm, v: &mut Value, name: &str, new: Value) {
+    let Value::Struct(sv) = v else { return };
+    let Some(layout) = vm.space.classes.struct_layout(sv.ty) else { return };
+    let Some((i, _)) = layout.fields().find(|(_, d)| vm.space.names.text(d.name).eq_ignore_ascii_case(name)) else {
+        return;
+    };
+    if let Some(slot) = Rc::make_mut(sv).fields.get_mut(i as usize) {
+        *slot = new;
+    }
+}
+
 fn script_behavior_fallback(vm: &Vm, class: &str) -> Option<Handler> {
     let switch = vm.service::<ScriptBehaviors>()?;
     let id = vm.space.classes.by_path(class)?;
@@ -1796,26 +1920,56 @@ fn script_behavior_fallback(vm: &Vm, class: &str) -> Option<Handler> {
         let object = p.behavior(b).object;
         let contexts = p.contexts_for(vm, b, consumer).map_err(BehaviorError::Vm)?;
         let params = vm.function(f).map(|d| d.params.clone()).unwrap_or_default();
+        // BL2_MMO fork (decision 2026-12-06-06): the `KernelInfo` argument carries the time this behavior has been
+        // executing (`ExecutionTime`: 0 on its first run, the wait it asked for when it resumes), and its
+        // `NextExecutionDelayTime` after the call is the wait it asks for, which makes it latent as a native handler's
+        // `wait` does (`Behavior_Delay` sets it to `Delay - ExecutionTime`). UNVERIFIED: the runner's own kernel
+        // information is not read beyond these two fields.
+        let resumed_after = if p.run.initial_run {
+            0.0
+        } else {
+            p.run.state.as_ref().and_then(|s| s.downcast_ref::<f64>().copied()).unwrap_or(0.0)
+        };
+        let mut asked: f64 = -1.0;
         let (ran, ids) = crate::kernel::natives::collect(vm, |vm| -> Result<(), ow_vm::error::VmError> {
             for &context in &contexts {
+                let mut info_at = None;
                 let args = params
                     .iter()
-                    .map(|param| {
+                    .enumerate()
+                    .map(|(i, param)| {
                         let n = vm.space.names.text(param.name);
                         if n.eq_ignore_ascii_case("ContextObject") {
                             Value::Object(Some(context))
                         } else if n.eq_ignore_ascii_case("SelfObject") {
                             Value::Object(Some(consumer))
+                        } else if n.eq_ignore_ascii_case("KernelInfo") {
+                            info_at = Some(i);
+                            let mut v = vm.space.classes.zero_value(&param.kind);
+                            set_info_field(vm, &mut v, "ExecutionTime", Value::Float(resumed_after as f32));
+                            v
                         } else {
                             vm.space.classes.zero_value(&param.kind)
                         }
                     })
                     .collect::<Vec<_>>();
-                vm.call(f, Some(object), args)?;
+                let called = vm.call(f, Some(object), args)?;
+                if let Some(i) = info_at
+                    && let Some(info) = called.outs.get(i)
+                    && let Some(Value::Float(next)) = info_field(vm, info, "NextExecutionDelayTime")
+                    && next > 0.0
+                {
+                    asked = asked.max(f64::from(next));
+                }
             }
             Ok(())
         })
         .map_err(BehaviorError::Vm)?;
+        if asked > 0.0 {
+            p.run.wait = asked;
+            p.run.state = Some(Rc::new(resumed_after + asked) as Rc<dyn Any>);
+            p.run.links_after_wait = true;
+        }
         if let Err(e) = ran {
             // A failing script stops its branch as an unsupported class does (the error recorded, nothing raised);
             // what it wrote before failing stays (UNVERIFIED stand-in).
