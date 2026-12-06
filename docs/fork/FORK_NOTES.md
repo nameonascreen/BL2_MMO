@@ -386,7 +386,7 @@ AI-assisted (Claude Code). Decisions 69 and 70.
 
 ## 2026-12-06 (overnight): the behaviors the maps run
 
-AI-assisted (Claude Code). Decisions 2026-12-06-01 to -04.
+AI-assisted (Claude Code). Decisions 2026-12-06-01 to -05.
 
 - **Function value resolvers and fast travel** (01): `ObjectFunctionAttributeValueResolver` calls its function on the
   context (a new `AttrWorld::script_function_value`); stations' `GetIsRegistered` reads the replication info's list.
@@ -397,4 +397,9 @@ AI-assisted (Claude Code). Decisions 2026-12-06-01 to -04.
   Spawned items next need `GetInventoryPartListCollection`, which has no record.
 - **Broadcasts** (04): an event broadcast to a provider whose behavior is running is deferred until it is back in its
   slot, so custom events reach their own consumer.
+- **More behavior natives** (05): the `>>`/`<<` vector-by-rotator operators, special move components, attachment
+  points, an explosion once-per-moment guard, emitter templates, draw scale. Southern Shelf's behavior run has no
+  stops. Frost has an explosion that runs every tick (597 runs in 20 s, with an instance-data switch 1201 times):
+  a wait the script-behavior fallback cannot honour (`NextExecutionDelayTime` outside a kernel thread), left
+  stopped before its damage step on purpose.
 - Every rule above is UNVERIFIED in the running game.
