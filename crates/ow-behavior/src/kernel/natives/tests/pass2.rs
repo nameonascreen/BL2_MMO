@@ -19,6 +19,8 @@ use crate::kernel::natives::pass2::{Record, WAYPOINT};
 struct Answers {
     verdicts: RefCell<DetMap<ObjRef, bool>>,
     complete: RefCell<Vec<ObjRef>>,
+    /// BL2_MMO fork: answers that hold no mission record (every mission NotStarted).
+    nothing_started: std::cell::Cell<bool>,
 }
 
 impl MissionConditionAnswers for Answers {
@@ -33,6 +35,10 @@ impl MissionConditionAnswers for Answers {
 
     fn mission_complete(&self, _vm: &Vm, mission: ObjRef) -> Result<bool, VmError> {
         Ok(self.complete.borrow().contains(&mission))
+    }
+
+    fn may_have_started(&self, _vm: &Vm, _mission: ObjRef) -> Result<bool, VmError> {
+        Ok(!self.nothing_started.get())
     }
 }
 
@@ -842,4 +848,87 @@ fn a_borrowed_service_is_refused_before_any_write() {
     drop(held);
     assert_eq!(counters(&x.t.vm), before, "nothing written");
     assert!(x.links(c).is_empty(), "nothing linked");
+}
+
+// BL2_MMO fork (AI-assisted, Claude Code): the multi-condition stand-in and the unstarted per-instance objective.
+
+/// A multi-condition class on the game's path, with `EnableConditions` and an `Operator` of the enum `EMCL_AND`,
+/// `EMCL_OR`; a multi-condition of `members` with operator `or`.
+fn multi(x: &mut P2, members: &[ObjRef], or: bool) -> ObjRef {
+    let bare = x.t.bare;
+    let names: Vec<_> = ["EMCL_AND", "EMCL_OR"].iter().map(|v| x.t.vm.space.names.intern(v)).collect();
+    let e = match x.t.vm.space.classes.by_path("GearboxFramework.BehaviorSequenceEnableByMultipleConditions") {
+        Some(c) => c,
+        None => {
+            let op = x.t.vm.space.classes.define_enum("GearboxFramework.ToyMultiOperator", names).unwrap();
+            let fields = vec![
+                PropertyDecl::new(
+                    x.t.vm.space.names.intern("EnableConditions"),
+                    PropKind::Array(Box::new(PropKind::Object { class: bare })),
+                ),
+                PropertyDecl::new(x.t.vm.space.names.intern("Operator"), PropKind::Byte { enum_: Some(op) }),
+            ];
+            x.t.vm
+                .space
+                .classes
+                .define("GearboxFramework.BehaviorSequenceEnableByMultipleConditions", None, fields)
+                .unwrap()
+        }
+    };
+    let m = x.t.object(e, "Multi");
+    let list = members.iter().map(|c| Value::Object(Some(*c))).collect::<Vec<_>>();
+    x.set(m, "EnableConditions", Value::Array(Rc::new(list)));
+    x.set(m, "Operator", Value::Byte(u8::from(or)));
+    m
+}
+
+#[test]
+fn a_multi_condition_combines_its_members_and_is_stored_under_each_mission() {
+    for (or, want) in [(false, false), (true, true)] {
+        let mut x = p2(true);
+        let (world, _) = x.world("NM_Standalone", Tracker::Role(true));
+        let (_, h) = x.consumer(world, "Maya");
+        let (m1, m2) = (x.mission(), x.mission());
+        let (a, b) = (x.condition(Some(m1)), x.condition(Some(m2)));
+        x.verdict(a, true);
+        x.verdict(b, false);
+        let multi = multi(&mut x, &[a, b], or);
+        let d = x.definition(OFF.0, OFF.1, multi);
+        x.register(&h, d).unwrap();
+        assert_eq!(x.enabled(&h, d), want, "or {or}");
+        assert_eq!(x.links(multi).len(), 1);
+        assert_eq!(x.stored(m1), vec![multi]);
+        assert_eq!(x.stored(m2), vec![multi]);
+        // A later notification re-evaluates the combined verdict.
+        x.verdict(b, true);
+        let path = x.path(m2);
+        crate::kernel::natives::pass2::reevaluate_conditions(&mut x.t.vm, &path).unwrap();
+        assert!(x.enabled(&h, d), "or {or}: both members true");
+    }
+}
+
+#[test]
+fn a_multi_condition_with_another_member_class_is_not_read() {
+    let mut x = p2(true);
+    let (world, _) = x.world("NM_Standalone", Tracker::Role(true));
+    let (_, h) = x.consumer(world, "Maya");
+    let other = x.t.object(x.plain_gri, "OtherCondition");
+    let multi = multi(&mut x, &[other], false);
+    let d = x.definition(OFF.0, OFF.1, multi);
+    let n = x.refused(&h, d, multi);
+    assert!(n.what.contains("a CustomEnableCondition of class Engine.GameReplicationInfo"), "{n}");
+}
+
+#[test]
+fn a_per_instance_objective_of_an_unstarted_mission_takes_the_verdict() {
+    let mut x = p2(true);
+    x.answers.nothing_started.set(true);
+    let (h, d, c, _) = standard(&mut x, OFF);
+    x.set(c, "bIsObjectiveSpecific", Value::Bool(true));
+    let objective = x.t.object(x.objective, "Objective");
+    x.set(objective, "bRememberItemsWithinObjective", Value::Bool(true));
+    x.set(c, "LinkedObjective", Value::Object(Some(objective)));
+    x.verdict(c, true);
+    x.register(&h, d).unwrap();
+    assert!(x.enabled(&h, d));
 }

@@ -29,6 +29,12 @@ pub trait MissionConditionAnswers {
     fn verdict(&self, vm: &Vm, condition: ObjRef) -> Result<bool, VmError>;
     /// Whether `mission`'s status is Complete (no record: NotStarted, so false). Reads only.
     fn mission_complete(&self, vm: &Vm, mission: ObjRef) -> Result<bool, VmError>;
+    /// BL2_MMO fork (AI-assisted, Claude Code): whether `mission` can be anything but NotStarted in these answers (a
+    /// mission with no record is NotStarted, so every objective of it is NotStarted whatever the per-instance key).
+    /// The default is true (nothing ruled out).
+    fn may_have_started(&self, _vm: &Vm, _mission: ObjRef) -> Result<bool, VmError> {
+        Ok(true)
+    }
 }
 
 /// The VM service: the answers and the kernel-registered conditions by mission, in registration order.

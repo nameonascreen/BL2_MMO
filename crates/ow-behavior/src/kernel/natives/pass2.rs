@@ -51,6 +51,8 @@ use crate::provider;
 pub const RECORD_PASS2: &str = "docs/verification/NATIVE_BEHAVIOR_KERNEL_PASS2.md (section 4)";
 /// The condition class read.
 pub const CONDITION_CLASS: &str = "WillowGame.BehaviorSequenceEnableByMission";
+/// BL2_MMO fork: the multi-condition class (an array of conditions and an operator), read in `ParityMode::Off`.
+pub const MULTI_CLASS: &str = "GearboxFramework.BehaviorSequenceEnableByMultipleConditions";
 /// The tracker's replication-info class.
 const GRI_CLASS: &str = "WillowGame.WillowGameReplicationInfo";
 
@@ -113,6 +115,9 @@ pub(super) enum Step {
         verdict: bool,
         store: bool,
     },
+    /// BL2_MMO fork (`ParityMode::Off`): a multi-condition, linked, stored under each mission its conditions name, the
+    /// combined verdict applied.
+    RegisterAll { missions: Vec<String>, verdict: bool },
 }
 
 /// One conditioned sequence's plan.
@@ -291,12 +296,25 @@ fn tracker(vm: &Vm, consumer: ObjRef) -> Result<(bool, Option<ObjRef>), VmError>
 
 /// The verdict of `condition` and the objective checks before it (preflight steps 7 and 8, and a re-evaluation).
 fn verdict(vm: &Vm, condition: ObjRef) -> Result<bool, VmError> {
+    if vm.parity == ow_core::ParityMode::Off && is_named(vm, condition, MULTI_CLASS)? {
+        return multi_verdict(vm, condition, 0);
+    }
     if let Some(objective) = object(vm, condition, "LinkedObjective")? {
         if !resident(vm, objective)? {
             return Err(not_read(naming(vm, OBJECTIVE_NOT_LOADED, objective)));
         }
         if boolean(vm, objective, "bRememberItemsWithinObjective")? {
-            return Err(not_read(PER_INSTANCE));
+            // BL2_MMO fork (AI-assisted, Claude Code), `ParityMode::Off`: a mission the answers hold no record for is
+            // NotStarted, so its objectives are NotStarted for every instance key; only a mission that may have
+            // started still needs the key. UNVERIFIED in game.
+            let unstarted = vm.parity == ow_core::ParityMode::Off
+                && match (object(vm, condition, "LinkedMission")?, mission_conditions::answers(vm)?) {
+                    (Some(m), Some(a)) => !a.may_have_started(vm, m)?,
+                    _ => false,
+                };
+            if !unstarted {
+                return Err(not_read(PER_INSTANCE));
+            }
         }
     }
     let Some(answers) = mission_conditions::answers(vm)? else {
@@ -366,6 +384,140 @@ fn linked_states(vm: &Vm, condition: ObjRef) -> Result<Vec<bool>, VmError> {
     Ok(out)
 }
 
+/// BL2_MMO fork (AI-assisted, Claude Code), `ParityMode::Off`: the conditions of a multi-condition `m`
+/// (`EnableConditions`), each resident and either a mission condition (its fields declared) or a multi-condition
+/// itself. An empty list, an unloaded member or another class is `NotRead`. UNVERIFIED: the class's natives are not
+/// read; only its two fields are (NATIVE_BEHAVIOR_POPULATION.md section B names it as "an array of conditions plus an
+/// all/any mode").
+fn multi_members(vm: &Vm, m: ObjRef) -> Result<Vec<ObjRef>, VmError> {
+    let list = declared(vm, m, "EnableConditions", "an array of objects", |k| {
+        matches!(k, PropKind::Array(inner) if matches!(**inner, PropKind::Object { .. }))
+    })?;
+    let Value::Array(items) = list else {
+        return Err(script(format!("EnableConditions holds {}", list.kind_name())));
+    };
+    let mut out = Vec::new();
+    for item in items.iter() {
+        let Value::Object(Some(c)) = item else { continue };
+        if !resident(vm, *c)? {
+            return Err(not_read(naming(vm, CONDITION_NOT_LOADED, *c)));
+        }
+        if is_named(vm, *c, CONDITION_CLASS)? {
+            declarations(vm, *c)?;
+        } else if !is_named(vm, *c, MULTI_CLASS)? {
+            return Err(not_read(other_condition(
+                &provider::class_path_of(vm, *c).unwrap_or_default(),
+            )));
+        }
+        out.push(*c);
+    }
+    if out.is_empty() {
+        return Err(not_read(
+            "pass 2 of IntializeBehaviorProviderForConsumer: a multi-condition with no conditions",
+        ));
+    }
+    Ok(out)
+}
+
+/// Whether multi-condition `m`'s `Operator` is the "or" value (by its enum value's name ending in `_OR`); "and"
+/// otherwise when the name ends in `_AND`. Any other declaration is `NotRead`.
+fn multi_is_or(vm: &Vm, m: ObjRef) -> Result<bool, VmError> {
+    let class = vm.space.heap.get(m)?.class;
+    let not = || not_read("pass 2 of IntializeBehaviorProviderForConsumer: a multi-condition Operator not declared with its enum");
+    let p = vm.space.prop(class, "Operator").ok_or_else(not)?;
+    let Some(PropKind::Byte { enum_: Some(e) }) = vm.space.classes.decl(p).map(|d| d.kind.clone()) else {
+        return Err(not());
+    };
+    let Value::Byte(v) = vm.space.read(m, ow_object::ids::PropAddr::scalar(p))?.clone() else {
+        return Err(not());
+    };
+    let name = vm
+        .space
+        .classes
+        .enum_layout(e)
+        .and_then(|l| l.values().get(usize::from(v)).map(|n| vm.space.names.text(*n).to_ascii_uppercase()))
+        .ok_or_else(not)?;
+    if name.ends_with("_OR") {
+        Ok(true)
+    } else if name.ends_with("_AND") {
+        Ok(false)
+    } else {
+        Err(not_read(format!(
+            "pass 2 of IntializeBehaviorProviderForConsumer: a multi-condition Operator {name}"
+        )))
+    }
+}
+
+/// The combined verdict of multi-condition `m`: every member's verdict, "and"-ed or "or"-ed by its `Operator`.
+fn multi_verdict(vm: &Vm, m: ObjRef, depth: u32) -> Result<bool, VmError> {
+    if depth > 8 {
+        return Err(not_read("pass 2 of IntializeBehaviorProviderForConsumer: multi-conditions nested too deep"));
+    }
+    let or = multi_is_or(vm, m)?;
+    let mut result = !or;
+    for c in multi_members(vm, m)? {
+        let v = if is_named(vm, c, MULTI_CLASS)? {
+            multi_verdict(vm, c, depth + 1)?
+        } else {
+            verdict(vm, c)?
+        };
+        if or {
+            result |= v;
+        } else {
+            result &= v;
+        }
+    }
+    Ok(result)
+}
+
+/// The missions the mission conditions under multi-condition `m` name (nested ones included), in order, once each.
+fn multi_missions(vm: &Vm, m: ObjRef, depth: u32, out: &mut Vec<ObjRef>) -> Result<(), VmError> {
+    if depth > 8 {
+        return Err(not_read("pass 2 of IntializeBehaviorProviderForConsumer: multi-conditions nested too deep"));
+    }
+    for c in multi_members(vm, m)? {
+        if is_named(vm, c, MULTI_CLASS)? {
+            multi_missions(vm, c, depth + 1, out)?;
+        } else if let Some(mission) = object(vm, c, "LinkedMission")?
+            && !out.contains(&mission)
+        {
+            out.push(mission);
+        }
+    }
+    Ok(())
+}
+
+/// The plan of one multi-condition sequence (BL2_MMO fork, `ParityMode::Off`), by the mission condition's steps: a
+/// client world, nothing; no tracker, a tracker without authority, or no mission named, linked only; otherwise linked,
+/// stored under each mission and the combined verdict applied. A member's `bInstanced` is not read (its own
+/// registration does not happen here). UNVERIFIED in game.
+fn multi_step(vm: &Vm, condition: ObjRef, world: (bool, Option<ObjRef>)) -> Result<Step, VmError> {
+    let (client, tracker) = world;
+    if client {
+        return Ok(Step::Nothing);
+    }
+    let mut missions = Vec::new();
+    multi_missions(vm, condition, 0, &mut missions)?;
+    let Some(tracker) = tracker else { return Ok(Step::Link) };
+    if !resident(vm, tracker)? {
+        return Err(not_read(TRACKER_NOT_LOADED));
+    }
+    if missions.is_empty() || !is_authority(vm, tracker)? {
+        return Ok(Step::Link);
+    }
+    let verdict = multi_verdict(vm, condition, 0)?;
+    if let Some(cell) = vm.service::<MissionConditions>()
+        && cell.try_borrow_mut().is_err()
+    {
+        return Err(VmError::ServiceBorrowed("MissionConditions"));
+    }
+    let missions = missions
+        .into_iter()
+        .map(|m| mission_key(vm, m))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Step::RegisterAll { missions, verdict })
+}
+
 /// The plan of `definition`'s pass 2 on `consumer` (module documentation), read only. `definition` must be resident
 /// (its raw `BehaviorSequences` are read).
 ///
@@ -397,6 +549,22 @@ pub(super) fn plan(vm: &Vm, consumer: ObjRef, definition: ObjRef) -> Result<Vec<
         // 1, 2, 3.
         if !resident(vm, condition)? {
             return Err(not_read(naming(vm, CONDITION_NOT_LOADED, condition)));
+        }
+        if vm.parity == ow_core::ParityMode::Off && is_named(vm, condition, MULTI_CLASS)? {
+            let w = match world {
+                Some(w) => w,
+                None => {
+                    let w = tracker(vm, consumer)?;
+                    world = Some(w);
+                    w
+                }
+            };
+            out.push(Planned {
+                seq,
+                condition,
+                step: multi_step(vm, condition, w)?,
+            });
+            continue;
         }
         if !is_named(vm, condition, CONDITION_CLASS)? {
             return Err(not_read(other_condition(
@@ -546,6 +714,18 @@ pub(super) fn commit(
                 list.push(record);
             }
         }
+        if let Step::RegisterAll { missions, verdict } = &step.step {
+            react(vm, step.condition, *verdict)?;
+            if let Some(cell) = vm.service::<MissionConditions>() {
+                let mut c = cell
+                    .try_borrow_mut()
+                    .map_err(|_| VmError::ServiceBorrowed("MissionConditions"))?;
+                for mission in missions {
+                    c.store(mission, step.condition);
+                }
+            }
+            continue;
+        }
         let Step::Register {
             mission,
             verdict,
@@ -583,8 +763,10 @@ pub fn reevaluate_conditions(vm: &mut Vm, mission: &str) -> Result<(), VmError> 
             return Err(not_read(naming(vm, CONDITION_NOT_LOADED, condition)));
         }
         let verdict = verdict(vm, condition)?;
-        let known = linked_states(vm, condition)?;
-        waypoint(vm, condition, verdict, &known)?;
+        if !(vm.parity == ow_core::ParityMode::Off && is_named(vm, condition, MULTI_CLASS)?) {
+            let known = linked_states(vm, condition)?;
+            waypoint(vm, condition, verdict, &known)?;
+        }
         react(vm, condition, verdict)?;
     }
     Ok(())
@@ -623,6 +805,34 @@ pub(super) fn preload(vm: &mut Vm, definition: ObjRef) -> Result<(), VmError> {
             continue;
         };
         load(vm, condition);
+        // BL2_MMO fork: a multi-condition's members (and theirs), each loaded with the objects it names.
+        let mut queue = vec![condition];
+        let mut seen = Vec::new();
+        while let Some(c) = queue.pop() {
+            if seen.contains(&c) || seen.len() > 64 {
+                continue;
+            }
+            seen.push(c);
+            load(vm, c);
+            if !resident(vm, c)? {
+                continue;
+            }
+            let class = vm.space.heap.get(c)?.class;
+            for name in ["LinkedMission", "LinkedObjective"] {
+                let Some(p) = vm.space.prop(class, name) else { continue };
+                if let Value::Object(Some(o)) = vm.space.read(c, ow_object::ids::PropAddr::scalar(p))?.clone() {
+                    load(vm, o);
+                }
+            }
+            if let Some(p) = vm.space.prop(class, "EnableConditions")
+                && let Value::Array(items) = vm.space.read(c, ow_object::ids::PropAddr::scalar(p))?.clone()
+            {
+                queue.extend(items.iter().filter_map(|v| match v {
+                    Value::Object(Some(o)) => Some(*o),
+                    _ => None,
+                }));
+            }
+        }
         // A condition still not resident (its load failed, or a stand-in that stays one) is left to the plan's refusal.
         if !resident(vm, condition)? {
             continue;

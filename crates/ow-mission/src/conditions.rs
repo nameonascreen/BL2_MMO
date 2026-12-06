@@ -139,6 +139,12 @@ impl MissionConditionAnswers for BridgeAnswers {
                 == self.mission.path();
         Ok(own && self.mission.status() == Status::Complete)
     }
+
+    /// BL2_MMO fork: only the bridge's own mission has a record.
+    fn may_have_started(&self, vm: &Vm, mission: ObjRef) -> Result<bool, VmError> {
+        Ok(mission == self.mission.definition()
+            || ow_behavior::provider::stock_path(vm, mission).map_err(|e| to_vm(e.into()))? == self.mission.path())
+    }
 }
 
 /// Installs the bridge's answers for `mission` as the VM's mission-condition service (Off; the bridge calls it).
@@ -183,6 +189,10 @@ impl MissionConditionAnswers for NoMissionsStarted {
     }
 
     fn mission_complete(&self, _vm: &Vm, _mission: ObjRef) -> Result<bool, VmError> {
+        Ok(false)
+    }
+
+    fn may_have_started(&self, _vm: &Vm, _mission: ObjRef) -> Result<bool, VmError> {
         Ok(false)
     }
 }
