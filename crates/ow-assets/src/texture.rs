@@ -412,6 +412,27 @@ pub struct TextureAsset {
     pub serialized_mip_count: usize,
     /// The mips with data, in serialized order (records flagged unused or with no decoded bytes are left out).
     pub mips: Vec<TextureMip>,
+    // Lane V0-COLOUR hook (decision `2026-12-06-*-colour-pipeline-*`): the tags the host's colour pipeline
+    // (`ow-host` `colour.rs`) decides a texture's decode space from, as serialized; `None` where the tag is absent
+    // (the class default applies, which this reader does not resolve).
+    /// The export's class name (`Texture2D`, `LightMapTexture2D`, `ShadowMapTexture2D`, `TerrainWeightMapTexture`).
+    pub class: String,
+    /// The `SRGB` tag.
+    pub srgb: Option<bool>,
+    /// The `CompressionSettings` tag's enum value name (`TC_Normalmap`, say).
+    pub compression: Option<String>,
+    /// The `LODGroup` tag's enum value name (`TEXTUREGROUP_WorldNormalMap`, say).
+    pub lod_group: Option<String>,
+}
+
+/// The tags [`texture_properties`] reads.
+#[derive(Default)]
+struct TextureTags {
+    format: String,
+    cache: String,
+    srgb: Option<bool>,
+    compression: Option<String>,
+    lod_group: Option<String>,
 }
 
 /// A serialized mip record before its data is read.
@@ -502,8 +523,8 @@ fn read_mips(
 ) -> Result<TextureAsset, AssetError> {
     let (native_at, object_end) = walk_properties(package, index, property_offset, typer)?;
     let mut r = package.reader();
-    let (format, cache) = texture_properties(package, &mut r, index, property_offset, object_end)?;
-    let format = PixelFormat::parse(&format).ok_or(AssetError::UnsupportedFormat)?;
+    let tags = texture_properties(package, &mut r, index, property_offset, object_end)?;
+    let format = PixelFormat::parse(&tags.format).ok_or(AssetError::UnsupportedFormat)?;
     check(
         class != "TerrainWeightMapTexture" || format == PixelFormat::G8,
         AssetError::TerrainFormat,
@@ -549,9 +570,13 @@ fn read_mips(
     let mut asset = TextureAsset {
         path: package.path_of(index)?,
         format,
-        cache_name: cache,
+        cache_name: tags.cache,
         serialized_mip_count: serialized,
         mips: Vec::new(),
+        class: class.to_string(),
+        srgb: tags.srgb,
+        compression: tags.compression,
+        lod_group: tags.lod_group,
     };
     let tfc = TfcStore::new(tfc_root);
     let mut total_decoded = 0usize;
@@ -612,18 +637,18 @@ pub fn write_texture_png(mip: &TextureMip, output: &Path) -> Result<(), AssetErr
 /// The `Format` (ByteProperty) and `TextureFileCacheName` (NameProperty) tags, read by the C++ importer's own
 /// second walk of the tag stream (C++ `textureProperties`): each tag is skipped by its size, with the struct or enum
 /// name and the bool byte read as the tag header holds them. A later tag of the same name replaces an earlier one.
+/// Lane V0-COLOUR adds the `SRGB` bool and the `CompressionSettings` and `LODGroup` enum names from the same walk.
 fn texture_properties(
     package: &Package,
     r: &mut Reader<'_>,
     index: i32,
     property_offset: usize,
     object_end: usize,
-) -> Result<(String, String), AssetError> {
+) -> Result<TextureTags, AssetError> {
     let object = package.object(index)?;
     r.set_pos(object.offset as usize + property_offset);
     r.set_limit(object_end);
-    let mut format = String::new();
-    let mut cache = String::new();
+    let mut tags = TextureTags::default();
     loop {
         let property = read_name(r, &package.names)?;
         if property == "None" {
@@ -636,24 +661,35 @@ fn texture_properties(
         if ty == "StructProperty" || ty == "ByteProperty" {
             read_name(r, &package.names)?;
         }
+        let mut bool_value = None;
         if ty == "BoolProperty" {
-            r.skip(1)?;
+            bool_value = Some(r.take(1)?[0] != 0);
         }
         let size = size as usize;
         r.require(size)?;
         let end = r.pos() + size;
         r.set_limit(end);
         if property == "Format" && ty == "ByteProperty" {
-            format = read_name(r, &package.names)?;
+            tags.format = read_name(r, &package.names)?;
         }
         if property == "TextureFileCacheName" && ty == "NameProperty" {
-            cache = read_name(r, &package.names)?;
+            tags.cache = read_name(r, &package.names)?;
+        }
+        // Lane V0-COLOUR hook: the colour-space tags (an enum ByteProperty holds a name, as `Format` does).
+        if property == "SRGB" {
+            tags.srgb = bool_value;
+        }
+        if property == "CompressionSettings" && ty == "ByteProperty" && size == 8 {
+            tags.compression = Some(read_name(r, &package.names)?);
+        }
+        if property == "LODGroup" && ty == "ByteProperty" && size == 8 {
+            tags.lod_group = Some(read_name(r, &package.names)?);
         }
         check(r.pos() <= end, AssetError::PropertyPastPayload)?;
         r.set_pos(end);
         r.set_limit(object_end);
     }
-    Ok((format, cache))
+    Ok(tags)
 }
 
 /// The importer's size bound: 1 to 16384 pixels each way and at most 64 Mi pixels (C++ `textureDimensions`).

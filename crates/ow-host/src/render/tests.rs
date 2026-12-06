@@ -716,7 +716,9 @@ fn light_maps_and_shadow_maps_light_the_surface_as_the_fit_says() {
         [255, 255, 255, 255],
         [0, 0, 0, 255],
     ];
-    // No sky, no sun: only what the light map gives, times exposure 1. Linear 128/255 is sRGB 188 on the target.
+    // No sky, no sun: only what the light map gives, times exposure 1. The fixtures are `Texture2D`s with no SRGB
+    // tag, so they decode sRGB as a `LightMapTexture2D` does (lane V0-COLOUR): byte 128 is linear 0.216, and the
+    // target encodes it back to 128. A linear sky or sun of 0.502 is 188 on the target.
     let dark = Lighting {
         sun_direction: [-1.0, 0.0, 0.0],
         sun: [0.0; 3],
@@ -739,16 +741,16 @@ fn light_maps_and_shadow_maps_light_the_surface_as_the_fit_says() {
     };
     // Coefficient 0 at scale 1.
     let px = lit_centre(&device, &queue, light, atlas(1, 2), dark, &colours);
-    assert!(near(px, [188, 188, 188]), "{px:?}");
-    // Coefficient 1 at scale 0.5: linear 0.251, sRGB 137.
+    assert!(near(px, [128, 128, 128]), "{px:?}");
+    // Coefficient 1 at scale 0.5: linear 0.108, sRGB 92.
     light.scales = [[1.0; 3], [0.5; 3]];
     let px = lit_centre(&device, &queue, light, atlas(2, 1), dark, &colours);
-    assert!(near(px, [137, 137, 137]), "{px:?}");
+    assert!(near(px, [92, 92, 92]), "{px:?}");
     // Without the light map (mode none), the same zero sky leaves the surface black.
     light.mode = LightMode::None;
     let px = lit_centre(&device, &queue, light, atlas(1, 1), dark, &colours);
     assert!(near(px, [0, 0, 0]), "{px:?}");
-    // Per-vertex samples: B G R A, coefficient 0 red 128.
+    // Per-vertex samples: B G R A, coefficient 0 red 128, decoded sRGB like the texture light maps (lane V0-COLOUR).
     let vertex = LightingSlot {
         samples: Some(vec![[0, 0, 128, 0, 0, 0, 0, 0]; 3]),
         ..Default::default()
@@ -756,7 +758,7 @@ fn light_maps_and_shadow_maps_light_the_surface_as_the_fit_says() {
     light.mode = LightMode::Vertex;
     light.scales = [[1.0; 3], [1.0; 3]];
     let px = lit_centre(&device, &queue, light, vertex, dark, &colours);
-    assert!(near(px, [188, 0, 0]), "{px:?}");
+    assert!(near(px, [128, 0, 0]), "{px:?}");
     // The sun at full incidence (the triangle faces -X), half strength: a distance-field texel of 255 lets it
     // through, one of 0 shadows it.
     let sunny = Lighting {
