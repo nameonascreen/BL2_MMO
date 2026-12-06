@@ -117,6 +117,9 @@ pub fn register_packs(world: &mut World) -> Result<(), VmError> {
         ow_combat::bleed_natives::enable_headless_no_geometry_teleport(&mut world.vm)?;
     }
     // The fork's counted pawn spawn fallback (`ow_world::fork_spawn`): on in the host.
+    if world.vm.service::<ow_world::world::anim_tree_copy::InheritedFixUps>().is_none() {
+        world.vm.add_service(ow_world::world::anim_tree_copy::InheritedFixUps::default())?;
+    }
     if world.vm.service::<ow_world::fork_spawn::SpawnFallbacks>().is_none() {
         world.vm.add_service(ow_world::fork_spawn::SpawnFallbacks::default())?;
         world.vm.add_service(ow_world::fork_spawn::BuiltBodies::default())?;

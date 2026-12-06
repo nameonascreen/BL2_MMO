@@ -148,10 +148,29 @@ fn float(v: &Value) -> f32 {
     }
 }
 
-/// `node`'s implementation, by its exact class.
+/// `node`'s implementation, by its exact class. BL2_MMO fork (decision 2026-12-05-59): with the host's counter
+/// installed (`anim_tree_copy::InheritedFixUps`), a class outside the table takes its nearest ancestor's entry (the
+/// note: one virtual, inherited where a class does not override it), counted. UNVERIFIED: the class may override.
 fn kind(vm: &Vm, node: ObjRef) -> Result<(Kind, String), VmError> {
-    let path = class_path(vm, class_of(vm, node)?);
-    kind_of(&path).map(|k| (k, path.clone())).ok_or_else(|| not_read(unknown_class(&path)))
+    let class = class_of(vm, node)?;
+    let path = class_path(vm, class);
+    if let Some(k) = kind_of(&path) {
+        return Ok((k, path));
+    }
+    if let Some(counts) = vm.service::<crate::world::anim_tree_copy::InheritedFixUps>() {
+        let mut parent = vm.space.classes.get_layout(class).and_then(|l| l.super_class());
+        while let Some(c) = parent {
+            let ancestor = class_path(vm, c);
+            if let Some(k) = kind_of(&ancestor) {
+                if let Ok(mut counts) = counts.try_borrow_mut() {
+                    *counts.0.entry(format!("{path} (initialisation as {ancestor})")).or_insert(0) += 1;
+                }
+                return Ok((k, path));
+            }
+            parent = vm.space.classes.get_layout(c).and_then(|l| l.super_class());
+        }
+    }
+    Err(not_read(unknown_class(&path)))
 }
 
 /// Whether the implementation runs B (every one but A and D).

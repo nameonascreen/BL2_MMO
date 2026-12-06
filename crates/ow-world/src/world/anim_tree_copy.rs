@@ -98,6 +98,27 @@ pub const CHECKED: [&str; 18] = [
     "WillowGame.WillowAnimNode_ClimbLadder",
     "WillowGame.WillowAnimNode_Condition",
 ];
+/// BL2_MMO fork (decision 2026-12-05-59): the node classes outside [`CHECKED`] whose link fix-up was taken as their
+/// nearest checked ancestor's (a no-op), counted by class. Installed by the fork's host; with it absent (upstream's tests
+/// and CLI), such a class keeps the note's refusal.
+#[derive(Debug, Default)]
+pub struct InheritedFixUps(pub ow_core::DetMap<String, usize>);
+
+impl InheritedFixUps {
+    pub fn lines(&self) -> Vec<String> {
+        self.0
+            .iter()
+            .map(|(k, n)| {
+                if k.contains(" (") {
+                    format!("anim node rule taken from a parent class: {k} x{n}")
+                } else {
+                    format!("anim node rule taken from a parent class: {k} (link fix-up) x{n}")
+                }
+            })
+            .collect()
+    }
+}
+
 /// The aim-offset classes, whose fix-up (NATIVE_ANIM_NODE_INIT.md section 1, lane IMPL-ANIM-NODE-INIT) sets the
 /// copy's `TemplateNode` to its source node and empties the copy's own `Profiles`, when the outers differ.
 pub const AIM_OFFSET_CLASS: &str = "WillowGame.WillowAnimNodeAimOffset";
@@ -435,7 +456,21 @@ pub fn plan_with(vm: &Vm, component: ObjRef, template: ObjRef, owner: EventOwner
             continue;
         }
         if !CHECKED.contains(&path.as_str()) {
-            return Err(not_read(fix_up(&path)));
+            // BL2_MMO fork (decision 2026-12-05-59): with the host's counter installed, a class outside the checked list
+            // that is a child of a checked class takes that class's fix-up (the note: the fix-up is a virtual a class
+            // that does not override inherits; every checked class's does nothing). UNVERIFIED: the child may override.
+            let class = class_of(vm, n)?;
+            let inherited = vm.service::<InheritedFixUps>().is_some()
+                && !is_a(vm, class, "Engine.AnimNodeAimOffset")
+                && CHECKED.iter().any(|c| is_a(vm, class, c));
+            if !inherited {
+                return Err(not_read(fix_up(&path)));
+            }
+            if let Some(cell) = vm.service::<InheritedFixUps>()
+                && let Ok(mut counts) = cell.try_borrow_mut()
+            {
+                *counts.0.entry(path.clone()).or_insert(0) += 1;
+            }
         }
     }
     for &c in &controls {

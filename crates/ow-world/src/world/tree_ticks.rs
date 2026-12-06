@@ -265,6 +265,27 @@ fn additive(vm: &Vm, node: ObjRef, guard: bool) -> Result<bool, VmError> {
     Ok(auto)
 }
 
+/// BL2_MMO fork (decision 2026-12-05-59): the step of `node`'s nearest ancestor in [`EMPTY_STEP`] (`Some(true)`, nothing)
+/// or [`PLAIN_SEQUENCE`] (`Some(false)`, the plain step), counted by class in `anim_tree_copy::InheritedFixUps`; `None`
+/// with no such ancestor or no counter installed.
+fn inherited_step(vm: &Vm, node: ObjRef, path: &str) -> Result<Option<bool>, VmError> {
+    let Some(counts) = vm.service::<crate::world::anim_tree_copy::InheritedFixUps>() else { return Ok(None) };
+    let class = vm.space.heap.get(node)?.class;
+    let mut parent = vm.space.classes.get_layout(class).and_then(|l| l.super_class());
+    while let Some(c) = parent {
+        let ancestor = vm.space.classes.get_layout(c).map(|l| l.path().as_str().to_string()).unwrap_or_default();
+        let empty = EMPTY_STEP.contains(&ancestor.as_str());
+        if empty || PLAIN_SEQUENCE.contains(&ancestor.as_str()) {
+            if let Ok(mut counts) = counts.try_borrow_mut() {
+                *counts.0.entry(format!("{path} (UpdateAnimations step as {ancestor})")).or_insert(0) += 1;
+            }
+            return Ok(Some(empty));
+        }
+        parent = vm.space.classes.get_layout(c).and_then(|l| l.super_class());
+    }
+    Ok(None)
+}
+
 /// The preflight (module documentation): `Ok(None)` with no tree. Reads only.
 pub fn plan(vm: &Vm, component: ObjRef) -> Result<Option<Plan>, VmError> {
     let Some(root) = object(&declared(vm, component, "Animations", Want::Object)?) else {
@@ -285,7 +306,13 @@ pub fn plan(vm: &Vm, component: ObjRef) -> Result<Option<Plan>, VmError> {
         }
         let is_additive = path == ADDITIVE_SEQUENCE;
         if !is_additive && !PLAIN_SEQUENCE.contains(&path.as_str()) {
-            return Err(not_read(per_node_step(&path)));
+            // BL2_MMO fork (decision 2026-12-05-59): with the host's counter installed, a class outside the lists takes
+            // its nearest listed ancestor's step (one virtual, inherited where not overridden), counted. UNVERIFIED.
+            match inherited_step(vm, node, &path)? {
+                Some(true) => continue,
+                Some(false) => {}
+                None => return Err(not_read(per_node_step(&path))),
+            }
         }
         let kept = declared(vm, node, "AnimSeqName", Want::Name)?;
         let sequence = object(&declared(vm, node, "AnimSeq", Want::Object)?);

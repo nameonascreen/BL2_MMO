@@ -328,6 +328,27 @@ fn back_linked(vm: &Vm, component: ObjRef, parent: ObjRef) -> Result<bool, VmErr
 /// `WillowPawn.InitializeRBPhysics()` in Off (module documentation). Every refusal comes before the first write.
 pub fn initialize_rb_physics(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let pawn = c.this.ok_or_else(|| bad(RB, "called without a pawn"))?;
+    // BL2_MMO fork (decision 2026-12-05-59): explicit set-up before the write-free plan, in Off with the fork's host
+    // (its spawn fallback service installed): each `Components` entry the store has not loaded is loaded (an AI pawn's
+    // archetype components, such as its special-move component, come in as handles). A load that fails is left for the
+    // plan's own refusal.
+    if c.vm.parity == ow_core::ParityMode::Off && c.vm.service::<crate::fork_spawn::SpawnFallbacks>().is_some() {
+        let class = c.vm.space.heap.get(pawn)?.class;
+        if let Some(p) = c.vm.space.prop(class, "Components")
+            && let Ok(Value::Array(items)) = c.vm.space.read(pawn, ow_object::ids::PropAddr::scalar(p)).cloned()
+        {
+            for o in items.iter().filter_map(|v| match v {
+                Value::Object(Some(o)) => Some(*o),
+                _ => None,
+            }) {
+                if c.vm.defs.is_unloaded(&c.vm.space, o) {
+                    let _ = c.vm.defs.ensure_loaded(&mut c.vm.space, o);
+                    let log = c.vm.defs.take_log();
+                    c.vm.log.extend(log);
+                }
+            }
+        }
+    }
     let vm: &Vm = c.vm;
     schemas(
         vm,

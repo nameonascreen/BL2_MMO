@@ -558,6 +558,11 @@ fn step(world: &mut World, frame: &mut WorldFrame, dt: f32) {
                     frame.kismet.extend(f.lines());
                 }
             }
+            if let Some(f) = world.vm.service::<ow_world::world::anim_tree_copy::InheritedFixUps>()
+                && let Ok(f) = f.try_borrow()
+            {
+                frame.kismet.extend(f.lines());
+            }
             if let Ok(mut s) = slot.try_borrow_mut() {
                 s.0 = Some(k);
             }
