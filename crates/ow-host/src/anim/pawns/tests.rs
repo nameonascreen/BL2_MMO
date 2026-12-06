@@ -166,6 +166,7 @@ fn wall() -> DrawPlan {
         terrain_layers: Default::default(),
         normals: Default::default(),
         movers: Default::default(), // Lane V2-MOVERS
+        foliage: Default::default(), // Lane V2-FOLIAGE
     }
 }
 

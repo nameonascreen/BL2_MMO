@@ -243,6 +243,8 @@ pub struct MaterialLibrary {
     pub textures: OrderedMap<String, SceneTexture>,
     /// Lane V5-OUTLINE hook: the edge-detection settings and the materials that opt out (`crate::post::outline`).
     pub outline: crate::post::outline::OutlineInputs,
+    /// Lane V2-FOLIAGE hook: foliage flags, wind and cull distances (`crate::foliage`).
+    pub foliage: crate::foliage::FoliageInputs,
 }
 
 impl MaterialLibrary {
@@ -277,6 +279,8 @@ impl MaterialLibrary {
         diffuse_rules::resolve_siblings(&mut library, scene);
         // Lane V5-OUTLINE hook.
         library.outline = crate::post::outline::OutlineInputs::read(defs, space, scene);
+        // Lane V2-FOLIAGE hook, last: it reads the chains read above.
+        library.foliage = crate::foliage::FoliageInputs::read(defs, space, scene, &library);
         library
     }
 
