@@ -242,8 +242,25 @@ pub fn bring_up(
     join_lists(world, levels, report);
     // Every loaded class's interface table resolved now (a set-up step; `CodeIndex::resolve_interfaces` is a load,
     // which the natives that read the tables may not make). The player's classes are loaded first so theirs are too.
-    for path in ["WillowGame.WillowPlayerPawn", "WillowGame.WillowPlayerController", "WillowGame.WillowAIPawn"] {
-        let _ = world.vm.find_class(path);
+    // BL2_MMO fork (decision 2026-12-05-63): `Engine.MaterialInstanceConstant` too, which
+    // `GetInstancedMaterialInstanceConstant` makes objects of and may not load itself.
+    for path in [
+        "WillowGame.WillowPlayerPawn",
+        "WillowGame.WillowPlayerController",
+        "WillowGame.WillowAIPawn",
+        "Engine.MaterialInstanceConstant",
+    ] {
+        if let Err(e) = world.vm.find_class(path) {
+            report.lines.push(format!("bring-up: class {path} not loaded: {e}"));
+        }
+    }
+    // Its class default too (the instance natives require it built).
+    let mic = "Engine.MaterialInstanceConstant";
+    let made = world.vm.defs.class_default(&mut world.vm.space, mic);
+    let log = world.vm.defs.take_log();
+    world.vm.log.extend(log);
+    if let Err(e) = made {
+        report.lines.push(format!("bring-up: the class default of {mic} not built: {e}"));
     }
     {
         let (code, store) = world.vm.defs.code_mut();

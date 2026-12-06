@@ -1149,19 +1149,50 @@ pub struct DefinitionEvents(pub DetMap<String, u64>);
 /// [`definition_on_spawned`]'s rule for event `event` (BL2_MMO fork).
 pub fn definition_event(c: &mut NativeCall<'_>, event: &str) -> Result<Value, VmError> {
     let Some(definition) = c.this else { return Ok(Value::None) };
-    let handle = if c.has(0) { c.arg(0)?.clone() } else { Value::None };
-    let Some(pid) = handle_pid(c.vm, &handle) else { return Ok(Value::None) };
+    // The consumer handle is the first argument that names a kernel process (the item definitions' events pass the
+    // pickup first).
+    let mut handle = Value::None;
+    for i in 0..4 {
+        if !c.has(i) {
+            break;
+        }
+        let v = c.arg(i)?.clone();
+        if handle_pid(c.vm, &v).is_some() {
+            handle = v;
+            break;
+        }
+    }
+    fire_definition_event(c.vm, definition, &handle, event)?;
+    Ok(Value::None)
+}
+
+/// [`definition_event`]'s body on `definition` with the consumer `handle` (BL2_MMO fork): the event `event` fired on
+/// the provider of `definition`'s `BehaviorProviderDefinition` in the handle's kernel process, every slot holding it.
+/// Nothing for a definition with no provider, a handle with no kernel process, or a provider not registered there.
+pub fn fire_definition_event(vm: &mut Vm, definition: ObjRef, handle: &Value, event: &str) -> Result<(), VmError> {
+    let mut c = DefinitionEventCall { vm };
+    c.run(definition, handle, event)
+}
+
+struct DefinitionEventCall<'a> {
+    vm: &'a mut Vm,
+}
+
+impl DefinitionEventCall<'_> {
+    fn run(&mut self, definition: ObjRef, handle: &Value, event: &str) -> Result<(), VmError> {
+    let c = self;
+    let Some(pid) = handle_pid(c.vm, handle) else { return Ok(()) };
     let class = c.vm.space.heap.get(definition)?.class;
-    let Some(p) = c.vm.space.prop(class, "BehaviorProviderDefinition") else { return Ok(Value::None) };
+    let Some(p) = c.vm.space.prop(class, "BehaviorProviderDefinition") else { return Ok(()) };
     let Value::Object(Some(provider_def)) = c.vm.space.read(definition, PropAddr::scalar(p))?.clone() else {
-        return Ok(Value::None);
+        return Ok(());
     };
     let path = stock_path(c.vm, provider_def).map_err(to_vm)?;
     let k = kernel(c.vm)?;
     let slots: Vec<usize> = {
         let k = borrow(&k)?;
         if !matches!(k.owners.get(&pid), Some(Owner::Kernel)) {
-            return Ok(Value::None);
+            return Ok(());
         }
         k.processes
             .get(&pid)
@@ -1197,11 +1228,22 @@ pub fn definition_event(c: &mut NativeCall<'_>, event: &str) -> Result<Value, Vm
             Err(e) => return Err(e),
         }
     }
-    Ok(Value::None)
+    Ok(())
+    }
 }
 
 /// The other definition events [`definition_event`] answers, with their event names (BL2_MMO fork).
-const DEFINITION_EVENTS: [(&str, &str); 6] = [
+const DEFINITION_EVENTS: [(&str, &str); 16] = [
+    ("WillowGame.ItemDefinition.OnCreate", "OnCreate"),
+    ("WillowGame.ItemPartDefinition.OnCreate", "OnCreate"),
+    ("WillowGame.ItemDefinition.OnPickupAssociated", "OnPickupAssociated"),
+    ("WillowGame.ItemPartDefinition.OnPickupAssociated", "OnPickupAssociated"),
+    ("WillowGame.ItemDefinition.OnPickupDisassociated", "OnPickupDisassociated"),
+    ("WillowGame.ItemPartDefinition.OnPickupDisassociated", "OnPickupDisassociated"),
+    ("WillowGame.EquipableItemDefinition.OnEquipped", "OnEquipped"),
+    ("WillowGame.EquipableItemPartDefinition.OnEquipped", "OnEquipped"),
+    ("WillowGame.EquipableItemDefinition.OnUnequipped", "OnUnequipped"),
+    ("WillowGame.EquipableItemPartDefinition.OnUnequipped", "OnUnequipped"),
     ("WillowGame.InteractiveObjectDefinition.OnUsedBy", "OnUsedBy"),
     ("WillowGame.InteractiveObjectDefinition.OnSecondaryUsedBy", "OnSecondaryUsedBy"),
     ("WillowGame.InteractiveObjectDefinition.OnTouch", "OnTouch"),

@@ -179,6 +179,19 @@ fn object(vm: &Vm, o: ObjRef, name: &str, what: &str) -> Result<Option<ObjRef>, 
 pub fn get_material(vm: &Vm, component: ObjRef, index: i32) -> Result<Option<ObjRef>, VmError> {
     resident(vm, component, GET_WHAT)?;
     let (native, named) = native_of(vm, component)?;
+    // BL2_MMO fork (AI-assisted, Claude Code; decision 2026-12-05-63): a static mesh component answers its own
+    // `Materials` entry at the index, else None. The mesh's own section materials live in its native serialization,
+    // which this rule does not resolve to objects, so None stands for "the mesh's own material". UNVERIFIED.
+    // Only in a fork host (its spawn-fallback service installed).
+    if is_one_of(native.as_deref(), &["Engine.StaticMeshComponent"])
+        && vm.service::<ow_world::fork_spawn::SpawnFallbacks>().is_some()
+    {
+        let own = objects(vm, component, "Materials", GET_WHAT)?;
+        let Ok(i) = usize::try_from(index) else {
+            return Ok(None);
+        };
+        return Ok(own.get(i).copied().flatten());
+    }
     if !is_one_of(native.as_deref(), &SKELETAL_COMPONENTS) {
         return Err(NotYet::not_read(get_material_for(&named), RECORD).into());
     }

@@ -50,7 +50,7 @@ pub const KEY: &str = "Actor.SetBase(object,vector,object,name)";
 const PACKAGE: &str = "Engine";
 const WHAT: &str = "Actor.SetBase";
 /// The first native classes whose tables the note read.
-pub const READ_CLASSES: [&str; 8] = [
+pub const READ_CLASSES: [&str; 10] = [
     "Engine.Actor",
     "Engine.Inventory",
     "Engine.Weapon",
@@ -60,6 +60,11 @@ pub const READ_CLASSES: [&str; 8] = [
     "WillowGame.WillowPickup",
     // NATIVE_PAWN_INTERACTION_PROXY.md section 5 (lane IMPL-PAWN-INTERACTION-PROXY): the proxy's table holds Actor's body.
     "WillowGame.PawnInteractionProxy",
+    // BL2_MMO fork (AI-assisted, Claude Code; decision 2026-12-05-63): the item classes between WillowInventory and the
+    // mission item, taken to keep their parent's body, as WillowWeapon's table does. Their tables were not read.
+    // UNVERIFIED.
+    "WillowGame.WillowItem",
+    "WillowGame.WillowMissionItem",
 ];
 pub const NOT_RESOLVED: &str = "SetBase: the class's own implementation is not resolved";
 pub const NOT_LOADED: &str = "SetBase: an object the store has not loaded (a load is a write)";

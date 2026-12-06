@@ -249,6 +249,11 @@ fn layers(vm: &Vm, o: ObjRef) -> Result<Layers, VmError> {
                     Ok(Layers { ai: false, willow: false, pawn: true })
                 }
                 _ if is("Engine.Actor") => Ok(Layers { ai: false, willow: false, pawn: false }),
+                // BL2_MMO fork (AI-assisted, Claude Code; decision 2026-12-05-63): a pickup takes the Actor layer
+                // only; its own table was not read. UNVERIFIED.
+                _ if is("WillowGame.WillowPickup") && vm.service::<crate::fork_spawn::SpawnFallbacks>().is_some() => {
+                    Ok(Layers { ai: false, willow: false, pawn: false })
+                }
                 _ => Err(NotYet::not_read(format!("Actor.SetPhysics: the physics change of {path}"), RECORD).into()),
             };
         }

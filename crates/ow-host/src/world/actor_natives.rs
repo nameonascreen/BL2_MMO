@@ -29,6 +29,22 @@
 //!   answer, and only when it is None and compositing is off falls back to the definition's `NonCompositeStaticMesh` or
 //!   `NonCompositeSkeletalMesh`. A compositing item (the gestalt path, recorded for weapons only) stays `NotYet`; an
 //!   item definition the store has not loaded is loaded first (an explicit set-up, as the body composition's).
+//! - `WillowItem.BuildItemMaterial(Mesh, DefinitionData)` (BL2_MMO fork, decision 2026-12-05-63): None, with no
+//!   material instance made. Its one caller, `WillowItem.InitMeshes`, stores the answer in `ItemMaterial` and sets it
+//!   as the mesh's material 0, so None leaves the mesh's own material, which is what the host draws anyway. The game's
+//!   instance (presumably the definition's material with the item's parameters) is not read. UNVERIFIED.
+//! - `WillowItem.InitUIStats()` (BL2_MMO fork, decision 2026-12-05-63): nothing. It fills the item card's stat lines,
+//!   which the host does not show yet; the lines stay as the item's defaults. UNVERIFIED.
+//! - `WillowInventoryDefinition.GetLocalizedInventoryName()` (BL2_MMO fork, decision 2026-12-05-63): the
+//!   definition's own `ItemName` string when it declares one, else empty. The game's localization lookup is not read;
+//!   the cooked string is the package's (English) text. UNVERIFIED.
+//! - `WillowItem.OnCreate(optional Providers)`, `OnPickupAssociated(Pickup, optional Providers)` and
+//!   `OnPickupDisassociated` (BL2_MMO fork, decision 2026-12-05-63): the event of the native's name fired, with
+//!   the item's `ConsumerHandle`, on each definition its `DefinitionData` names (the item definition and its parts,
+//!   in the struct's field order, each once), through the definition-event rule of decision 61; the
+//!   item and part definitions' natives of those names (and `OnEquipped`/`OnUnequipped`) use the same rule.
+//!   `ClientInitializeFromItemDefinition` registers those definitions' providers before `OnCreate`. The `Providers`
+//!   argument and the pickup are not read (no behavior variable is set from them). UNVERIFIED.
 //! - `StaticMeshComponent.SetStaticMesh(NewMesh, optional bForce)` (stock UE3, no record): `StaticMesh` := `NewMesh`,
 //!   answering true; the same mesh again without `bForce` writes nothing and answers false. The engine's reattach of
 //!   the component (its render and collision state) has no counterpart here: the host draws and collides from the
@@ -59,6 +75,22 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     ow_combat::hit::bind_fn(vm, "WillowGame.MissionTracker.RegisterMissionDirector", |c| director_list(c, true))?;
     ow_combat::hit::bind_fn(vm, "WillowGame.MissionTracker.UnregisterMissionDirector", |c| director_list(c, false))?;
     ow_combat::hit::bind_fn(vm, "WillowGame.WillowItem.BuildCompositeMesh", item_composite_mesh)?;
+    ow_combat::hit::bind_fn(vm, "WillowGame.WillowItem.BuildItemMaterial", |_| Ok(Value::Object(None)))?;
+    ow_combat::hit::bind_fn(vm, "WillowGame.WillowItem.InitUIStats", |_| Ok(Value::None))?;
+    for (path, event) in [
+        ("WillowGame.WillowItem.OnCreate", "OnCreate"),
+        ("WillowGame.WillowItem.OnPickupAssociated", "OnPickupAssociated"),
+        ("WillowGame.WillowItem.OnPickupDisassociated", "OnPickupDisassociated"),
+    ] {
+        ow_combat::hit::bind_fn(vm, path, move |c| item_event(c, event))?;
+    }
+    ow_combat::hit::bind_fn(vm, "Engine.WillowInventoryDefinition.GetLocalizedInventoryName", |c| {
+        let name = c.this.and_then(|me| read(c.vm, me, "ItemName"));
+        Ok(match name {
+            Some(v @ Value::Str(_)) => v,
+            _ => Value::Str(std::rc::Rc::from("")),
+        })
+    })?;
     ow_combat::hit::bind_fn(vm, "WillowGame.WillowGlobals.AddBoundaryTurret", |c| {
         let Some(me) = c.this else { return Ok(Value::None) };
         let turret = c.arg(0)?.clone();
@@ -256,6 +288,24 @@ fn director_list(c: &mut NativeCall<'_>, add: bool) -> Result<Value, VmError> {
     }
     if list.len() != before {
         c.vm.space.write(me, PropAddr::scalar(p), Value::array(list))?;
+    }
+    Ok(Value::None)
+}
+
+fn item_event(c: &mut NativeCall<'_>, event: &str) -> Result<Value, VmError> {
+    let Some(me) = c.this else { return Ok(Value::None) };
+    let Some(handle) = read(c.vm, me, "ConsumerHandle") else { return Ok(Value::None) };
+    let Some(Value::Struct(data)) = read(c.vm, me, "DefinitionData") else { return Ok(Value::None) };
+    let mut seen = Vec::new();
+    for v in data.fields.iter() {
+        if let Value::Object(Some(o)) = v
+            && !seen.contains(o)
+        {
+            seen.push(*o);
+        }
+    }
+    for o in seen {
+        ow_behavior::kernel::natives::fire_definition_event(c.vm, o, &handle, event)?;
     }
     Ok(Value::None)
 }

@@ -649,7 +649,7 @@ fn set_collision(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     const WHAT: &str = "Actor.SetCollision";
     let me = this(c, WHAT)?;
     resident(c.vm, me)?;
-    let (_, cur_col) = read_bool(c.vm, me, "bCollideActors", WHAT)?;
+    let (p_col, cur_col) = read_bool(c.vm, me, "bCollideActors", WHAT)?;
     let (p_block, cur_block) = read_bool(c.vm, me, "bBlockActors", WHAT)?;
     let (p_ignore, cur_ignore) = read_bool(c.vm, me, "bIgnoreEncroachers", WHAT)?;
     let (p_dirty, _) = read_bool(c.vm, me, "bNetDirty", WHAT)?;
@@ -661,7 +661,13 @@ fn set_collision(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     if new_col == cur_col && new_block == cur_block && new_ignore == cur_ignore {
         return Ok(Value::None);
     }
-    if new_col != cur_col {
+    // BL2_MMO fork (AI-assisted, Claude Code; decision 2026-12-05-63): in a fork host (its spawn-fallback service
+    // installed), `bCollideActors` is written like the other two. The host has no collision hash; its touch step reads
+    // `bCollideActors` live each step, so the touches and untouches follow on the next step rather than at once.
+    // UNVERIFIED.
+    let fork = c.vm.parity == ow_core::ParityMode::Off
+        && c.vm.service::<ow_world::fork_spawn::SpawnFallbacks>().is_some();
+    if new_col != cur_col && !fork {
         return Err(NotYet::not_read(
             "Actor.SetCollision: the collision hash and touch updates",
             RECORD,
@@ -678,12 +684,16 @@ fn set_collision(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
             .into());
         }
     };
+    check_write(c.vm, me, p_col, &Value::Bool(new_col), WHAT)?;
     check_write(c.vm, me, p_block, &Value::Bool(new_block), WHAT)?;
     check_write(c.vm, me, p_ignore, &Value::Bool(new_ignore), WHAT)?;
     check_write(c.vm, me, p_dirty, &Value::Bool(true), WHAT)?;
 
     let entry = marks(c.vm);
     let outcome = (|| -> Result<(), VmError> {
+        if new_col != cur_col {
+            c.vm.space.write(me, PropAddr::scalar(p_col), Value::Bool(new_col))?;
+        }
         c.vm.space.write(me, PropAddr::scalar(p_block), Value::Bool(new_block))?;
         c.vm.space.write(me, PropAddr::scalar(p_ignore), Value::Bool(new_ignore))?;
         if let Some(f) = event_fn {
