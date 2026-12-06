@@ -400,6 +400,9 @@ AI-assisted (Claude Code). Decisions 2026-12-06-01 to -05.
 - **More behavior natives** (05): the `>>`/`<<` vector-by-rotator operators, special move components, attachment
   points, an explosion once-per-moment guard, emitter templates, draw scale. Southern Shelf's behavior run has no
   stops. Frost has an explosion that runs every tick (597 runs in 20 s, with an instance-data switch 1201 times):
-  a wait the script-behavior fallback cannot honour (`NextExecutionDelayTime` outside a kernel thread), left
-  stopped before its damage step on purpose.
+  Happy Pig steam vents (`IO_HappyPigSteamVent`), whose `Behavior_Delay` takes its `Delay` input from a
+  `BVAR_BinaryMath` variable (a random 5 to 10 seconds by its two Float operands). The port's variables keep only
+  object values, so the input is not bound, the delay is the behavior's own 0, and the vent loops on its 0.1 s link
+  delay. Left stopped before its damage step on purpose; the fix is numeric variable inputs (and the math variables'
+  fitted 12-byte layout, BEHAVIOR_DATA_DECODE.md).
 - Every rule above is UNVERIFIED in the running game.
