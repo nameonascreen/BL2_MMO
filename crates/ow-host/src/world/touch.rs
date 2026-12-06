@@ -160,11 +160,16 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     // instance-data entry named `Switch` gets `Int` := NewValue, the field the body composition's switch test reads
     // (decision 58's walk). The body composition is not rebuilt (the host draws the placements loaded with the map),
     // and replication is not modelled. No entry of that name: nothing. UNVERIFIED.
-    ow_combat::hit::bind_fn(vm, "WillowGame.WillowInteractiveObject.ChangeInstanceDataSwitch", |c| {
+    for (path, state) in [
+        ("WillowGame.WillowInteractiveObject.ChangeInstanceDataSwitch", "InstanceState"),
+        // The pawn's own key, on its `InstanceDataState` (decision 2026-12-06-02).
+        ("WillowGame.WillowPawn.ChangeInstanceDataSwitch", "InstanceDataState"),
+    ] {
+    ow_combat::hit::bind_fn(vm, path, move |c| {
         let Some(me) = c.this else { return Ok(Value::None) };
         let Value::Name(want) = c.arg(0)?.clone() else { return Ok(Value::None) };
         let value = i32::try_from(byte_arg(c.arg(1)?)).unwrap_or(0);
-        edit_instance_data(c.vm, me, |vm, entry| {
+        edit_instance_data_in(c.vm, me, state, |vm, entry| {
             if struct_field(vm, entry, "Name") != Some(Value::Name(want)) {
                 return false;
             }
@@ -172,38 +177,13 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         })?;
         Ok(Value::None)
     })?;
+    }
     // WillowInteractiveObject.SetInteractionIcon(Icon, UsedType) (no record; decision 2026-12-05-68): the object's
     // `InteractionIconOverride` entry for the use type (primary 0, secondary 1) := Icon, when the field is an array or
     // a static array of objects. The host's use prompt does not show icons yet. UNVERIFIED.
-    ow_combat::hit::bind_fn(vm, "WillowGame.WillowInteractiveObject.SetInteractionIcon", |c| {
-        let Some(me) = c.this else { return Ok(Value::None) };
-        let icon = c.arg(0)?.clone();
-        let index = byte_arg(c.arg(1)?) as usize;
-        let class = c.vm.space.heap.get(me)?.class;
-        let Some(p) = c.vm.space.prop(class, "InteractionIconOverride") else { return Ok(Value::None) };
-        let dim = c.vm.space.classes.decl(p).map(|d| d.array_dim).unwrap_or(1) as usize;
-        if dim > 1 {
-            if index < dim {
-                c.vm.space.write(me, PropAddr::element(p, index as u32), icon)?;
-            }
-            return Ok(Value::None);
-        }
-        match c.vm.space.read(me, PropAddr::scalar(p))?.clone() {
-            Value::Array(list) => {
-                let mut list = list.as_ref().clone();
-                while list.len() <= index {
-                    list.push(Value::Object(None));
-                }
-                list[index] = icon;
-                c.vm.space.write(me, PropAddr::scalar(p), Value::array(list))?;
-            }
-            Value::Object(_) if index == 0 => {
-                c.vm.space.write(me, PropAddr::scalar(p), icon)?;
-            }
-            _ => {}
-        }
-        Ok(Value::None)
-    })?;
+    for path in ["WillowGame.WillowInteractiveObject.SetInteractionIcon", "WillowGame.WillowAIPawn.SetInteractionIcon"] {
+        ow_combat::hit::bind_fn(vm, path, set_interaction_icon)?;
+    }
     // WillowAIPawn.SetUsable(bUsable, Component, UsabilityType) (no record; decision 2026-12-05-68): the pawn's
     // instance-data entry holding the component (`InstanceDataState.Data`) gets `ComponentData.bIsUsable` (primary) or
     // `bIsSecondaryUsable` := bUsable, as `SetUsabilityForComponent` does on interactive objects. With no component, or
@@ -227,6 +207,9 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     // audio yet, so there is no sound manager to register an ambient source with; the answer is None and the sound is
     // not played. UNVERIFIED.
     ow_combat::hit::bind_fn(vm, "Engine.WorldSoundManager.StaticRegisterEventSource", |_| Ok(Value::Object(None)))?;
+    // `WorldSoundManager.StaticPlayWorldAkEvent` (decision 2026-12-06-02): nothing plays (no host audio); the answer
+    // is None.
+    ow_combat::hit::bind_fn(vm, "Engine.WorldSoundManager.StaticPlayWorldAkEvent", |_| Ok(Value::Object(None)))?;
     // WillowPlayerController.PayForUsedObject(UsedObject, UsabilityType) (no record): nothing for an object that costs
     // nothing; one that costs stays `NotYet` (the currency debit is not read). UNVERIFIED.
     ow_combat::hit::bind_fn(vm, "WillowGame.WillowPlayerController.PayForUsedObject", |c| {
@@ -626,6 +609,38 @@ fn volume_planes(vm: &Vm, a: ObjRef) -> Option<Vec<([f64; 3], f64)>> {
         out.push(([0.0; 3], 0.0));
     }
     (!out.is_empty()).then_some(out)
+}
+
+/// `SetInteractionIcon(Icon, UsedType)` on an interactive object or an AI pawn (decision 2026-12-05-68; the pawn
+/// added by 2026-12-06-02): the `InteractionIconOverride` entry for the use type := Icon. UNVERIFIED.
+fn set_interaction_icon(c: &mut ow_vm::api::NativeCall<'_>) -> Result<Value, VmError> {
+        let Some(me) = c.this else { return Ok(Value::None) };
+    let icon = c.arg(0)?.clone();
+    let index = byte_arg(c.arg(1)?) as usize;
+    let class = c.vm.space.heap.get(me)?.class;
+    let Some(p) = c.vm.space.prop(class, "InteractionIconOverride") else { return Ok(Value::None) };
+    let dim = c.vm.space.classes.decl(p).map(|d| d.array_dim).unwrap_or(1) as usize;
+    if dim > 1 {
+        if index < dim {
+            c.vm.space.write(me, PropAddr::element(p, index as u32), icon)?;
+        }
+        return Ok(Value::None);
+    }
+    match c.vm.space.read(me, PropAddr::scalar(p))?.clone() {
+        Value::Array(list) => {
+            let mut list = list.as_ref().clone();
+            while list.len() <= index {
+                list.push(Value::Object(None));
+            }
+            list[index] = icon;
+            c.vm.space.write(me, PropAddr::scalar(p), Value::array(list))?;
+        }
+        Value::Object(_) if index == 0 => {
+            c.vm.space.write(me, PropAddr::scalar(p), icon)?;
+        }
+        _ => {}
+    }
+    Ok(Value::None)
 }
 
 /// Field `n` of struct value `v`, by name.

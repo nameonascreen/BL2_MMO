@@ -120,6 +120,12 @@ pub fn register_packs(world: &mut World) -> Result<(), VmError> {
     if world.vm.service::<ow_world::world::anim_tree_copy::InheritedFixUps>().is_none() {
         world.vm.add_service(ow_world::world::anim_tree_copy::InheritedFixUps::default())?;
     }
+    // BL2_MMO fork (decision 2026-12-06-02): the loot natives (`ItemPool.SpawnBalancedInventoryFromPool` and its
+    // set-up, NATIVE_LOOT.md through `ow_combat::loot`), which upstream binds for its combat run only, so chests and
+    // item spawners can roll their pools. A key another pack bound first keeps its binding (the error is reported).
+    if let Err(e) = ow_combat::loot::enable(&mut world.vm) {
+        world.vm.log.push(format!("bring-up: the loot natives not bound: {e}"));
+    }
     if world.vm.service::<ow_world::fork_spawn::SpawnFallbacks>().is_none() {
         world.vm.add_service(ow_world::fork_spawn::SpawnFallbacks::default())?;
         world.vm.add_service(ow_world::fork_spawn::BuiltBodies::default())?;
@@ -249,6 +255,9 @@ pub fn bring_up(
         "WillowGame.WillowPlayerController",
         "WillowGame.WillowAIPawn",
         "Engine.MaterialInstanceConstant",
+        // The flag expression evaluator's interface test (decision 2026-12-06-02).
+        "GearboxFramework.IRuleEngineOwner",
+        "GearboxFramework.IFlagProvider",
     ] {
         if let Err(e) = world.vm.find_class(path) {
             report.lines.push(format!("bring-up: class {path} not loaded: {e}"));

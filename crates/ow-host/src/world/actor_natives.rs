@@ -81,6 +81,26 @@
 //!   `FastTravelLocations` list, appended once / tested for the definition; a station is registered when its
 //!   `TravelDefinition` is in the list of its world's `GRI`. The `FastTravelLocationsBitfield` the game replicates is
 //!   not kept. UNVERIFIED.
+//! - `Behavior_GFxMovieRegister.AddToRoot(Obj)` / `RemoveFromroot(Obj)` (BL2_MMO fork, decision 2026-12-06-02):
+//!   nothing. By their names and callers they keep the registered movie definition from the garbage collector; the
+//!   port collects no garbage, so every object is kept already. UNVERIFIED.
+//! - Decision 2026-12-06-02, each UNVERIFIED and with no record:
+//!   - `WillowInteractiveObject.GetGameStage()` / `SetGameStage(Stage)`: its own `GameStage` field;
+//!     `GetAwesomeLevel()`: its own `AwesomeLevel` field, else 0;
+//!   - `WillowInventory.Get`/`Set` `GameStage`, `AwesomeLevel` and `ExpLevel`: its own fields of those names (the
+//!     balance work an item's set-up does around them is not read);
+//!   - `Actor.GetWorldBodyLocation()`: the actor's `Location` (the host keeps no world bodies, so the body is taken
+//!     to be at the actor);
+//!   - `BehaviorHelpers.IsBehaviorsV2(KernelInfo)`: false (the port's kernel is the one behavior system the records
+//!     read; the second version's marker is not read);
+//!   - `WillowInteractiveObject.HasAnyMissionsForPlayer()`: false (no mission directives are offered by this host
+//!     yet);
+//!   - `SkelControlBase.SetSkelControlStrength(NewStrength, BlendTime)` (stock UE3): `StrengthTarget` := it,
+//!     `BlendTimeToGo` := the time, and with a time not above 0 `ControlStrength` := it at once;
+//!     `SetSkelControlActive(bActive)` (stock UE3): that with 1 and `BlendInTime`, or 0 and `BlendOutTime`;
+//!   - `MaterialInterface.GetVectorParameterValue(ParameterName, out OutValue)`: the first `VectorParameterValues`
+//!     entry with that `ParameterName` along the instance and its `Parent` chain; true with the value, false
+//!     otherwise (a base material's expressions are not read).
 //! - `StaticMeshComponent.SetStaticMesh(NewMesh, optional bForce)` (stock UE3, no record): `StaticMesh` := `NewMesh`,
 //!   answering true; the same mesh again without `bForce` writes nothing and answers false. The engine's reattach of
 //!   the component (its render and collision state) has no counterpart here: the host draws and collides from the
@@ -117,6 +137,109 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     ow_combat::hit::bind_fn(vm, "Engine.DynamicPylon.RebuildDynamicEdges", |_| Ok(Value::None))?;
     ow_combat::hit::bind_fn(vm, "WillowGame.WillowMind.InitNavigationHandle", |_| Ok(Value::None))?;
     ow_combat::hit::bind_fn(vm, "WillowGame.WillowPawn.ShouldCloak", |_| Ok(Value::Bool(false)))?;
+    ow_combat::hit::bind_fn(vm, "WillowGame.Behavior_GFxMovieRegister.AddToRoot", |_| Ok(Value::None))?;
+    ow_combat::hit::bind_fn(vm, "WillowGame.WillowInteractiveObject.GetGameStage", |c| {
+        let Some(me) = c.this else { return Ok(Value::Int(0)) };
+        Ok(match read(c.vm, me, "GameStage") {
+            Some(v @ Value::Int(_)) => v,
+            _ => Value::Int(0),
+        })
+    })?;
+    ow_combat::hit::bind_fn(vm, "WillowGame.WillowInteractiveObject.SetGameStage", |c| {
+        let Some(me) = c.this else { return Ok(Value::None) };
+        let v = c.arg(0)?.clone();
+        if matches!(v, Value::Int(_)) {
+            write(c.vm, me, "GameStage", v)?;
+        }
+        Ok(Value::None)
+    })?;
+    ow_combat::hit::bind_fn(vm, "GearboxFramework.BehaviorHelpers.IsBehaviorsV2", |_| Ok(Value::Bool(false)))?;
+    for field in ["GameStage", "AwesomeLevel", "ExpLevel"] {
+        ow_combat::hit::bind_fn(vm, &format!("Engine.WillowInventory.Get{field}"), move |c| {
+            let Some(me) = c.this else { return Ok(Value::Int(0)) };
+            Ok(match read(c.vm, me, field) {
+                Some(v @ Value::Int(_)) => v,
+                _ => Value::Int(0),
+            })
+        })?;
+        ow_combat::hit::bind_fn(vm, &format!("Engine.WillowInventory.Set{field}"), move |c| {
+            let Some(me) = c.this else { return Ok(Value::None) };
+            let v = c.arg(0)?.clone();
+            if matches!(v, Value::Int(_)) {
+                write(c.vm, me, field, v)?;
+            }
+            Ok(Value::None)
+        })?;
+    }
+    ow_combat::hit::bind_fn(vm, "WillowGame.WillowInteractiveObject.GetAwesomeLevel", |c| {
+        let Some(me) = c.this else { return Ok(Value::Int(0)) };
+        Ok(match read(c.vm, me, "AwesomeLevel") {
+            Some(v @ Value::Int(_)) => v,
+            _ => Value::Int(0),
+        })
+    })?;
+    ow_combat::hit::bind_fn(vm, "Engine.Actor.GetWorldBodyLocation", |c| {
+        let Some(me) = c.this else { return Ok(Value::None) };
+        Ok(read(c.vm, me, "Location").unwrap_or(Value::None))
+    })?;
+    ow_combat::hit::bind_fn(vm, "WillowGame.WillowInteractiveObject.HasAnyMissionsForPlayer", |_| Ok(Value::Bool(false)))?;
+    ow_combat::hit::bind_fn(vm, "Engine.SkelControlBase.SetSkelControlStrength", |c| {
+        let Some(me) = c.this else { return Ok(Value::None) };
+        let strength = match c.arg(0)? { Value::Float(f) => *f, _ => 0.0 };
+        let time = if c.has(1) { match c.arg(1)? { Value::Float(f) => *f, _ => 0.0 } } else { 0.0 };
+        skel_strength(c.vm, me, strength, time)?;
+        Ok(Value::None)
+    })?;
+    ow_combat::hit::bind_fn(vm, "Engine.SkelControlBase.SetSkelControlActive", |c| {
+        let Some(me) = c.this else { return Ok(Value::None) };
+        let active = matches!(c.arg(0)?, Value::Bool(true));
+        let time = match read(c.vm, me, if active { "BlendInTime" } else { "BlendOutTime" }) {
+            Some(Value::Float(f)) => f,
+            _ => 0.0,
+        };
+        skel_strength(c.vm, me, if active { 1.0 } else { 0.0 }, time)?;
+        Ok(Value::None)
+    })?;
+    ow_combat::hit::bind_fn(vm, "Engine.MaterialInterface.GetVectorParameterValue", |c| {
+        let Some(me) = c.this else { return Ok(Value::Bool(false)) };
+        let Value::Name(want) = c.arg(0)?.clone() else { return Ok(Value::Bool(false)) };
+        let mut cursor = Some(me);
+        let mut steps = 0;
+        while let Some(m) = cursor.filter(|_| steps < 32) {
+            steps += 1;
+            if c.vm.defs.is_unloaded(&c.vm.space, m) {
+                let _ = c.vm.defs.ensure_loaded(&mut c.vm.space, m);
+                let log = c.vm.defs.take_log();
+                c.vm.log.extend(log);
+            }
+            if let Some(Value::Array(list)) = read(c.vm, m, "VectorParameterValues") {
+                for e in list.iter() {
+                    let Value::Struct(sv) = e else { continue };
+                    let Some(layout) = c.vm.space.classes.struct_layout(sv.ty) else { continue };
+                    let get = |n: &str| {
+                        layout
+                            .fields()
+                            .find(|(_, d)| c.vm.space.names.text(d.name).eq_ignore_ascii_case(n))
+                            .and_then(|(i, _)| sv.fields.get(i as usize).cloned())
+                    };
+                    if get("ParameterName") == Some(Value::Name(want)) {
+                        if let Some(v) = get("ParameterValue") {
+                            if c.has(1) {
+                                c.set_out(1, v)?;
+                            }
+                            return Ok(Value::Bool(true));
+                        }
+                    }
+                }
+            }
+            cursor = match read(c.vm, m, "Parent") {
+                Some(Value::Object(p)) => p,
+                _ => None,
+            };
+        }
+        Ok(Value::Bool(false))
+    })?;
+    ow_combat::hit::bind_fn(vm, "WillowGame.Behavior_GFxMovieRegister.RemoveFromroot", |_| Ok(Value::None))?;
     ow_combat::hit::bind_fn(vm, "WillowGame.WillowGameReplicationInfo.AddFastTravelLocation", |c| {
         let (Some(me), Value::Object(Some(def))) = (c.this, c.arg(0)?.clone()) else { return Ok(Value::None) };
         let mut list = match read(c.vm, me, "FastTravelLocations") {
@@ -410,6 +533,15 @@ fn director_list(c: &mut NativeCall<'_>, add: bool) -> Result<Value, VmError> {
         c.vm.space.write(me, PropAddr::scalar(p), Value::array(list))?;
     }
     Ok(Value::None)
+}
+
+fn skel_strength(vm: &mut Vm, me: ObjRef, strength: f32, time: f32) -> Result<(), VmError> {
+    write(vm, me, "StrengthTarget", Value::Float(strength))?;
+    write(vm, me, "BlendTimeToGo", Value::Float(time.max(0.0)))?;
+    if time <= 0.0 {
+        write(vm, me, "ControlStrength", Value::Float(strength))?;
+    }
+    Ok(())
 }
 
 fn station_listed(vm: &Vm, gri: ObjRef, def: ObjRef) -> bool {
