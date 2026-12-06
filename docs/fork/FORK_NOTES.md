@@ -312,3 +312,18 @@ AI-assisted (Claude Code). BL2_MMO fork. Decisions 2026-12-05-53 to 2026-12-05-5
   attachments, `ActorComponent.WorldBodyAttachComponent`. Items and weapons from the save still wait on the maintainer's
   decision about a serial-format reference. Terrain is drawn without its light maps. Every rule above is UNVERIFIED in
   the running game.
+
+## 2026-12-05 (night): touching, using, and leaving a map on foot
+
+AI-assisted (Claude Code). Decisions 59 to 61.
+
+- **Inherited anim-node rules** (59): node classes the port has no rule for take their nearest ancestor's rule in the
+  tree copy, the per-node set-up and the per-tick step.
+- **Small natives** (60): `BuildCompositeMesh` without compositing, `SetStaticMesh`, the boundary turrets and the
+  vehicle combat areas. The menus answer the mouse headless too (`OW_MENU_MOUSE`).
+- **Touch and use** (61): the player's pawn touches trigger cylinders and volumes, and **E uses** the nearest usable
+  thing it touches through the game's own `Use` script. The definitions' `OnUsedBy`/`OnTouch`/`OnEntry` events fire,
+  the "change any sequence" behavior reaches every provider, and behavior classes with no handler run their own
+  script. **Walking up to a level exit and pressing E travels** (headless: Glacial_P to SouthernShelf_P). Paid objects
+  (vending machines, the slot machines) answer "not yet".
+- Bring-up failures unchanged (Sanctuary_P 31, Glacial_P 3). Every rule above is UNVERIFIED in the running game.
