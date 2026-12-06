@@ -142,6 +142,18 @@ pub const NOOPS: &[(&str, Guard, &str)] = &[
         "makes the rigid bodies of the perch's built body (by name); the host keeps no rigid-body physics layer",
     ),
     (
+        "WillowGame.WillowInteractiveObject.ApplyMaxDrawDistanceOverride",
+        Guard::Always,
+        "applies the definition's maximum draw distance to the object's mesh components (by name); the host's renderer \
+         keeps no per-component cull distance (BL2_MMO fork)",
+    ),
+    (
+        "WillowGame.WillowInteractiveObject.InitializeRelevanceDistance",
+        Guard::Standalone,
+        "sets how far away the object stays network-relevant from its definition's distance setting (by name and its \
+         caller); a standalone world replicates nothing (BL2_MMO fork)",
+    ),
+    (
         "WillowGame.TravelStation.UpdateCollideAsEncroacher",
         Guard::Always,
         "updates whether the station moves through the engine's collision as an encroacher (by name); the host's \

@@ -1305,7 +1305,8 @@ pub mod challenges;
 pub mod skill_effects;
 pub mod player_stats;
 pub mod region_stage;
-pub mod actor_collision;
+pub mod actor_natives;
+pub mod intrinsic_props;
 
 #[cfg(test)]
 mod tests;

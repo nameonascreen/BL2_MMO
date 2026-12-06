@@ -1,4 +1,4 @@
-//! Owner: BL2_MMO fork. Two actor collision natives in `ParityMode::Off` that no NATIVE note covers, coded from the
+//! Owner: BL2_MMO fork. Actor, component and station natives in `ParityMode::Off` that no NATIVE note covers, coded from
 //! records nearest them. AI-assisted (Claude Code, BL2_MMO fork). **UNVERIFIED**: neither was read in the executable.
 //!
 //! - `Actor.SetCollisionAndCollisionType(byte CollisionType)`: the interactive objects' `InitializeFromDefinition`
@@ -8,6 +8,15 @@
 //!   actor's `CollisionComponent` (its flags set and cleared, when it is a `PrimitiveComponent`) and to the actor (its
 //!   flags set). That the actor-level native uses the same table is the stand-in. The host's collision is built from
 //!   the placements at load, so these writes change what script reads, not what the pawn collides with.
+//! - `Actor.SetTickGroup(byte NewTickGroup)` (stock UE3, `ETickingGroup`): the actor's `TickGroup` is set to the
+//!   value. The engine also moves the actor between its per-group tick lists; the host ticks its actors in its own
+//!   order and keeps no such lists, so the field is the whole effect here (UNVERIFIED as to any other write).
+//! - `PrimitiveComponent.GetRootBodyInstance()`: None. The host makes no rigid bodies (the `InitializeRBPhys`
+//!   natives are its counted no-ops, `host_noops.rs`), so no component has a root body instance; the answer follows
+//!   from that layer being absent and changes when one is built.
+//! - `TravelStation.GetTravelStationDefinition()` and its `FastTravelStation` and `LevelTravelStation` overrides: the
+//!   station's own `TravelDefinition` (the field each override's class declares), None for a class without one (the
+//!   base, which `ResurrectTravelStation` uses). A getter by its name and the fields beside it.
 //! - `BehaviorVolume.IsWaterVolume()`: the volume's `bWaterVolume` (the stock `PhysicsVolume` field it inherits), by
 //!   the name. A class without that field keeps the gap (`NotYet`).
 
@@ -22,6 +31,30 @@ const RECORD: &str = "docs/fork/FORK_NOTES.md";
 pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     ow_combat::hit::bind_fn(vm, "Engine.Actor.SetCollisionAndCollisionType", set_collision_and_collision_type)?;
     ow_combat::hit::bind_fn(vm, "WillowGame.BehaviorVolume.IsWaterVolume", is_water_volume)?;
+    ow_combat::hit::bind_fn(vm, "Engine.PrimitiveComponent.GetRootBodyInstance", |_| Ok(Value::Object(None)))?;
+    for path in [
+        "WillowGame.TravelStation.GetTravelStationDefinition",
+        "WillowGame.FastTravelStation.GetTravelStationDefinition",
+        "WillowGame.LevelTravelStation.GetTravelStationDefinition",
+    ] {
+        ow_combat::hit::bind_fn(vm, path, |c| {
+            let Some(me) = c.this else { return Ok(Value::Object(None)) };
+            Ok(match read(c.vm, me, "TravelDefinition") {
+                Some(v @ Value::Object(_)) => v,
+                _ => Value::Object(None),
+            })
+        })?;
+    }
+    ow_combat::hit::bind_fn(vm, "Engine.Actor.SetTickGroup", |c| {
+        let Some(me) = c.this else { return Ok(Value::None) };
+        let group = match c.arg(0)? {
+            Value::Byte(b) => *b,
+            Value::Int(i) => u8::try_from(*i).unwrap_or(0),
+            _ => return Ok(Value::None),
+        };
+        write(c.vm, me, "TickGroup", Value::Byte(group))?;
+        Ok(Value::None)
+    })?;
     Ok(())
 }
 

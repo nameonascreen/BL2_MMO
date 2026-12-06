@@ -12,6 +12,7 @@ pub mod api;
 pub mod census;
 pub mod error;
 pub mod interp;
+pub mod intrinsic;
 pub mod latent;
 pub mod mission_conditions;
 pub mod natives_core;

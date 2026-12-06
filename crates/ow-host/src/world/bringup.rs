@@ -150,7 +150,8 @@ pub fn register_packs(world: &mut World) -> Result<(), VmError> {
     super::controller::register(&mut world.vm)?;
     super::pause_ticker::register(&mut world.vm)?;
     super::region_stage::register(&mut world.vm)?;
-    super::actor_collision::register(&mut world.vm)?;
+    super::actor_natives::register(&mut world.vm)?;
+    super::intrinsic_props::register(&mut world.vm)?;
     Ok(())
 }
 

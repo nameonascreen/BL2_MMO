@@ -368,6 +368,9 @@ fn linked_states(vm: &Vm, condition: ObjRef) -> Result<Vec<bool>, VmError> {
 
 /// The plan of `definition`'s pass 2 on `consumer` (module documentation), read only. `definition` must be resident
 /// (its raw `BehaviorSequences` are read).
+///
+/// BL2_MMO fork (AI-assisted, Claude Code), `ParityMode::Off` only: [`preload`] runs first, so a condition (and the
+/// mission and objective it names) the store had not loaded yet is loaded before the plan instead of refusing it.
 pub(super) fn plan(vm: &Vm, consumer: ObjRef, definition: ObjRef) -> Result<Vec<Planned>, VmError> {
     let class = vm.space.heap.get(definition)?.class;
     let sequences = match vm.space.prop(class, "BehaviorSequences") {
@@ -583,6 +586,54 @@ pub fn reevaluate_conditions(vm: &mut Vm, mission: &str) -> Result<(), VmError> 
         let known = linked_states(vm, condition)?;
         waypoint(vm, condition, verdict, &known)?;
         react(vm, condition, verdict)?;
+    }
+    Ok(())
+}
+
+/// BL2_MMO fork (AI-assisted, Claude Code): in `ParityMode::Off`, loads each `CustomEnableCondition` of
+/// `definition`'s sequences, and the `LinkedMission` and `LinkedObjective` it names, through the definition store, so
+/// that [`plan`] (load-free by its record) finds them resident. A load is data coming in, done before the native's
+/// first write of its own; the caller's script may have written before (as it had when the plan refused). An object
+/// whose load fails stays unloaded, and the plan refuses it as before. UNVERIFIED: the game's loader has these
+/// objects in memory with the map; that this is equivalent is the stand-in.
+pub(super) fn preload(vm: &mut Vm, definition: ObjRef) -> Result<(), VmError> {
+    if vm.parity != ow_core::ParityMode::Off {
+        return Ok(());
+    }
+    let load = |vm: &mut Vm, o: ObjRef| {
+        if vm.defs.is_unloaded(&vm.space, o) {
+            let _ = vm.defs.ensure_loaded(&mut vm.space, o);
+        }
+    };
+    load(vm, definition);
+    if !resident(vm, definition)? {
+        return Ok(());
+    }
+    let class = vm.space.heap.get(definition)?.class;
+    let sequences = match vm.space.prop(class, "BehaviorSequences") {
+        Some(p) => match vm.space.read(definition, ow_object::ids::PropAddr::scalar(p))? {
+            Value::Array(items) => items.as_ref().clone(),
+            _ => Vec::new(),
+        },
+        None => Vec::new(),
+    };
+    for item in &sequences {
+        let Some(Value::Object(Some(condition))) = provider::field(&vm.space, item, "CustomEnableCondition").cloned()
+        else {
+            continue;
+        };
+        load(vm, condition);
+        // A condition still not resident (its load failed, or a stand-in that stays one) is left to the plan's refusal.
+        if !resident(vm, condition)? {
+            continue;
+        }
+        for name in ["LinkedMission", "LinkedObjective"] {
+            let class = vm.space.heap.get(condition)?.class;
+            let Some(p) = vm.space.prop(class, name) else { continue };
+            if let Value::Object(Some(o)) = vm.space.read(condition, ow_object::ids::PropAddr::scalar(p))?.clone() {
+                load(vm, o);
+            }
+        }
     }
     Ok(())
 }

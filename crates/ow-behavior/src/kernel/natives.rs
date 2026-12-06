@@ -310,6 +310,8 @@ impl NativePack for Pack {
             bind(vm, FORCE_UNREGISTER, Rc::new(force_unregister))?;
             // WillowWeapon.OnCreate (NATIVE_WEAPON_ON_CREATE.md; lane IMPL-WEAPON-ONCREATE).
             bind(vm, ON_CREATE, Rc::new(on_create))?;
+            // BL2_MMO fork: InteractiveObjectDefinition.OnSpawn, by analogy with OnCreate (UNVERIFIED).
+            bind(vm, "WillowGame.InteractiveObjectDefinition.OnSpawn", Rc::new(interactive_object_on_spawn))?;
             // WillowPawn.InitializeBehaviorProviders (NATIVE_INITIALIZE_BEHAVIOR_PROVIDERS.md; lane
             // IMPL-INITIALIZE-BEHAVIOR-PROVIDERS).
             bind(vm, INITIALIZE_BEHAVIOR_PROVIDERS, Rc::new(pawn_providers::native))?;
@@ -1095,6 +1097,29 @@ fn broadcast_every_provider(vm: &mut Vm, pid: i32, name: &str) -> Result<(), VmE
     Ok(())
 }
 
+/// `InteractiveObjectDefinition.OnSpawn(BehaviorConsumerHandle)` (BL2_MMO fork, AI-assisted Claude Code; Off only).
+/// No record reads this native. It is coded by analogy with [`on_create`]'s record (a definition's native given the
+/// consumer handle, whose whole effect is the kernel's broadcast of one event to every provider of the consumer): the
+/// handle argument's process, when the kernel owns it, gets the event `OnSpawned` (the spawn event name the decoded
+/// behavior data uses, BEHAVIOR_DATA_DECODE.md section 2) on every provider, filter -1, no payload. A handle the
+/// kernel does not hold, or owned elsewhere, fires nothing. **UNVERIFIED** (the event name and the whole rule).
+fn interactive_object_on_spawn(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let handle = if c.has(0) { c.arg(0)?.clone() } else { Value::None };
+    let Some(pid) = handle_pid(c.vm, &handle) else { return Ok(Value::None) };
+    let k = kernel(c.vm)?;
+    let owner = borrow(&k)?.owners.get(&pid).copied();
+    if !matches!(owner, Some(Owner::Kernel)) {
+        return Ok(Value::None);
+    }
+    let marks = |vm: &Vm| (vm.space.heap.committed_writes(), vm.rng.draws(), vm.defs.load_transitions());
+    let before = marks(c.vm);
+    match broadcast_every_provider(c.vm, pid, "OnSpawned") {
+        Ok(()) => Ok(Value::None),
+        Err(VmError::NotYet(n)) if marks(c.vm) != before => Err(n.after_partial_writes().into()),
+        Err(e) => Err(e),
+    }
+}
+
 /// `WillowWeapon.OnCreate(optional array Providers)` in Off (NATIVE_WEAPON_ON_CREATE.md section 4, lane
 /// IMPL-WEAPON-ONCREATE). **UNVERIFIED in the running game.**
 /// 1. a supplied `Providers` array: [`ON_CREATE_PROVIDERS`] (`NotRead`), before anything fires;
@@ -1282,6 +1307,7 @@ fn provider_into(vm: &mut Vm, pid: i32, definition: ObjRef) -> Result<Value, VmE
         if no_sequences(vm, definition)? {
             return Ok(Value::None);
         }
+        pass2::preload(vm, definition)?;
         planned = Some(pass2::plan(vm, consumer, definition)?);
     }
     let mut p = Provider::new(vm, definition).map_err(to_vm)?;
@@ -1290,7 +1316,10 @@ fn provider_into(vm: &mut Vm, pid: i32, definition: ObjRef) -> Result<Value, VmE
     }
     let planned = match planned {
         Some(planned) => planned,
-        None => pass2::plan(vm, consumer, definition)?,
+        None => {
+            pass2::preload(vm, definition)?;
+            pass2::plan(vm, consumer, definition)?
+        }
     };
     let sequence_names: Vec<String> = p.data().sequences.iter().map(|s| s.name.clone()).collect();
     p.set_consumer(Some(consumer));

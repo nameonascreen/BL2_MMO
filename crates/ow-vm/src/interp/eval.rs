@@ -805,7 +805,21 @@ fn instance_place(vm: &mut Vm, f: &mut Frame, reference: i32, ctx: Ctx) -> Resul
     let Some(object) = ctx else {
         return Ok(Place::Temp(Value::None));
     };
-    let decl = decl_at(vm, f.code.package, reference, f.path())?;
+    let decl = match decl_at(vm, f.code.package, reference, f.path()) {
+        Ok(d) => d,
+        // BL2_MMO fork: a property only an intrinsic class declares, answered by a host reader (crate::intrinsic).
+        // The object is often a stand-in that stays one (its class has no script declaration), so no load check.
+        Err(e) if vm.parity == ParityMode::Off && reference < 0 => {
+            let path = vm.defs.packages().get(f.code.package).path_of(reference).ok();
+            if let Some(path) = path
+                && let Some(v) = crate::intrinsic::read(vm, &path, object)?
+            {
+                return Ok(Place::Temp(v));
+            }
+            return Err(e);
+        }
+        Err(e) => return Err(e),
+    };
     if !loaded_for_read(vm, object, f.path())? {
         return Ok(Place::Temp(Value::None));
     }
