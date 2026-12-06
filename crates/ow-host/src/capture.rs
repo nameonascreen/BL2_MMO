@@ -1,0 +1,715 @@
+//! Owner: lane V0-VIEWS (BL2_MMO fork, visual parity plan). Named viewpoints and a headless capture mode:
+//! `ow-host --game <install> --capture <views.toml>` loads the map the file names, draws each of its named viewpoints
+//! offscreen at a fixed resolution and writes one PNG per view, `<out>/<name>.png`. No window is opened and no
+//! wall clock is read, so the same build on the same adapter writes the same bytes twice (the run prints each PNG's
+//! FNV-1a 64 digest so two runs can be compared line by line).
+//!
+//! AI-assisted (Claude Code). Written from the host's own renderer API ([`SceneRenderer`]), not from any listing.
+//!
+//! **What is drawn** is what `ow-host --map NAME --frames N` draws: the scene's draw plan with the packages'
+//! materials, lights and baked lighting ([`DrawPlan::build_lit`]), through [`SceneRenderer`]. The play mode's extra
+//! layers (first-person arms, pawns) are not drawn; a lane that adds a scene feature to the renderer gets it in the
+//! captures with no change here.
+//!
+//! **Frames.** Each view is encoded `frames` times into an offscreen target of the file's size and the last one is
+//! read back ([`SceneRenderer::capture`]). The renderer takes no time input yet, so today the frames before the last
+//! only warm the renderer; a lane that adds anything animated should advance it by [`FRAME_SECONDS`] per frame from 0
+//! at each view's first frame, never by the wall clock, so captures stay deterministic.
+//!
+//! **The views file** is a small TOML subset ([`parse_views`]): top-level `map`, `width`, `height`, `frames`, then one
+//! `[[view]]` table per view with `name`, `position = [x, y, z]` (uu, the map's world space) and either
+//! `look_at = [x, y, z]` or `yaw` and `pitch` in degrees (yaw 0 faces +X and 90 faces +Y; positive pitch looks up),
+//! as the host's fly camera reads them ([`FlyCamera`], vertical field of view [`crate::camera::FOV_DEG`]). Strings
+//! take no escapes; comments start with `#`.
+//!
+//! **Survey.** To help pick positions from the loaded geometry, a run prints the map's placement bounds, its player
+//! starts and travel stations; `OW_CAPTURE_SURVEY=word,word` also lists the drawn placements whose path, mesh or
+//! owner class contains a word (case ignored), with their world translations.
+//!
+//! Status: the capture path is the host's own; nothing here claims the game's look, camera or field of view. A view
+//! file's positions are picked from the host's drawing of the packages' geometry; UNVERIFIED against the running game
+//! (the reference captures are lane V0-DIFF's).
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
+
+use ow_core::units::Rotator;
+use ow_core::{PackageName, ParityMode};
+use ow_defs::DefStore;
+use ow_defs::identity::IdentityPolicy;
+
+use crate::camera::FlyCamera;
+use crate::draw::{DrawPlan, world_affine};
+use crate::executor::block_on;
+use crate::lighting::SceneLights;
+use crate::lightmap::{self, SceneLighting};
+use crate::material::{MaterialLibrary, decode_texture};
+use crate::render::{Lighting, SceneRenderer};
+use crate::scene::{Scene, SceneAssets};
+
+/// The default capture size, physical pixels.
+pub const DEFAULT_SIZE: (u32, u32) = (1280, 720);
+/// The default number of frames encoded per view (the last is read back).
+pub const DEFAULT_FRAMES: u32 = 3;
+/// The fixed time step a capture frame stands for, seconds (for any future animated input; module documentation).
+pub const FRAME_SECONDS: f64 = 1.0 / 30.0;
+/// The largest capture side and frame count a views file may ask for.
+pub const MAX_SIDE: u32 = 8192;
+pub const MAX_FRAMES: u32 = 600;
+/// The target format: 8-bit RGBA with sRGB encoding, as the window's surface asks for (`crate::gpu`).
+pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+/// The default output folder (ignored by git), relative to the working folder.
+pub const DEFAULT_OUT: &str = "local/visual/capture";
+/// Rotator units per degree.
+const UNITS_PER_DEGREE: f64 = 65536.0 / 360.0;
+
+/// One named viewpoint.
+#[derive(Debug, Clone, PartialEq)]
+pub struct View {
+    /// Letters, digits, `_` and `-` only: it names the PNG.
+    pub name: String,
+    /// uu.
+    pub position: [f32; 3],
+    /// Pitch and yaw in rotator units, roll 0.
+    pub rotation: Rotator,
+}
+
+/// A views file.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ViewSet {
+    pub map: Option<String>,
+    pub size: (u32, u32),
+    pub frames: u32,
+    pub views: Vec<View>,
+}
+
+/// One TOML value of the subset.
+#[derive(Debug, Clone, PartialEq)]
+enum Value {
+    Str(String),
+    Num(f64),
+    Array(Vec<f64>),
+}
+
+/// The text before a `#` that is not inside a string.
+fn strip_comment(line: &str) -> &str {
+    let mut in_string = false;
+    for (i, c) in line.char_indices() {
+        match c {
+            '"' => in_string = !in_string,
+            '#' if !in_string => return &line[..i],
+            _ => {}
+        }
+    }
+    line
+}
+
+fn parse_number(text: &str) -> Option<f64> {
+    let t = text.trim().replace('_', "");
+    let ok = !t.is_empty() && t.chars().all(|c| c.is_ascii_digit() || matches!(c, '+' | '-' | '.' | 'e' | 'E'));
+    if !ok {
+        return None;
+    }
+    t.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+fn parse_value(text: &str) -> Result<Value, String> {
+    let t = text.trim();
+    if let Some(rest) = t.strip_prefix('"') {
+        let body = rest.strip_suffix('"').ok_or_else(|| format!("unterminated string {t}"))?;
+        if body.contains('"') || body.contains('\\') {
+            return Err(format!("strings take no quotes or escapes: {t}"));
+        }
+        return Ok(Value::Str(body.to_string()));
+    }
+    if let Some(rest) = t.strip_prefix('[') {
+        let body = rest.strip_suffix(']').ok_or_else(|| format!("unterminated array {t}"))?;
+        let items: Vec<&str> = body.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+        let numbers = items
+            .iter()
+            .map(|s| parse_number(s).ok_or_else(|| format!("arrays hold numbers only, not {s}")))
+            .collect::<Result<Vec<_>, _>>()?;
+        return Ok(Value::Array(numbers));
+    }
+    parse_number(t).map(Value::Num).ok_or_else(|| format!("not a string, number or array: {t}"))
+}
+
+/// The keys of one table, in file order, each once.
+#[derive(Default)]
+struct Table {
+    line: usize,
+    entries: Vec<(String, Value, usize)>,
+}
+
+impl Table {
+    fn take(&mut self, key: &str) -> Option<(Value, usize)> {
+        let i = self.entries.iter().position(|(k, _, _)| k == key)?;
+        let (_, v, line) = self.entries.remove(i);
+        Some((v, line))
+    }
+
+    fn finish(self, what: &str) -> Result<(), String> {
+        match self.entries.first() {
+            Some((k, _, line)) => Err(format!("line {line}: unknown key {k} in {what}")),
+            None => Ok(()),
+        }
+    }
+}
+
+fn whole(v: Value, line: usize, key: &str, max: u32) -> Result<u32, String> {
+    match v {
+        Value::Num(n) if n.fract() == 0.0 && n >= 1.0 && n <= f64::from(max) => Ok(n as u32),
+        _ => Err(format!("line {line}: {key} must be a whole number from 1 to {max}")),
+    }
+}
+
+fn vec3(v: Value, line: usize, key: &str) -> Result<[f32; 3], String> {
+    match v {
+        Value::Array(a) if a.len() == 3 && a.iter().all(|x| x.abs() <= 1.0e7) => {
+            // Checked: finite and within 1e7 uu, so the f64-to-f32 `as` rounds and stays finite.
+            Ok([a[0] as f32, a[1] as f32, a[2] as f32])
+        }
+        _ => Err(format!("line {line}: {key} must be [x, y, z], each within 1e7 uu")),
+    }
+}
+
+fn degrees(v: Value, line: usize, key: &str) -> Result<f64, String> {
+    match v {
+        Value::Num(n) if n.abs() <= 3600.0 => Ok(n),
+        _ => Err(format!("line {line}: {key} must be a number of degrees")),
+    }
+}
+
+fn units(degrees: f64) -> i32 {
+    // Within +-3600 degrees, so within i32 after scaling.
+    (degrees * UNITS_PER_DEGREE).round() as i32
+}
+
+/// The pitch and yaw (rotator units) that face from `from` toward `to`; `None` when they coincide.
+pub fn look_at(from: [f32; 3], to: [f32; 3]) -> Option<Rotator> {
+    let d = [0, 1, 2].map(|k| f64::from(to[k]) - f64::from(from[k]));
+    let horizontal = d[0].hypot(d[1]);
+    if horizontal == 0.0 && d[2] == 0.0 {
+        return None;
+    }
+    let yaw = d[1].atan2(d[0]).to_degrees();
+    let pitch = d[2].atan2(horizontal).to_degrees();
+    Some(Rotator::new(units(pitch), units(yaw), 0))
+}
+
+/// Parses a views file (module documentation). Errors name the line.
+pub fn parse_views(text: &str) -> Result<ViewSet, String> {
+    let mut top = Table::default();
+    let mut views: Vec<Table> = Vec::new();
+    for (index, raw) in text.lines().enumerate() {
+        let line = index + 1;
+        let t = strip_comment(raw).trim();
+        if t.is_empty() {
+            continue;
+        }
+        if t == "[[view]]" {
+            views.push(Table { line, entries: Vec::new() });
+            continue;
+        }
+        if t.starts_with('[') {
+            return Err(format!("line {line}: only [[view]] tables are read, not {t}"));
+        }
+        let (key, value) = t.split_once('=').ok_or_else(|| format!("line {line}: expected key = value"))?;
+        let key = key.trim();
+        if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Err(format!("line {line}: bad key {key:?}"));
+        }
+        let value = parse_value(value).map_err(|e| format!("line {line}: {e}"))?;
+        let table = views.last_mut().unwrap_or(&mut top);
+        if table.entries.iter().any(|(k, _, _)| k == key) {
+            return Err(format!("line {line}: {key} given twice"));
+        }
+        table.entries.push((key.to_string(), value, line));
+    }
+    let map = match top.take("map") {
+        Some((Value::Str(s), _)) if !s.is_empty() => Some(s),
+        Some((_, line)) => return Err(format!("line {line}: map must be a package name string")),
+        None => None,
+    };
+    let mut side = |key: &str, default: u32| match top.take(key) {
+        Some((v, line)) => whole(v, line, key, MAX_SIDE),
+        None => Ok(default),
+    };
+    let size = (side("width", DEFAULT_SIZE.0)?, side("height", DEFAULT_SIZE.1)?);
+    let frames = match top.take("frames") {
+        Some((v, line)) => whole(v, line, "frames", MAX_FRAMES)?,
+        None => DEFAULT_FRAMES,
+    };
+    top.finish("the top level")?;
+    let mut out: Vec<View> = Vec::new();
+    for mut t in views {
+        let at = t.line;
+        let name = match t.take("name") {
+            Some((Value::Str(s), _))
+                if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') =>
+            {
+                s
+            }
+            _ => return Err(format!("line {at}: a view needs a name of letters, digits, _ and - only")),
+        };
+        if out.iter().any(|v| v.name == name) {
+            return Err(format!("line {at}: view {name} given twice"));
+        }
+        let position = match t.take("position") {
+            Some((v, line)) => vec3(v, line, "position")?,
+            None => return Err(format!("line {at}: view {name} needs a position")),
+        };
+        let target = t.take("look_at");
+        let (yaw, pitch) = (t.take("yaw"), t.take("pitch"));
+        let rotation = match (target, yaw, pitch) {
+            (Some((v, line)), None, None) => {
+                let to = vec3(v, line, "look_at")?;
+                look_at(position, to).ok_or_else(|| format!("line {line}: view {name} looks at its own position"))?
+            }
+            (None, Some((y, yl)), p) => {
+                let pitch = match p {
+                    Some((p, pl)) => degrees(p, pl, "pitch")?,
+                    None => 0.0,
+                };
+                Rotator::new(units(pitch), units(degrees(y, yl, "yaw")?), 0)
+            }
+            _ => return Err(format!("line {at}: view {name} needs look_at, or yaw (and pitch), not both")),
+        };
+        t.finish(&format!("view {name}"))?;
+        out.push(View { name, position, rotation });
+    }
+    if out.is_empty() {
+        return Err("the file has no [[view]]".into());
+    }
+    Ok(ViewSet { map, size, frames, views: out })
+}
+
+/// FNV-1a 64 of `bytes`, to compare two runs' PNGs.
+pub fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+// ------------------------------------------------------------------------------------------------ the command line
+
+/// `--capture`'s arguments (parsed by [`parse_args`], hooked from `crate::args`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CaptureArgs {
+    pub game: PathBuf,
+    pub views: PathBuf,
+    /// Replaces the file's `map`.
+    pub map: Option<String>,
+    /// Where the PNGs go ([`DEFAULT_OUT`] when not given).
+    pub out: PathBuf,
+    /// Only these views, when any are given.
+    pub only: Vec<String>,
+}
+
+/// Parses `--game DIR --capture FILE [--map NAME] [--out DIR] [--view NAME]...`; any other flag is refused.
+pub fn parse_args(args: &[OsString]) -> Result<CaptureArgs, String> {
+    let (mut game, mut views, mut map, mut out) = (None, None, None, None);
+    let mut only = Vec::new();
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        let flag = arg.to_str().ok_or_else(|| format!("unknown argument {}", arg.to_string_lossy()))?;
+        let mut value = || {
+            it.next()
+                .and_then(|v| v.to_str())
+                .map(str::to_string)
+                .ok_or_else(|| format!("{flag} needs a value"))
+        };
+        let slot = match flag {
+            "--game" => &mut game,
+            "--capture" => &mut views,
+            "--map" => &mut map,
+            "--out" => &mut out,
+            "--view" => {
+                only.push(value()?);
+                continue;
+            }
+            other => return Err(format!("--capture takes --game, --map, --out and --view only, not {other}")),
+        };
+        if slot.replace(value()?).is_some() {
+            return Err(format!("{flag} given twice"));
+        }
+    }
+    Ok(CaptureArgs {
+        game: PathBuf::from(game.ok_or("--game is required")?),
+        views: PathBuf::from(views.ok_or("--capture needs a views file")?),
+        map,
+        out: PathBuf::from(out.unwrap_or_else(|| DEFAULT_OUT.to_string())),
+        only,
+    })
+}
+
+// --------------------------------------------------------------------------------------------------- the capture
+
+/// Validation errors the device reported, in order.
+type Errors = Arc<Mutex<Vec<String>>>;
+
+/// A device with no window: the preferred adapter, else the software fallback; limits as the window asks for them.
+fn headless_device() -> Result<(wgpu::Device, wgpu::Queue, String, Errors), String> {
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+    let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        ..Default::default()
+    }))
+    .or_else(|_| {
+        block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            force_fallback_adapter: true,
+            ..Default::default()
+        }))
+    })
+    .map_err(|e| format!("no GPU adapter: {e}"))?;
+    let info = adapter.get_info();
+    let name = format!("{} ({:?}, {})", info.name, info.backend, info.driver);
+    let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+        label: Some("ow-host capture"),
+        required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+        ..Default::default()
+    }))
+    .map_err(|e| format!("no device: {e}"))?;
+    let errors: Errors = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&errors);
+    device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+        if let Ok(mut list) = sink.lock() {
+            list.push(e.to_string());
+        }
+    }));
+    Ok((device, queue, name, errors))
+}
+
+fn take_errors(errors: &Errors) -> Vec<String> {
+    errors.lock().map(|mut l| std::mem::take(&mut *l)).unwrap_or_default()
+}
+
+/// A placement's world-space box: its mesh's LOD 0 vertices through its transform; `None` for an undecoded mesh.
+fn world_bounds(scene: &Scene, p: &crate::scene::Placement) -> Option<([f64; 3], [f64; 3])> {
+    let affine = world_affine(&p.pose)?;
+    let crate::scene::MeshStatus::Decoded(mesh) = &scene.meshes.get(&p.mesh)?.status else { return None };
+    let lod = mesh.lods.first()?;
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for v in &lod.vertices {
+        let w = affine.point(v.position.map(f64::from));
+        for k in 0..3 {
+            lo[k] = lo[k].min(w[k]);
+            hi[k] = hi[k].max(w[k]);
+        }
+    }
+    lo[0].is_finite().then_some((lo, hi))
+}
+
+/// Prints the map's placement bounds, player starts and travel stations, and the `OW_CAPTURE_SURVEY` matches.
+fn survey(scene: &Scene) {
+    let mut points: Vec<([f64; 3], usize)> = Vec::new();
+    for (i, p) in scene.placements.values().enumerate() {
+        if p.is_hidden() {
+            continue;
+        }
+        if let Some(a) = world_affine(&p.pose) {
+            points.push((a.translation, i));
+        }
+    }
+    if !points.is_empty() {
+        let axis = |k: usize| {
+            let mut v: Vec<f64> = points.iter().map(|(p, _)| p[k]).collect();
+            v.sort_by(f64::total_cmp);
+            let at = |q: f64| v[((v.len() - 1) as f64 * q).round() as usize];
+            format!("{:.0} / {:.0} / {:.0} / {:.0} / {:.0}", at(0.0), at(0.05), at(0.5), at(0.95), at(1.0))
+        };
+        println!(
+            "capture survey: {} visible placements; translation min / p5 / median / p95 / max: x {}; y {}; z {}",
+            points.len(),
+            axis(0),
+            axis(1),
+            axis(2)
+        );
+    }
+    for s in scene.player_starts.values() {
+        let [x, y, z] = s.pose.location;
+        println!("capture survey: player start {} at [{x:.0}, {y:.0}, {z:.0}] yaw {}", s.path, s.pose.rotation.yaw);
+    }
+    for t in scene.travel_stations.values() {
+        let [x, y, z] = t.station.pose.location;
+        println!(
+            "capture survey: travel station {} at [{x:.0}, {y:.0}, {z:.0}] to {}",
+            t.station.path,
+            t.destination_level.as_deref().unwrap_or("-")
+        );
+    }
+    let Ok(words) = std::env::var("OW_CAPTURE_SURVEY") else { return };
+    let placements: Vec<_> = scene.placements.values().collect();
+    for word in words.split(',').map(str::trim).filter(|w| !w.is_empty()) {
+        let w = word.to_ascii_lowercase();
+        let mut shown = 0;
+        for (t, i) in &points {
+            let p = placements[*i];
+            let hit = [&p.path, &p.mesh, &p.owner_class].iter().any(|s| s.to_ascii_lowercase().contains(&w));
+            if hit {
+                shown += 1;
+                if shown <= 40 {
+                    let bounds = match world_bounds(scene, p) {
+                        Some((lo, hi)) => format!(
+                            "; bounds [{:.0}, {:.0}, {:.0}] to [{:.0}, {:.0}, {:.0}]",
+                            lo[0], lo[1], lo[2], hi[0], hi[1], hi[2]
+                        ),
+                        None => String::new(),
+                    };
+                    println!("capture survey {word}: [{:.0}, {:.0}, {:.0}]{bounds} {} ({})", t[0], t[1], t[2], p.path, p.mesh);
+                }
+            }
+        }
+        println!("capture survey {word}: {shown} visible placements match");
+    }
+}
+
+/// `--capture`: loads the map, draws each view and writes its PNG. Exit 0 when every view asked for was written, 1
+/// when the install, map, device or any view failed, 2 for a bad views file or an unknown `--view`.
+pub fn run(args: &CaptureArgs) -> ExitCode {
+    let text = match std::fs::read_to_string(&args.views) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("ow-host --capture: {}: {e}", args.views.display());
+            return ExitCode::from(2);
+        }
+    };
+    let set = match parse_views(&text) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("ow-host --capture: {}: {e}", args.views.display());
+            return ExitCode::from(2);
+        }
+    };
+    if let Some(missing) = args.only.iter().find(|n| !set.views.iter().any(|v| &v.name == *n)) {
+        eprintln!("ow-host --capture: no view named {missing} in {}", args.views.display());
+        return ExitCode::from(2);
+    }
+    let Some(map) = args.map.clone().or_else(|| set.map.clone()) else {
+        eprintln!("ow-host --capture: the views file names no map and no --map was given");
+        return ExitCode::from(2);
+    };
+    match capture(args, &set, &map) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("ow-host --capture: {e}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
+    let install = crate::find_install(&args.game).map_err(|e| e.to_string())?;
+    let (map, map_file) =
+        crate::movement::sanctuary::resolve_map(&install.cooked, map).map_err(|e| e.to_string())?;
+    let name = PackageName::parse(&map).map_err(|_| format!("{map:?} is not a package name"))?;
+    // As `--map` reads it: ParityMode::Off, the materials, lights and baked lighting, then the lit plan.
+    let mut defs = DefStore::open(install.cooked.clone(), IdentityPolicy::FirstInScanOrder, ParityMode::Off)
+        .map_err(|e| e.to_string())?;
+    let mut space = ow_object::heap::ObjectSpace::new();
+    let assets = SceneAssets::new(install.cooked.clone());
+    let scene = Scene::load_at(&mut defs, &mut space, &assets, &name, map_file.as_deref())
+        .map_err(|e| format!("loading {map}: {e}"))?;
+    let library = MaterialLibrary::read(&mut defs, &mut space, &scene);
+    let lights = SceneLights::read(&mut defs, &mut space, &scene);
+    let baked = SceneLighting::read(&defs, &scene, lights.sun.as_ref().and_then(|s| s.light_guid));
+    let plan = DrawPlan::build_lit(&scene, Some(&library), Some(&baked));
+    let lighting = Lighting::from_scene(&lights);
+    println!(
+        "capture {map}: {} placements, {} drawn, {} batches; {} views at {}x{}, {} frames each",
+        plan.stats.placements,
+        plan.stats.drawn,
+        plan.batches.len(),
+        set.views.len(),
+        set.size.0,
+        set.size.1,
+        set.frames
+    );
+    survey(&scene);
+    let (device, queue, adapter, errors) = headless_device()?;
+    println!("capture adapter: {adapter}");
+    let mut source = |path: &str| {
+        if path.starts_with(lightmap::KEY_PREFIX) {
+            baked.decode(&defs, &scene, path)
+        } else {
+            decode_texture(&defs, &scene, &library, path)
+        }
+    };
+    let mut renderer = SceneRenderer::new(&device, &queue, FORMAT, &plan, lighting, &mut source)?;
+    let u = renderer.upload;
+    println!(
+        "capture upload: {} meshes, {} textures ({} failed), {} materials grey, {} lighting slots",
+        u.meshes, u.textures, u.textures_failed, u.grey_materials, u.lightings
+    );
+    if let Some(e) = take_errors(&errors).first() {
+        return Err(format!("the device reported an error during upload: {e}"));
+    }
+    std::fs::create_dir_all(&args.out).map_err(|e| format!("{}: {e}", args.out.display()))?;
+    let (width, height) = set.size;
+    // The target the frames before the last are drawn into (the last is drawn by `capture` into its own).
+    let scratch = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("capture warm-up"),
+        size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let scratch_view = scratch.create_view(&Default::default());
+    let mut written = 0usize;
+    for view in set.views.iter().filter(|v| args.only.is_empty() || args.only.contains(&v.name)) {
+        let camera = FlyCamera::at(view.position, view.rotation);
+        let view_proj = camera
+            .view_projection(width, height)
+            .ok_or_else(|| format!("view {}: the boundary refused its position", view.name))?;
+        let eye = camera.position;
+        for _ in 1..set.frames {
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("warm-up") });
+            renderer.encode(&device, &queue, &mut encoder, &scratch_view, set.size, &view_proj, eye);
+            queue.submit([encoder.finish()]);
+        }
+        let rgba = renderer.capture(&device, &queue, set.size, &view_proj, eye)?;
+        if let Some(e) = take_errors(&errors).first() {
+            return Err(format!("view {}: the device reported an error: {e}", view.name));
+        }
+        let png = ow_assets::png::encode(width, height, &rgba).map_err(|e| e.to_string())?;
+        let path: PathBuf = args.out.join(format!("{}.png", view.name));
+        std::fs::write(&path, &png).map_err(|e| format!("{}: {e}", path.display()))?;
+        let r = camera.rotation();
+        println!(
+            "capture view {}: [{:.0}, {:.0}, {:.0}] pitch {} yaw {}; {} bytes, fnv1a64 {:016x}, {}",
+            view.name,
+            view.position[0],
+            view.position[1],
+            view.position[2],
+            r.pitch,
+            r.yaw,
+            png.len(),
+            fnv1a64(&png),
+            path.display()
+        );
+        written += 1;
+    }
+    println!("capture: {written} views written to {}", args.out.display());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FILE: &str = r#"
+# An invented views file.
+map = "Test_P"   # trailing comment
+width = 320
+height = 200
+frames = 2
+
+[[view]]
+name = "a-one"
+position = [10, -20.5, 3e2]
+yaw = 90
+pitch = -10
+
+[[view]]
+name = "b_two"   # "quoted # not a comment" is not used here
+position = [0, 0, 0]
+look_at = [100, 0, 100]
+"#;
+
+    #[test]
+    fn a_views_file_reads_its_settings_and_views() {
+        let set = parse_views(FILE).unwrap();
+        assert_eq!(set.map.as_deref(), Some("Test_P"));
+        assert_eq!((set.size, set.frames), ((320, 200), 2));
+        assert_eq!(set.views.len(), 2);
+        assert_eq!(set.views[0].name, "a-one");
+        assert_eq!(set.views[0].position, [10.0, -20.5, 300.0]);
+        // 90 degrees is a quarter turn; -10 degrees rounds to -1820 units.
+        assert_eq!(set.views[0].rotation, Rotator::new(-1820, 16384, 0));
+        // Up 45 degrees along +X.
+        assert_eq!(set.views[1].rotation, Rotator::new(8192, 0, 0));
+    }
+
+    #[test]
+    fn defaults_apply_when_the_top_level_is_empty() {
+        let set = parse_views("[[view]]\nname = \"v\"\nposition = [1, 2, 3]\nyaw = 0\n").unwrap();
+        assert_eq!((set.map, set.size, set.frames), (None, DEFAULT_SIZE, DEFAULT_FRAMES));
+        assert_eq!(set.views[0].rotation, Rotator::new(0, 0, 0));
+    }
+
+    #[test]
+    fn bad_files_are_refused_with_their_line() {
+        let refused = |text: &str, needle: &str| {
+            let e = parse_views(text).unwrap_err();
+            assert!(e.contains(needle), "{e:?} should mention {needle:?}");
+        };
+        refused("", "no [[view]]");
+        refused("colour = 1\n[[view]]\nname=\"v\"\nposition=[0,0,0]\nyaw=0\n", "unknown key colour");
+        refused("[[view]]\nname = \"v\"\nposition = [0, 0]\nyaw = 0\n", "line 3: position");
+        refused("[[view]]\nname = \"v\"\nposition = [0, 0, 0]\n", "needs look_at");
+        refused("[[view]]\nname = \"v\"\nposition = [0,0,0]\nyaw = 0\nlook_at = [1,0,0]\n", "not both");
+        refused("[[view]]\nname = \"v\"\nposition = [0,0,0]\nlook_at = [0,0,0]\n", "own position");
+        refused("[[view]]\nname = \"a/b\"\nposition = [0,0,0]\nyaw = 0\n", "name of letters");
+        refused("[[view]]\nname = \"v\"\nposition = [0,0,0]\nyaw = 0\n[[view]]\nname = \"v\"\nposition = [0,0,0]\nyaw = 0\n", "given twice");
+        refused("width = 0\n[[view]]\nname = \"v\"\nposition = [0,0,0]\nyaw = 0\n", "line 1: width");
+        refused("frames = 1.5\n[[view]]\nname = \"v\"\nposition = [0,0,0]\nyaw = 0\n", "frames");
+        refused("[table]\n", "only [[view]]");
+        refused("map = \"a\\\"b\"\n", "no quotes or escapes");
+        refused("[[view]]\nname = \"v\"\nposition = [0,0,1e9]\nyaw = 0\n", "within 1e7");
+    }
+
+    #[test]
+    fn look_at_turns_toward_each_axis() {
+        assert_eq!(look_at([0.0; 3], [0.0, 5.0, 0.0]), Some(Rotator::new(0, 16384, 0)));
+        assert_eq!(look_at([0.0; 3], [-5.0, 0.0, 0.0]), Some(Rotator::new(0, 32768, 0)));
+        assert_eq!(look_at([0.0; 3], [5.0, 0.0, -5.0]), Some(Rotator::new(-8192, 0, 0)));
+        assert_eq!(look_at([1.0; 3], [1.0; 3]), None);
+    }
+
+    #[test]
+    fn capture_arguments_parse_and_refuse_others() {
+        let os = |a: &[&str]| a.iter().map(OsString::from).collect::<Vec<_>>();
+        let a = parse_args(&os(&["--game", "G", "--capture", "v.toml", "--view", "x", "--view", "y"])).unwrap();
+        assert_eq!(a.game, PathBuf::from("G"));
+        assert_eq!(a.views, PathBuf::from("v.toml"));
+        assert_eq!(a.out, PathBuf::from(DEFAULT_OUT));
+        assert_eq!(a.only, vec!["x".to_string(), "y".to_string()]);
+        assert!(parse_args(&os(&["--game", "G", "--capture", "v", "--play"])).is_err());
+        assert!(parse_args(&os(&["--capture", "v"])).is_err());
+        assert!(parse_args(&os(&["--game", "G", "--capture", "v", "--out", "a", "--out", "b"])).is_err());
+    }
+
+    #[test]
+    fn the_digest_is_fnv1a_64() {
+        // The published FNV-1a 64 test values for "" and "a".
+        assert_eq!(fnv1a64(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a64(b"a"), 0xaf63_dc4c_8601_ec8c);
+    }
+
+    /// Drawn on an invented scene, offscreen: the same plan captured twice gives the same bytes. Needs an adapter,
+    /// so ignored in the ordinary run, as `render::tests` are.
+    #[test]
+    #[ignore]
+    fn an_empty_plan_captures_the_same_bytes_twice() {
+        let Ok((device, queue, _, errors)) = headless_device() else { return };
+        let plan = DrawPlan::build(&Scene::empty("Test_P", SceneAssets::new(PathBuf::new())));
+        let mut none = |_: &str| -> Result<ow_assets::texture::TextureAsset, String> { Err("none".into()) };
+        let mut r = SceneRenderer::new(&device, &queue, FORMAT, &plan, Lighting::viewer(), &mut none).unwrap();
+        let cam = FlyCamera::at([0.0; 3], Rotator::default());
+        let vp = cam.view_projection(64, 32).unwrap();
+        let a = r.capture(&device, &queue, (64, 32), &vp, cam.position).unwrap();
+        let b = r.capture(&device, &queue, (64, 32), &vp, cam.position).unwrap();
+        assert_eq!(a, b);
+        assert_eq!(a.len(), 64 * 32 * 4);
+        assert!(take_errors(&errors).is_empty());
+    }
+}

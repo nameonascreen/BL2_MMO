@@ -1,0 +1,73 @@
+# Named viewpoints of Sanctuary_P for `ow-host --capture` (lane V0-VIEWS; format in crates/ow-host/src/capture.rs).
+# AI-assisted (Claude Code). BL2_MMO fork.
+#
+# Positions are uu in the map's world space, picked from the host's own drawing of the installed packages' geometry
+# (the capture survey's placement and mesh bounds, then trial captures), not from the running game: UNVERIFIED as
+# matching any real-game camera. Lane V0-DIFF's reference captures are to be taken at these same poses.
+# Yaw 0 faces +X and 90 faces +Y; positive pitch looks up. The host's vertical field of view is 70 degrees.
+
+map = "Sanctuary_P"
+width = 1280
+height = 720
+frames = 3
+
+# Straight down over the town, for coverage (the pitch is clamped a little short of 90 degrees).
+[[view]]
+name = "overview"
+position = [4000, -2000, 30000]
+pitch = -87
+yaw = 90
+
+# The street at the co-op player start, along its facing.
+[[view]]
+name = "start_street"
+position = [656, -6349, 2900]
+yaw = 45
+
+# The town square by the fast-travel station.
+[[view]]
+name = "town_square"
+position = [7000, 1500, 3800]
+look_at = [8194, 2783, 3650]
+
+# Moxxi's bar, inside, along the long axis of its interior mesh.
+[[view]]
+name = "moxxi_bar"
+position = [4800, 4200, 3740]
+look_at = [3300, 6300, 3650]
+
+# The corrugated gate at the outer end of the bridge road.
+[[view]]
+name = "gate"
+position = [-21000, -27000, 2300]
+look_at = [-24000, -28500, 2100]
+
+# The bridge road toward the town.
+[[view]]
+name = "bridge"
+position = [-14000, -21000, 2600]
+look_at = [-3000, -9000, 3200]
+
+# Over the rooftops toward the north-east of the town.
+[[view]]
+name = "rooftops"
+position = [2000, -2000, 6500]
+look_at = [9000, 3000, 4200]
+
+# A long view of the whole town against the mountain and the sky.
+[[view]]
+name = "skyline"
+position = [-8000, -9000, 7500]
+look_at = [12000, 4000, 5000]
+
+# An interior: the Crimson Raiders' headquarters.
+[[view]]
+name = "raiders_hq"
+position = [12500, 800, 3850]
+look_at = [14400, 900, 3800]
+
+# An interior: Zed's clinic.
+[[view]]
+name = "zed_clinic"
+position = [8100, -5300, 3780]
+look_at = [9200, -3700, 3750]

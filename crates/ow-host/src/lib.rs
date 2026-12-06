@@ -92,6 +92,8 @@ pub mod play;
 pub mod weapon;
 pub mod world;
 pub mod movie_overlay;
+// BL2_MMO fork, lane V0-VIEWS: named viewpoints and the headless `--capture` mode.
+pub mod capture;
 
 /// The scene loader moved to `ow_assets::scene` (lane LINK-2-HEADLESS-MOVER, decision 2026-11-19-66), so the
 /// headless mover in `ow-cli` loads maps the same way; re-exported so `crate::scene` paths are unchanged.

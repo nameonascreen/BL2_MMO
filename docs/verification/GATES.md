@@ -60,6 +60,13 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**V0-VIEWS (2026-12-06, BL2_MMO fork Linux runner, llvmpipe, on visual/v0-views from kismet-runtime 488aeec2):**
+AI-assisted (Claude Code). `cargo test --workspace --release --no-fail-fast`: 4,911 passed / 4 failed / 61 ignored
+(the 4 known Linux numeric-oracle failures: `ow-core` `num::tests` x3 and `ow-attr` `pow_forms`); the new ignored
+drawn test `capture::tests::an_empty_plan_captures_the_same_bytes_twice` passes with `--ignored`. `ow-host --capture
+tools/visual/views_sanctuary.toml` run twice: 10 of 10 PNGs (1280x720) byte-identical. Headless `--play` Sanctuary_P:
+world bring-up `failures 0`, 0 "world bring-up failure" lines. Decision `2026-12-06-08`.
+
 **ANALYST-ATTR-BALANCED-AND-WORLD-MISC-GAPS (2026-12-05, pc-hummer, docs only, on
 docs/native-attr-balanced-and-world-misc-gaps from main 67c36a1af):** AI-assisted (Antigravity). New record
 `docs/verification/NATIVE_ATTR_BALANCED_AND_WORLD_MISC_GAPS.md` (+5 `NATIVE_INDEX.md` rows and cross-links in 4 cited

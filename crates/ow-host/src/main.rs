@@ -91,6 +91,11 @@ fn main() -> ExitCode {
             }),
             Err(code) => code,
         },
+        // Hook (lane V0-VIEWS): the headless capture of named viewpoints.
+        Command::Capture(capture) => match check(&capture.game) {
+            Ok(()) => ow_host::capture::run(&capture),
+            Err(code) => code,
+        },
         _ => ExitCode::from(2),
     }
 }

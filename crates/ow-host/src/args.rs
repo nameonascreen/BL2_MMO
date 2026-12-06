@@ -48,6 +48,7 @@ pub const USAGE: &str = "usage: ow-host --game <Borderlands 2 install folder> [-
                          ow-host --game <Borderlands 2 install folder> --walk\n       \
                          ow-host --game <Borderlands 2 install folder> --map NAME --play [--play-script FILE] [--weapon FILE] [--arms DIR] [--pawn NAME DIR X Y Z YAW]... [--world-pawns DIR]... [--no-world] [--size WxH] [--screenshot PATH] [--no-vsync]\n       \
                          ow-host --game <Borderlands 2 install folder> --map NAME --play-script FILE [--weapon FILE] [--no-world]\n       \
+                         ow-host --game <Borderlands 2 install folder> --capture VIEWS.toml [--map NAME] [--out DIR] [--view NAME]...\n       \
                          ow-host --headless-probe";
 
 /// One `--pawn NAME DIR X Y Z YAW` (lane H-PAWNS): a pawn kind (`anim::pawns::KINDS`), the UModel export folder of
@@ -104,6 +105,8 @@ pub enum Command {
     },
     /// The script through the play simulation with no window.
     PlayHeadless { game: PathBuf, map: String, script: PathBuf, weapon: Option<PathBuf>, world: bool },
+    /// BL2_MMO fork, lane V0-VIEWS: draw a views file's named viewpoints offscreen to PNGs (`crate::capture`).
+    Capture(crate::capture::CaptureArgs),
 }
 
 /// `WxH` with both parts positive whole numbers.
@@ -115,6 +118,10 @@ fn parse_size(text: &str) -> Option<(u32, u32)> {
 
 /// Parses the arguments after the program name. The error is a one-line reason; print [`USAGE`] after it.
 pub fn parse(args: &[OsString]) -> Result<Command, String> {
+    // Hook (lane V0-VIEWS): `--capture` has its own small set of flags, parsed in `crate::capture`.
+    if args.iter().any(|a| a == "--capture") {
+        return crate::capture::parse_args(args).map(Command::Capture);
+    }
     let mut game: Option<PathBuf> = None;
     let mut window = false;
     let mut frames: Option<u32> = None;
