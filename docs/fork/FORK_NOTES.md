@@ -356,3 +356,17 @@ AI-assisted (Claude Code). Decisions 65 and 66.
   factory yet).
 - **Headless bring-up failures now:** Sanctuary_P (save), Glacial_P, SouthernShelf_P, Dam_P, Frost_P and Grass_P 0;
   Ice_P 4; Interlude_P 3. Every rule above is UNVERIFIED in the running game.
+
+## 2026-12-06 (early): Interlude clean, interactive object natives
+
+AI-assisted (Claude Code). Decisions 67 and 68.
+
+- **Interlude** (67): per-bone blend nodes take `AnimNodeBlend`'s `SetBlendTarget`, unrendered blends are immediate,
+  object and pickup-template attachments and hit regions are skipped in the body composition. Interlude_P's bring-up
+  is clean.
+- **Interactive objects** (68): remote behavior sequence references resolve by path, instance-data switches and
+  interaction icons are written, AI pawns' component usability is written, and ambient sound registration answers
+  None (no host audio).
+- **Headless bring-up failures now:** 0 on Sanctuary_P (save), Glacial_P, SouthernShelf_P, Dam_P, Frost_P, Grass_P
+  and Interlude_P; Ice_P 3 (two volumes that load short, one encroachment check). Every rule above is UNVERIFIED in
+  the running game.
