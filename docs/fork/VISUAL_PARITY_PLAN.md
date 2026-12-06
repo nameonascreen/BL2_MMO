@@ -85,6 +85,7 @@ Read `AGENTS.md`, `docs/LANE_BRIEF.md` and `docs/verification/GATES.md` first.
 | V2-SKY | Sky beyond the approximation: the sky meshes' real materials, cloud scroll, horizon geometry and distant backdrop meshes | `crates/ow-host/src/sky.rs` |
 | V2-WATER | Water and fluid surfaces: their materials, reflection or refraction approximations, animation | `crates/ow-host/src/water.rs` |
 | V2-PAWNS | Every placed and spawned pawn drawn (skeletal mesh, LOD, materials, attachments such as hats and weapons) | `crates/ow-host/src/anim/pawns.rs` (extends) |
+| V2-ANIMSEQ | Animation clips from the packages: `AnimSequence` compressed tracks (key formats, rotation compression) decoded so pawns play their idle and AnimTree animations without UModel exports (added 2026-12-06 after V2-PAWNS) | `crates/ow-assets/src/anim_sequence.rs` |
 | V2-VIEWMODEL | First-person arms and weapon: FOV, position, materials, sway | `crates/ow-host/src/weapon/view.rs` |
 
 ### V3. Lighting
