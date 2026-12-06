@@ -23,11 +23,21 @@
 //! **Look.** A flat colour per pawn (a host choice; H8 owns materials), the scene's sun and sky by the scene
 //! shader's rule, no light map (UE3 lights dynamic actors with light environments, not read). Depth-tested and
 //! depth-writing with the scene's opaque batches, before its blended ones.
+//!
+//! **Lane V2-PAWNS (BL2_MMO fork).** The mesh now comes from the package itself ([`mesh`]: LOD 0 through
+//! `ow_assets::skeletal_lods`, fitted and UNVERIFIED), so no UModel export is needed to draw a pawn; the export roots
+//! are only asked for the AnimSets' clips (there is no package `AnimSequence` reader yet). Without them, or when a
+//! set's export is missing, or when the tree does not load, the pawn is drawn in its bind pose and the reason is
+//! kept ([`Pawn::posed_by`]). Each section draws its material's diffuse ([`look`]): the mesh's material slots, each
+//! overridden by the component's `Materials` entry, read into the scene ([`crate::scene::Scene::add_material`]) so the
+//! static meshes' picking applies. Attachments: the archetype's other mesh components are listed
+//! ([`PawnDef::attachments`]); a `SkeletalMeshComponent` among them is drawn as a second mesh on the pawn's
+//! placement in its own bind pose (its `ParentAnimComponent` bone mapping, UE3's shared pose, is not ported).
 
 use std::path::PathBuf;
 use std::time::Duration;
 
-use ow_assets::skeletal::{SkeletalMesh, read_psk_file};
+use ow_assets::skeletal::SkeletalMesh;
 use ow_core::units::Rotator;
 use ow_core::{DetMap, ObjectPath};
 use ow_defs::DefStore;
@@ -40,7 +50,7 @@ use super::gpu::{SkinnedMesh, bind_normals};
 use super::pose::{Pose, Skeleton};
 use super::skin::skin_matrices;
 use super::tree::eval::DriverState;
-use super::tree::report::{library, locate};
+use super::tree::report::library;
 use super::tree::{ClipLibrary, Driver, Inputs, Kind, TreeDef, Unsupported, load_tree};
 use crate::frame::{Affine, Mat4, Placement, ToEngine};
 use crate::render::Lighting;
@@ -80,6 +90,10 @@ pub fn kind(name: &str) -> Option<PawnKind> {
         .find(|k| k.name.eq_ignore_ascii_case(name))
 }
 
+pub mod look;
+pub mod mesh;
+pub mod placed;
+
 /// What a pawn archetype names for its look (module notes).
 #[non_exhaustive]
 #[derive(Debug, Clone, PartialEq)]
@@ -88,9 +102,32 @@ pub struct PawnDef {
     pub component: String,
     pub mesh: String,
     pub anim_sets: Vec<String>,
+    /// The tree's path; empty when the component names none (then [`PawnDef::tree_error`] says why).
     pub tree: String,
+    pub tree_error: Option<String>,
     /// The component's placement relative to the pawn.
     pub component_placement: Placement,
+    /// Lane V2-PAWNS: the mesh's store handle, and the component's `Materials` entries (`None` where unset).
+    pub mesh_ref: Option<ObjRef>,
+    pub material_overrides: Vec<Option<ObjRef>>,
+    /// Lane V2-PAWNS: the archetype's other mesh components (its `Components` array, the pawn's `Mesh` left out).
+    pub attachments: Vec<Attachment>,
+    /// Lane V2-PAWNS: the class of every entry of the archetype's `Components` array (what was looked through).
+    pub component_classes: Vec<String>,
+}
+
+/// Lane V2-PAWNS: one other mesh component of a pawn archetype.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq)]
+pub struct Attachment {
+    /// The component's class path.
+    pub class: String,
+    /// The component's path.
+    pub component: String,
+    /// Its `SkeletalMesh` or `StaticMesh` handle and path, when it names one.
+    pub mesh: Option<(ObjRef, String)>,
+    pub material_overrides: Vec<Option<ObjRef>>,
+    pub placement: Placement,
 }
 
 fn bad(what: &str, why: impl std::fmt::Display) -> String {
@@ -159,29 +196,23 @@ fn vector(
     Ok(out)
 }
 
-/// Reads `archetype`'s look through `defs` (module notes).
-pub fn read_pawn(
-    defs: &mut DefStore,
-    space: &mut ObjectSpace,
-    archetype: &str,
-) -> Result<PawnDef, String> {
-    let path =
-        ObjectPath::parse(archetype).map_err(|_| format!("{archetype} is not an object path"))?;
-    let pawn = defs
-        .find(space, &path)
-        .map_err(|e| bad(archetype, e))?
-        .ok_or_else(|| format!("no package holds {archetype}"))?;
-    let component = object(defs, space, pawn, "Mesh")?;
-    let mesh = object(defs, space, component, "SkeletalMesh")?;
-    let tree = object(defs, space, component, "AnimTreeTemplate")?;
-    let mut anim_sets = Vec::new();
-    if let Some(Value::Array(items)) = read(space, component, "AnimSets") {
-        for item in items.iter() {
-            if let Value::Object(Some(r)) = item {
-                anim_sets.push(path_of(defs, space, *r).ok_or("an AnimSet has no export path")?);
-            }
-        }
+/// The `Materials` entries of mesh component `component` (`None` where an entry is unset).
+fn material_overrides(space: &ObjectSpace, component: ObjRef) -> Vec<Option<ObjRef>> {
+    match read(space, component, "Materials") {
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|v| match v {
+                Value::Object(r) => *r,
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
     }
+}
+
+/// A component's placement relative to its actor: `Translation`, `Rotation`, `Scale`, `Scale3D` (class defaults
+/// where unset).
+fn component_placement(space: &ObjectSpace, component: ObjRef) -> Result<Placement, String> {
     let rotation = match read(space, component, "Rotation") {
         Some(v) => {
             let axis = |n: &str| match field(space, &v, n) {
@@ -197,20 +228,116 @@ pub fn read_pawn(
         None => 1.0,
         _ => return Err("Scale is not a finite float".into()),
     };
-    let component_placement = Placement::new(
+    Ok(Placement::new(
         vector(space, component, "Translation", [0.0; 3])?,
         rotation,
         scale,
         vector(space, component, "Scale3D", [1.0; 3])?,
-    );
+    ))
+}
+
+/// The class path of object `o`.
+fn class_path(space: &ObjectSpace, o: ObjRef) -> String {
+    space
+        .heap
+        .get(o)
+        .ok()
+        .and_then(|h| space.classes.get_layout(h.class).map(|l| l.path().as_str().to_string()))
+        .unwrap_or_default()
+}
+
+/// Lane V2-PAWNS: the archetype's other mesh components (module notes).
+fn attachments(
+    defs: &mut DefStore,
+    space: &mut ObjectSpace,
+    pawn: ObjRef,
+    own: ObjRef,
+    classes: &mut Vec<String>,
+) -> Vec<Attachment> {
+    let Some(Value::Array(items)) = read(space, pawn, "Components") else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in items.iter() {
+        let Value::Object(Some(c)) = item else { continue };
+        if defs.ensure_loaded(space, *c).is_err() {
+            classes.push("(not loaded)".into());
+            continue;
+        }
+        let class = class_path(space, *c);
+        classes.push(class.clone());
+        if *c == own {
+            continue;
+        }
+        let mesh_prop = if read(space, *c, "SkeletalMesh").is_some() {
+            "SkeletalMesh"
+        } else if read(space, *c, "StaticMesh").is_some() {
+            "StaticMesh"
+        } else {
+            continue;
+        };
+        let mesh = match read(space, *c, mesh_prop) {
+            Some(Value::Object(Some(m))) => {
+                let _ = defs.ensure_loaded(space, m);
+                Some((m, path_of(defs, space, m).unwrap_or_default()))
+            }
+            _ => None,
+        };
+        out.push(Attachment {
+            class,
+            component: path_of(defs, space, *c).unwrap_or_default(),
+            mesh,
+            material_overrides: material_overrides(space, *c),
+            placement: component_placement(space, *c).unwrap_or(Placement::new([0.0; 3], Rotator::default(), 1.0, [1.0; 3])),
+        });
+    }
+    out
+}
+
+/// Reads `archetype`'s look through `defs` (module notes).
+pub fn read_pawn(
+    defs: &mut DefStore,
+    space: &mut ObjectSpace,
+    archetype: &str,
+) -> Result<PawnDef, String> {
+    let path =
+        ObjectPath::parse(archetype).map_err(|_| format!("{archetype} is not an object path"))?;
+    let pawn = defs
+        .find(space, &path)
+        .map_err(|e| bad(archetype, e))?
+        .ok_or_else(|| format!("no package holds {archetype}"))?;
+    let component = object(defs, space, pawn, "Mesh")?;
+    let mesh = object(defs, space, component, "SkeletalMesh")?;
+    // Lane V2-PAWNS: a tree that cannot be read leaves the pawn in its bind pose instead of undrawn.
+    let (tree, tree_error) = match object(defs, space, component, "AnimTreeTemplate") {
+        Ok(t) => (path_of(defs, space, t).unwrap_or_default(), None),
+        Err(e) => (String::new(), Some(e)),
+    };
+    let mut anim_sets = Vec::new();
+    if let Some(Value::Array(items)) = read(space, component, "AnimSets") {
+        for item in items.iter() {
+            if let Value::Object(Some(r)) = item {
+                anim_sets.push(path_of(defs, space, *r).ok_or("an AnimSet has no export path")?);
+            }
+        }
+    }
+    let component_placement = component_placement(space, component)?;
+    let material_overrides = material_overrides(space, component);
+    let mut component_classes = Vec::new();
+    let attachments = attachments(defs, space, pawn, component, &mut component_classes);
     let name = |o| path_of(defs, space, o).unwrap_or_default();
     Ok(PawnDef {
         archetype: archetype.to_string(),
         component: name(component),
         mesh: name(mesh),
         anim_sets,
-        tree: name(tree),
+        tree,
+        tree_error,
         component_placement,
+        mesh_ref: Some(mesh),
+        material_overrides,
+        attachments,
+        component_classes,
     })
 }
 
@@ -238,13 +365,25 @@ pub fn census(tree: &TreeDef) -> PawnCensus {
     c
 }
 
+/// Lane V2-PAWNS: a second mesh drawn on a pawn (an attachment of its archetype), in its own bind pose.
+pub struct ExtraMesh {
+    pub name: String,
+    pub mesh: SkeletalMesh,
+    pub skeleton: Skeleton,
+    pub normals: Vec<[f32; 3]>,
+    pub materials: Vec<Option<String>>,
+    pub component_placement: Placement,
+    pub sections: Vec<look::SectionChoice>,
+}
+
 /// One pawn, loaded: its look, its tree and clips, and its pose state.
 pub struct Pawn {
     pub kind: PawnKind,
     pub def: PawnDef,
     pub mesh: SkeletalMesh,
     pub skeleton: Skeleton,
-    pub tree: TreeDef,
+    /// `None` when the pawn stands in its bind pose ([`Pawn::posed_by`] says why).
+    pub tree: Option<TreeDef>,
     pub clips: ClipLibrary,
     pub normals: Vec<[f32; 3]>,
     pub census: PawnCensus,
@@ -255,6 +394,14 @@ pub struct Pawn {
     state: Option<DriverState>,
     /// `NotYet` nodes passed through, summed over the evaluations so far.
     pub passed_through: u64,
+    /// Lane V2-PAWNS: what poses it ("AnimTree ..." or "bind pose: <why>").
+    pub posed_by: String,
+    /// Lane V2-PAWNS: each material slot's scene path (`None`: empty or unresolved), and each section's choice.
+    pub materials: Vec<Option<String>>,
+    pub sections: Vec<look::SectionChoice>,
+    /// Lane V2-PAWNS: attachments drawn, and those not drawn with the reason.
+    pub extras: Vec<ExtraMesh>,
+    pub extras_skipped: Vec<String>,
 }
 
 /// The driver's inputs for a pawn (module notes).
@@ -264,56 +411,138 @@ pub fn inputs() -> Inputs {
     inputs
 }
 
-/// The mesh's short name: the last part of its path (`Char_PrimalBeast.Mesh.Skel_PrimalBeast` -> `Skel_PrimalBeast`).
-fn short(path: &str) -> &str {
-    path.rsplit('.').next().unwrap_or(path)
-}
-
-/// Loads pawn `kind` at `actor` from the exports under `roots` and the store.
+/// Loads pawn `kind` at `actor` through the store; the AnimSets' clips from the exports under `roots`.
 pub fn load(
     defs: &mut DefStore,
     space: &mut ObjectSpace,
+    scene: &mut crate::scene::Scene,
     kind: PawnKind,
     roots: &[PathBuf],
     actor: Placement,
 ) -> Result<Pawn, String> {
     let def = read_pawn(defs, space, kind.archetype)?;
-    load_def(defs, space, kind, def, roots, actor)
+    load_def(defs, space, scene, kind, def, roots, actor)
 }
 
 /// Loads the pawn the loaded world placed at `path` with archetype `archetype`, at `actor` (lane H-WORLD).
+#[allow(clippy::too_many_arguments)]
 pub fn load_archetype(
     defs: &mut DefStore,
     space: &mut ObjectSpace,
+    scene: &mut crate::scene::Scene,
     path: &str,
     archetype: &str,
     roots: &[PathBuf],
     actor: Placement,
 ) -> Result<Pawn, String> {
     let def = read_pawn(defs, space, archetype)?;
-    let mut pawn = load_def(defs, space, WORLD_KIND, def, roots, actor)?;
+    let mut pawn = load_def(defs, space, scene, WORLD_KIND, def, roots, actor)?;
     pawn.world_path = Some(path.to_string());
     Ok(pawn)
+}
+
+/// Lane V2-PAWNS: each material handle read into `scene`; its path, or `None` (empty, or the scene refused it).
+fn scene_materials(
+    defs: &mut DefStore,
+    space: &mut ObjectSpace,
+    scene: &mut crate::scene::Scene,
+    handles: &[Option<ObjRef>],
+) -> Vec<Option<String>> {
+    handles
+        .iter()
+        .map(|h| h.and_then(|o| scene.add_material(defs, space, o).ok()))
+        .collect()
 }
 
 /// [`load`] from a look already read.
 fn load_def(
     defs: &mut DefStore,
     space: &mut ObjectSpace,
+    scene: &mut crate::scene::Scene,
     kind: PawnKind,
     def: PawnDef,
     roots: &[PathBuf],
     actor: Placement,
 ) -> Result<Pawn, String> {
-    let mesh_file = locate(roots, &format!("SkeletalMesh3/{}.psk", short(&def.mesh)))
-        .map_err(|e| e.to_string())?;
-    let mesh = read_psk_file(&mesh_file).map_err(|e| bad(&def.mesh, e))?;
+    let mesh_ref = def.mesh_ref.ok_or("the archetype names no mesh")?;
+    let read = mesh::read_package_mesh(defs, space, mesh_ref, &def.material_overrides).map_err(|e| bad(&def.mesh, e))?;
+    let mesh = read.mesh;
     let skeleton = Skeleton::new(&mesh).map_err(|e| bad(&def.mesh, e))?;
-    let tree = load_tree(defs, space, &def.tree).map_err(|e| bad(&def.tree, e))?;
-    let sets: Vec<&str> = def.anim_sets.iter().map(String::as_str).collect();
-    let clips = library(defs, space, &mesh, &sets, roots).map_err(|e| e.to_string())?;
+    let materials = scene_materials(defs, space, scene, &read.materials);
     let normals = bind_normals(&mesh);
-    let census = census(&tree);
+    // The pose: the tree and the clips when both load, else the bind pose with the reason.
+    let mut posed_by = String::new();
+    let tree = match (&def.tree_error, def.tree.is_empty()) {
+        (Some(e), _) => {
+            posed_by = format!("bind pose: no AnimTree ({e})");
+            None
+        }
+        (None, true) => {
+            posed_by = "bind pose: no AnimTree".into();
+            None
+        }
+        (None, false) => match load_tree(defs, space, &def.tree) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                posed_by = format!("bind pose: the AnimTree did not load ({e})");
+                None
+            }
+        },
+    };
+    let census = tree.as_ref().map(census).unwrap_or_default();
+    let mut clips = ClipLibrary::new();
+    let tree = match tree {
+        Some(t) if roots.is_empty() => {
+            posed_by = "bind pose: no AnimSet export folder given (no package AnimSequence reader yet)".into();
+            drop(t);
+            None
+        }
+        Some(t) => {
+            let sets: Vec<&str> = def.anim_sets.iter().map(String::as_str).collect();
+            match library(defs, space, &mesh, &sets, roots) {
+                Ok(lib) => {
+                    clips = lib;
+                    posed_by = format!("AnimTree {}", def.tree);
+                    Some(t)
+                }
+                Err(e) => {
+                    posed_by = format!("bind pose: the AnimSets' clips did not load ({e})");
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+    // Attachments: a skeletal mesh component is drawn in its own bind pose; anything else is listed as skipped.
+    let mut extras = Vec::new();
+    let mut extras_skipped = Vec::new();
+    for a in &def.attachments {
+        let Some((m, path)) = &a.mesh else {
+            extras_skipped.push(format!("{} ({}): names no mesh", a.component, a.class));
+            continue;
+        };
+        if !class_path(space, *m).ends_with(".SkeletalMesh") {
+            extras_skipped.push(format!("{} ({}): a static mesh attachment, not drawn yet", a.component, a.class));
+            continue;
+        }
+        let built = mesh::read_package_mesh(defs, space, *m, &a.material_overrides)
+            .and_then(|r| Skeleton::new(&r.mesh).map(|s| (r, s)).map_err(|e| e.to_string()));
+        match built {
+            Ok((r, sk)) => {
+                let materials = scene_materials(defs, space, scene, &r.materials);
+                extras.push(ExtraMesh {
+                    name: path.clone(),
+                    normals: bind_normals(&r.mesh),
+                    mesh: r.mesh,
+                    skeleton: sk,
+                    materials,
+                    component_placement: a.placement,
+                    sections: Vec::new(),
+                });
+            }
+            Err(e) => extras_skipped.push(format!("{} ({path}): {e}", a.component)),
+        }
+    }
     let mut pawn = Pawn {
         kind,
         def,
@@ -327,18 +556,57 @@ fn load_def(
         world_path: None,
         state: None,
         passed_through: 0,
+        posed_by,
+        materials,
+        sections: Vec::new(),
+        extras,
+        extras_skipped,
     };
-    // Evaluate once at load, so a broken set-up fails here and not on the first frame.
-    pawn.advance_steps(0, 0.0)?;
+    // Evaluate once at load, so a broken set-up shows here and not on the first frame; a tree that fails to evaluate
+    // leaves the pawn in its bind pose (the reason kept).
+    if let Err(e) = pawn.advance_steps(0, 0.0) {
+        pawn.tree = None;
+        pawn.state = None;
+        pawn.posed_by = format!("bind pose: the AnimTree did not evaluate ({e})");
+    }
     Ok(pawn)
 }
 
+/// The classes' last parts with their counts (`3 x SkeletalMeshComponent`), in first-seen order.
+fn short_classes(classes: &[String]) -> String {
+    let mut counts: ow_core::OrderedMap<String, usize> = ow_core::OrderedMap::new();
+    for c in classes {
+        let short = c.rsplit('.').next().unwrap_or(c).to_string();
+        let n = counts.get(&short).copied().unwrap_or(0);
+        counts.insert(short, n + 1);
+    }
+    if counts.is_empty() {
+        return "none".into();
+    }
+    counts.iter().map(|(c, n)| format!("{n} x {c}")).collect::<Vec<_>>().join(", ")
+}
+
+/// `(material path, first index, index count)` of each section of `mesh` with slot paths `materials`.
+fn section_list(mesh: &SkeletalMesh, materials: &[Option<String>]) -> Vec<(Option<String>, u32, u32)> {
+    mesh.sections
+        .iter()
+        .map(|s| {
+            let first = u32::try_from(s.first_index).unwrap_or(u32::MAX);
+            let count = u32::try_from(s.triangle_count.saturating_mul(3)).unwrap_or(0);
+            (materials.get(s.material).cloned().flatten(), first, count)
+        })
+        .collect()
+}
+
 impl Pawn {
-    /// Ticks the tree `steps` times by `step` seconds and returns the pose.
+    /// Ticks the tree `steps` times by `step` seconds and returns the pose (the bind pose without a tree).
     pub fn advance_steps(&mut self, steps: u32, step: f64) -> Result<Pose, String> {
+        let Some(tree) = &self.tree else {
+            return Ok(self.skeleton.bind_pose());
+        };
         let mut d = match self.state.take() {
-            Some(s) => Driver::resume(&self.tree, &self.clips, &self.skeleton, inputs(), s),
-            None => Driver::new(&self.tree, &self.clips, &self.skeleton, inputs()),
+            Some(s) => Driver::resume(tree, &self.clips, &self.skeleton, inputs(), s),
+            None => Driver::new(tree, &self.clips, &self.skeleton, inputs()),
         }
         .map_err(|e| e.to_string())?;
         d.unsupported = Unsupported::PassFirstChild;
@@ -392,23 +660,36 @@ pub fn actor_placement(location: [f32; 3], yaw_degrees: f64) -> Option<Placement
     ))
 }
 
+/// One pawn of the layer and its GPU meshes (the body, then each drawn attachment).
+struct Slot {
+    pawn: Pawn,
+    body: Option<SkinnedMesh>,
+    extras: Vec<SkinnedMesh>,
+}
+
 /// The pawns in the play window: loaded pawns, their GPU meshes, and the shared clock.
 pub struct PawnLayer {
-    pawns: Vec<(Pawn, Option<SkinnedMesh>)>,
+    pawns: Vec<Slot>,
     palette: Vec<Mat4>,
     sim_time: Duration,
     drawn_at: Duration,
     carry: f64,
+    /// Lane V2-PAWNS: the decoded diffuse textures, until [`PawnLayer::attach`] uploads them.
+    textures: look::TextureCache,
+    /// Lane V2-PAWNS: pawns that were not loaded, with the reason (for the report).
+    pub not_drawn: Vec<String>,
 }
 
 impl PawnLayer {
     pub fn new(pawns: Vec<Pawn>) -> PawnLayer {
         PawnLayer {
-            pawns: pawns.into_iter().map(|p| (p, None)).collect(),
+            pawns: pawns.into_iter().map(|pawn| Slot { pawn, body: None, extras: Vec::new() }).collect(),
             palette: Vec::new(),
             sim_time: Duration::ZERO,
             drawn_at: Duration::ZERO,
             carry: 0.0,
+            textures: look::TextureCache::default(),
+            not_drawn: Vec::new(),
         }
     }
 
@@ -420,17 +701,95 @@ impl PawnLayer {
         self.pawns.is_empty()
     }
 
+    /// Lane V2-PAWNS: picks each section's look ([`look::choose`]) from the scene's materials and the library, and
+    /// decodes the textures through `decode` (the scene's texture source). Call before the store moves away.
+    pub fn choose_looks(
+        &mut self,
+        scene: &crate::scene::Scene,
+        library: &crate::material::MaterialLibrary,
+        decode: &mut dyn FnMut(&str) -> Result<ow_assets::texture::TextureAsset, String>,
+    ) {
+        for slot in &mut self.pawns {
+            let p = &mut slot.pawn;
+            let list = section_list(&p.mesh, &p.materials);
+            p.sections = look::choose(&list, scene, library, p.kind.color, &mut self.textures, decode);
+            for extra in &mut p.extras {
+                let list = section_list(&extra.mesh, &extra.materials);
+                extra.sections = look::choose(&list, scene, library, p.kind.color, &mut self.textures, decode);
+            }
+        }
+    }
+
+    /// Uploads every mesh and texture (the textures' CPU copies are dropped after).
     pub fn attach(
         &mut self,
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         format: wgpu::TextureFormat,
     ) -> Result<(), String> {
-        for (pawn, gpu) in &mut self.pawns {
-            let mut mesh = SkinnedMesh::new(device, format, &pawn.mesh, &pawn.normals)?;
-            mesh.set_color(pawn.kind.color);
-            *gpu = Some(mesh);
+        let max = device.limits().max_texture_dimension_2d;
+        let views: Vec<Option<wgpu::TextureView>> = self
+            .textures
+            .decoded
+            .iter()
+            .map(|t| {
+                let chain = crate::render::mip_chain(t, max);
+                if chain.is_empty() {
+                    return None;
+                }
+                let levels: Vec<(u32, u32, &[u8])> =
+                    chain.iter().map(|&i| (t.mips[i].width, t.mips[i].height, t.mips[i].rgba.as_slice())).collect();
+                let srgb = crate::colour::space_of(t).is_srgb();
+                Some(crate::render::upload_rgba(device, queue, &levels, srgb).create_view(&Default::default()))
+            })
+            .collect();
+        let gpu_mesh = |mesh: &SkeletalMesh, normals: &[[f32; 3]], sections: &[look::SectionChoice], flat: [f32; 3]| {
+            let mut gpu = SkinnedMesh::new(device, format, mesh, normals)?;
+            if sections.is_empty() {
+                // No looks chosen (no scene to read them from): the flat colour, as before lane V2-PAWNS.
+                gpu.set_color(flat);
+                return Ok::<_, String>(gpu);
+            }
+            gpu.set_color([1.0; 3]);
+            let looks: Vec<super::gpu::SectionLook<'_>> = sections
+                .iter()
+                .filter(|c| c.outcome != look::Outcome::Blended && c.index_count > 0)
+                .map(|c| super::gpu::SectionLook {
+                    first_index: c.first_index,
+                    index_count: c.index_count,
+                    texture: c.texture.and_then(|i| views.get(i)).and_then(Option::as_ref),
+                    // A texture that decoded but did not upload: the flat colour, as an untextured section.
+                    tint: match c.texture {
+                        Some(i) if !views.get(i).is_some_and(Option::is_some) => flat,
+                        _ => c.tint,
+                    },
+                    clip: c.clip,
+                })
+                .collect();
+            gpu.set_sections(device, &looks)?;
+            Ok(gpu)
+        };
+        for slot in &mut self.pawns {
+            let p = &slot.pawn;
+            slot.body = Some(gpu_mesh(&p.mesh, &p.normals, &p.sections, p.kind.color)?);
+            slot.extras = p
+                .extras
+                .iter()
+                .map(|e| gpu_mesh(&e.mesh, &e.normals, &e.sections, p.kind.color))
+                .collect::<Result<_, _>>()?;
         }
+        self.textures.decoded.clear();
         Ok(())
+    }
+
+    /// Lane V2-PAWNS: the clock and every pose back to the start (the capture starts each view at 0).
+    pub fn reset_clock(&mut self) {
+        self.sim_time = Duration::ZERO;
+        self.drawn_at = Duration::ZERO;
+        self.carry = 0.0;
+        for slot in &mut self.pawns {
+            slot.pawn.state = None;
+        }
     }
 
     pub fn snapshot(&mut self, sim_time: Duration) {
@@ -440,7 +799,8 @@ impl PawnLayer {
     /// Places each pawn the loaded world placed at its actor's transform in `actors` (matched by object path; a pawn
     /// whose actor is gone, or whose location is not finite, keeps its last placement). Lane H-WORLD.
     pub fn place_world(&mut self, actors: &[crate::world::PawnActor]) {
-        for (pawn, _) in &mut self.pawns {
+        for slot in &mut self.pawns {
+            let pawn = &mut slot.pawn;
             let Some(path) = &pawn.world_path else { continue };
             if let Some(placement) = actors
                 .iter()
@@ -465,21 +825,35 @@ impl PawnLayer {
         self.drawn_at = self.sim_time;
         let step = crate::play::step_seconds();
         let steps = whole_steps(&mut self.carry, delta, step);
-        for (pawn, gpu) in &mut self.pawns {
+        for slot in &mut self.pawns {
+            let pawn = &mut slot.pawn;
             let pose = pawn.advance_steps(steps, step)?;
             let placement = pawn.placement().ok_or("a pawn's placement is not finite")?;
             pawn.palette_into(&pose, &mut self.palette);
-            let gpu = gpu.as_ref().ok_or("the pawns are not attached")?;
+            let gpu = slot.body.as_ref().ok_or("the pawns are not attached")?;
             gpu.skin(queue, encoder, &self.palette, &placement.to_engine())?;
             gpu.set_view(queue, view_proj, lighting);
+            for (extra, gpu) in pawn.extras.iter().zip(&slot.extras) {
+                let Some(at) = crate::frame::component_to_world(&extra.component_placement, &pawn.actor) else {
+                    continue;
+                };
+                self.palette.clear();
+                self.palette
+                    .extend(skin_matrices(&extra.skeleton, &extra.skeleton.bind_pose()).iter().map(Affine::to_engine));
+                gpu.skin(queue, encoder, &self.palette, &at.to_engine())?;
+                gpu.set_view(queue, view_proj, lighting);
+            }
         }
         Ok(())
     }
 
     /// Draws every pawn into the scene pass.
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
-        for (_, gpu) in &self.pawns {
-            if let Some(gpu) = gpu {
+        for slot in &self.pawns {
+            if let Some(gpu) = &slot.body {
+                gpu.draw_in(pass);
+            }
+            for gpu in &slot.extras {
                 gpu.draw_in(pass);
             }
         }
@@ -489,7 +863,8 @@ impl PawnLayer {
     pub fn summary(&self) -> Vec<String> {
         self.pawns
             .iter()
-            .map(|(p, _)| {
+            .map(|slot| {
+                let p = &slot.pawn;
                 let not_yet: Vec<String> = p.census.not_yet.iter().map(|(c, n)| format!("{c} x{n}")).collect();
                 format!(
                     "pawn {}: {} ({} bones, {} vertices), tree {} ({} nodes, {} evaluated, NotYet passed to the first \
@@ -505,6 +880,64 @@ impl PawnLayer {
                 )
             })
             .collect()
+    }
+
+    /// Lane V2-PAWNS: what each pawn draws (pose, sections by outcome, attachments) and the layer's counts.
+    pub fn report(&self) -> Vec<String> {
+        let mut lines = Vec::new();
+        let mut outcomes: DetMap<String, usize> = DetMap::new();
+        let (mut posed, mut extras, mut skipped) = (0usize, 0usize, 0usize);
+        for slot in &self.pawns {
+            let p = &slot.pawn;
+            let mut own: DetMap<String, usize> = DetMap::new();
+            for c in p.sections.iter().chain(p.extras.iter().flat_map(|e| e.sections.iter())) {
+                *own.entry(c.outcome.label()).or_insert(0) += 1;
+                *outcomes.entry(c.outcome.label()).or_insert(0) += 1;
+            }
+            posed += usize::from(p.tree.is_some());
+            extras += p.extras.len();
+            skipped += p.extras_skipped.len();
+            let own: Vec<String> = own.iter().map(|(k, n)| format!("{n} {k}")).collect();
+            lines.push(format!(
+                "pawn drawn {} ({}): mesh {} LOD 0, {} sections [{}]; {}; components looked through: {}; attachments \
+                 drawn {}{}",
+                p.world_path.as_deref().unwrap_or(p.kind.name),
+                p.def.archetype,
+                p.def.mesh,
+                p.mesh.sections.len(),
+                own.join(", "),
+                p.posed_by,
+                short_classes(&p.def.component_classes),
+                if p.extras.is_empty() {
+                    "none".to_string()
+                } else {
+                    p.extras.iter().map(|e| e.name.as_str()).collect::<Vec<_>>().join(", ")
+                },
+                if p.extras_skipped.is_empty() {
+                    String::new()
+                } else {
+                    format!("; not drawn: {}", p.extras_skipped.join("; "))
+                }
+            ));
+        }
+        for why in &self.not_drawn {
+            lines.push(format!("pawn not drawn {why}"));
+        }
+        let outcomes: Vec<String> = outcomes.iter().map(|(k, n)| format!("{n} {k}")).collect();
+        lines.push(format!(
+            "pawns: {} drawn, {} not drawn; {} animated by their AnimTree, {} in the bind pose; sections: {}; \
+             attachments: {} drawn, {} not drawn; textures: {} decoded, {} failed",
+            self.pawns.len(),
+            self.not_drawn.len(),
+            posed,
+            self.pawns.len() - posed,
+            if outcomes.is_empty() { "none".to_string() } else { outcomes.join(", ") },
+            extras,
+            skipped,
+            self.textures.decoded_count(),
+            self.textures.failed
+        ));
+        lines
     }
 }
 

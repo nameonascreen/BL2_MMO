@@ -1082,7 +1082,7 @@ impl Drawer for PlayDrawer {
             arms.attach(device, format)?;
         }
         if let Some(pawns) = &mut self.pawns {
-            pawns.attach(device, format)?;
+            pawns.attach(device, queue, format)?; // lane V2-PAWNS: textures upload through the queue
         }
         self.format = Some(format);
         let mut report = self.report.borrow_mut();

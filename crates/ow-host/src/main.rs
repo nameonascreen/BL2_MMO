@@ -530,7 +530,8 @@ fn play(
         .values()
         .map(|p| format!("{} ({})", p.path, p.mesh))
         .collect();
-    let sanctuary::Loaded { scene, mut defs, mut space, collision, .. } = loaded;
+    // Lane V2-PAWNS: the scene is mutable, so the pawns' materials are read into it before the library.
+    let sanctuary::Loaded { mut scene, mut defs, mut space, collision, .. } = loaded;
     // The map as a world (lane H-WORLD), on its own thread, in Off: the slice gate counts only there.
     let world = if on_world {
         let (cooked, name) = (install.cooked.clone(), map.clone());
@@ -567,6 +568,56 @@ fn play(
         };
     };
     let scripted = script.is_some();
+    // Third-person pawns, through the same store and object space (lane H-PAWNS), and the loaded world's placed
+    // pawns from their archetypes (lane H-WORLD): the look is read through the scene's store, never the world's.
+    // Lane V2-PAWNS: every placed pawn is loaded (meshes from the packages); `--world-pawns` folders only add the
+    // AnimSets' clips. Loaded before the material library, so the pawns' materials are read with the scene's.
+    let mut world_drawn = Vec::new();
+    let mut world_not_drawn = Vec::new();
+    if let Some((_, placed)) = &world {
+        for actor in placed {
+            let Some(archetype) = &actor.archetype else {
+                world_not_drawn.push(format!("{}: its export names no archetype", actor.path));
+                continue;
+            };
+            let Some(at) = ow_host::anim::pawns::world_placement(actor.location, actor.rotation) else {
+                world_not_drawn.push(format!("{}: its location is not finite", actor.path));
+                continue;
+            };
+            match ow_host::anim::pawns::load_archetype(&mut defs, &mut space, &mut scene, &actor.path, archetype, &window.world_pawns, at) {
+                Ok(pawn) => world_drawn.push(pawn),
+                Err(e) => world_not_drawn.push(format!("{}: {e}", actor.path)),
+            }
+        }
+    }
+    let mut pawns = if window.pawns.is_empty() && world_drawn.is_empty() && world_not_drawn.is_empty() {
+        None
+    } else {
+        let mut loaded = world_drawn;
+        for arg in &window.pawns {
+            let Some(kind) = ow_host::anim::pawns::kind(&arg.kind) else {
+                eprintln!("ow-host: --pawn {}: not a known pawn (bullymong, maya)", arg.kind);
+                return ExitCode::from(2);
+            };
+            let Some(actor) = ow_host::anim::pawns::actor_placement(arg.location, arg.yaw_degrees) else {
+                eprintln!("ow-host: --pawn {}: the placement is not finite", arg.kind);
+                return ExitCode::from(2);
+            };
+            match ow_host::anim::pawns::load(&mut defs, &mut space, &mut scene, kind, std::slice::from_ref(&arg.dir), actor) {
+                Ok(pawn) => loaded.push(pawn),
+                Err(e) => {
+                    eprintln!("ow-host: loading pawn {} from {}: {e}", arg.kind, arg.dir.display());
+                    return ExitCode::from(1);
+                }
+            }
+        }
+        let mut layer = ow_host::anim::pawns::PawnLayer::new(loaded);
+        layer.not_drawn = world_not_drawn;
+        for line in layer.summary() {
+            println!("{line}");
+        }
+        Some(layer)
+    };
     // Drawn with the materials and lights as `scene_window` draws them (lane H8); drawing never feeds the simulation.
     let read_started = Instant::now();
     let library = MaterialLibrary::read(&mut defs, &mut space, &scene);
@@ -580,6 +631,13 @@ fn play(
         lighting.exposure,
         baked.components.len()
     );
+    // Lane V2-PAWNS: each pawn section's diffuse, decoded while the store and the scene are still here.
+    if let Some(layer) = &mut pawns {
+        layer.choose_looks(&scene, &library, &mut |p| ow_host::material::decode_texture(&defs, &scene, &library, p));
+        for line in layer.report() {
+            println!("{line}");
+        }
+    }
     // The arms load through the scene's store and object space, before the store moves into the texture source.
     let arms = match &window.arms {
         Some(dir) => match ow_host::anim::arms::load(&mut defs, &mut space, std::slice::from_ref(dir)) {
@@ -599,54 +657,6 @@ fn play(
             }
         },
         None => None,
-    };
-    // Third-person pawns, through the same store and object space (lane H-PAWNS), and the loaded world's placed
-    // pawns from their archetypes (lane H-WORLD): the look is read through the scene's store, never the world's.
-    let mut world_drawn = Vec::new();
-    if !window.world_pawns.is_empty()
-        && let Some((_, placed)) = &world
-    {
-        for actor in placed {
-            let Some(archetype) = &actor.archetype else {
-                println!("world pawn {} not drawn: its export names no archetype", actor.path);
-                continue;
-            };
-            let Some(at) = ow_host::anim::pawns::world_placement(actor.location, actor.rotation) else {
-                println!("world pawn {} not drawn: its location is not finite", actor.path);
-                continue;
-            };
-            match ow_host::anim::pawns::load_archetype(&mut defs, &mut space, &actor.path, archetype, &window.world_pawns, at) {
-                Ok(pawn) => world_drawn.push(pawn),
-                Err(e) => println!("world pawn {} not drawn: {e}", actor.path),
-            }
-        }
-    }
-    let pawns = if window.pawns.is_empty() && world_drawn.is_empty() {
-        None
-    } else {
-        let mut loaded = world_drawn;
-        for arg in &window.pawns {
-            let Some(kind) = ow_host::anim::pawns::kind(&arg.kind) else {
-                eprintln!("ow-host: --pawn {}: not a known pawn (bullymong, maya)", arg.kind);
-                return ExitCode::from(2);
-            };
-            let Some(actor) = ow_host::anim::pawns::actor_placement(arg.location, arg.yaw_degrees) else {
-                eprintln!("ow-host: --pawn {}: the placement is not finite", arg.kind);
-                return ExitCode::from(2);
-            };
-            match ow_host::anim::pawns::load(&mut defs, &mut space, kind, std::slice::from_ref(&arg.dir), actor) {
-                Ok(pawn) => loaded.push(pawn),
-                Err(e) => {
-                    eprintln!("ow-host: loading pawn {} from {}: {e}", arg.kind, arg.dir.display());
-                    return ExitCode::from(1);
-                }
-            }
-        }
-        let layer = ow_host::anim::pawns::PawnLayer::new(loaded);
-        for line in layer.summary() {
-            println!("{line}");
-        }
-        Some(layer)
     };
     // Lane V2-MOVERS hook: the start visibility, and the movers kept for the world to move.
     let start = ow_host::draw::movers::read_start_visibility(&install.cooked, &scene);

@@ -7,9 +7,10 @@
 //! AI-assisted (Claude Code). Written from the host's own renderer API ([`SceneRenderer`]), not from any listing.
 //!
 //! **What is drawn** is what `ow-host --map NAME --frames N` draws: the scene's draw plan with the packages'
-//! materials, lights and baked lighting ([`DrawPlan::build_lit`]), through [`SceneRenderer`]. The play mode's extra
-//! layers (first-person arms, pawns) are not drawn; a lane that adds a scene feature to the renderer gets it in the
-//! captures with no change here.
+//! materials, lights and baked lighting ([`DrawPlan::build_lit`]), through [`SceneRenderer`]. The first-person arms
+//! are not drawn; a lane that adds a scene feature to the renderer gets it in the captures with no change here. Lane
+//! V2-PAWNS: the map's placed pawns are drawn inside the scene pass (`crate::anim::pawns::placed`, read from the
+//! levels' packages: the capture runs no world, so no pawn it would spawn is drawn), in the bind pose.
 //!
 //! **Frames.** Each view is encoded `frames` times into an offscreen target of the file's size and the last one is
 //! read back ([`SceneRenderer::capture`]). The renderer takes no time input yet, so today the frames before the last
@@ -514,9 +515,15 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let mut space = ow_object::heap::ObjectSpace::new();
     let assets = SceneAssets::new(install.cooked.clone());
-    let scene = Scene::load_at(&mut defs, &mut space, &assets, &name, map_file.as_deref())
+    let mut scene = Scene::load_at(&mut defs, &mut space, &assets, &name, map_file.as_deref())
         .map_err(|e| format!("loading {map}: {e}"))?;
+    // Lane V2-PAWNS hook: the placed pawns, loaded before the library so their materials are read with the scene's.
+    let mut pawns = capture_pawns(&mut defs, &mut space, &mut scene);
     let library = MaterialLibrary::read(&mut defs, &mut space, &scene);
+    pawns.choose_looks(&scene, &library, &mut |p| decode_texture(&defs, &scene, &library, p));
+    for line in pawns.report() {
+        println!("capture {line}");
+    }
     let lights = SceneLights::read(&mut defs, &mut space, &scene);
     let baked = SceneLighting::read(&defs, &scene, lights.sun.as_ref().and_then(|s| s.light_guid));
     // Lane V2-MOVERS hook: the start visibility (level visibility, Toggle Hidden at load); captures are static.
@@ -575,6 +582,7 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
         "capture normals: slots by source {:?}; meshes {} packed tangents, {} derived, {} none; upload: {}",
         ns.sources, ns.packed_meshes, ns.derived_meshes, ns.no_tangent_meshes, renderer.normals.upload
     );
+    pawns.attach(&device, &queue, FORMAT)?; // lane V2-PAWNS
     if let Some(e) = take_errors(&errors).first() {
         return Err(format!("the device reported an error during upload: {e}"));
     }
@@ -599,12 +607,30 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
             .view_projection(width, height)
             .ok_or_else(|| format!("view {}: the boundary refused its position", view.name))?;
         let eye = camera.position;
-        for _ in 1..set.frames {
+        // Lane V2-PAWNS hook: the pawns skinned before and drawn inside the scene pass, their clock at
+        // `FRAME_SECONDS` per frame from 0 at each view's first frame (module documentation, "Frames").
+        pawns.reset_clock();
+        let mut frame = |encoder: &mut wgpu::CommandEncoder,
+                         target: &wgpu::TextureView,
+                         index: u32,
+                         renderer: &mut SceneRenderer|
+         -> Result<(), String> {
+            pawns.snapshot(std::time::Duration::from_secs_f64(FRAME_SECONDS * f64::from(index)));
+            pawns.prepare(&queue, encoder, &view_proj, &lighting)?;
+            renderer.encode_with(&device, &queue, encoder, target, set.size, &view_proj, eye, &mut |pass| {
+                pawns.draw(pass)
+            });
+            Ok(())
+        };
+        for index in 0..set.frames.saturating_sub(1) {
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("warm-up") });
-            renderer.encode(&device, &queue, &mut encoder, &scratch_view, set.size, &view_proj, eye);
+            frame(&mut encoder, &scratch_view, index, &mut renderer)?;
             queue.submit([encoder.finish()]);
         }
-        let rgba = renderer.capture(&device, &queue, set.size, &view_proj, eye)?;
+        let last = set.frames.saturating_sub(1);
+        let rgba = crate::anim::arms::capture_with(&device, &queue, FORMAT, set.size, &mut |encoder, target| {
+            frame(encoder, target, last, &mut renderer)
+        })?;
         if let Some(e) = take_errors(&errors).first() {
             return Err(format!("view {}: the device reported an error: {e}", view.name));
         }
@@ -628,6 +654,33 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
     }
     println!("capture: {written} views written to {}", args.out.display());
     Ok(())
+}
+
+/// Lane V2-PAWNS: the map's placed pawns (`crate::anim::pawns::placed`, read from the packages; the capture runs no
+/// world), each loaded with its mesh from its package, in the bind pose (the capture is given no AnimSet exports).
+fn capture_pawns(defs: &mut DefStore, space: &mut ow_object::heap::ObjectSpace, scene: &mut Scene) -> crate::anim::pawns::PawnLayer {
+    use crate::anim::pawns;
+    let (placed, refused) = pawns::placed::placed_pawns(defs, space, scene);
+    let mut loaded = Vec::new();
+    let mut not_drawn: Vec<String> = refused.into_iter().map(|r| format!("{r} (transform not read)")).collect();
+    for p in &placed {
+        let Some(archetype) = &p.archetype else {
+            not_drawn.push(format!("{}: its export names no archetype", p.path));
+            continue;
+        };
+        let Some(at) = pawns::world_placement(p.location, p.rotation) else {
+            not_drawn.push(format!("{}: its location is not finite", p.path));
+            continue;
+        };
+        match pawns::load_archetype(defs, space, scene, &p.path, archetype, &[], at) {
+            Ok(pawn) => loaded.push(pawn),
+            Err(e) => not_drawn.push(format!("{}: {e}", p.path)),
+        }
+    }
+    println!("capture pawns: {} placed in the levels' packages (the capture runs no world, so none spawned)", placed.len());
+    let mut layer = pawns::PawnLayer::new(loaded);
+    layer.not_drawn = not_drawn;
+    layer
 }
 
 #[cfg(test)]

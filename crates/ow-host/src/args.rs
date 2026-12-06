@@ -32,8 +32,9 @@
 //!   simulation with no window, at uneven frame times (`play::HEADLESS_FRAMES`), printing the path digests.
 //! - The play mode (window or headless) runs on the map loaded as a world (lane H-WORLD, `crate::world`): its placed
 //!   actors in an `ow_world` world, ticked once per step. `--no-world` runs on the scene alone, as before H-WORLD.
-//!   `--world-pawns DIR` (with `--play`, repeatable) draws the world's placed pawns from the UModel exports under
-//!   `DIR`; a pawn whose mesh has no export there is reported and not drawn.
+//!   The world's placed pawns are drawn with their meshes read from the packages (lane V2-PAWNS); `--world-pawns
+//!   DIR` (with `--play`, repeatable) adds the UModel AnimSet exports under `DIR`, which pose them by their AnimTree
+//!   (without them, or for a pawn whose sets have no export there, the bind pose, reported).
 //! - `ow-host --headless-probe`: creates a wgpu instance and adapter with no window and prints the adapter. It reads
 //!   nothing from any install, so it takes no `--game`.
 //!

@@ -1,0 +1,51 @@
+# Close views of Sanctuary_P's placed pawns for `ow-host --capture` (lane V2-PAWNS; format in
+# crates/ow-host/src/capture.rs). AI-assisted (Claude Code). BL2_MMO fork.
+#
+# Each camera stands about 250 uu in front of a placed pawn's `Location` (as the level packages place it), along
+# the pawn's facing, looking at it. Picked from the host's own drawing, not from the running game: UNVERIFIED as any
+# real-game camera.
+
+map = "Sanctuary_P"
+width = 960
+height = 540
+frames = 3
+
+[[view]]
+name = "pawn_roland_lilith"
+position = [11680, 830, 4390]
+look_at = [11935, 830, 4320]
+
+[[view]]
+name = "pawn_marcus"
+position = [10915, 8676, 3360]
+look_at = [10915, 8926, 3300]
+
+[[view]]
+name = "pawn_claptrap"
+position = [10660, -1890, 3720]
+look_at = [10418, -1821, 3670]
+
+[[view]]
+name = "pawn_hammerlock"
+position = [3510, 6130, 3700]
+look_at = [3437, 6370, 3640]
+
+[[view]]
+name = "pawn_zed"
+position = [8760, -4860, 3820]
+look_at = [8913, -5084, 3690]
+
+[[view]]
+name = "pawn_tannis"
+position = [13050, 850, 3800]
+look_at = [13231, 1030, 3740]
+
+[[view]]
+name = "pawn_daisy"
+position = [3810, -1110, 3320]
+look_at = [4050, -1063, 3260]
+
+[[view]]
+name = "pawn_resistance"
+position = [-554, -7012, 2840]
+look_at = [-554, -6763, 2780]

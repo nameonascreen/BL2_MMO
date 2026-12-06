@@ -1,0 +1,156 @@
+//! Owner: lane V2-PAWNS (BL2_MMO fork, visual parity plan). How each section of a pawn's mesh is drawn: its
+//! material's diffuse, picked by the static meshes' rule (`crate::draw::MaterialSlot`, the tool's candidate order and
+//! lane V0-GREY's package rules through the [`MaterialLibrary`]), then decoded through the same texture source the
+//! scene uses (`crate::material::decode_texture`), a candidate that does not decode giving way to the next as
+//! `crate::render` does.
+//!
+//! AI-assisted (Claude Code).
+//!
+//! **What a section gets.** A texture when a candidate decodes; the material's unconnected `DiffuseColor` constant as
+//! a tint when the library gives one; else the pawn's flat colour (counted as untextured, with the reason). A masked
+//! material keeps its opacity-mask clip. A blended material (translucent, additive, modulate) is not drawn: the pawn
+//! pass is opaque, and drawing it opaque would hide what is behind it (counted). Character colour parameters (skin and
+//! gear tints) are lane V1-CHARMAT's and are not applied here.
+
+use ow_core::DetMap;
+
+use crate::draw::{MaterialSlot, pick_from};
+use crate::material::{Blend, MaterialLibrary};
+use crate::scene::Scene;
+
+/// What one section of a pawn draws with.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SectionChoice {
+    pub first_index: u32,
+    pub index_count: u32,
+    /// Index into the layer's decoded textures.
+    pub texture: Option<usize>,
+    pub tint: [f32; 3],
+    pub clip: f32,
+    pub outcome: Outcome,
+}
+
+/// Why a section looks as it does (the report counts these).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Outcome {
+    Textured,
+    /// The material's unconnected `DiffuseColor` constant.
+    Constant,
+    /// Not drawn: a blended material.
+    Blended,
+    /// Drawn in the flat colour: why.
+    Untextured(String),
+}
+
+impl Outcome {
+    pub fn label(&self) -> String {
+        match self {
+            Outcome::Textured => "textured".into(),
+            Outcome::Constant => "diffuse constant".into(),
+            Outcome::Blended => "not drawn (blended material)".into(),
+            Outcome::Untextured(why) => format!("flat colour ({why})"),
+        }
+    }
+}
+
+/// The decoded textures the layer uploads, shared by every pawn (one decode per path).
+#[derive(Default)]
+pub struct TextureCache {
+    pub decoded: Vec<ow_assets::texture::TextureAsset>,
+    by_path: DetMap<String, Option<usize>>,
+    pub failed: usize,
+}
+
+impl TextureCache {
+    /// The paths that decoded (kept after the upload drops the decoded data).
+    pub fn decoded_count(&self) -> usize {
+        self.by_path.values().filter(|v| v.is_some()).count()
+    }
+
+    fn fetch(
+        &mut self,
+        path: &str,
+        decode: &mut dyn FnMut(&str) -> Result<ow_assets::texture::TextureAsset, String>,
+    ) -> Option<usize> {
+        if let Some(hit) = self.by_path.get(path) {
+            return *hit;
+        }
+        let got = match decode(path) {
+            Ok(t) if t.mips.iter().any(|m| m.width > 0 && m.height > 0) => {
+                self.decoded.push(t);
+                Some(self.decoded.len() - 1)
+            }
+            _ => {
+                self.failed += 1;
+                None
+            }
+        };
+        self.by_path.insert(path.to_string(), got);
+        got
+    }
+}
+
+/// The choice for each of `sections` (`(material path, first index, index count)`), `flat` the pawn's own colour.
+pub fn choose(
+    sections: &[(Option<String>, u32, u32)],
+    scene: &Scene,
+    library: &MaterialLibrary,
+    flat: [f32; 3],
+    cache: &mut TextureCache,
+    decode: &mut dyn FnMut(&str) -> Result<ow_assets::texture::TextureAsset, String>,
+) -> Vec<SectionChoice> {
+    sections
+        .iter()
+        .map(|(material, first_index, index_count)| {
+            let mut c = SectionChoice {
+                first_index: *first_index,
+                index_count: *index_count,
+                texture: None,
+                tint: flat,
+                clip: 0.0,
+                outcome: Outcome::Untextured(String::new()),
+            };
+            let Some(path) = material else {
+                c.outcome = Outcome::Untextured("no material".into());
+                return c;
+            };
+            let Some(read) = scene.materials.get(path.as_str()) else {
+                c.outcome = Outcome::Untextured("material not read".into());
+                return c;
+            };
+            let slot = MaterialSlot::of(path, read, Some(library));
+            match slot.blend {
+                Blend::Translucent | Blend::Additive | Blend::Modulate => {
+                    c.outcome = Outcome::Blended;
+                    return c;
+                }
+                Blend::Masked => c.clip = slot.clip,
+                Blend::Opaque => {}
+            }
+            if let Some(constant) = slot.constant {
+                c.tint = constant;
+                c.outcome = Outcome::Constant;
+                return c;
+            }
+            if slot.diffuse.is_empty() {
+                c.outcome = Outcome::Untextured("no diffuse candidate".into());
+                return c;
+            }
+            let mut failed: Vec<String> = Vec::new();
+            while let Some(pick) = pick_from(&slot.diffuse, &|p| !failed.iter().any(|f| f == p)) {
+                let pick = pick.path.clone();
+                match cache.fetch(&pick, decode) {
+                    Some(i) => {
+                        c.texture = Some(i);
+                        c.tint = [1.0; 3];
+                        c.outcome = Outcome::Textured;
+                        return c;
+                    }
+                    None => failed.push(pick),
+                }
+            }
+            c.outcome = Outcome::Untextured("no candidate decoded".into());
+            c
+        })
+        .collect()
+}
