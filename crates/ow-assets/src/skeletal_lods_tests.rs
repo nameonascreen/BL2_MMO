@@ -553,3 +553,33 @@ fn many_bones_naming_one_long_entry_are_refused_before_any_name_is_built() {
     assert_eq!(got.skeleton.len(), 2);
     assert_eq!(got.skeleton[1].name, long);
 }
+
+/// Lane V2-PAWNS: LOD 0's geometry is kept as read (positions, UV set 0, influences through the chunk's bone map,
+/// sections and indices), after the same checks as the counts-only read.
+#[test]
+fn lod0_geometry_is_kept_after_the_whole_export_reads() {
+    let m = mesh();
+    let (read, geometry) = read_lod0_geometry(&package(&m), 1, 4, &SchemaTyper::new_empty()).unwrap();
+    assert_eq!(read, models(&m).unwrap());
+    assert_eq!(read.prefix.material_refs.len(), 1);
+    assert_eq!(geometry.sections, vec![LodSection { material: 0, first_index: 0, triangles: 2 }]);
+    assert_eq!(geometry.indices, vec![0, 1, 2, 2, 1, 0]);
+    assert_eq!(geometry.vertices.len(), 3);
+    for v in &geometry.vertices {
+        assert_eq!(v.position, [1.0, -2.0, 3.0]);
+        assert_eq!(v.uv, [1.0, 0.0]);
+        assert_eq!((v.bones, v.weights), ([0, 0, 0, 0], [255, 0, 0, 0]));
+    }
+    // A misfit still refuses the read: no geometry from an export that does not read to its end.
+    let mut bad = mesh();
+    bad.extra = 4;
+    assert!(read_lod0_geometry(&package(&bad), 1, 4, &SchemaTyper::new_empty()).is_err());
+}
+
+/// Lane V2-PAWNS: the half-float conversion follows the public binary16 format.
+#[test]
+fn halves_convert_by_the_public_format() {
+    for (bits, value) in [(0x3C00u16, 1.0f32), (0xC000, -2.0), (0x3800, 0.5), (0x0001, 5.960_464_5e-8), (0x7BFF, 65504.0), (0, 0.0)] {
+        assert_eq!(half_to_f32(bits), value, "{bits:#06x}");
+    }
+}

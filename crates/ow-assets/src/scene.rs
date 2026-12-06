@@ -648,6 +648,26 @@ impl Scene {
         Ok(loader.scene)
     }
 
+    /// Lane V2-PAWNS hook: reads material `o` (a store handle, such as a skeletal mesh's material) into
+    /// [`Scene::materials`] with the textures it names, exactly as a placement's material is read, and returns its
+    /// path. A material the scene already holds is not read again. `defs` and `space` must be the scene's own.
+    pub fn add_material(&mut self, defs: &mut DefStore, space: &mut ObjectSpace, o: ObjRef) -> Result<String, SceneError> {
+        let scene = std::mem::replace(self, Scene::empty(&self.map, self.assets.clone()));
+        let mut loader = Loader {
+            defs,
+            space,
+            classes: DetMap::new(),
+            bases: DetMap::new(),
+            scene,
+            signatures: DetSet::new(),
+            resolved: DetMap::new(),
+            level_paths: DetMap::new(),
+        };
+        let read = loader.material(o);
+        *self = loader.scene;
+        read
+    }
+
     /// Decodes texture `path` (a key of [`Scene::textures`]) with `ow_assets::texture::read_texture_with`
     /// (`Missing::Skip`), from 4 bytes in, its streamed mips from [`Scene::assets`]. A texture with no holder, or of a class outside [`TEXTURE_CLASSES`]
     /// (a `TextureCube`, say), is `NotYet`.
@@ -2177,7 +2197,7 @@ pub fn struct_field<'v>(space: &ObjectSpace, v: &'v Value, name: &str) -> Option
     s.fields.get(usize::try_from(entry).ok()?)
 }
 
-fn read_vector(space: &ObjectSpace, o: ObjRef, name: &str) -> Result<[f32; 3], String> {
+pub fn read_vector(space: &ObjectSpace, o: ObjRef, name: &str) -> Result<[f32; 3], String> {
     let v = read(space, o, name)?.ok_or_else(|| format!("the class declares no {name}"))?;
     let mut out = [0f32; 3];
     for (slot, field) in out.iter_mut().zip(["X", "Y", "Z"]) {

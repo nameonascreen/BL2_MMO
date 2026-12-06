@@ -263,12 +263,14 @@ fn installed_pawns_load_and_gpu_matches_cpu() {
     )
     .unwrap();
     let mut space = ObjectSpace::new();
+    let mut scene = crate::scene::Scene::empty("Test_P", crate::scene::SceneAssets::new(PathBuf::new()));
     let mut text = String::new();
     let mut pawns = Vec::new();
     for k in KINDS {
         let mut pawn = load(
             &mut defs,
             &mut space,
+            &mut scene,
             k,
             &roots,
             actor_placement([0.0; 3], 0.0).unwrap(),
@@ -299,14 +301,15 @@ fn installed_pawns_load_and_gpu_matches_cpu() {
             pawn.passed_through
         );
         // Which clips the idle path plays, and which the tree names but no set has.
-        let mut d = Driver::new(&pawn.tree, &pawn.clips, &pawn.skeleton, inputs()).unwrap();
+        let tree = pawn.tree.as_ref().expect("the exports pose it by its tree");
+        let mut d = Driver::new(tree, &pawn.clips, &pawn.skeleton, inputs()).unwrap();
         d.unsupported = Unsupported::PassFirstChild;
         d.tick(1.0 / 60.0).unwrap();
         let _ = d.locals().unwrap();
         let weighted: Vec<String> = d
             .effective_weights()
             .iter()
-            .filter_map(|(id, w)| match &pawn.tree.nodes.get(id)?.kind {
+            .filter_map(|(id, w)| match &tree.nodes.get(id)?.kind {
                 Kind::Sequence(p) if *w > 1e-6 => Some(format!(
                     "{} x{}",
                     p.clip.as_deref().unwrap_or("None"),
@@ -364,5 +367,159 @@ fn installed_pawns_load_and_gpu_matches_cpu() {
     );
     std::fs::write(out, &text).unwrap();
     assert!(model_worst <= GPU_TOLERANCE, "{text}");
+    assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+}
+
+// ------------------------------------------------------------------------------------------------ lane V2-PAWNS
+
+use ow_assets::skeletal_lods::{LodGeometry, LodSection, LodVertex, RefBone};
+
+/// An invented two-bone skeleton and a quad of four vertices, two of them at one position (a UV seam).
+fn invented_lod() -> (Vec<RefBone>, LodGeometry) {
+    let bone = |name: &str, parent: Option<usize>, z: f32| RefBone::new(name, parent, [0.0, 0.0, 0.0, 1.0], [0.0, 0.0, z]);
+    let skeleton = vec![bone("ToyRoot", None, 0.0), bone("ToyTip", Some(0), 10.0)];
+    let mut g = LodGeometry::default();
+    g.vertices = vec![
+        LodVertex::new([0.0, 0.0, 0.0], [0.0, 0.0], [0, 0, 0, 0], [255, 0, 0, 0]),
+        LodVertex::new([0.0, 5.0, 0.0], [1.0, 0.0], [0, 1, 0, 0], [128, 127, 0, 0]),
+        LodVertex::new([0.0, 5.0, 5.0], [1.0, 1.0], [1, 0, 0, 0], [255, 0, 0, 0]),
+        LodVertex::new([0.0, 5.0, 5.0], [0.5, 1.0], [1, 0, 0, 0], [255, 0, 0, 0]),
+    ];
+    g.indices = vec![0, 1, 2, 0, 2, 3];
+    g.sections = vec![LodSection::new(0, 0, 1), LodSection::new(1, 3, 1)];
+    (skeleton, g)
+}
+
+#[test]
+fn a_package_lod_becomes_the_host_mesh() {
+    let (skeleton, g) = invented_lod();
+    let m = mesh::mesh_from_lod(&skeleton, &g, 2).unwrap();
+    assert_eq!(m.bones.len(), 2);
+    assert_eq!(m.bones[1].parent, Some(0));
+    assert_eq!(m.bones[1].bind.translation, [0.0, 0.0, 10.0]);
+    assert_eq!(m.vertices.len(), 4);
+    // Bit-identical positions share a point; the others have their own.
+    assert_eq!(m.vertices.iter().map(|v| v.point).collect::<Vec<_>>(), vec![0, 1, 2, 2]);
+    assert_eq!(m.point_count, 3);
+    // Weights are the bytes over 255; a zero weight is no influence.
+    let w: Vec<(usize, f32)> = m.vertices[1].influences.iter().map(|i| (i.bone, i.weight)).collect();
+    assert_eq!(w, vec![(0, 128.0 / 255.0), (1, 127.0 / 255.0)]);
+    assert_eq!(m.vertices[0].influences.len(), 1);
+    assert_eq!(m.vertices[3].uv, [0.5, 1.0]);
+    assert_eq!(m.sections.iter().map(|s| (s.material, s.first_index, s.triangle_count)).collect::<Vec<_>>(), vec![(0, 0, 1), (1, 3, 1)]);
+    assert_eq!(m.materials.len(), 2);
+    // The host's skeleton and normals take it as they take a .psk.
+    let sk = Skeleton::new(&m).unwrap();
+    assert_eq!(sk.bone_count(), 2);
+    let n = crate::anim::gpu::bind_normals(&m);
+    assert_eq!(n[2], n[3], "a welded point has one normal");
+}
+
+#[test]
+fn a_vertex_naming_a_missing_bone_is_refused() {
+    let (skeleton, mut g) = invented_lod();
+    g.vertices[0] = LodVertex::new([0.0; 3], [0.0; 2], [7, 0, 0, 0], [255, 0, 0, 0]);
+    assert!(mesh::mesh_from_lod(&skeleton, &g, 1).is_err());
+}
+
+#[test]
+fn section_looks_say_why_they_are_untextured() {
+    use crate::scene::{MaterialStatus, MaterialTexture, SceneMaterial, TextureSource};
+    let mut scene = crate::scene::Scene::empty("Test_P", crate::scene::SceneAssets::new(PathBuf::new()));
+    scene.materials.insert(
+        "Toy.Mat_Skin".to_string(),
+        SceneMaterial {
+            class: "Engine.MaterialInstanceConstant".into(),
+            parent: None,
+            textures: vec![MaterialTexture {
+                path: "Toy.Tex_Skin_Dif".into(),
+                parameter: Some("Diffuse".into()),
+                from: TextureSource::Instance,
+                depth: 0,
+            }],
+            two_sided: None,
+            status: MaterialStatus::Read,
+        },
+    );
+    let library = crate::material::MaterialLibrary::default();
+    let mut cache = look::TextureCache::default();
+    let mut calls = 0;
+    let mut decode = |_: &str| -> Result<ow_assets::texture::TextureAsset, String> {
+        calls += 1;
+        Err("invented: no texture".into())
+    };
+    let flat = [0.25, 0.5, 0.75];
+    let sections = vec![
+        (None, 0, 3),
+        (Some("Toy.Mat_Missing".to_string()), 3, 3),
+        (Some("Toy.Mat_Skin".to_string()), 6, 3),
+        (Some("Toy.Mat_Skin".to_string()), 9, 3),
+    ];
+    let got = look::choose(&sections, &scene, &library, flat, &mut cache, &mut decode);
+    let outcomes: Vec<String> = got.iter().map(|c| c.outcome.label()).collect();
+    assert_eq!(
+        outcomes,
+        vec![
+            "flat colour (no material)",
+            "flat colour (material not read)",
+            "flat colour (no candidate decoded)",
+            "flat colour (no candidate decoded)"
+        ]
+    );
+    assert!(got.iter().all(|c| c.tint == flat && c.texture.is_none()));
+    assert_eq!((got[2].first_index, got[2].index_count), (6, 3));
+    // One decode per path, however many sections name it.
+    assert_eq!((calls, cache.failed, cache.decoded_count()), (1, 1, 0));
+}
+
+#[test]
+#[ignore = "needs a GPU adapter or the software fallback"]
+fn a_section_draws_its_texture_and_tint() {
+    // The quad in front of the wall, drawn as one section with a 1 x 1 texture: the texture's colour times the tint
+    // shows at the centre; with a masked clip above the texel's alpha, the wall shows through.
+    let Some((device, queue, errors)) = headless() else {
+        panic!("no adapter, not even the software fallback");
+    };
+    let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+    let lighting = Lighting::viewer();
+    let mut none =
+        |_: &str| -> Result<ow_assets::texture::TextureAsset, String> { Err("no texture".into()) };
+    let mut scene =
+        SceneRenderer::new(&device, &queue, format, &wall(), lighting, &mut none).unwrap();
+    let mesh = quad();
+    let skeleton = Skeleton::new(&mesh).unwrap();
+    let texel = [20u8, 220, 20, 100];
+    let texture = crate::render::upload_rgba(&device, &queue, &[(1, 1, &texel[..])], true).create_view(&Default::default());
+    let palette: Vec<Mat4> = skin_matrices(&skeleton, &skeleton.bind_pose()).iter().map(Affine::to_engine).collect();
+    let camera = crate::camera::FlyCamera::at([0.0; 3], Rotator::default());
+    let vp = camera.view_projection(32, 32).unwrap();
+    let place = Placement::new([100.0, 0.0, 0.0], Rotator::default(), 1.0, [1.0; 3]).affine().unwrap().to_engine();
+    let mut centre = |clip: f32| {
+        let mut gpu = SkinnedMesh::new(&device, format, &mesh, &bind_normals(&mesh)).unwrap();
+        gpu.set_color([1.0; 3]);
+        gpu.set_sections(
+            &device,
+            &[crate::anim::gpu::SectionLook { first_index: 0, index_count: 6, texture: Some(&texture), tint: [1.0; 3], clip }],
+        )
+        .unwrap();
+        let rgba = crate::anim::arms::capture_with(&device, &queue, format, (32, 32), &mut |encoder, target| {
+            gpu.skin(&queue, encoder, &palette, &place)?;
+            gpu.set_view(&queue, &vp, &lighting);
+            scene.encode_with(&device, &queue, encoder, target, (32, 32), &vp, [0.0; 3], &mut |pass| gpu.draw_in(pass));
+            Ok(())
+        })
+        .unwrap();
+        let px = &rgba[(16 * 32 + 16) * 4..][..3];
+        [i32::from(px[0]), i32::from(px[1]), i32::from(px[2])]
+    };
+    let drawn = centre(0.0);
+    assert!(drawn[1] - drawn[0] > 40 && drawn[1] - drawn[2] > 40, "textured: {drawn:?}");
+    let clipped = centre(0.9);
+    assert!((clipped[1] - clipped[0]).abs() < 20, "clipped: {clipped:?}");
+    // A range past the indices is refused.
+    let mut gpu = SkinnedMesh::new(&device, format, &mesh, &bind_normals(&mesh)).unwrap();
+    assert!(gpu
+        .set_sections(&device, &[crate::anim::gpu::SectionLook { first_index: 3, index_count: 6, texture: None, tint: [1.0; 3], clip: 0.0 }])
+        .is_err());
     assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
 }

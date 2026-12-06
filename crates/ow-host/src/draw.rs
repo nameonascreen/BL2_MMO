@@ -525,6 +525,12 @@ pub struct MaterialSlot {
 }
 
 impl MaterialSlot {
+    /// Lane V2-PAWNS hook: [`MaterialSlot::new`] for a skeletal mesh's material, so pawns pick their diffuse by the
+    /// static meshes' rule.
+    pub fn of(path: &str, material: &SceneMaterial, library: Option<&MaterialLibrary>) -> MaterialSlot {
+        MaterialSlot::new(path, material, library)
+    }
+
     /// The slot of `material` at `path`, read with `library` when given.
     fn new(
         path: &str,

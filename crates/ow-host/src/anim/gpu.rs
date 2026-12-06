@@ -21,7 +21,11 @@
 //!
 //! **Look.** Plain diffuse: one flat colour lit by the scene's own [`Lighting`] (H8) with the scene shader's rule:
 //! the sun along its direction plus the sky's two hemispheres by the normal's height, times the exposure. Both faces
-//! are drawn (the back face lit with the flipped normal). No texture or material: H8 owns them.
+//! are drawn (the back face lit with the flipped normal). Lane V2-PAWNS adds sections: each draws its index range
+//! with its own diffuse texture (sampled with UV set 0, which is not skinned and sits in its own vertex buffer), a
+//! tint and an opacity-mask clip ([`SectionLook`]); the colour is multiplied by both. Without sections set, one
+//! untextured section covers the mesh, so the arms look as before. The output goes through the colour prelude
+//! (`crate::colour`), as the scene shader's does.
 //!
 //! **Depth.** Its own reverse-Z depth buffer, cleared before the mesh is drawn over the scene's colour. The game's
 //! first-person depth handling is not read; drawing the arms over the world (they are never hidden by a wall) is a
@@ -97,21 +101,41 @@ struct Globals {
 
 @group(0) @binding(0) var<uniform> globals: Globals;
 
+// Lane V2-PAWNS: each section's diffuse texture, its tint (rgb) and its opacity-mask clip (w; 0 for none).
+@group(1) @binding(0) var section_texture: texture_2d<f32>;
+@group(1) @binding(1) var section_sampler: sampler;
+@group(1) @binding(2) var<uniform> section: Section;
+
+struct Section {
+    tint: vec4<f32>,
+    // x: 1 when the section has a texture; y: the opacity-mask clip (0 for none).
+    flags: vec4<f32>,
+};
+
 struct VertexOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) normal: vec3<f32>,
+    @location(1) uv: vec2<f32>,
 };
 
 @vertex
-fn vs_main(@location(0) position: vec4<f32>, @location(1) normal: vec4<f32>) -> VertexOut {
+fn vs_main(@location(0) position: vec4<f32>, @location(1) normal: vec4<f32>, @location(2) uv: vec2<f32>) -> VertexOut {
     var out: VertexOut;
     out.clip = globals.view_proj * vec4<f32>(position.xyz, 1.0);
     out.normal = normal.xyz;
+    out.uv = uv;
     return out;
 }
 
 @fragment
 fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    var texel = textureSample(section_texture, section_sampler, in.uv);
+    if (section.flags.x == 0.0) {
+        texel = vec4<f32>(1.0);
+    }
+    if (section.flags.y > 0.0 && texel.a < section.flags.y) {
+        discard;
+    }
     var n = in.normal;
     if (!front) {
         n = -n;
@@ -126,9 +150,27 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     }
     let sky = mix(globals.sky_lower.rgb, globals.sky_upper.rgb, unit.z * 0.5 + 0.5);
     let light = (sky + sun) * globals.params.x;
-    return vec4<f32>(globals.color.rgb * light, 1.0);
+    return colour_output(vec4<f32>(globals.color.rgb * section.tint.rgb * texel.rgb * light, 1.0));
 }
 "#;
+
+/// Lane V2-PAWNS: how one section of the mesh is drawn: its index range, its diffuse texture (none: white), a
+/// tint multiplied in (linear RGB) and the opacity-mask clip of a masked material (0 for none).
+pub struct SectionLook<'a> {
+    pub first_index: u32,
+    pub index_count: u32,
+    pub texture: Option<&'a wgpu::TextureView>,
+    pub tint: [f32; 3],
+    pub clip: f32,
+}
+
+/// One section's draw: its index range and its bind group (texture, sampler, tint).
+struct GpuSection {
+    first: u32,
+    count: u32,
+    group: wgpu::BindGroup,
+    _tint: wgpu::Buffer,
+}
 
 /// Bind-pose normals per vertex (see the module notes). A vertex whose faces cancel gets a zero normal (lit by the
 /// ambient term only).
@@ -201,6 +243,13 @@ pub struct SkinnedMesh {
     globals_group: wgpu::BindGroup,
     depth: Option<(wgpu::TextureView, u32, u32)>,
     color: [f32; 3],
+    /// Lane V2-PAWNS: the UV of each vertex (vertex buffer 1), the section layout, sampler and white texture, and the
+    /// sections drawn (one white, untinted section over every index unless [`SkinnedMesh::set_sections`] is called).
+    uvs: wgpu::Buffer,
+    section_layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    white: wgpu::TextureView,
+    sections: Vec<GpuSection>,
 }
 
 impl SkinnedMesh {
@@ -295,9 +344,11 @@ impl SkinnedMesh {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        // Lane V2-PAWNS: the colour prelude, so the output is encoded as the scene shader encodes it.
+        let source = format!("{}\n{SHADER}", crate::colour::shader_prelude(format));
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("skin shader"),
-            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+            source: wgpu::ShaderSource::Wgsl(source.into()),
         });
         let storage = |binding: u32, read_only: bool| wgpu::BindGroupLayoutEntry {
             binding,
@@ -395,9 +446,69 @@ impl SkinnedMesh {
                 resource: globals.as_entire_binding(),
             }],
         });
+        // Lane V2-PAWNS: the section group and the UV buffer.
+        let section_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("skin section"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("skin section"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+        // Bound where a section has no texture; never sampled then (the section's flag says so).
+        let white = device
+            .create_texture(&wgpu::TextureDescriptor {
+                label: Some("skin no texture"),
+                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            })
+            .create_view(&Default::default());
+        let uvs = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("skin uvs"),
+            contents: &floats(&mesh.vertices.iter().flat_map(|v| v.uv).collect::<Vec<f32>>()),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
         let draw_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("skin draw"),
-            bind_group_layouts: &[Some(&globals_layout)],
+            bind_group_layouts: &[Some(&globals_layout), Some(&section_layout)],
             immediate_size: 0,
         });
         let draw = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -407,11 +518,18 @@ impl SkinnedMesh {
                 module: &shader,
                 entry_point: Some("vs_main"),
                 compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: OUT_VERTEX_BYTES,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4],
-                })],
+                buffers: &[
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: OUT_VERTEX_BYTES,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4],
+                    }),
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: 8,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![2 => Float32x2],
+                    }),
+                ],
             },
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
@@ -440,7 +558,7 @@ impl SkinnedMesh {
             multiview_mask: None,
             cache: None,
         });
-        Ok(SkinnedMesh {
+        let mut mesh = SkinnedMesh {
             vertex_count,
             index_count,
             bone_count,
@@ -455,7 +573,57 @@ impl SkinnedMesh {
             globals_group,
             depth: None,
             color: SKIN_COLOR,
-        })
+            uvs,
+            section_layout,
+            sampler,
+            white,
+            sections: Vec::new(),
+        };
+        mesh.set_sections(
+            device,
+            &[SectionLook { first_index: 0, index_count, texture: None, tint: [1.0; 3], clip: 0.0 }],
+        )?;
+        Ok(mesh)
+    }
+
+    /// Lane V2-PAWNS: replaces the sections drawn ([`SectionLook`]). Refuses a range past the indices.
+    pub fn set_sections(&mut self, device: &wgpu::Device, looks: &[SectionLook<'_>]) -> Result<(), String> {
+        let mut sections = Vec::with_capacity(looks.len());
+        for look in looks {
+            let end = look.first_index.checked_add(look.index_count);
+            if end.is_none_or(|e| e > self.index_count) {
+                return Err(format!("a section of {} indices from {} is past the mesh", look.index_count, look.first_index));
+            }
+            let tint = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("skin section tint"),
+                contents: &floats(&[
+                    look.tint[0],
+                    look.tint[1],
+                    look.tint[2],
+                    1.0,
+                    if look.texture.is_some() { 1.0 } else { 0.0 },
+                    look.clip,
+                    0.0,
+                    0.0,
+                ]),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("skin section"),
+                layout: &self.section_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(look.texture.unwrap_or(&self.white)),
+                    },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
+                    wgpu::BindGroupEntry { binding: 2, resource: tint.as_entire_binding() },
+                ],
+            });
+            sections.push(GpuSection { first: look.first_index, count: look.index_count, group, _tint: tint });
+        }
+        self.sections = sections;
+        Ok(())
     }
 
     pub fn bone_count(&self) -> usize {
@@ -595,8 +763,13 @@ impl SkinnedMesh {
         pass.set_pipeline(&self.draw);
         pass.set_bind_group(0, &self.globals_group, &[]);
         pass.set_vertex_buffer(0, self.out.slice(..));
+        pass.set_vertex_buffer(1, self.uvs.slice(..));
         pass.set_index_buffer(self.indices.slice(..), wgpu::IndexFormat::Uint32);
-        pass.draw_indexed(0..self.index_count, 0, 0..1);
+        // Lane V2-PAWNS: one draw per section, each with its own texture and tint.
+        for s in &self.sections {
+            pass.set_bind_group(1, &s.group, &[]);
+            pass.draw_indexed(s.first..s.first + s.count, 0, 0..1);
+        }
     }
 
     /// Skins with `palette` and `place` and reads the skinned positions back (blocking): one `[x, y, z]` per vertex.

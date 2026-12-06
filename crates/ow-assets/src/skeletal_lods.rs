@@ -34,6 +34,11 @@
 //!
 //! [`read_lod_count`] reads nothing past the count.
 //!
+//! **Lane V2-PAWNS.** The prefix also keeps the material references it checks ([`SkeletalLods::material_refs`]), and
+//! [`read_lod0_geometry`] is [`read_lod_models`] with LOD 0's sections, indices and decoded vertices kept
+//! ([`LodGeometry`]: position, UV set 0 as half floats by the public binary16 format, influences mapped through the
+//! chunk's bone map), returned only when the whole export has read with every check below. No check is changed.
+//!
 //! **The LOD models** ([`read_lod_models`]): one model per LOD, each in this order, with what is checked:
 //! 1. the sections: a count (at least one), then 13 bytes each: a material index (2; not checked, because a
 //!    placeholder cube in the census holds 255 against one material), a chunk index (2; must name a chunk of the
@@ -133,6 +138,9 @@ pub struct SkeletalLods {
     /// The bounds' origin and box extent (item 1): every vertex position must lie within them.
     pub bounds_origin: [f32; 3],
     pub bounds_extent: [f32; 3],
+    /// Lane V2-PAWNS: the materials' object references (item 2), each checked to name an object of the package (0
+    /// for none), in the order the sections' material indices count.
+    pub material_refs: Vec<i32>,
 }
 
 /// Why a `SkeletalMesh` prefix was refused.
@@ -311,11 +319,13 @@ fn read_prefix(
     }
     let (bounds_origin, bounds_extent) = ([bounds[0], bounds[1], bounds[2]], [bounds[3], bounds[4], bounds[5]]);
     let materials = count(&mut r, 4)?;
+    let mut material_refs = Vec::with_capacity(materials);
     for _ in 0..materials {
         let m = r.i32()?;
         if m != 0 {
             package.object(m)?;
         }
+        material_refs.push(m);
     }
     r.skip(24)?;
     let bones = count(&mut r, BONE_BYTES)?;
@@ -371,7 +381,17 @@ fn read_prefix(
     if i32::try_from(lod_count).ok() != Some(tagged) {
         return Err(LodCountError::LodInfo { native: lod_count, tagged });
     }
-    let lods = SkeletalLods { materials, bones, depth: computed, lod_count, lods_at: r.pos(), object_end, bounds_origin, bounds_extent };
+    let lods = SkeletalLods {
+        materials,
+        bones,
+        depth: computed,
+        lod_count,
+        lods_at: r.pos(),
+        object_end,
+        bounds_origin,
+        bounds_extent,
+        material_refs,
+    };
     Ok(Prefix { lods, vertex_colors, skeleton })
 }
 
@@ -404,6 +424,69 @@ pub struct SkeletalLodModels {
     pub skeleton: Vec<RefBone>,
 }
 
+/// Lane V2-PAWNS: one section of a LOD model's geometry (module documentation, "The LOD models", item 1).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LodSection {
+    /// The section's material index into [`SkeletalLods::material_refs`] (not checked by the reader).
+    pub material: u16,
+    /// Its first entry of [`LodGeometry::indices`].
+    pub first_index: usize,
+    pub triangles: usize,
+}
+
+/// Lane V2-PAWNS: one vertex of a LOD model's GPU-skin buffer as the fitted layout gives it (item 8; every field's
+/// meaning is UNVERIFIED): its position, its first UV set, and its four influences with the chunk's bone map
+/// applied, so each bone is an index into the reference skeleton. The weights are the stored bytes (they sum to 255).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LodVertex {
+    pub position: [f32; 3],
+    pub uv: [f32; 2],
+    pub bones: [u16; 4],
+    pub weights: [u8; 4],
+}
+
+impl RefBone {
+    /// Lane V2-PAWNS: a bone from parts (for callers that build one, such as tests); the child count and colour 0.
+    pub fn new(name: impl Into<String>, parent: Option<usize>, rotation: [f32; 4], position: [f32; 3]) -> Self {
+        RefBone { name: name.into(), parent, rotation, position, children: 0, colour: 0 }
+    }
+}
+
+impl LodSection {
+    pub fn new(material: u16, first_index: usize, triangles: usize) -> Self {
+        LodSection { material, first_index, triangles }
+    }
+}
+
+impl LodVertex {
+    pub fn new(position: [f32; 3], uv: [f32; 2], bones: [u16; 4], weights: [u8; 4]) -> Self {
+        LodVertex { position, uv, bones, weights }
+    }
+}
+
+/// Lane V2-PAWNS: a LOD model's geometry, kept by [`read_lod0_geometry`] for LOD 0 only.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct LodGeometry {
+    pub sections: Vec<LodSection>,
+    /// Three vertex indices per triangle, every one checked to name a vertex of its section's chunk.
+    pub indices: Vec<u32>,
+    pub vertices: Vec<LodVertex>,
+}
+
+/// A half-precision float (IEEE 754 binary16) as `f32`, by the public format: sign, 5 exponent bits (bias 15), 10
+/// mantissa bits. The caller has checked it is finite ([`finite_half`]). Exact: an 11-bit integer times a power of 2.
+fn half_to_f32(bits: u16) -> f32 {
+    let exponent = i32::from((bits >> 10) & 31);
+    let mantissa = f32::from(bits & 1023);
+    let sign = if bits & 0x8000 != 0 { -1.0f32 } else { 1.0 };
+    let (integer, power) = if exponent != 0 { (1024.0 + mantissa, exponent - 25) } else { (mantissa, -24) };
+    // 2^power for power in -24..=5, built from its bits.
+    sign * integer * f32::from_bits(((power + 127) as u32) << 23)
+}
+
 /// A LOD-model field outside what the fitted layout accepts.
 fn misfit(lod: usize, field: &'static str, found: i64) -> LodCountError {
     LodCountError::LodModel { lod, field, found }
@@ -417,13 +500,40 @@ pub fn read_lod_models(
     property_offset: usize,
     typer: &dyn ArrayTyper,
 ) -> Result<SkeletalLodModels, LodCountError> {
+    read_whole(package, index, property_offset, typer, false).map(|(read, _)| read)
+}
+
+/// Lane V2-PAWNS: [`read_lod_models`] (every check the same), with LOD 0's geometry kept: its sections, indices and
+/// vertices ([`LodGeometry`]). The geometry is returned only when the whole export has read.
+pub fn read_lod0_geometry(
+    package: &Package,
+    index: i32,
+    property_offset: usize,
+    typer: &dyn ArrayTyper,
+) -> Result<(SkeletalLodModels, LodGeometry), LodCountError> {
+    let (read, geometry) = read_whole(package, index, property_offset, typer, true)?;
+    Ok((read, geometry.unwrap_or_default()))
+}
+
+fn read_whole(
+    package: &Package,
+    index: i32,
+    property_offset: usize,
+    typer: &dyn ArrayTyper,
+    keep_lod0: bool,
+) -> Result<(SkeletalLodModels, Option<LodGeometry>), LodCountError> {
     let Prefix { lods: prefix, vertex_colors, skeleton } = read_prefix(package, index, property_offset, typer)?;
     let mut r = package.reader();
     r.set_pos(prefix.lods_at);
     r.set_limit(prefix.object_end);
     let mut models = Vec::with_capacity(prefix.lod_count);
+    let mut kept = None;
     for lod in 0..prefix.lod_count {
-        models.push(read_model(&mut r, lod, &prefix, vertex_colors)?);
+        let mut geometry = (keep_lod0 && lod == 0).then(LodGeometry::default);
+        models.push(read_model(&mut r, lod, &prefix, vertex_colors, geometry.as_mut())?);
+        if geometry.is_some() {
+            kept = geometry;
+        }
     }
     // The bone-name map: one (name, bone) pair per bone, each name the bone's own, each bone once.
     let entries = count(&mut r, 12)?;
@@ -469,7 +579,7 @@ pub fn read_lod_models(
         return Err(LodCountError::Leftover { bytes: prefix.object_end.saturating_sub(r.pos()) });
     }
     let skeleton = name_bones(package, skeleton)?;
-    Ok(SkeletalLodModels { prefix, models, skeleton })
+    Ok((SkeletalLodModels { prefix, models, skeleton }, kept))
 }
 
 /// The text length of name-table entry `(index, number)`: the entry's own, plus `_` and the digits of `number - 1`
@@ -593,7 +703,13 @@ fn check_vertex(v: &[u8], lod: usize, map: usize, uv_sets: usize, prefix: &Skele
 }
 
 /// One LOD model (module documentation, "The LOD models").
-fn read_model(r: &mut Reader<'_>, lod: usize, prefix: &SkeletalLods, vertex_colors: bool) -> Result<LodModel, LodCountError> {
+fn read_model(
+    r: &mut Reader<'_>,
+    lod: usize,
+    prefix: &SkeletalLods,
+    vertex_colors: bool,
+    mut keep: Option<&mut LodGeometry>,
+) -> Result<LodModel, LodCountError> {
     // 1. The sections: (chunk, first index, triangles) kept for the span checks after the chunks.
     let sections = count(r, SECTION_BYTES)?;
     if sections == 0 {
@@ -603,10 +719,13 @@ fn read_model(r: &mut Reader<'_>, lod: usize, prefix: &SkeletalLods, vertex_colo
     let mut spans = Vec::with_capacity(sections);
     for _ in 0..sections {
         // The material index is not checked: a placeholder cube in the census holds 255 against one material.
-        read_u16(r)?;
+        let material = read_u16(r)?;
         let chunk = usize::from(read_u16(r)?);
         let first = r.u32()? as usize;
         let tris = r.u32()? as usize;
+        if let Some(g) = keep.as_deref_mut() {
+            g.sections.push(LodSection { material, first_index: first, triangles: tris });
+        }
         triangles = triangles.checked_add(tris).ok_or(misfit(lod, "section triangle count", tris as i64))?;
         byte(r)?;
         spans.push((chunk, first, tris));
@@ -640,6 +759,7 @@ fn read_model(r: &mut Reader<'_>, lod: usize, prefix: &SkeletalLods, vertex_colo
     // 4. The chunks, each starting where the one before ends: (first vertex, vertex count, bone map length).
     let chunk_count = count(r, CHUNK_MIN_BYTES)?;
     let mut chunks = Vec::with_capacity(chunk_count);
+    let mut bone_maps: Vec<Vec<u16>> = Vec::with_capacity(chunk_count);
     let mut vertices = 0usize;
     for _ in 0..chunk_count {
         let first = r.u32()? as usize;
@@ -653,8 +773,11 @@ fn read_model(r: &mut Reader<'_>, lod: usize, prefix: &SkeletalLods, vertex_colo
             }
         }
         let map = count(r, 2)?;
+        let mut bone_map = Vec::with_capacity(map);
         for _ in 0..map {
-            bone(read_u16(r)?, lod, prefix, "chunk bone map entry")?;
+            let b = read_u16(r)?;
+            bone(b, lod, prefix, "chunk bone map entry")?;
+            bone_map.push(b);
         }
         let mut own = 0usize;
         for field in ["chunk rigid vertex count", "chunk soft vertex count"] {
@@ -668,6 +791,7 @@ fn read_model(r: &mut Reader<'_>, lod: usize, prefix: &SkeletalLods, vertex_colo
             return Err(misfit(lod, "chunk influence count", i64::from(influences)));
         }
         chunks.push((first, own, map));
+        bone_maps.push(bone_map);
     }
     // The sections against the index buffer and the chunks (review r1 of #673, item 3): each span fits the index
     // buffer, with checked arithmetic, and every index it covers names a vertex of the section's own chunk.
@@ -742,10 +866,13 @@ fn read_model(r: &mut Reader<'_>, lod: usize, prefix: &SkeletalLods, vertex_colo
     }
     // Each vertex decoded field by field (fitted, UNVERIFIED meanings; reviews r1 and r2 of #673): module
     // documentation, item 8.
-    for &(_, own, map) in &chunks {
+    for (&(_, own, map), bone_map) in chunks.iter().zip(&bone_maps) {
         for _ in 0..own {
             let vertex = r.take(stride)?;
             check_vertex(vertex, lod, map, uv_sets, prefix)?;
+            if let Some(g) = keep.as_deref_mut() {
+                g.vertices.push(keep_vertex(vertex, bone_map));
+            }
         }
     }
     // 9. The colour buffer, when the mesh's tag says it has one: one 4-byte colour per vertex, each read as a
@@ -765,7 +892,33 @@ fn read_model(r: &mut Reader<'_>, lod: usize, prefix: &SkeletalLods, vertex_colo
     if trailing != 0 {
         return Err(LodCountError::TrailingArray { lod, count: trailing });
     }
+    if let Some(g) = keep {
+        g.indices = indices.iter().map(|&i| i as u32).collect();
+    }
     Ok(LodModel { sections, triangles, chunks: chunk_count, vertices, uv_sets, vertex_colors, trailing: 0 })
+}
+
+/// Lane V2-PAWNS: a vertex [`check_vertex`] has accepted, as a [`LodVertex`]: the position (bytes 16-27), UV set 0
+/// (bytes 28-31, two finite halves), and the influences (bytes 8-15) with each weighted index mapped through the
+/// chunk's bone map (checked by [`check_vertex`] to be in range). An index whose weight is 0 maps to bone 0.
+fn keep_vertex(v: &[u8], bone_map: &[u16]) -> LodVertex {
+    let f = |at: usize| f32::from_le_bytes([v[at], v[at + 1], v[at + 2], v[at + 3]]);
+    let h = |at: usize| half_to_f32(u16::from_le_bytes([v[at], v[at + 1]]));
+    let at = VERTEX_INFLUENCE_AT;
+    let mut bones = [0u16; 4];
+    let mut weights = [0u8; 4];
+    for k in 0..4 {
+        weights[k] = v[at + 4 + k];
+        if weights[k] > 0 {
+            bones[k] = bone_map.get(usize::from(v[at + k])).copied().unwrap_or(0);
+        }
+    }
+    LodVertex {
+        position: [f(16), f(20), f(24)],
+        uv: [h(VERTEX_BASE_BYTES), h(VERTEX_BASE_BYTES + 2)],
+        bones,
+        weights,
+    }
 }
 
 #[cfg(test)]
