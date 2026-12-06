@@ -24,6 +24,21 @@
 //! - `MissionTracker.RegisterMissionDirector(MissionDirector)` and `UnregisterMissionDirector(MissionDirector)`: the
 //!   director is added to the tracker's `MissionDirectors` (once) or removed from it. The minimap and the mission
 //!   markers read the list (UNVERIFIED: the list's other bookkeeping, if any, is not read).
+//! - `WillowItem.BuildCompositeMesh(Component, DefinitionData)`: None when `DefinitionData.ItemDefinition` is None or
+//!   its `bUseMeshCompositing` is clear. The reading is the script's own: `WillowItem.InitMeshes` takes the native's
+//!   answer, and only when it is None and compositing is off falls back to the definition's `NonCompositeStaticMesh` or
+//!   `NonCompositeSkeletalMesh`. A compositing item (the gestalt path, recorded for weapons only) stays `NotYet`; an
+//!   item definition the store has not loaded is loaded first (an explicit set-up, as the body composition's).
+//! - `StaticMeshComponent.SetStaticMesh(NewMesh, optional bForce)` (stock UE3, no record): `StaticMesh` := `NewMesh`,
+//!   answering true; the same mesh again without `bForce` writes nothing and answers false. The engine's reattach of
+//!   the component (its render and collision state) has no counterpart here: the host draws and collides from the
+//!   placements loaded with the map. UNVERIFIED.
+//! - `WillowGlobals.AddBoundaryTurret(OneTurret)`: the turret is appended to the globals' `BoundaryTurretList`, once.
+//! - `WillowVehicleCombatArea.AddToList()` / `RemoveFromList()`: the areas form a list through their
+//!   `NextVehicleCombatArea` fields, whose head no script field holds; the host keeps the head ([`CombatAreas`]). An add
+//!   puts the area at the front (its `NextVehicleCombatArea` := the old head); a remove unlinks it (its predecessor's
+//!   link, or the head, takes its `NextVehicleCombatArea`, and its own is cleared). UNVERIFIED: front insertion and
+//!   the native head's other readers.
 //! - `MissionDefinition.CanBeFailed()`: the mission's `bCanBeFailed` (a getter by its name and the field beside it).
 //! - `BehaviorVolume.IsWaterVolume()`: the volume's `bWaterVolume` (the stock `PhysicsVolume` field it inherits), by
 //!   the name. A class without that field keeps the gap (`NotYet`).
@@ -43,6 +58,39 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     ow_combat::hit::bind_fn(vm, "WillowGame.MissionTracker.RegisterLevelTransition", register_level_transition)?;
     ow_combat::hit::bind_fn(vm, "WillowGame.MissionTracker.RegisterMissionDirector", |c| director_list(c, true))?;
     ow_combat::hit::bind_fn(vm, "WillowGame.MissionTracker.UnregisterMissionDirector", |c| director_list(c, false))?;
+    ow_combat::hit::bind_fn(vm, "WillowGame.WillowItem.BuildCompositeMesh", item_composite_mesh)?;
+    ow_combat::hit::bind_fn(vm, "WillowGame.WillowGlobals.AddBoundaryTurret", |c| {
+        let Some(me) = c.this else { return Ok(Value::None) };
+        let turret = c.arg(0)?.clone();
+        if matches!(turret, Value::Object(None) | Value::None) {
+            return Ok(Value::None);
+        }
+        let mut list = match read(c.vm, me, "BoundaryTurretList") {
+            Some(Value::Array(items)) => items.as_ref().clone(),
+            Some(_) | None => return Err(NotYet::not_read("WillowGlobals.AddBoundaryTurret: no BoundaryTurretList", RECORD).into()),
+        };
+        if !list.iter().any(|v| ow_object::value::same_value(v, &turret)) {
+            list.push(turret);
+            write(c.vm, me, "BoundaryTurretList", Value::array(list))?;
+        }
+        Ok(Value::None)
+    })?;
+    if vm.service::<CombatAreas>().is_none() {
+        vm.add_service(CombatAreas::default())?;
+    }
+    ow_combat::hit::bind_fn(vm, "WillowGame.WillowVehicleCombatArea.AddToList", |c| combat_area(c, true))?;
+    ow_combat::hit::bind_fn(vm, "WillowGame.WillowVehicleCombatArea.RemoveFromList", |c| combat_area(c, false))?;
+    ow_combat::hit::bind_fn(vm, "Engine.StaticMeshComponent.SetStaticMesh", |c| {
+        let Some(me) = c.this else { return Ok(Value::Bool(false)) };
+        let new = c.arg(0)?.clone();
+        let force = c.has(1) && matches!(c.arg(1)?, Value::Bool(true));
+        let same = read(c.vm, me, "StaticMesh").is_some_and(|v| ow_object::value::same_value(&v, &new));
+        if same && !force {
+            return Ok(Value::Bool(false));
+        }
+        write(c.vm, me, "StaticMesh", new)?;
+        Ok(Value::Bool(true))
+    })?;
     ow_combat::hit::bind_fn(vm, "WillowGame.MissionDefinition.CanBeFailed", |c| {
         let Some(me) = c.this else { return Ok(Value::Bool(false)) };
         match read(c.vm, me, "bCanBeFailed") {
@@ -208,6 +256,72 @@ fn director_list(c: &mut NativeCall<'_>, add: bool) -> Result<Value, VmError> {
     }
     if list.len() != before {
         c.vm.space.write(me, PropAddr::scalar(p), Value::array(list))?;
+    }
+    Ok(Value::None)
+}
+
+fn item_composite_mesh(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let data = c.arg(1)?.clone();
+    let Value::Struct(sv) = &data else { return Ok(Value::Object(None)) };
+    let Some(layout) = c.vm.space.classes.struct_layout(sv.ty) else { return Ok(Value::Object(None)) };
+    let slot = layout
+        .fields()
+        .find(|(_, d)| c.vm.space.names.text(d.name).eq_ignore_ascii_case("ItemDefinition"))
+        .map(|(i, _)| i as usize);
+    let Some(Value::Object(Some(def))) = slot.and_then(|i| sv.fields.get(i)).cloned() else {
+        return Ok(Value::Object(None));
+    };
+    if c.vm.defs.is_unloaded(&c.vm.space, def) {
+        let _ = c.vm.defs.ensure_loaded(&mut c.vm.space, def);
+        let log = c.vm.defs.take_log();
+        c.vm.log.extend(log);
+    }
+    match read(c.vm, def, "bUseMeshCompositing") {
+        Some(Value::Bool(false)) => Ok(Value::Object(None)),
+        Some(Value::Bool(true)) => {
+            Err(NotYet::not_read("WillowItem.BuildCompositeMesh: a compositing item's mesh (the item gestalt path)", RECORD).into())
+        }
+        _ => Err(NotYet::not_read("WillowItem.BuildCompositeMesh: an item definition that does not read", RECORD).into()),
+    }
+}
+
+/// The head of the vehicle combat areas' list (module documentation), a host service.
+#[derive(Debug, Default)]
+pub struct CombatAreas(pub Option<ObjRef>);
+
+fn combat_area(c: &mut NativeCall<'_>, add: bool) -> Result<Value, VmError> {
+    let Some(me) = c.this else { return Ok(Value::None) };
+    let Some(cell) = c.vm.service::<CombatAreas>() else { return Ok(Value::None) };
+    let next = |vm: &Vm, o: ObjRef| match read(vm, o, "NextVehicleCombatArea") {
+        Some(Value::Object(x)) => x,
+        _ => None,
+    };
+    let head = cell.borrow().0;
+    // Walk the list once (bounded by the actor count: a cycle would be the list's own fault).
+    let mut chain = Vec::new();
+    let mut at = head;
+    while let Some(o) = at {
+        if chain.contains(&o) || chain.len() > 100_000 {
+            break;
+        }
+        chain.push(o);
+        at = next(c.vm, o);
+    }
+    if add {
+        if chain.contains(&me) {
+            return Ok(Value::None);
+        }
+        write(c.vm, me, "NextVehicleCombatArea", Value::Object(head))?;
+        cell.borrow_mut().0 = Some(me);
+    } else {
+        let Some(i) = chain.iter().position(|&o| o == me) else { return Ok(Value::None) };
+        let after = next(c.vm, me);
+        if i == 0 {
+            cell.borrow_mut().0 = after;
+        } else {
+            write(c.vm, chain[i - 1], "NextVehicleCombatArea", Value::Object(after))?;
+        }
+        write(c.vm, me, "NextVehicleCombatArea", Value::Object(None))?;
     }
     Ok(Value::None)
 }

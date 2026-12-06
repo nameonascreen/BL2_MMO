@@ -201,6 +201,9 @@ pub struct Movies {
     next_id: usize,
     time: f64,
     keys: Vec<(f64, String)>,
+    /// `OW_MENU_MOUSE` (BL2_MMO fork, a headless test input like `OW_MENU_KEYS`): left clicks at times, each a move then
+    /// a press and a release at a place given as fractions of the window (`t:fx/fy`, comma-separated).
+    clicks: Vec<(f64, f64, f64)>,
     shots: Option<(PathBuf, Vec<f64>)>,
     /// Movies whose `Start` came before the device (the window opens after the world loads): owner, movie path and
     /// paused, loaded on the first tick with a device ([`tick`]).
@@ -273,6 +276,18 @@ pub fn install(vm: &mut Vm, gpu: Option<MovieGpu>, game: &Path) -> Result<(), Vm
                 .collect()
         })
         .unwrap_or_default();
+    let clicks = std::env::var("OW_MENU_MOUSE")
+        .ok()
+        .map(|s| {
+            s.split(',')
+                .filter_map(|k| {
+                    let (t, at) = k.split_once(':')?;
+                    let (x, y) = at.split_once('/')?;
+                    Some((t.trim().parse().ok()?, x.trim().parse().ok()?, y.trim().parse().ok()?))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let shots = std::env::var("OW_MENU_SHOTS").ok().and_then(|s| {
         let (dir, times) = s.split_once('=')?;
         Some((PathBuf::from(dir), times.split(',').filter_map(|t| t.trim().parse().ok()).collect()))
@@ -295,6 +310,7 @@ pub fn install(vm: &mut Vm, gpu: Option<MovieGpu>, game: &Path) -> Result<(), Vm
         next_id: 0,
         time: 0.0,
         keys,
+        clicks,
         shots,
         pending: Vec::new(),
         counts: DetMap::new(),
@@ -1891,6 +1907,12 @@ pub fn tick(vm: &mut Vm, dt: f64) -> Result<(), VmError> {
         let t = s.time;
         let keys: Vec<String> = s.keys.iter().filter(|(at, _)| *at <= t).map(|(_, k)| k.clone()).collect();
         s.keys.retain(|(at, _)| *at > t);
+        for (_, x, y) in s.clicks.iter().filter(|(at, _, _)| *at <= t) {
+            push_window_mouse(0, *x, *y);
+            push_window_mouse(1, *x, *y);
+            push_window_mouse(2, *x, *y);
+        }
+        s.clicks.retain(|(at, _, _)| *at > t);
         let players: Vec<_> = s.slots.iter().filter(|x| !x.paused).map(|x| x.player.clone()).collect();
         (players, keys)
     };
