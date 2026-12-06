@@ -164,6 +164,7 @@ fn wall() -> DrawPlan {
         stats: Default::default(),
         outline: Default::default(),
         terrain_layers: Default::default(),
+        normals: Default::default(),
     }
 }
 

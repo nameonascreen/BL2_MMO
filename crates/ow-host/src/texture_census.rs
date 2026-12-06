@@ -219,6 +219,11 @@ fn census(args: &CensusArgs, map: &str) -> Result<(Vec<Row>, Vec<Row>), String> 
             candidates.insert(sky.clouds.clone());
         }
     }
+    // Lane V1-NORMAL hook: the normal census (slot sources, tangent oracles, normal textures' forms).
+    print!(
+        "{}",
+        crate::material::normal::census_report(&map, &plan, &mut |p| decode_texture(&defs, &scene, &library, p))
+    );
     let mut paths: Vec<&String> = scene.textures.keys().chain(library.textures.keys()).collect();
     paths.sort();
     paths.dedup();

@@ -23,6 +23,9 @@
 //! ([`crate::draw::pick_from`]): a candidate that does not decode, or has no mip the device takes, is skipped for the
 //! next, as the tool skips it; a material with none left is drawn with a plain grey texture. Both are counted.
 //!
+//! **Normal maps** (lane V1-NORMAL, `crate::material::normal`): group 1 binding 5 is the slot's normal map and vertex
+//! buffer 3 the mesh's tangents; `fs_main` perturbs the normal before lighting.
+//!
 //! **Normals** go through each instance's normal matrix (the inverse transpose of its 3x3, computed on the CPU in
 //! `f64`, [`crate::draw::normal_matrix`]), not the model matrix, so non-uniform scales light slanted faces correctly.
 //!
@@ -148,6 +151,8 @@ struct Material {
 @group(1) @binding(3) var<uniform> material: Material;
 // The sky strip's own sampler: clamped, so a column or row at the strip's edge does not blend with the other edge.
 @group(1) @binding(4) var strip_sampler: sampler;
+// Lane V1-NORMAL hook: the slot's normal map, linear (crate::material::normal); its form is material.flags.z.
+@group(1) @binding(5) var normal_map: texture_2d<f32>;
 @group(2) @binding(0) var light_map_0: texture_2d<f32>;
 @group(2) @binding(1) var light_map_1: texture_2d<f32>;
 @group(2) @binding(2) var shadow_map: texture_2d<f32>;
@@ -158,7 +163,9 @@ const DISTANCE_FIELD_HALF_WIDTH: f32 = 0.05;
 struct VertexIn {
     @location(0) position: vec3<f32>,
     @location(1) normal: vec3<f32>,
-    @location(2) uv: vec2<f32>,
+    // Lane V1-NORMAL hook: the UV set and the light-map UV set read as one attribute (same bytes), freeing location
+    // 10 for the tangent (the default limit is 16 attributes).
+    @location(2) uvs: vec4<f32>,
     @location(3) m0: vec4<f32>,
     @location(4) m1: vec4<f32>,
     @location(5) m2: vec4<f32>,
@@ -166,7 +173,8 @@ struct VertexIn {
     @location(7) n0: vec4<f32>,
     @location(8) n1: vec4<f32>,
     @location(9) n2: vec4<f32>,
-    @location(10) light_uv: vec2<f32>,
+    // Lane V1-NORMAL hook: TangentX's bytes and the binormal sign byte, unorm (crate::material::normal).
+    @location(10) tangent: vec4<f32>,
     // Light map rectangle, shadow map rectangle, (scale 0, light mode), (scale 1, shadow mode).
     @location(11) l0: vec4<f32>,
     @location(12) l1: vec4<f32>,
@@ -187,6 +195,9 @@ struct VertexOut {
     @location(6) @interpolate(flat) l3: vec4<f32>,
     @location(7) s0: vec3<f32>,
     @location(8) s1: vec3<f32>,
+    // Lane V1-NORMAL hook: the tangent through the model matrix (w: 1 where the mesh has one), and the binormal.
+    @location(9) tangent: vec4<f32>,
+    @location(10) binormal: vec3<f32>,
 };
 
 @vertex
@@ -196,8 +207,15 @@ fn vs_main(v: VertexIn) -> VertexOut {
     out.clip = globals.view_proj * (model * vec4<f32>(v.position, 1.0));
     let normal_matrix = mat3x3<f32>(v.n0.xyz, v.n1.xyz, v.n2.xyz);
     out.normal = normal_matrix * v.normal;
-    out.uv = v.uv;
-    out.light_uv = v.light_uv;
+    out.uv = v.uvs.xy;
+    out.light_uv = v.uvs.zw;
+    // Lane V1-NORMAL hook: TangentY = cross(TangentZ, TangentX) * sign in the mesh's space, then both tangent-plane
+    // vectors through the model matrix's 3x3 (crate::material::normal).
+    let packed = v.tangent * 2.0 - 1.0;
+    let model3 = mat3x3<f32>(v.m0.xyz, v.m1.xyz, v.m2.xyz);
+    let has_tangent = abs(packed.w) > 0.5 && length(packed.xyz) > 0.5;
+    out.tangent = vec4<f32>(model3 * packed.xyz, select(0.0, 1.0, has_tangent));
+    out.binormal = model3 * (cross(v.normal, packed.xyz) * sign(packed.w));
     out.l0 = v.l0;
     out.l1 = v.l1;
     out.l2 = v.l2;
@@ -218,6 +236,8 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let coefficient_0 = textureSample(light_map_0, light_sampler, in.light_uv * in.l0.xy + in.l0.zw).rgb;
     let coefficient_1 = textureSample(light_map_1, light_sampler, in.light_uv * in.l0.xy + in.l0.zw).rgb;
     let shadow_texel = textureSample(shadow_map, light_sampler, in.light_uv * in.l1.xy + in.l1.zw).r;
+    // Lane V1-NORMAL hook.
+    let normal_texel = textureSample(normal_map, colour_sampler, in.uv);
     if (material.flags.x > 0.5) {
         // The sky record's formula (NATIVE_SKY_APPROXIMATION.md): the strip at the time-of-day column and the dome's
         // V, the clouds' colour from the strip's horizon row, mixed by the cloud texture's R times the cap opacity.
@@ -241,6 +261,8 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         var sun = vec3<f32>(0.0, 0.0, 0.0);
         if (len > 0.0) {
             unit = n / len;
+            // Lane V1-NORMAL hook: the normal map perturbs the normal before lighting.
+            unit = perturb_normal(unit, in.tangent, in.binormal, normal_texel, material.flags.z);
             sun = globals.sun.rgb * max(dot(unit, normalize(globals.sun_dir.xyz)), 0.0);
         }
         var indirect = mix(globals.sky_lower.rgb, globals.sky_upper.rgb, unit.z * 0.5 + 0.5);
@@ -349,7 +371,7 @@ fn globals_bytes(view_proj: &Mat4, lighting: &Lighting) -> Vec<u8> {
 
 /// The mips of `texture` the GPU can take as one chain: the first resident mip and each following one that halves
 /// it (to at least 1), as long as the sizes fit `max_dimension`.
-fn mip_chain(texture: &TextureAsset, max_dimension: u32) -> Vec<usize> {
+pub(crate) fn mip_chain(texture: &TextureAsset, max_dimension: u32) -> Vec<usize> {
     let mut chain = Vec::new();
     let mut expect: Option<(u32, u32)> = None;
     for (i, mip) in texture.mips.iter().enumerate() {
@@ -593,6 +615,8 @@ pub struct SceneRenderer {
     edge_disabled: Vec<bool>,
     /// Lane V2-TERRAINLAYERS hook: the blended terrains (crate::terrain::layers).
     pub terrain_layers: crate::terrain::layers::TerrainLayersGpu,
+    /// Lane V1-NORMAL hook: normal maps by slot and tangent buffers by mesh (crate::material::normal).
+    pub normals: crate::material::normal::NormalMaps,
 }
 
 /// Texture views by object path, each decoded once in its own colour space (`crate::colour`, lane V0-COLOUR), with
@@ -631,7 +655,12 @@ impl SceneRenderer {
             }
         };
         // Lane V0-COLOUR hook: the colour prelude for this target format.
-        let scene_source = format!("{}{SHADER}", crate::colour::shader_prelude(format));
+        // Lane V1-NORMAL hook: the normal perturbation function after the scene shader.
+        let scene_source = format!(
+            "{}{SHADER}{}",
+            crate::colour::shader_prelude(format),
+            crate::material::normal::SHADER
+        );
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("scene shader"),
             source: wgpu::ShaderSource::Wgsl(scene_source.as_str().into()),
@@ -678,6 +707,8 @@ impl SceneRenderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                // Lane V1-NORMAL hook.
+                texture_entry(5),
             ],
         });
         let lighting_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -704,9 +735,11 @@ impl SceneRenderer {
             immediate_size: 0,
         });
         // The vertex buffers: vertices, instances, per-vertex light (lane V2-TERRAINLAYERS: shared with the terrain pass).
+        // Lane V1-NORMAL hook: the two UV sets as one Float32x4 at the same offset; the tangent in buffer 3.
         let vertex_attributes = wgpu::vertex_attr_array![
-            0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 10 => Float32x2
+            0 => Float32x3, 1 => Float32x3, 2 => Float32x4
         ];
+        let tangent_attributes = wgpu::vertex_attr_array![10 => Unorm8x4];
         let instance_attributes = wgpu::vertex_attr_array![
             3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4,
             7 => Float32x4, 8 => Float32x4, 9 => Float32x4,
@@ -728,6 +761,11 @@ impl SceneRenderer {
                 array_stride: VERTEX_LIGHT_BYTES,
                 step_mode: wgpu::VertexStepMode::Vertex,
                 attributes: &light_attributes,
+            }),
+            Some(wgpu::VertexBufferLayout {
+                array_stride: crate::material::normal::TANGENT_BYTES,
+                step_mode: wgpu::VertexStepMode::Vertex,
+                attributes: &tangent_attributes,
             }),
         ];
         // `mask` (lane V5-OUTLINE hook): the outline opt-out mask's variant, `fs_mask` into the mask format.
@@ -837,7 +875,11 @@ impl SceneRenderer {
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
-        let group = |colour: &wgpu::TextureView, data: &wgpu::TextureView, params: &[u8]| {
+        // Lane V1-NORMAL hook: `normal` is the slot's normal map (binding 5).
+        let group = |colour: &wgpu::TextureView,
+                     data: &wgpu::TextureView,
+                     normal: &wgpu::TextureView,
+                     params: &[u8]| {
             let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("material"),
                 contents: params,
@@ -867,6 +909,10 @@ impl SceneRenderer {
                         binding: 4,
                         resource: wgpu::BindingResource::Sampler(&strip_sampler),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::TextureView(normal),
+                    },
                 ],
             })
         };
@@ -876,8 +922,28 @@ impl SceneRenderer {
             upload_rgba(device, queue, &[(1, 1, &GREY[..])], true).create_view(&Default::default());
         let white = upload_rgba(device, queue, &[(1, 1, &[255, 255, 255, 255][..])], true)
             .create_view(&Default::default());
-        let default_group = group(&grey, &grey, &material_bytes(None, Pass::Opaque));
         let max_dimension = device.limits().max_texture_dimension_2d;
+        // Lane V1-NORMAL hook: normal maps (linear) and tangent buffers, before the colour textures.
+        let flat = upload_rgba(device, queue, &[(1, 1, &[128, 128, 255, 255][..])], false)
+            .create_view(&Default::default());
+        let normals = crate::material::normal::NormalMaps::new(
+            device,
+            plan,
+            textures,
+            &mut |t: &TextureAsset| {
+                let chain = mip_chain(t, max_dimension);
+                if chain.is_empty() {
+                    return None;
+                }
+                let levels: Vec<(u32, u32, &[u8])> = chain
+                    .iter()
+                    .map(|&i| (t.mips[i].width, t.mips[i].height, t.mips[i].rgba.as_slice()))
+                    .collect();
+                Some(upload_rgba(device, queue, &levels, false).create_view(&Default::default()))
+            },
+            flat,
+        );
+        let default_group = group(&grey, &grey, &normals.flat, &material_bytes(None, Pass::Opaque));
         let mut uploaded: Uploaded = DetMap::new();
         let mut staged = 0u64;
         // Decodes and uploads `path` once, in the colour space its package gives it (crate::colour); `None` when it
@@ -931,7 +997,10 @@ impl SceneRenderer {
         let mut skipped = vec![false; plan.slots.len()];
         for (index, slot) in plan.slots.iter().enumerate() {
             let pass = Pass::of(Some(slot));
-            let params = material_bytes(Some(slot), pass);
+            let mut params = material_bytes(Some(slot), pass);
+            // Lane V1-NORMAL hook: the slot's normal map and its form.
+            let (normal, form) = normals.slot(index);
+            crate::material::normal::set_form(&mut params, form);
             if let Some(sky) = &slot.sky {
                 // Each in the space its package gives it (crate::colour): on Sanctuary both sRGB (no SRGB tag).
                 let strip = fetch(&sky.strip, &mut upload);
@@ -939,16 +1008,16 @@ impl SceneRenderer {
                 sky_complete.push(strip.is_some() && clouds.is_some());
                 let strip = strip.map_or_else(|| grey.clone(), |s| s.0);
                 let clouds = clouds.map_or_else(|| grey.clone(), |c| c.0);
-                material_groups.push(group(&strip, &clouds, &params));
+                material_groups.push(group(&strip, &clouds, normal, &params));
                 continue;
             }
             sky_complete.push(false);
             if slot.constant.is_some() {
-                material_groups.push(group(&white, &grey, &params));
+                material_groups.push(group(&white, &grey, normal, &params));
                 continue;
             }
             if slot.diffuse.is_empty() {
-                material_groups.push(group(&grey, &grey, &params));
+                material_groups.push(group(&grey, &grey, normal, &params));
                 continue;
             }
             let best = pick_from(&slot.diffuse, &|_| true).map(|c| c.path.clone());
@@ -975,7 +1044,7 @@ impl SceneRenderer {
                             *s = true;
                         }
                     }
-                    material_groups.push(group(&view, &grey, &params));
+                    material_groups.push(group(&view, &grey, normal, &params));
                 }
                 None => {
                     upload.grey_materials += 1;
@@ -985,7 +1054,7 @@ impl SceneRenderer {
                             *s = true;
                         }
                     }
-                    material_groups.push(group(&grey, &grey, &params));
+                    material_groups.push(group(&grey, &grey, normal, &params));
                 }
             }
         }
@@ -1224,6 +1293,7 @@ impl SceneRenderer {
             mask_pipelines,
             edge_disabled: plan.slots.iter().map(|s| plan.outline.is_disabled(&s.path)).collect(),
             terrain_layers,
+            normals,
         })
     }
 
@@ -1370,6 +1440,8 @@ impl SceneRenderer {
                 }
                 if bound.mesh != Some(b.key.mesh) {
                     pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+                    // Lane V1-NORMAL hook.
+                    pass.set_vertex_buffer(3, self.normals.tangent_buffer(b.key.mesh).slice(..));
                     pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
                     bound.mesh = Some(b.key.mesh);
                 }
@@ -1534,6 +1606,8 @@ impl SceneRenderer {
                 .unwrap_or(&self.zero_light);
             pass.set_vertex_buffer(2, vertex_light.slice(..));
             pass.set_vertex_buffer(0, mesh.vertices.slice(..));
+            // Lane V1-NORMAL hook.
+            pass.set_vertex_buffer(3, self.normals.tangent_buffer(b.key.mesh).slice(..));
             pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
             pass.draw_indexed(
                 b.first_index..b.first_index + b.index_count,
@@ -1645,7 +1719,7 @@ impl SceneRenderer {
 }
 
 /// An RGBA texture with the given mip levels (largest first), sRGB for colour or linear for data.
-fn upload_rgba(
+pub(crate) fn upload_rgba(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     levels: &[(u32, u32, &[u8])],

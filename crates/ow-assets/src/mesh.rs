@@ -15,13 +15,18 @@ use crate::texture::{
     AssetError, bulk_array_skip, check, class_name, count, read_u16, real, walk_properties,
 };
 
-/// One vertex of a LOD. Not kept yet: the TangentX word the reader skips; fields may be added.
+/// One vertex of a LOD. Fields may be added.
 #[non_exhaustive]
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct MeshVertex {
     pub position: [f32; 3],
     /// The packed tangent-Z normal, each byte mapped to `b / 127.5 - 1`.
     pub normal: [f32; 3],
+    /// Lane V1-NORMAL: the two packed words before the UVs as stored: TangentX (the word the C++ reader skips), then
+    /// TangentZ (unpacked into `normal`; its fourth byte is not). What the fourth bytes mean is the reader's
+    /// consumer's (`ow-host` `material::normal`, UNVERIFIED there); nothing here re-derives the layout.
+    pub tangent_x: [u8; 4],
+    pub tangent_z: [u8; 4],
     /// One (U, V) per UV set.
     pub uvs: Vec<[f32; 2]>,
     pub color: [u8; 4],
@@ -206,8 +211,9 @@ fn read_lod(package: &Package, r: &mut Reader<'_>) -> Result<MeshLod, AssetError
     )?;
     lod.uv_set_count = uv_sets as usize;
     for vertex in &mut lod.vertices {
-        r.skip(4)?;
+        vertex.tangent_x.copy_from_slice(r.take(4)?);
         let packed = r.take(4)?;
+        vertex.tangent_z.copy_from_slice(packed);
         vertex.normal = [
             f32::from(packed[0]) / 127.5 - 1.0,
             f32::from(packed[1]) / 127.5 - 1.0,
@@ -385,6 +391,9 @@ pub(crate) mod tests {
             assert_eq!(lod.vertices[1].uvs, vec![[1.0, 0.0]]);
             assert_eq!(lod.sections[0].material_path, "None");
             assert_eq!(lod.vertices[0].normal[1], 128.0 / 127.5 - 1.0);
+            // Lane V1-NORMAL: both packed words are kept as stored.
+            assert_eq!(lod.vertices[0].tangent_x, [255, 128, 128, 255]);
+            assert_eq!(lod.vertices[0].tangent_z, [128, 128, 255, 255]);
         }
         assert!(
             read(&mesh_package(

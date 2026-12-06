@@ -563,6 +563,12 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
         library.outline.summary()
     );
     println!("capture terrain upload: {}", renderer.terrain_layers.upload);
+    // Lane V1-NORMAL hook: what the normal maps read, draw and skip.
+    let ns = &plan.normals.stats;
+    println!(
+        "capture normals: slots by source {:?}; meshes {} packed tangents, {} derived, {} none; upload: {}",
+        ns.sources, ns.packed_meshes, ns.derived_meshes, ns.no_tangent_meshes, renderer.normals.upload
+    );
     if let Some(e) = take_errors(&errors).first() {
         return Err(format!("the device reported an error during upload: {e}"));
     }

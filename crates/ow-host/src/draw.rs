@@ -133,6 +133,11 @@ pub struct DiffuseCandidate {
 /// the tool's dict holds them, the deepest parent first and a nearer level replacing a name in place, then those
 /// whose name maps to the diffuse channel.
 pub fn diffuse_candidates(material: &SceneMaterial) -> Vec<DiffuseCandidate> {
+    channel_candidates(material, Channel::Diffuse)
+}
+
+/// Lane V1-NORMAL hook: [`diffuse_candidates`] for any channel (the tool's channel loop is the same for each).
+pub fn channel_candidates(material: &SceneMaterial, channel: Channel) -> Vec<DiffuseCandidate> {
     let mut entries: Vec<_> = material
         .textures
         .iter()
@@ -155,7 +160,7 @@ pub fn diffuse_candidates(material: &SceneMaterial) -> Vec<DiffuseCandidate> {
     }
     parameters
         .into_iter()
-        .filter(|(name, _)| channel_for_parameter(name) == Some(Channel::Diffuse))
+        .filter(|(name, _)| channel_for_parameter(name) == Some(channel))
         .map(|(name, texture)| DiffuseCandidate {
             path: texture.to_string(),
             priority: parameter_priority(&name),
@@ -588,6 +593,8 @@ pub struct DrawPlan {
     pub outline: crate::post::outline::OutlineInputs,
     /// Lane V2-TERRAINLAYERS hook: each terrain mesh's layer blend (`crate::terrain::layers`).
     pub terrain_layers: crate::terrain::layers::PlanLayers,
+    /// Lane V1-NORMAL hook: each mesh's tangents and each slot's normal map (`crate::material::normal`).
+    pub normals: crate::material::normal::PlanNormals,
 }
 
 /// A terrain's height field as one mesh in its actor's local space (BL2_MMO fork): one vertex per sample at
@@ -1023,7 +1030,10 @@ impl DrawPlan {
             }
             stats.bsp_meshes += 1;
         }
+        // Lane V1-NORMAL hook: tangents by mesh and normal maps by slot.
+        let normals = crate::material::normal::PlanNormals::build(scene, library, &slots, &meshes);
         DrawPlan {
+            normals,
             meshes,
             slots,
             lightings,
