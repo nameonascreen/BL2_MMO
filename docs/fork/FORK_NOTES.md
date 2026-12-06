@@ -386,7 +386,7 @@ AI-assisted (Claude Code). Decisions 69 and 70.
 
 ## 2026-12-06 (overnight): the behaviors the maps run
 
-AI-assisted (Claude Code). Decisions 2026-12-06-01 to -05.
+AI-assisted (Claude Code). Decisions 2026-12-06-01 to -06.
 
 - **Function value resolvers and fast travel** (01): `ObjectFunctionAttributeValueResolver` calls its function on the
   context (a new `AttrWorld::script_function_value`); stations' `GetIsRegistered` reads the replication info's list.
@@ -403,6 +403,9 @@ AI-assisted (Claude Code). Decisions 2026-12-06-01 to -05.
   Happy Pig steam vents (`IO_HappyPigSteamVent`), whose `Behavior_Delay` takes its `Delay` input from a
   `BVAR_BinaryMath` variable (a random 5 to 10 seconds by its two Float operands). The port's variables keep only
   object values, so the input is not bound, the delay is the behavior's own 0, and the vent loops on its 0.1 s link
-  delay. Left stopped before its damage step on purpose; the fix is numeric variable inputs (and the math variables'
-  fitted 12-byte layout, BEHAVIOR_DATA_DECODE.md).
+  delay. Left stopped before its damage step on purpose.
+- **Script behaviors wait, numeric inputs** (06): the script-behavior fallback honours the wait a script asks for in
+  its `KernelInfo` (`Behavior_Delay` everywhere) and starts its links when the wait is over; float, int, bool and
+  `BVAR_BinaryMath` variables bind into numeric behavior inputs (the math layout fitted). Frost's vents now puff every
+  5 to 10 seconds (6 explosions in 20 s instead of 597).
 - Every rule above is UNVERIFIED in the running game.
