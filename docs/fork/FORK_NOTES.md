@@ -409,3 +409,10 @@ AI-assisted (Claude Code). Decisions 2026-12-06-01 to -06.
   `BVAR_BinaryMath` variables bind into numeric behavior inputs (the math layout fitted). Frost's vents now puff every
   5 to 10 seconds (6 explosions in 20 s instead of 597).
 - Every rule above is UNVERIFIED in the running game.
+
+## 2026-12-06: upstream merge
+
+Merged 229 upstream commits (decision `2026-12-06-07`). Upstream's ports replace the fork's context-resolver,
+default-physics archetype and tree-tick rules. The fork's Off delegate reading is now behind the
+`ForkDelegateReading` service, and the fork's `SetCollision` rule is re-applied on upstream's new collision planner.
+Bring-up failures match the pre-merge baseline on all eight test maps (Ice still 1).

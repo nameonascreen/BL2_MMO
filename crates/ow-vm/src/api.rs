@@ -317,24 +317,72 @@ pub type ScriptBody<'b> = dyn FnMut(&mut Vm) -> Result<CallResult, VmError> + 'b
 /// function's own script, unchanged.
 pub type ScriptWrapFn = Rc<dyn Fn(&mut Vm, Option<ObjRef>, &mut ScriptBody<'_>) -> Result<CallResult, VmError>>;
 
-/// What an engine iterator native (`Actor.AllActors`, `Actor.DynamicActors`) gives a `foreach`: the values the loop
-/// visits, in order, each assigned to the call's out parameter `out_param` (C++ `IteratorResult`). An optional
-/// [`IteratorGuard`] runs at each `IteratorNext`, after the body and before the next element (lane
-/// IMPL-UPDATEAMMOCOUNTS: an iterator whose game counterpart re-reads its source can refuse when the body changed it).
+/// What an engine iterator native (`Actor.AllActors`, `Actor.DynamicActors`, `InventoryActors`, `ItemActors`) gives
+/// a `foreach`: either an upfront `items` list or an incremental [`IteratorStep`] pulled one element at a time, each
+/// value assigned to the call's out parameter `out_param` (C++ `IteratorResult`). An optional [`IteratorGuard`] runs
+/// at each `IteratorNext`, after the body and before the next element (lane IMPL-UPDATEAMMOCOUNTS: an iterator whose
+/// game counterpart re-reads its source can refuse when the body changed it).
 #[non_exhaustive]
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct IteratorResult {
     pub out_param: usize,
     pub items: Vec<Value>,
+    pub step: Option<IteratorStep>,
     pub guard: Option<IteratorGuard>,
+    /// When `true` (default), engine iterators skip objects marked pending-kill / destroyed (`Heap::destroy`).
+    /// Set to `false` via [`IteratorResult::lazy_including_pending_kill`] for iterators whose native ignores
+    /// pending-kill status (`ItemActors`, `InventoryActors`).
+    pub skip_pending_kill: bool,
 }
+
+impl Default for IteratorResult {
+    fn default() -> Self {
+        IteratorResult {
+            out_param: 0,
+            items: Vec::new(),
+            step: None,
+            guard: None,
+            skip_pending_kill: true,
+        }
+    }
+}
+
+/// One incremental pull of a lazy engine iterator: returns `Ok(Some(value))` for the next yielded item, `Ok(None)`
+/// when the sequence ends, or `Err(e)` if reading the next entry fails. Called once before the loop body starts (so
+/// failures before the first yield stay write-free) and once per `IteratorNext` (after the body has run, where a
+/// `NotYet` refusal is marked `after_partial_writes`).
+pub type IteratorStep = Rc<dyn Fn(&Vm) -> Result<Option<Value>, VmError>>;
 
 /// A check run after each body of an engine iterator's loop; an error ends the loop with it.
 pub type IteratorGuard = Rc<dyn Fn(&Vm) -> Result<(), VmError>>;
 
 impl IteratorResult {
     pub fn new(out_param: usize, items: Vec<Value>) -> Self {
-        IteratorResult { out_param, items, guard: None }
+        IteratorResult { out_param, items, step: None, guard: None, skip_pending_kill: true }
+    }
+
+    /// An incremental engine iterator that pulls one entry per loop step through `step` and skips destroyed/pending-kill
+    /// objects.
+    pub fn lazy(out_param: usize, step: IteratorStep) -> Self {
+        IteratorResult {
+            out_param,
+            items: Vec::new(),
+            step: Some(step),
+            guard: None,
+            skip_pending_kill: true,
+        }
+    }
+
+    /// An incremental engine iterator that pulls one entry per loop step through `step` and yields pending-kill objects
+    /// still present in the heap (for `ItemActors` / `InventoryActors`, which ignore pending-kill status).
+    pub fn lazy_including_pending_kill(out_param: usize, step: IteratorStep) -> Self {
+        IteratorResult {
+            out_param,
+            items: Vec::new(),
+            step: Some(step),
+            guard: None,
+            skip_pending_kill: false,
+        }
     }
 
     /// The result with `guard` run after each body.
@@ -349,16 +397,22 @@ impl std::fmt::Debug for IteratorResult {
         f.debug_struct("IteratorResult")
             .field("out_param", &self.out_param)
             .field("items", &self.items)
+            .field("step", &self.step.is_some())
             .field("guard", &self.guard.is_some())
+            .field("skip_pending_kill", &self.skip_pending_kill)
             .finish()
     }
 }
 
-/// Compares the parameter and the items; any two guards count as equal (a closure has no equality), so only whether
-/// each result has one is compared.
+/// Compares the parameter and the items; any two steps or guards count as equal (a closure has no equality), so only
+/// whether each result has one is compared.
 impl PartialEq for IteratorResult {
     fn eq(&self, other: &Self) -> bool {
-        self.out_param == other.out_param && self.items == other.items && self.guard.is_none() == other.guard.is_none()
+        self.out_param == other.out_param
+            && self.items == other.items
+            && self.step.is_none() == other.step.is_none()
+            && self.guard.is_none() == other.guard.is_none()
+            && self.skip_pending_kill == other.skip_pending_kill
     }
 }
 
@@ -1450,9 +1504,8 @@ impl Vm {
         }
         let bound = self.bind_args(f, args)?;
         self.active_calls += 1;
-        let result = self.invoke(f, this, bound);
-        self.active_calls -= 1;
-        result
+        let guard = ActiveCallGuard(self);
+        guard.0.invoke(f, this, bound)
     }
 
     /// [`Vm::call`] with arguments the interpreter bound itself (W3-INTERP): an omitted parameter may sit before a
@@ -1469,15 +1522,24 @@ impl Vm {
             self.steps = 0;
         }
         self.active_calls += 1;
-        let result = self.invoke(f, this, args);
-        self.active_calls -= 1;
-        result
+        let guard = ActiveCallGuard(self);
+        guard.0.invoke(f, this, args)
     }
 
     /// The steps the running (or the last) top-level call used, as the C++ `Runtime::steps` the `--run` output
     /// prints. A new top-level call starts it at 0.
     pub fn steps(&self) -> u64 {
         self.steps
+    }
+
+    #[cfg(test)]
+    pub(crate) fn active_calls(&self) -> u32 {
+        self.active_calls
+    }
+
+    #[cfg(test)]
+    pub(crate) fn script_depth(&self) -> u32 {
+        self.script_depth
     }
 
     /// Whether [`Vm::call`] of `f` with `args` would be refused at the call's entry, without making the call or
@@ -1625,9 +1687,8 @@ impl Vm {
         crate::interp::prepare(self, f)?;
         self.check_depth(f)?;
         self.script_depth += 1;
-        let result = self.run_frame(f, this, args);
-        self.script_depth -= 1;
-        result
+        let guard = ScriptDepthGuard(self);
+        guard.0.run_frame(f, this, args)
     }
 
     /// The call depth refusal of a new bytecode frame of `f`, read only: shared by [`Vm::run_bytecode`] and the
@@ -1960,6 +2021,22 @@ impl AttrWorld for Vm {
     /// The VM's `GameRng` C-`rand()` stream `s` (the VM always has one).
     fn rng(&mut self, s: CrtStream) -> Result<&mut dyn Rand15, AttrError> {
         Ok(self.rng.crt(s))
+    }
+}
+
+/// RAII drop guard decrementing `Vm::active_calls` on normal return, error, or panic unwind.
+struct ActiveCallGuard<'a>(&'a mut Vm);
+impl Drop for ActiveCallGuard<'_> {
+    fn drop(&mut self) {
+        self.0.active_calls -= 1;
+    }
+}
+
+/// RAII drop guard decrementing `Vm::script_depth` on normal return, error, or panic unwind.
+struct ScriptDepthGuard<'a>(&'a mut Vm);
+impl Drop for ScriptDepthGuard<'_> {
+    fn drop(&mut self) {
+        self.0.script_depth -= 1;
     }
 }
 

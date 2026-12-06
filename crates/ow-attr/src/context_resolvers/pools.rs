@@ -2,11 +2,11 @@
 //! confidence medium). Finding the owner (the resource definition's own owner resolver) and its pool for the resource
 //! is the engine's, through [`EngineQuery::ResourcePool`]. UNVERIFIED in the running game.
 
-use ow_core::ParityMode;
+use ow_core::{NotYet, ParityMode};
 use ow_object::ids::ObjRef;
 use ow_object::value::Value;
 
-use super::{ensure_loaded, is_a, not_declared, object_prop};
+use super::{RECORD, ensure_loaded, is_a, not_declared, object_prop};
 use crate::api::{AttrError, ContextResolver, EngineQuery, EvalCx};
 use crate::registry::AttributeSystem;
 
@@ -138,18 +138,24 @@ impl ContextResolver for WeaponResourcePool {
             let parts = cx.world.parts();
             is_a(parts.space, s, "Engine.Weapon")?
         };
-        // BL2_MMO fork: a source that is not a weapon (the pawn, for a skill) uses the primary hand's resource
-        // (UNVERIFIED; see the module notes' fork entry).
-        if is_weapon && crate::eval::parity(cx) == ParityMode::Off {
+        if !is_weapon {
+            return Err(NotYet::not_read(
+                format!("{WHO} on a source that is not a weapon"),
+                RECORD,
+            )
+            .into());
+        }
+        if crate::eval::parity(cx) == ParityMode::Off {
             ensure_loaded(cx, s)?;
         }
-        let off_hand = is_weapon && {
+        let off_hand = {
             let parts = cx.world.parts();
             let space = &*parts.space;
             let class = space.heap.get(s)?.class;
             let Some(prop) = space.prop(class, "bOffHand") else {
                 return Err(not_declared(space, s, "bOffHand", WHO));
             };
+            crate::eval::check_not_skipped(space, parts.defs.as_deref(), s, prop, "bOffHand")?;
             // The installed `Engine.Weapon` declares `bOffHand` as a byte, and its script only compares it with 0
             // (lane FIX-EQUIP-NATIVES): nonzero is the off hand. A bool is taken too (an invented class may declare
             // one).

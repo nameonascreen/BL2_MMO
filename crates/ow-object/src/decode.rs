@@ -442,7 +442,7 @@ enum Defaults {
 /// What decoding keeps between calls (the C++ `Runtime`'s caches and log): one stand-in object per referenced
 /// object, the structs whose defaults are read, the class default objects, a per-package export-name index and the
 /// log.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct DecodeState {
     resources: FixedHashMap<(PackageId, i32), ObjRef>,
     struct_defaults: FixedHashMap<StructId, Defaults>,
@@ -536,6 +536,11 @@ impl Default for DecodeState {
 impl DecodeState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// The class default object built in this state for `class`, if any.
+    pub fn class_default(&self, class: ClassKey) -> Option<ObjRef> {
+        self.class_defaults.get(&class).copied()
     }
 }
 

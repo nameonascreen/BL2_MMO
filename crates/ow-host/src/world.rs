@@ -1250,6 +1250,8 @@ pub fn build_installed(cooked: PathBuf, map: String, mode: ParityMode) -> Result
     let defs = DefStore::new(installed_packages(&cooked, mode)?, IdentityPolicy::FirstInScanOrder, mode);
     let attrs = AttributeSystem::standard().map_err(|e| e.to_string())?;
     let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(attrs), mode);
+    // BL2_MMO fork: the fork's delegate operand reading (decision 2026-12-04-35), a service since the 2026-12-06 merge.
+    vm.add_service(ow_vm::interp::ForkDelegateReading).map_err(|e| e.to_string())?;
     ow_vm::natives_core::register(&mut vm).map_err(|e| e.to_string())?;
     ow_behavior::handlers::Pack.register(&mut vm).map_err(|e| e.to_string())?;
     if mode != ParityMode::Reference {

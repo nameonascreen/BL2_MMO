@@ -45,7 +45,7 @@ use ow_vm::api::{NativeCall, Vm};
 use ow_vm::error::VmError;
 
 use crate::hit::access::{error, get, is_a, required};
-use crate::hit::{arg_object, arg_truth, bind_fn, call_method, this, with_state};
+use crate::hit::{arg_truth, bind_fn, call_method, this, with_state};
 
 /// Where these rules are written down.
 pub const RECORD: &str = "NATIVE_GO_DOWN_PATH.md";
@@ -132,11 +132,16 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
     crate::phaselock_target::register(vm)?;
     // Link 5 loot-drop and pickup-spawn natives (lane IMPL-L5-LOOT-TOSS-AND-PICKUP-NATIVES, decision 2026-12-04-36).
     crate::l5_pickup_spawn::register(vm)?;
+    crate::shield_depleted::register(vm)?;
     // Link 13 injured-state tail natives (lane IMPL-L13-INJURED-TAIL-NATIVES, NATIVE_L13_INJURED_TAIL.md, #881).
     crate::l13_injured_tail::register(vm)?;
+    // Link 3/5 tail natives (lane IMPL-L3-L5-TAIL-AND-UNINIT-SKILL-TREE, NATIVE_L3_L5_TAIL.md §§2, 4).
+    crate::l3_l5_tail::register(vm)?;
     // Second Wind exit, kill-skill activation, and headless stand-ins (lane IMPL-SECOND-WIND-EXIT-AND-KILL-SKILLS,
     // decision 2026-12-04-33; unified with l13_injured_tail with zero overlapping native keys).
     crate::second_wind::register(vm)?;
+    // Link 14 bleed-out and respawn tail natives (lane IMPL-L14-BLEED-OUT-RESPAWN, decision 2026-12-05-11).
+    crate::l14_respawn_tail::register(vm)?;
     for path in UNRESOLVED {
         let (class, function) = class_and_function(path);
         let what = format!("{class}.{function}: the class's own implementation is not resolved");
@@ -148,7 +153,7 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
     // The shared Off implementation (lane IMPL-ACTOR-TRACE, NATIVE_ACTOR_TRACE.md), replacing the bare layer-absent
     // refusal at its source so either pack order binds the same function.
     bind_fn(vm, ow_world::world::actor_trace::PATH, ow_world::world::actor_trace::trace)?;
-    bind_fn(vm, "Engine.Pawn.SetAnchor", set_anchor)?;
+    // `Engine.Pawn.SetAnchor` moved to `crate::l14_respawn_tail` (lane IMPL-L14-BLEED-OUT-RESPAWN).
     bind_fn(vm, "WillowGame.WillowPlayerPawn.InitRagdoll", crate::death::init_ragdoll)?;
     bind_fn(vm, "Engine.Pawn.IsLocallyControlled", is_locally_controlled)?;
     bind_fn(vm, "WillowGame.WillowPlayerController.GetSkillManager", get_skill_manager)?;
@@ -159,41 +164,13 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
     bind_fn(vm, "WillowGame.WillowGlobals.GetCustomizationManager", |c| {
         globals_field(c, "GetCustomizationManager", "TheCustomizationManager")
     })?;
-    // BL2_MMO fork: the same field getter shape as its siblings here, for `TheLCDHelper` (UNVERIFIED: by name and by
-    // the siblings' reading; every script caller null-checks the answer).
-    bind_fn(vm, "WillowGame.WillowGlobals.GetTheLCDHelper", |c| globals_field(c, "GetTheLCDHelper", "TheLCDHelper"))?;
     bind_fn(vm, "WillowGame.WillowGlobals.GetEffectCoordinator", |c| {
         globals_field(c, "GetEffectCoordinator", "TheEffectsCoordinator")
     })?;
-    bind_fn(vm, "WillowGame.WillowGlobals.GetVehicleLifetimeManager", |c| {
-        let v = globals_field(c, "GetVehicleLifetimeManager", "TheVehicleLifetimeManager")?;
-        if matches!(v, Value::Object(None)) {
-            // BL2_MMO fork: made on first use from the field's declared class (spawned if it is an actor, else a
-            // plain object with the globals as outer), under the host's fork switch; otherwise upstream's refusal.
-            // Create-on-first-use is by fit (the getter's callers use the answer). UNVERIFIED.
-            if !ow_world::fork_pose::on(c.vm) {
-                return Err(NotYet::not_read("the vehicle lifetime manager's lazy creation", RECORD).into());
-            }
-            let me = this(c, "WillowGlobals.GetVehicleLifetimeManager")?;
-            let class = c.vm.space.heap.get(me)?.class;
-            let p = c.vm.space.prop(class, "TheVehicleLifetimeManager").ok_or_else(|| error("no TheVehicleLifetimeManager"))?;
-            let decl = c.vm.space.classes.decl(p).cloned().ok_or_else(|| error("no declaration"))?;
-            let PropKind::Object { class: made_class } = decl.kind else { return Err(error("not an object field")) };
-            let actor = c.vm.space.classes.by_path("Engine.Actor").is_some_and(|a| c.vm.space.classes.is_child_of(made_class, a));
-            let made = if actor {
-                let info = c.vm.service::<ow_world::actors::Actors>().and_then(|a| a.try_borrow().ok().and_then(|a| a.world_info()));
-                let spawner = info.ok_or_else(|| error("no world to spawn the vehicle lifetime manager in"))?;
-                ow_world::actors::spawn(c.vm, spawner, &ow_world::actors::SpawnRequest::new(Some(made_class)))?
-            } else {
-                let o = ow_vm::interp::instantiate_from_defaults(c.vm, made_class)?;
-                c.vm.space.heap.get_mut(o)?.outer = Some(me);
-                Some(o)
-            };
-            c.vm.space.write(me, PropAddr::scalar(p), Value::Object(made))?;
-            return Ok(Value::Object(made));
-        }
-        Ok(v)
-    })?;
+    // BL2_MMO fork: the same field getter shape as its siblings here, for `TheLCDHelper` (UNVERIFIED: by name and by
+    // the siblings' reading; every script caller null-checks the answer).
+    bind_fn(vm, "WillowGame.WillowGlobals.GetTheLCDHelper", |c| globals_field(c, "GetTheLCDHelper", "TheLCDHelper"))?;
+    // `WillowGame.WillowGlobals.GetVehicleLifetimeManager` moved to `crate::l14_respawn_tail` (lane IMPL-L14-BLEED-OUT-RESPAWN).
     bind_fn(vm, "WillowGame.WillowPlayerPawn.SetShadowCasting", set_shadow_casting)?;
     // `Controller.IsUsingVehicleEx` moved to `crate::bleed_natives` (lane IMPL-LINK14-BLEED-NATIVES).
     // The events that end in the statistics submit routine (hub ruling R3, review of #504; NATIVE_MISSION_TEXT_LIST.md
@@ -203,39 +180,6 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
         bind_fn(vm, path, |_| Ok(Value::None))?;
     }
     bind_fn(vm, "GearboxFramework.GearboxDialogComponent.StopTalking", stop_talking)
-}
-
-/// BL2_MMO fork (AI-assisted, Claude Code). `Pawn.SetAnchor(NewAnchor)`, the anchor bookkeeping, by the stock UE3 rule
-/// as remembered (upstream had `NotYet { NotPorted }`): a change of anchor clears the old navigation point's
-/// `AnchoredPawn` (when it is this pawn), sets the pawn's `Anchor`, and sets the new point's `AnchoredPawn` to the pawn.
-/// The path-search bookkeeping beyond these fields is not modelled. UNVERIFIED.
-fn set_anchor(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
-    let me = this(c, "Pawn.SetAnchor")?;
-    let new = arg_object(c, 0)?;
-    let old = match get(c.vm, me, "Anchor")? {
-        Some(Value::Object(o)) => o,
-        _ => None,
-    };
-    if old == new {
-        return Ok(Value::None);
-    }
-    let write = |vm: &mut Vm, o: ObjRef, name: &str, v: Value| -> Result<(), VmError> {
-        let class = vm.space.heap.get(o)?.class;
-        if let Some(p) = vm.space.prop(class, name) {
-            vm.space.write(o, PropAddr::scalar(p), v)?;
-        }
-        Ok(())
-    };
-    if let Some(o) = old
-        && matches!(get(c.vm, o, "AnchoredPawn")?, Some(Value::Object(Some(p))) if p == me)
-    {
-        write(c.vm, o, "AnchoredPawn", Value::Object(None))?;
-    }
-    write(c.vm, me, "Anchor", Value::Object(new))?;
-    if let Some(n) = new {
-        write(c.vm, n, "AnchoredPawn", Value::Object(Some(me)))?;
-    }
-    Ok(Value::None)
 }
 
 /// `Package.Class.Function` -> (`Class`, `Function`).
@@ -271,7 +215,7 @@ fn actor_world(vm: &mut Vm, me: ObjRef) -> Result<ObjRef, VmError> {
 
 /// The local players: the level's list when the VM has a world's actor service, else the controllers the combat
 /// run made.
-fn local_player_count(vm: &Vm) -> Result<usize, VmError> {
+pub(crate) fn local_player_count(vm: &Vm) -> Result<usize, VmError> {
     if vm.service::<ow_world::actors::Actors>().is_some() {
         let actors = ow_world::actors::actors_of(vm)?;
         let n = actors.try_borrow().map_err(|_| VmError::ServiceBorrowed("Actors"))?.local_players().len();

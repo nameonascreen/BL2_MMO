@@ -30,7 +30,7 @@ use std::rc::Rc;
 
 use ow_core::{NotYet, ParityMode};
 use ow_object::heap::{HeapError, Step};
-use ow_object::ids::{ClassId, FuncId, ObjRef, PropAddr};
+use ow_object::ids::{ClassId, FuncId, ObjRef, PropAddr, PropId};
 use ow_object::layout::PropKind;
 use ow_object::value::{Value, same_value};
 use ow_script::decode::{Code, Expr};
@@ -311,8 +311,28 @@ pub(crate) fn run_frame(
         index: vm.code.frames.len(),
         serial: store.serial,
     };
+    struct FrameGuard<'a> {
+        vm: &'a mut Vm,
+        slot_count: usize,
+        stack_pushed: bool,
+    }
+    impl Drop for FrameGuard<'_> {
+        fn drop(&mut self) {
+            if self.stack_pushed {
+                self.vm.code.stack.pop();
+            }
+            self.vm.code.frames.pop();
+            self.vm.code.live_slots -= self.slot_count;
+        }
+    }
+
     vm.code.live_slots += code.slot_count;
     vm.code.frames.push(store);
+    let mut guard = FrameGuard {
+        vm,
+        slot_count: code.slot_count,
+        stack_pushed: false,
+    };
     let mut frame = Frame {
         code: code.clone(),
         this,
@@ -323,20 +343,21 @@ pub(crate) fn run_frame(
         result: Value::None,
         returned: false,
     };
-    vm.code.stack.push(f);
-    let ran = run(vm, &mut frame, &script);
-    vm.code.stack.pop();
+    guard.vm.code.stack.push(f);
+    guard.stack_pushed = true;
+    let ran = run(guard.vm, &mut frame, &script);
+    guard.vm.code.stack.pop();
+    guard.stack_pushed = false;
     let outs = ran.and_then(|()| {
         args.iter()
             .enumerate()
             .map(|(position, a)| match code.params.get(position) {
-                Some(&entry) if a.out && a.supplied => read_parameter(vm, &frame, entry),
+                Some(&entry) if a.out && a.supplied => read_parameter(guard.vm, &frame, entry),
                 _ => Ok(a.value.clone()),
             })
             .collect::<Result<Vec<_>, _>>()
     });
-    vm.code.frames.pop();
-    vm.code.live_slots -= code.slot_count;
+    drop(guard);
     Ok(CallResult {
         ret: frame.result,
         outs: outs?,
@@ -696,8 +717,16 @@ pub(crate) fn target(f: &Frame, script: &Code, offset: u16) -> Result<usize, VmE
 
 // ------------------------------------------------------------------------------------------------ places
 
+/// RAII drop guard for one level of expression nesting (`vm.code.nesting`), unwinding on panic as well as return.
+pub(crate) struct NestingGuard<'a>(pub(crate) &'a mut Vm);
+impl Drop for NestingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.code.nesting -= 1;
+    }
+}
+
 /// One more level of expression nesting (across all frames), refused past [`MAX_NESTING`].
-pub(crate) fn enter(vm: &mut Vm, f: &Frame) -> Result<(), VmError> {
+pub(crate) fn enter<'a>(vm: &'a mut Vm, f: &Frame) -> Result<NestingGuard<'a>, VmError> {
     if vm.code.nesting >= MAX_NESTING {
         return Err(script_error(
             f.path(),
@@ -709,15 +738,13 @@ pub(crate) fn enter(vm: &mut Vm, f: &Frame) -> Result<(), VmError> {
         ));
     }
     vm.code.nesting += 1;
-    Ok(())
+    Ok(NestingGuard(vm))
 }
 
 /// `lval`: the place `e` names, running against `ctx`.
 pub(crate) fn lval(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> Result<Place, VmError> {
-    enter(vm, f)?;
-    let place = lval_inner(vm, f, e, ctx);
-    vm.code.nesting -= 1;
-    place
+    let guard = enter(vm, f)?;
+    lval_inner(guard.0, f, e, ctx)
 }
 
 fn lval_inner(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> Result<Place, VmError> {
@@ -1082,10 +1109,8 @@ fn needs_fit(kind: &PropKind, v: &Value) -> bool {
 
 /// `eval`: the value of `e`, running against `ctx`.
 pub(crate) fn eval(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> Result<Value, VmError> {
-    enter(vm, f)?;
-    let value = eval_inner(vm, f, e, ctx);
-    vm.code.nesting -= 1;
-    value
+    let guard = enter(vm, f)?;
+    eval_inner(guard.0, f, e, ctx)
 }
 
 /// The dispatch of `eval`. Each arm only calls the function that does the work, so this frame, which every level of
@@ -1342,9 +1367,10 @@ fn new_object(vm: &mut Vm, f: &mut Frame, e: &Expr, ctx: Ctx) -> Result<Value, V
     if let Value::Object(Some(template)) | Value::Interface(Some(template)) = template {
         let default = template_preflight(vm, class, template)?;
         let flags = flags.ok_or_else(|| NotYet::not_read(NEW_INSTANCING, RECORD_NEW))?;
-        let slots = would_be_slots(vm, class, template, default)?;
+        let (slots, overwritten) = would_be_slots(vm, class, template, default)?;
         flags_preflight(vm, class, flags, &slots)?;
-        return copy_template(vm, class, template, slots, outer).map(|o| Value::Object(Some(o)));
+        return copy_template(vm, class, template, default, slots, overwritten, outer)
+            .map(|o| Value::Object(Some(o)));
     }
     if let Some(flags) = flags.filter(|f| f & (CLASS_HAS_COMPONENTS | CLASS_PER_OBJECT_CONFIG) != 0) {
         // BL2_MMO fork: the class default is built on demand (a store load) instead of refused. The game has every
@@ -1518,8 +1544,12 @@ fn classify_component_field(vm: &Vm, declared: ClassId) -> Result<(), NotYet> {
 ///    slot := the template.
 ///
 /// [`PropertyDecl::TRANSIENT`]: ow_object::layout::PropertyDecl::TRANSIENT
-fn would_be_slots(vm: &Vm, class: ClassId, template: ObjRef, default: ObjRef) -> Result<Vec<Value>, VmError> {
-
+fn would_be_slots(
+    vm: &Vm,
+    class: ClassId,
+    template: ObjRef,
+    default: ObjRef,
+) -> Result<(Vec<Value>, Option<PropId>), VmError> {
     let mut slots = vm.space.heap.get(template)?.slots.clone();
     let defaults = &vm.space.heap.get(default)?.slots;
     for (p, d) in vm.space.classes.props(class).map_err(HeapError::Layout)? {
@@ -1535,10 +1565,14 @@ fn would_be_slots(vm: &Vm, class: ClassId, template: ObjRef, default: ObjRef) ->
     let archetype_slot = vm.space.prop(class, "ObjectArchetype").filter(|&p| {
         vm.space.classes.decl(p).is_some_and(|d| matches!(d.kind, PropKind::Object { .. }))
     });
-    if let Some(slot) = archetype_slot.and_then(|p| slots.get_mut(p.slot as usize)) {
+    let mut overwritten = None;
+    if let Some(p) = archetype_slot
+        && let Some(slot) = slots.get_mut(p.slot as usize)
+    {
         *slot = Value::Object(Some(template));
+        overwritten = Some(p);
     }
-    Ok(slots)
+    Ok((slots, overwritten))
 }
 
 /// Option B's copy (NATIVE_TOUCH_COMPONENT_TEMPLATE.md section 3.2, decision 2026-11-26-14), after
@@ -1551,7 +1585,9 @@ fn copy_template(
     vm: &mut Vm,
     class: ClassId,
     template: ObjRef,
+    default: ObjRef,
     slots: Vec<Value>,
+    overwritten: Option<PropId>,
     outer: Value,
 ) -> Result<ObjRef, VmError> {
     let object = vm.instantiate(class, "")?;
@@ -1563,6 +1599,14 @@ fn copy_template(
             o.outer = Some(outer);
         }
         vm.space.heap.note_write();
+        vm.defs.inherit_skipped_taints_from_template(
+            &vm.space,
+            object,
+            class,
+            template,
+            default,
+            overwritten,
+        );
         Ok(())
     })();
     match finish {

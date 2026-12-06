@@ -58,6 +58,7 @@ mod aggregate;
 mod attr;
 mod convert;
 mod delegate;
+pub use delegate::ForkDelegateReading;
 mod eval;
 mod iter;
 mod load;
