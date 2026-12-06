@@ -55,8 +55,27 @@ fn read(vm: &Vm, o: ObjRef, name: &str) -> Result<Value, VmError> {
     Slots::of(o).required(vm, name, "PrimitiveComponent")
 }
 
-fn component(c: &NativeCall<'_>, what: &str) -> Result<ObjRef, VmError> {
-    c.this.ok_or_else(|| bad(what, "called without a component"))
+fn component(c: &mut NativeCall<'_>, what: &str) -> Result<ObjRef, VmError> {
+    let o = c.this.ok_or_else(|| bad(what, "called without a component"))?;
+    // BL2_MMO fork (AI-assisted, Claude Code; decision 2026-12-05-70): a receiver the store holds as a handle not
+    // loaded, or as a stand-in short of its class's slots, is loaded in a fork host (its spawn-fallback service
+    // installed); one still short is `NotRead`, never a heap error on its first field. UNVERIFIED.
+    let short = |vm: &Vm| -> Result<bool, VmError> {
+        let x = vm.space.heap.get(o)?;
+        Ok(vm.defs.is_unloaded(&vm.space, o)
+            || vm.space.classes.get_layout(x.class).is_some_and(|l| x.slots.len() < l.slot_count() as usize))
+    };
+    if short(c.vm)? {
+        if c.vm.service::<crate::fork_spawn::SpawnFallbacks>().is_some() && c.vm.defs.is_unloaded(&c.vm.space, o) {
+            let _ = c.vm.defs.ensure_loaded(&mut c.vm.space, o);
+            let log = c.vm.defs.take_log();
+            c.vm.log.extend(log);
+        }
+        if short(c.vm)? {
+            return Err(NotYet::not_read(format!("{what}: a component the store has not loaded"), RECORD).into());
+        }
+    }
+    Ok(o)
 }
 
 fn bool_arg(c: &NativeCall<'_>, i: usize, what: &str) -> Result<bool, VmError> {
