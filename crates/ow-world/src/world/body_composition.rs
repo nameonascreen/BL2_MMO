@@ -987,6 +987,10 @@ pub fn plan(vm: &Vm, i: &Inputs) -> Result<Option<Plan>, VmError> {
         };
         match a.kind {
             Kind::Plain => made.push(Made::No),
+            // BL2_MMO fork (AI-assisted, Claude Code; decision 2026-12-05-67): in a fork host (its spawn-fallback
+            // service installed) an `IDT_Object` or `IDT_PickupTemplate` attachment makes nothing (its entry is not
+            // read), so an attachment based on it is skipped too. UNVERIFIED.
+            Kind::ObjectOrTemplate if vm.service::<crate::fork_spawn::SpawnFallbacks>().is_some() => made.push(Made::No),
             Kind::ObjectOrTemplate => return Err(not_read(OBJECT_TEMPLATES)),
             Kind::ActorTemplate => {
                 if parent != Parent::Owner {
@@ -1025,7 +1029,11 @@ pub fn plan(vm: &Vm, i: &Inputs) -> Result<Option<Plan>, VmError> {
                         require_prop(vm, owner_class, f)?;
                     }
                 }
-                if object_of(&field(vm, &cd, "HitRegionDefinition", "ComponentData")?).is_some() {
+                // BL2_MMO fork (decision 2026-12-05-67): a fork host attaches the component without registering
+                // its hit region (the damage side's region list is not kept). UNVERIFIED.
+                if object_of(&field(vm, &cd, "HitRegionDefinition", "ComponentData")?).is_some()
+                    && vm.service::<crate::fork_spawn::SpawnFallbacks>().is_none()
+                {
                     return Err(not_read(HIT_REGION));
                 }
                 // The attach: the parent's first, then the owner retry with no socket name (an actor attach, which

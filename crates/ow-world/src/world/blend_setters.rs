@@ -213,7 +213,12 @@ fn blend_plan(vm: &Vm, node: ObjRef, target: f32, time: f32) -> Result<Vec<(&'st
     let class = vm.space.heap.get(node)?.class;
     let path = vm.space.classes.get_layout(class).map(|l| l.path().as_str().to_string()).unwrap_or_default();
     let feather = vm.space.classes.by_path(FEATHER_CLASS) == Some(class);
-    if !feather && vm.space.classes.by_path(BLEND_CLASS) != Some(class) {
+    // BL2_MMO fork (AI-assisted, Claude Code; decision 2026-12-05-67): in a fork host (its spawn-fallback service
+    // installed), `AnimNodeBlendPerBone` takes `AnimNodeBlend`'s body; its own (presumably the per-bone weights after
+    // it) is not read. UNVERIFIED.
+    let per_bone = vm.service::<crate::fork_spawn::SpawnFallbacks>().is_some()
+        && vm.space.classes.by_path("Engine.AnimNodeBlendPerBone") == Some(class);
+    if !feather && !per_bone && vm.space.classes.by_path(BLEND_CLASS) != Some(class) {
         return Err(NotYet::not_read(unread_body(&path), RECORD).into());
     }
     schemas(
@@ -241,9 +246,15 @@ fn blend_plan(vm: &Vm, node: ObjRef, target: f32, time: f32) -> Result<Vec<(&'st
         schemas(vm, component, &[("bRecentlyRendered", Want::Bool)], BLEND)?;
         if !bool_of(&read(vm, component, "bRecentlyRendered")?, "bRecentlyRendered", BLEND)? {
             // Clear: the blend is immediate only when the unidentified engine-wide flag is clear too.
-            return Err(NotYet::not_read(NOT_RENDERED_FLAG, RECORD).into());
+            // BL2_MMO fork (decision 2026-12-05-67): a fork host takes the flag as clear (the blend immediate), as
+            // in a running game, where nothing headless is rendered. UNVERIFIED.
+            if vm.service::<crate::fork_spawn::SpawnFallbacks>().is_none() {
+                return Err(NotYet::not_read(NOT_RENDERED_FLAG, RECORD).into());
+            }
+            immediate = true;
+        } else {
+            immediate = false;
         }
-        immediate = false;
     }
     let mut writes = vec![("Child2WeightTarget", Value::Float(t))];
     let mut current = children;
@@ -299,6 +310,8 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
         (FIND_ALL_ANIM_NODES, find_all_anim_nodes as fn(&mut NativeCall<'_>) -> Result<Value, VmError>),
         (SET_BLEND_TARGET, set_blend_target),
         (FEATHER_SET_BLEND_TARGET, set_blend_target),
+        // BL2_MMO fork (decision 2026-12-05-67): the per-bone key, for fork hosts (the body check refuses elsewhere).
+        ("AnimNodeBlendPerBone.SetBlendTarget(float,float)", set_blend_target),
         (SET_ACTIVE_CHILD_KEY, set_active_child),
     ] {
         if !vm.has_native(key) {
