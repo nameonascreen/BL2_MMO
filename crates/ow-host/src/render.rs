@@ -27,7 +27,7 @@
 //! `f64`, [`crate::draw::normal_matrix`]), not the model matrix, so non-uniform scales light slanted faces correctly.
 //!
 //! **Materials and passes** (lane H8-MATERIALS). Each material slot of the plan has its own bind group: its colour
-//! texture (the diffuse, or the sky's time-of-day strip), a data texture (the sky's clouds, uploaded linear), and a
+//! texture (the diffuse, or the sky's time-of-day strip), a data texture (the sky's clouds), and a
 //! uniform with its constant colour, clip value, lit or unlit, blend and sky inputs. A frame draws the sky first
 //! (no depth write, no depth test, unlit, so everything else covers it), then the opaque and masked batches (a
 //! masked one discards where the diffuse alpha is under its clip value: the diffuse alpha as the opacity mask is the
@@ -44,21 +44,27 @@
 //! own clamped sampler; the other textures repeat.
 //!
 //! **Baked lighting** (lane H9-LIGHTMAPS). Group 2 binds a batch's light map atlases (coefficients 0 and 1) and its
-//! shadow atlas, uploaded linear, with a clamped sampler; vertex buffer 2 holds a per-vertex light map's samples (a
+//! shadow atlas, each in its package's colour space (`crate::colour`), with a clamped sampler; vertex buffer 2 holds a per-vertex light map's samples (a
 //! zero buffer for every other draw). An instance with a light map takes it as its indirect light instead of the sky
 //! term: `coefficient 0 x scale 0 + coefficient 1 x scale 1` (texels or vertex samples, each channel over 255). The
 //! sun is then multiplied by the shadow map's visibility: the texel as is for a shadow-factor map, or for a distance
 //! field a smooth step of width [`DISTANCE_FIELD_HALF_WIDTH`] around one half. **The decode is a fit, UNVERIFIED**:
-//! the coefficient textures' encoding (linear or gamma), how the game combines them and its shadow-map penumbra are
-//! not read; only the data path is (decision `2026-11-16-65-*`).
+//! how the game combines the coefficients and its shadow-map penumbra are not read; only the data path is (decision
+//! `2026-11-16-65-*`). The coefficient textures' encoding is their packages' (lane V0-COLOUR, `crate::colour`: sRGB,
+//! the class default, UNVERIFIED for the intrinsic `LightMapTexture2D`), and per-vertex samples are decoded the same
+//! way.
 //!
 //! **Lighting** ([`Lighting`]) is the packages' when the caller reads them ([`Lighting::from_scene`]): the
 //! dominant directional light along its direction, and the sky light as a hemisphere term (its lower colour facing
 //! down, its upper colour facing up), the sum scaled by one exposure. Unlit materials take their colour as is.
 //!
-//! **Targets** are 8-bit RGBA or BGRA, sRGB or not ([`capture_order`]). The shader writes linear colour; on an
-//! sRGB target the hardware encodes it, on a plain one it is stored as is (darker). The window's surface asks for an
-//! sRGB format when the adapter offers one (`crate::gpu`).
+//! **Targets** are 8-bit RGBA or BGRA, sRGB or not ([`capture_order`]). The shader works in linear colour; on an
+//! sRGB target the hardware encodes it, on a plain one the shader encodes it (lane V0-COLOUR, `crate::colour`), so
+//! the curve is applied once either way. The window's surface asks for an sRGB format when the adapter offers one
+//! (`crate::gpu`).
+//!
+//! **Textures' colour space** (lane V0-COLOUR): each texture is uploaded sRGB or linear as its own package tags and
+//! class default say (`crate::colour::space_of`), whatever slot it fills.
 //!
 //! **No panic on the device's errors**: they go to the uncaptured-error handler of [`crate::gpu`] in a window run;
 //! the headless context of the tests installs its own.
@@ -195,8 +201,9 @@ fn vs_main(v: VertexIn) -> VertexOut {
     out.l1 = v.l1;
     out.l2 = v.l2;
     out.l3 = v.l3;
-    out.s0 = unpack4x8unorm(v.samples.x).zyx;
-    out.s1 = unpack4x8unorm(v.samples.y).zyx;
+    // Lane V0-COLOUR hook: the samples decoded in the texture light maps' space (crate::colour).
+    out.s0 = colour_vertex_light(unpack4x8unorm(v.samples.x).zyx);
+    out.s1 = colour_vertex_light(unpack4x8unorm(v.samples.y).zyx);
     return out;
 }
 
@@ -216,7 +223,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         let sky = strip_sky.rgb * material.sky.y;
         let cloud_colour = strip_cloud.rgb * material.sky.y * material.sky.z;
         let coverage = clamp(cloud * material.sky.w, 0.0, 1.0);
-        return vec4<f32>(mix(sky, cloud_colour, coverage), 1.0);
+        return colour_output(vec4<f32>(mix(sky, cloud_colour, coverage), 1.0));
     }
     let base = texel * material.color;
     if (material.params.z > 0.5 && base.a < material.params.x) {
@@ -250,10 +257,11 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         light = (indirect + sun * visible) * globals.params.x;
     }
     let rgb = base.rgb * light;
+    // Lane V0-COLOUR hook: colour_output encodes for a plain target (crate::colour).
     if (material.params.w > 0.5 && material.params.w < 1.5) {
-        return vec4<f32>(rgb, base.a);
+        return colour_output(vec4<f32>(rgb, base.a));
     }
-    return vec4<f32>(rgb, 1.0);
+    return colour_output(vec4<f32>(rgb, 1.0));
 }
 "#;
 
@@ -387,6 +395,8 @@ pub struct UploadStats {
     pub lighting_failed: usize,
     /// Bytes of per-vertex light map samples uploaded.
     pub vertex_light_bytes: u64,
+    /// The uploaded textures by decode space and role (lane V0-COLOUR).
+    pub colour: crate::colour::ColourCensus,
 }
 
 /// The scene's light as the shader takes it.
@@ -562,9 +572,13 @@ pub struct SceneRenderer {
     pub upload: UploadStats,
 }
 
-/// Texture views by (object path, sRGB), each decoded once, with whether every texel of the largest uploaded level
-/// has alpha 255: `None` when it failed.
-type Uploaded = DetMap<(String, bool), Option<(wgpu::TextureView, bool)>>;
+/// Texture views by object path, each decoded once in its own colour space (`crate::colour`, lane V0-COLOUR), with
+/// whether every texel of the largest uploaded level has alpha 255: `None` when it failed.
+type Uploaded = DetMap<String, Option<(wgpu::TextureView, bool)>>;
+
+/// Staged upload bytes after which the renderer submits, so wgpu can free the staging copies (lane V0-COLOUR: with
+/// none, every texture's staging copy lived until the first frame, which a software adapter could not hold).
+const UPLOAD_FLUSH_BYTES: u64 = 256 * 1024 * 1024;
 
 impl SceneRenderer {
     /// Uploads `plan` for drawing into `format` targets lit by `lighting`, decoding its textures through `textures`.
@@ -595,7 +609,10 @@ impl SceneRenderer {
         };
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("scene shader"),
-            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+            // Lane V0-COLOUR hook: the colour prelude for this target format.
+            source: wgpu::ShaderSource::Wgsl(
+                format!("{}{SHADER}", crate::colour::shader_prelude(format)).into(),
+            ),
         });
         let uniform = |binding, visibility| wgpu::BindGroupLayoutEntry {
             binding,
@@ -833,12 +850,11 @@ impl SceneRenderer {
         let default_group = group(&grey, &grey, &material_bytes(None, Pass::Opaque));
         let max_dimension = device.limits().max_texture_dimension_2d;
         let mut uploaded: Uploaded = DetMap::new();
-        // Decodes and uploads `path` once per colour space; `None` when it fails.
-        let mut fetch = |path: &str,
-                         srgb: bool,
-                         upload: &mut UploadStats|
-         -> Option<(wgpu::TextureView, bool)> {
-            let key = (path.to_string(), srgb);
+        let mut staged = 0u64;
+        // Decodes and uploads `path` once, in the colour space its package gives it (crate::colour); `None` when it
+        // fails.
+        let mut fetch = |path: &str, upload: &mut UploadStats| -> Option<(wgpu::TextureView, bool)> {
+            let key = path.to_string();
             if let Some(view) = uploaded.get(&key) {
                 return view.clone();
             }
@@ -858,10 +874,18 @@ impl SceneRenderer {
                     let opaque = levels
                         .first()
                         .is_some_and(|l| l.2.chunks_exact(4).all(|p| p[3] == 255));
-                    Some((
-                        upload_rgba(device, queue, &levels, srgb).create_view(&Default::default()),
-                        opaque,
-                    ))
+                    // Lane V0-COLOUR hook: the texture's own decode space, counted.
+                    let srgb = crate::colour::space_of(t).is_srgb();
+                    upload.colour.count(t);
+                    let view =
+                        upload_rgba(device, queue, &levels, srgb).create_view(&Default::default());
+                    staged += levels.iter().map(|l| l.2.len() as u64).sum::<u64>();
+                    if staged >= UPLOAD_FLUSH_BYTES {
+                        queue.submit([]);
+                        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+                        staged = 0;
+                    }
+                    Some((view, opaque))
                 }
                 _ => {
                     upload.textures_failed += 1;
@@ -878,9 +902,9 @@ impl SceneRenderer {
             let pass = Pass::of(Some(slot));
             let params = material_bytes(Some(slot), pass);
             if let Some(sky) = &slot.sky {
-                // The strip is colour (sRGB), the clouds are data (linear), as the sky record samples them.
-                let strip = fetch(&sky.strip, true, &mut upload);
-                let clouds = fetch(&sky.clouds, false, &mut upload);
+                // Each in the space its package gives it (crate::colour): on Sanctuary both sRGB (no SRGB tag).
+                let strip = fetch(&sky.strip, &mut upload);
+                let clouds = fetch(&sky.clouds, &mut upload);
                 sky_complete.push(strip.is_some() && clouds.is_some());
                 let strip = strip.map_or_else(|| grey.clone(), |s| s.0);
                 let clouds = clouds.map_or_else(|| grey.clone(), |c| c.0);
@@ -904,7 +928,7 @@ impl SceneRenderer {
                     break None;
                 };
                 let path = pick.path.clone();
-                match fetch(&path, true, &mut upload) {
+                match fetch(&path, &mut upload) {
                     Some((view, opaque)) => break Some((path, view, opaque)),
                     None => failed.push(path),
                 }
@@ -936,7 +960,8 @@ impl SceneRenderer {
         }
         upload.slots = material_groups.len();
 
-        // Lighting (lane H9): one group per lighting slot, the atlases linear; a per-vertex slot's samples in a
+        // Lighting (lane H9): one group per lighting slot, the atlases in their packages' space (lane V0-COLOUR:
+        // light maps sRGB, shadow maps linear on Sanctuary); a per-vertex slot's samples in a
         // vertex buffer of its own, every other draw reading a zero buffer as long as the longest mesh.
         let light_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("lighting"),
@@ -983,15 +1008,15 @@ impl SceneRenderer {
         let mut lighting_ok = Vec::with_capacity(plan.lightings.len());
         let mut vertex_lights = Vec::with_capacity(plan.lightings.len());
         for l in &plan.lightings {
-            let mut fetch_linear = |key: &Option<String>| match key {
-                Some(k) => fetch(k, false, &mut upload)
+            let mut fetch_lighting = |key: &Option<String>| match key {
+                Some(k) => fetch(k, &mut upload)
                     .map(|(view, _)| Some(view))
                     .ok_or(()),
                 None => Ok(None),
             };
-            let c0 = fetch_linear(&l.textures[0]);
-            let c1 = fetch_linear(&l.textures[1]);
-            let shadow = fetch_linear(&l.shadow);
+            let c0 = fetch_lighting(&l.textures[0]);
+            let c1 = fetch_lighting(&l.textures[1]);
+            let shadow = fetch_lighting(&l.shadow);
             let light_ok = c0.is_ok() && c1.is_ok();
             let shadow_ok = shadow.is_ok();
             if !light_ok || !shadow_ok {
@@ -1227,7 +1252,7 @@ impl SceneRenderer {
                 depth_slice: None,
                 resolve_target: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(CLEAR),
+                    load: wgpu::LoadOp::Clear(crate::colour::clear_colour(self.format, CLEAR)),
                     store: wgpu::StoreOp::Store,
                 },
             })],

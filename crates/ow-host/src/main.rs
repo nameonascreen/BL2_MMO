@@ -356,6 +356,8 @@ fn scene_window(
         u.vertex_light_bytes,
         r.draw_calls
     );
+    // Lane V0-COLOUR hook: the uploaded textures by decode space.
+    println!("colour: {}", u.colour);
     println!(
         "blended slots not drawn: {} translucent whose diffuse has no alpha below 255, {} whose candidates all \
          failed ({} section instances); {} blended instances drawn one by one",
@@ -690,6 +692,8 @@ fn play(
         u.lighting_failed,
         u.vertex_light_bytes
     );
+    // Lane V0-COLOUR hook: the uploaded textures by decode space.
+    println!("colour: {}", u.colour);
     if let (Some(median), Some(p95), Some(max)) = (d.draw.quantile(0.5), d.draw.quantile(0.95), d.draw.quantile(1.0)) {
         println!(
             "frame time over {} intervals (nearest rank): median {} ms, p95 {} ms, max {} ms",

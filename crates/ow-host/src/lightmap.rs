@@ -27,7 +27,9 @@
 //! exports). [`parse_lods`] refuses anything else. What the fields mean beyond their shape is read from the data:
 //! slot 0's textures are named `EnvironmentLightmap*` and carry scale (1, 1, 1), slot 1's `DominantBouncemap*` with a
 //! per-component scale; every `ShadowMap2D` of Sanctuary carries the dominant directional light's `LightGuid`.
-//! How the game combines them is **UNVERIFIED** (the renderer's decode is a labelled fit: `crate::render`).
+//! How the game combines them is **UNVERIFIED** (the renderer's decode is a labelled fit: `crate::render`). The colour
+//! space each lighting texture is decoded in, and the per-vertex samples', is `crate::colour`'s (lane V0-COLOUR); the
+//! scales and UV scale and bias read here are applied as stored.
 
 use ow_core::OrderedMap;
 use ow_defs::DefStore;
