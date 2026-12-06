@@ -343,3 +343,16 @@ AI-assisted (Claude Code). Decisions 62 to 64.
 - **Still open:** Sanctuary's placed AI pawns share their archetype's components (the loader's instancing for placed
   actors is not ported), so 7 of them stop in `InitializeRBPhysics`; pickups do not fall; paid objects (vending
   machines) answer "not yet". Every rule above is UNVERIFIED in the running game.
+
+## 2026-12-05/06 (overnight): clean bring-up on six maps
+
+AI-assisted (Claude Code). Decisions 65 and 66.
+
+- **Turrets, missions, waypoints** (65): boundary turrets attach their laser effects, mission dependencies are read
+  from `Dependencies`, the pass 2 waypoint hooks make no waypoint, an empty multi-condition is only linked.
+- **AI pawns finish begin-play** (66): `WillowAIPawn.InitializeBehaviorProviders` from NATIVE_BEHAVIOR_POPULATION.md
+  section F, and stand-ins through the AI pawn's `PostBeginPlay` (rigid-body walk, default physics, attribute
+  recalculation, the mind's navigation handle, focal point and AI factory). The NPCs stand without AI rules (no AI
+  factory yet).
+- **Headless bring-up failures now:** Sanctuary_P (save), Glacial_P, SouthernShelf_P, Dam_P, Frost_P and Grass_P 0;
+  Ice_P 4; Interlude_P 3. Every rule above is UNVERIFIED in the running game.
