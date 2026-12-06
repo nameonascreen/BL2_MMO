@@ -367,7 +367,8 @@ fn vs_terrain(v: VertexIn) -> TerrainOut {
     let normal_matrix = mat3x3<f32>(v.n0.xyz, v.n1.xyz, v.n2.xyz);
     out.normal = normal_matrix * v.normal;
     out.local = v.position;
-    out.light_uv = v.light_uv;
+    // Lane V1-NORMAL hook: the light-map UVs are the second half of the vertex's UV attribute.
+    out.light_uv = v.uvs.zw;
     out.l0 = v.l0;
     out.l1 = v.l1;
     out.l2 = v.l2;

@@ -185,6 +185,7 @@ fn scene(opt_out: bool) -> DrawPlan {
             ..OutlineInputs::default()
         },
         terrain_layers: Default::default(),
+        normals: Default::default(),
     }
 }
 

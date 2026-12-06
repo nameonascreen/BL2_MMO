@@ -283,6 +283,7 @@ fn drawn(format: wgpu::TextureFormat, diffuse: TextureAsset, vertex_red: Option<
         lightings,
         outline: Default::default(),
         terrain_layers: Default::default(),
+        normals: Default::default(),
         batches: vec![Batch {
             key: BatchKey {
                 mesh: 0,

@@ -49,6 +49,9 @@ use ow_object::layout::PropKind;
 use ow_object::value::Value;
 use ow_package::PackageId;
 
+// Lane V1-NORMAL hook: normal maps (crate::material::normal).
+pub mod normal;
+
 use crate::draw::{Channel, channel_for_parameter, diffuse_candidates};
 use crate::scene::{
     self, Holder, Scene, SceneMaterial, SceneTexture, read, read_bool, read_float, read_object,
@@ -598,7 +601,7 @@ pub fn cooked_texture_references(tail: &[u8]) -> Result<Vec<i32>, String> {
 
 /// Whether `name` ends with one of `suffixes`, optionally followed by `_<digits>` (the tools' `(?:_\d+)?$`), ASCII
 /// case folded.
-fn ends_with_suffix(name: &str, suffixes: &[&str]) -> bool {
+pub(crate) fn ends_with_suffix(name: &str, suffixes: &[&str]) -> bool {
     let lower = name.to_ascii_lowercase();
     let mut forms = vec![lower.as_str()];
     if let Some(at) = lower.rfind('_') {
@@ -661,7 +664,7 @@ pub fn is_auxiliary_name(path: &str) -> bool {
 }
 
 /// `materialexpressiontexturesampleparameter2d_<digits>`, the whole name (the tool's `fullmatch`).
-fn is_unnamed_sample(name: &str) -> bool {
+pub(crate) fn is_unnamed_sample(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower
         .strip_prefix("materialexpressiontexturesampleparameter2d_")
