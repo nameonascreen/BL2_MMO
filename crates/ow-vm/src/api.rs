@@ -1773,6 +1773,34 @@ impl AttrWorld for Vm {
         .into())
     }
 
+    /// BL2_MMO fork (decision 2026-12-05-71): the function `function` found on `context`'s class (virtual lookup), a
+    /// script one or a native this VM binds, called with every parameter at its zero value; a float or int answer as
+    /// it is, a byte as its value, a bool as 1 or 0, anything else 0. No such function, or an unbound native, is
+    /// `NotYet { NotRead }`. UNVERIFIED.
+    fn script_function_value(&mut self, context: ObjRef, function: &str) -> Result<f32, AttrError> {
+        let class = self.space.heap.get(context)?.class;
+        let found = self.find_method(class, function, None)?;
+        let Some(f) = found.filter(|f| self.function(*f).is_some_and(|d| !d.is_native()) || self.is_bound(*f)) else {
+            let class_path =
+                self.space.classes.get_layout(class).map(|l| l.path().as_str().to_string()).unwrap_or_default();
+            return Err(NotYet::not_read(
+                format!("{class_path}.{function}: no script function or bound native to run"),
+                "NATIVE_ATTRIBUTES.md section 6",
+            )
+            .into());
+        };
+        let params = self.function(f).map(|d| d.params.clone()).unwrap_or_default();
+        let args = params.iter().map(|d| self.space.classes.zero_value(&d.kind)).collect();
+        let answer = self.call(f, Some(context), args).map_err(|e| self.attr_boundary(e))?.ret;
+        Ok(match answer {
+            Value::Float(x) => x,
+            Value::Int(i) => i as f32,
+            Value::Byte(b) => f32::from(b),
+            Value::Bool(b) => if b { 1.0 } else { 0.0 },
+            _ => 0.0,
+        })
+    }
+
     /// Through the [`WorldHooks`]; without them `NotYet { LayerAbsent("ow-world") }`.
     fn globals(&mut self) -> Result<ObjRef, AttrError> {
         self.with_hooks("the engine globals object", |h, w| h.globals(w))

@@ -314,6 +314,19 @@ pub trait AttrWorld {
         .into())
     }
 
+    /// BL2_MMO fork (decision 2026-12-05-71): calls the script function named `function` on `context` with no
+    /// arguments and answers its result as a number (`ObjectFunctionAttributeValueResolver`). The default answers
+    /// `NotYet { LayerAbsent("ow-vm") }`: only a world that runs script can answer.
+    fn script_function_value(&mut self, context: ObjRef, function: &str) -> Result<f32, AttrError> {
+        let _ = context;
+        Err(NotYet::layer_absent(
+            format!("ObjectFunctionAttributeValueResolver: the script function {function}"),
+            "ow-vm",
+            "NATIVE_ATTRIBUTES.md section 6",
+        )
+        .into())
+    }
+
     /// BL2_MMO fork: the player profile's value for the badass reward `reward` (`BadassAttributeValueResolver`,
     /// NATIVE_ATTRIBUTES.md section 6, low confidence). The default answers `NotYet { LayerAbsent("ow-save (the player
     /// profile)") }`, as the resolver did before this seam: only a world that holds a profile can answer.

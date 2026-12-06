@@ -1394,3 +1394,22 @@ fn a_stack_attribute_without_companions_reads_its_value_only() {
         .unwrap_err();
     assert!(is_bad_data(&e, "Modifier stack not found"), "{e:?}");
 }
+
+/// BL2_MMO fork (decision 2026-12-06-01): the function resolver asks the world to run its `FunctionCall`, which a
+/// world that runs no script refuses (`LayerAbsent`); an empty `FunctionCall` is 0 without asking.
+#[test]
+fn object_function_asks_the_world_and_an_empty_call_is_zero() {
+    let mut fx = Fx::new();
+    let c = fx.by_path("GearboxFramework.ObjectFunctionAttributeValueResolver");
+    let r = fx.obj(c, "Fn", vec![("FunctionCall", Value::Str(std::rc::Rc::from("GetIsRegistered")))]);
+    let empty = fx.obj(c, "Empty", vec![("FunctionCall", Value::Str(std::rc::Rc::from("")))]);
+    let sys = AttributeSystem::standard().unwrap();
+    let target = fx.obj(c, "Target", vec![]);
+    let resolver = sys.value_resolver(&fx.w.space, r).unwrap();
+    let mut cx = EvalCx::new(&mut fx.w);
+    match resolver.value(&sys, r, target, 0.0, &mut cx) {
+        Err(AttrError::NotYet(n)) => assert!(matches!(n.missing, ow_core::notyet::Missing::LayerAbsent(_)), "{n}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(resolver.value(&sys, empty, target, 0.0, &mut cx).unwrap(), 0.0);
+}

@@ -458,6 +458,11 @@ impl Fx {
                 "GearboxFramework.ConstantAttributeValueResolver",
                 vec![("ConstantValue", PropKind::Float)],
             ),
+            // BL2_MMO fork (decision 2026-12-06-01).
+            (
+                "GearboxFramework.ObjectFunctionAttributeValueResolver",
+                vec![("FunctionCall", PropKind::Str)],
+            ),
             (
                 "GearboxFramework.SimpleMathValueResolver",
                 vec![

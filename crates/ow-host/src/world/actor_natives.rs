@@ -76,6 +76,11 @@
 //!   `PathName` spells (`Object.NameBasedObjectPath`: its `PathComponentNames` joined with ".", or with ":" before a
 //!   component whose bit in `IsSubobjectMask` is set when the "." form finds nothing), through the definition store,
 //!   which loads it. None when nothing is found. UNVERIFIED (the native and the mask's meaning are not read).
+//! - `WillowGameReplicationInfo.AddFastTravelLocation(TravelLocation)` / `IsStationInList(TravelLocation)` and
+//!   `FastTravelStation.GetIsRegistered()` (BL2_MMO fork, decision 2026-12-05-71): the replication info's
+//!   `FastTravelLocations` list, appended once / tested for the definition; a station is registered when its
+//!   `TravelDefinition` is in the list of its world's `GRI`. The `FastTravelLocationsBitfield` the game replicates is
+//!   not kept. UNVERIFIED.
 //! - `StaticMeshComponent.SetStaticMesh(NewMesh, optional bForce)` (stock UE3, no record): `StaticMesh` := `NewMesh`,
 //!   answering true; the same mesh again without `bForce` writes nothing and answers false. The engine's reattach of
 //!   the component (its render and collision state) has no counterpart here: the host draws and collides from the
@@ -112,6 +117,37 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     ow_combat::hit::bind_fn(vm, "Engine.DynamicPylon.RebuildDynamicEdges", |_| Ok(Value::None))?;
     ow_combat::hit::bind_fn(vm, "WillowGame.WillowMind.InitNavigationHandle", |_| Ok(Value::None))?;
     ow_combat::hit::bind_fn(vm, "WillowGame.WillowPawn.ShouldCloak", |_| Ok(Value::Bool(false)))?;
+    ow_combat::hit::bind_fn(vm, "WillowGame.WillowGameReplicationInfo.AddFastTravelLocation", |c| {
+        let (Some(me), Value::Object(Some(def))) = (c.this, c.arg(0)?.clone()) else { return Ok(Value::None) };
+        let mut list = match read(c.vm, me, "FastTravelLocations") {
+            Some(Value::Array(l)) => l.as_ref().clone(),
+            _ => return Ok(Value::None),
+        };
+        if !list.iter().any(|v| matches!(v, Value::Object(Some(o)) if *o == def)) {
+            list.push(Value::Object(Some(def)));
+            write(c.vm, me, "FastTravelLocations", Value::array(list))?;
+        }
+        Ok(Value::None)
+    })?;
+    ow_combat::hit::bind_fn(vm, "WillowGame.WillowGameReplicationInfo.IsStationInList", |c| {
+        let (Some(me), Value::Object(Some(def))) = (c.this, c.arg(0)?.clone()) else { return Ok(Value::Bool(false)) };
+        Ok(Value::Bool(station_listed(c.vm, me, def)))
+    })?;
+    ow_combat::hit::bind_fn(vm, "WillowGame.FastTravelStation.GetIsRegistered", |c| {
+        let Some(me) = c.this else { return Ok(Value::Bool(false)) };
+        let def = match read(c.vm, me, "TravelDefinition") {
+            Some(Value::Object(Some(d))) => d,
+            _ => return Ok(Value::Bool(false)),
+        };
+        let gri = match read(c.vm, me, "WorldInfo") {
+            Some(Value::Object(Some(w))) => match read(c.vm, w, "GRI") {
+                Some(Value::Object(Some(g))) => g,
+                _ => return Ok(Value::Bool(false)),
+            },
+            _ => return Ok(Value::Bool(false)),
+        };
+        Ok(Value::Bool(station_listed(c.vm, gri, def)))
+    })?;
     ow_combat::hit::bind_fn(vm, "GearboxFramework.BehaviorHelpers.ResolveBehaviorProviderDefinitionReference", resolve_provider_reference)?;
     ow_combat::hit::bind_fn(vm, "WillowGame.WillowAIPawn.SetSecondaryCollisionEnabled", |c| {
         let Some(me) = c.this else { return Ok(Value::None) };
@@ -374,6 +410,10 @@ fn director_list(c: &mut NativeCall<'_>, add: bool) -> Result<Value, VmError> {
         c.vm.space.write(me, PropAddr::scalar(p), Value::array(list))?;
     }
     Ok(Value::None)
+}
+
+fn station_listed(vm: &Vm, gri: ObjRef, def: ObjRef) -> bool {
+    matches!(read(vm, gri, "FastTravelLocations"), Some(Value::Array(l)) if l.iter().any(|v| matches!(v, Value::Object(Some(o)) if *o == def)))
 }
 
 fn resolve_provider_reference(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
