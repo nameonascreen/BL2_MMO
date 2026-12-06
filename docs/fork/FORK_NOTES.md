@@ -386,7 +386,7 @@ AI-assisted (Claude Code). Decisions 69 and 70.
 
 ## 2026-12-06 (overnight): the behaviors the maps run
 
-AI-assisted (Claude Code). Decisions 2026-12-06-01 to -03.
+AI-assisted (Claude Code). Decisions 2026-12-06-01 to -04.
 
 - **Function value resolvers and fast travel** (01): `ObjectFunctionAttributeValueResolver` calls its function on the
   context (a new `AttrWorld::script_function_value`); stations' `GetIsRegistered` reads the replication info's list.
@@ -395,4 +395,6 @@ AI-assisted (Claude Code). Decisions 2026-12-06-01 to -03.
   Glacial's run has no stopped behavior; Sanctuary's stopped classes went from 13 to 5.
 - **Item spawn** (03): `GetInventoryDefinitionForManufacturerGrade` as a script native over NATIVE_LOOT.md's rule.
   Spawned items next need `GetInventoryPartListCollection`, which has no record.
+- **Broadcasts** (04): an event broadcast to a provider whose behavior is running is deferred until it is back in its
+  slot, so custom events reach their own consumer.
 - Every rule above is UNVERIFIED in the running game.
