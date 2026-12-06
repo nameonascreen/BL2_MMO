@@ -185,6 +185,7 @@ fn scene(opt_out: bool) -> DrawPlan {
             ..OutlineInputs::default()
         },
         terrain_layers: Default::default(),
+        movers: Default::default(), // Lane V2-MOVERS
     }
 }
 

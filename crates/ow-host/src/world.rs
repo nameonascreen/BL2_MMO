@@ -101,6 +101,10 @@ pub struct WorldFrame {
     pub player_archetype: Option<String>,
     /// The fork: a map travel the script asked for (`travel`), kept once asked.
     pub travel: Option<travel::TravelTo>,
+    /// Lane V2-MOVERS hook: the mover actors' poses and hidden flags after the tick (`crate::draw::movers`).
+    pub movers: Vec<crate::draw::movers::MoverActor>,
+    /// Lane V2-MOVERS hook: mover actors whose pose or hidden flag differs from their first read-back.
+    pub movers_changed: usize,
 }
 
 /// BL2_MMO fork: a player pawn's pose in the game's units (uu, Z-up; rotator units).
@@ -378,11 +382,14 @@ fn serve(
     if load.send(Ok(summary)).is_err() {
         return;
     }
+    let mut mover_reader = crate::draw::movers::MoverReader::default(); // Lane V2-MOVERS hook
     while let Ok(Request::Tick(dt, pose)) = requests.recv() {
         if let Some(pose) = pose {
             apply_player_pose(&mut world.vm, pose);
         }
         step(&mut world, &mut frame, dt);
+        frame.movers = mover_reader.read(&world.vm); // Lane V2-MOVERS hook
+        frame.movers_changed = mover_reader.changed(&frame.movers);
         // BL2_MMO fork: the player's pawn's touches (world/touch.rs, a host stand-in).
         let touch_pawn = player_pawn(&world.vm).map(|(_, p)| p);
         if let Err(e) = touch::step(&mut world.vm, touch_pawn) {

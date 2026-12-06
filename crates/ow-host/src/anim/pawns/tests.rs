@@ -164,6 +164,7 @@ fn wall() -> DrawPlan {
         stats: Default::default(),
         outline: Default::default(),
         terrain_layers: Default::default(),
+        movers: Default::default(), // Lane V2-MOVERS
     }
 }
 

@@ -101,6 +101,7 @@ fn plan(mesh: MeshData, scale3d: [f32; 3], two_sided: bool) -> (DrawPlan, Affine
         stats: Default::default(),
         outline: Default::default(),
         terrain_layers: Default::default(),
+        movers: Default::default(), // Lane V2-MOVERS
     };
     (plan, affine)
 }
@@ -452,6 +453,7 @@ fn centre_sorted_from(
         stats: Default::default(),
         outline: Default::default(),
         terrain_layers: Default::default(),
+        movers: Default::default(), // Lane V2-MOVERS
     };
     let colours = colours.to_vec();
     let mut source = |path: &str| -> Result<TextureAsset, String> {
