@@ -152,6 +152,12 @@ pub enum AssetError {
     NotLightingTexture,
     /// "lighting texture payload does not end where its class's trailer does" ([`read_lighting_texture`])
     LightingTrailer,
+    /// Lane V2-WATER: "export is not TextureCube" ([`texture_cube_faces`]; no C++ counterpart)
+    NotTextureCube,
+    /// Lane V2-WATER: "TextureCube face tag missing or null" ([`texture_cube_faces`])
+    CubeFace,
+    /// Lane V2-WATER: "TextureCube faces differ in size or format, or are not square" ([`check_cube_faces`])
+    CubeFaceShape,
 }
 
 impl fmt::Display for AssetError {
@@ -220,6 +226,9 @@ impl fmt::Display for AssetError {
             E::LightingTrailer => {
                 "lighting texture payload does not end where its class's trailer does"
             }
+            E::NotTextureCube => "export is not TextureCube",
+            E::CubeFace => "TextureCube face tag missing or null",
+            E::CubeFaceShape => "TextureCube faces differ in size or format, or are not square",
         };
         f.write_str(text)
     }
@@ -734,6 +743,67 @@ fn read_mips(
     Ok(asset)
 }
 
+/// Lane V2-WATER: the face tags of a `TextureCube`, in the order the faces are uploaded as the layers of a cube
+/// texture (the D3D and wgpu face order: +X, -X, +Y, -Y, +Z, -Z). The names are UE3's public `TextureCube`
+/// properties; that BL2's cooked cubes keep their faces there is the packages' evidence ([`texture_cube_faces`]).
+pub const CUBE_FACES: [&str; 6] = ["FacePosX", "FaceNegX", "FacePosY", "FaceNegY", "FacePosZ", "FaceNegZ"];
+
+/// Lane V2-WATER: what [`texture_cube_faces`] read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CubeFaces {
+    /// The object reference each [`CUBE_FACES`] tag holds (an export or import of the same package).
+    pub faces: [i32; 6],
+    /// Bytes of the export after the tag stream's `None` (not read; the census reports them).
+    pub trailing: usize,
+}
+
+/// Lane V2-WATER: reads `TextureCube` export `index` as its six face references. A cooked cube is read as a
+/// tagged object whose [`CUBE_FACES`] object tags each name a `Texture2D` (decoded with [`read_texture_with`]); the
+/// cube itself carries no pixel data that this reader decodes. Refused unless the class is `TextureCube` and every
+/// face tag is present and non-null (a structural oracle; the census also reports the bytes after the tags, and
+/// [`check_cube_faces`] checks the decoded faces).
+pub fn texture_cube_faces(package: &Package, index: i32, property_offset: usize) -> Result<CubeFaces, AssetError> {
+    check(class_name(package, index)? == "TextureCube", AssetError::NotTextureCube)?;
+    let (_, object_end) = props::property_range(package, index, property_offset)?;
+    let walked = props::read_tagged(package, index, property_offset, &props::NoArrayTypes)?;
+    let base = package.object(index)?.offset as usize;
+    let mut faces = [0i32; 6];
+    for (slot, name) in faces.iter_mut().zip(CUBE_FACES) {
+        *slot = match walked.entries.iter().find(|e| e.name == name).map(|e| &e.value) {
+            Some(props::PropValue::Object(r)) if *r != 0 => *r,
+            _ => return Err(AssetError::CubeFace),
+        };
+    }
+    Ok(CubeFaces { faces, trailing: object_end.saturating_sub(base + walked.end) })
+}
+
+/// Lane V2-WATER: the decoded faces' common shape, the second structural oracle of a cube: six faces, each with a
+/// square decoded mip of one size shared by all six (the largest such size), in one pixel format. Returns that size
+/// and, per face, the index into its `mips` of the mip of that size.
+pub fn check_cube_faces(faces: &[TextureAsset]) -> Result<(u32, [usize; 6]), AssetError> {
+    check(faces.len() == 6, AssetError::CubeFaceShape)?;
+    check(faces.iter().all(|f| f.format == faces[0].format), AssetError::CubeFaceShape)?;
+    let mut sizes: Vec<u32> =
+        faces[0].mips.iter().filter(|m| m.width == m.height && !m.rgba.is_empty()).map(|m| m.width).collect();
+    sizes.sort_unstable_by(|a, b| b.cmp(a));
+    for size in sizes {
+        let mut picks = [0usize; 6];
+        let all = faces.iter().zip(picks.iter_mut()).all(|(f, pick)| {
+            match f.mips.iter().position(|m| m.width == size && m.height == size && !m.rgba.is_empty()) {
+                Some(i) => {
+                    *pick = i;
+                    true
+                }
+                None => false,
+            }
+        });
+        if all {
+            return Ok((size, picks));
+        }
+    }
+    Err(AssetError::CubeFaceShape)
+}
+
 /// Lane V0-TEXFMT: the `Format` tag of texture export `index` as the package stores it (`PF_DXT1`, say; empty when
 /// absent), read by the same tag walk as the readers, for a census that names the format of a texture that did not
 /// decode.
@@ -965,6 +1035,79 @@ mod tests {
         payload.extend(vec![0x5au8; trailer]);
         b.add_export(cls, "Probe", payload);
         Package::from_decoded(Default::default(), "probe".into(), b.build()).unwrap()
+    }
+
+    /// Lane V2-WATER: a TextureCube-like export (invented values): a 4-byte prefix, the face object tags given, `None`,
+    /// then `trailer` bytes; six Texture2D-classed exports 2..=7 for the faces to name.
+    fn cube_package(class: &str, faces: &[(&str, i32)], trailer: usize) -> Package {
+        let mut b = PackageBuilder::new_empty();
+        b.names(["None"]);
+        let cls = b.add_import("Core", "Class", 0, class);
+        let mut payload = words(&[0]);
+        for (name, r) in faces {
+            payload.extend(b.object_tag(name, *r));
+        }
+        payload.extend(b.none());
+        payload.extend(vec![0x5au8; trailer]);
+        b.add_export(cls, "Probe_Cube", payload);
+        let tex = b.add_import("Core", "Class", 0, "Texture2D");
+        for i in 0..6 {
+            b.add_export(tex, &format!("Probe_Face{i}"), words(&[0]));
+        }
+        Package::from_decoded(Default::default(), "probe".into(), b.build()).unwrap()
+    }
+
+    #[test]
+    fn texture_cube_faces_read_six_face_tags_and_refuse_a_missing_one() {
+        let all: Vec<(&str, i32)> = CUBE_FACES.iter().copied().zip(2..).collect();
+        let p = cube_package("TextureCube", &all, 3);
+        let read = texture_cube_faces(&p, 1, 4).unwrap();
+        assert_eq!(read.faces, [2, 3, 4, 5, 6, 7]);
+        assert_eq!(read.trailing, 3);
+        // A missing face, a null face, or another class is refused.
+        let p = cube_package("TextureCube", &all[..5], 0);
+        assert_eq!(texture_cube_faces(&p, 1, 4).unwrap_err(), AssetError::CubeFace);
+        let mut null = all.clone();
+        null[2].1 = 0;
+        let p = cube_package("TextureCube", &null, 0);
+        assert_eq!(texture_cube_faces(&p, 1, 4).unwrap_err(), AssetError::CubeFace);
+        let p = cube_package("Texture2D", &all, 0);
+        assert_eq!(texture_cube_faces(&p, 1, 4).unwrap_err().to_string(), "export is not TextureCube");
+    }
+
+    #[test]
+    fn cube_faces_share_their_largest_common_square_mip() {
+        let face = |sizes: &[u32], format: PixelFormat| TextureAsset {
+            path: "P.Face".into(),
+            format,
+            cache_name: String::new(),
+            serialized_mip_count: sizes.len(),
+            mips: sizes
+                .iter()
+                .enumerate()
+                .map(|(i, &s)| TextureMip {
+                    index: i,
+                    flags: 0,
+                    decoded_bytes: 0,
+                    stored_bytes: 0,
+                    offset: 0,
+                    width: s,
+                    height: s,
+                    rgba: vec![1; (s * s * 4) as usize],
+                })
+                .collect(),
+            class: "Texture2D".into(),
+            srgb: Some(true),
+            compression: None,
+            lod_group: None,
+            unavailable: Vec::new(),
+        };
+        let mut faces: Vec<TextureAsset> = (0..6).map(|_| face(&[8, 4, 2], PixelFormat::Dxt1)).collect();
+        faces[3] = face(&[4, 2], PixelFormat::Dxt1);
+        assert_eq!(check_cube_faces(&faces).unwrap(), (4, [1, 1, 1, 0, 1, 1]));
+        faces[5] = face(&[4, 2], PixelFormat::Dxt5);
+        assert_eq!(check_cube_faces(&faces).unwrap_err(), AssetError::CubeFaceShape);
+        assert_eq!(check_cube_faces(&faces[..5]).unwrap_err(), AssetError::CubeFaceShape);
     }
 
     #[test]

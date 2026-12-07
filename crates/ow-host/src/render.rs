@@ -784,6 +784,8 @@ pub struct SceneRenderer {
     pub grade: Result<crate::post::grade::GradeInputs, String>,
     /// Lane V2-TERRAINLAYERS hook: the blended terrains (crate::terrain::layers).
     pub terrain_layers: crate::terrain::layers::TerrainLayersGpu,
+    /// Lane V2-WATER hook: the water slots' pass (crate::water).
+    pub water: crate::water::WaterGpu,
     /// Lane V1-NORMAL hook: normal maps by slot and tangent buffers by mesh (crate::material::normal).
     pub normals: crate::material::normal::NormalMaps,
     /// Lane V1-EMISSIVE hook: emissive textures and uniform values by slot (crate::material::emissive).
@@ -1362,7 +1364,8 @@ impl SceneRenderer {
                         upload.fallbacks += 1;
                     }
                     // Lane V1-TRANSLUCENT hook: a mask source's opacity is the texture's R, not its alpha.
-                    if opaque && pass == Pass::Translucent && !slot.translucent.masked() {
+                    // Lane V2-WATER hook: a water slot's alpha is the water pass's.
+                    if opaque && pass == Pass::Translucent && !slot.translucent.masked() && slot.translucent.water.is_none() {
                         upload.translucent_without_alpha += 1;
                         if let Some(s) = skipped.get_mut(index) {
                             *s = true;
@@ -1483,6 +1486,22 @@ impl SceneRenderer {
                 front_face: (FRONT_FACE, MIRRORED_FRONT_FACE),
                 depth_format: DEPTH_FORMAT,
                 lighting_ok: &lighting_ok, // Lane V2-TERRAINLIGHT hook
+            },
+            plan,
+            textures,
+        );
+        // Lane V2-WATER hook: the water pass, sharing the terrain pass's view of the scene pipeline.
+        let water = crate::water::WaterGpu::new(
+            device,
+            queue,
+            &crate::terrain::layers::Shared {
+                format,
+                scene_source: &scene_source,
+                layouts: [&globals_layout, &material_layout, &lighting_layout],
+                buffers: &vertex_buffers,
+                front_face: (FRONT_FACE, MIRRORED_FRONT_FACE),
+                depth_format: DEPTH_FORMAT,
+                lighting_ok: &lighting_ok,
             },
             plan,
             textures,
@@ -1656,6 +1675,7 @@ impl SceneRenderer {
             edge_disabled: plan.slots.iter().map(|s| plan.outline.is_disabled(&s.path)).collect(),
             grade, // Lane V5-GRADE hook
             terrain_layers,
+            water, // Lane V2-WATER hook
             normals,
             emissive, // Lane V1-EMISSIVE hook
             specular, // Lane V1-SPEC hook
@@ -1845,6 +1865,11 @@ impl SceneRenderer {
             self.cull.update(eye, view_proj, &mut |offset, bytes| queue.write_buffer(buffer, offset, bytes));
         }
         let depth = self.depth_view(device, size.0, size.1);
+        // Lane V2-WATER hook: the water slots' uniforms and depth-reading groups, bound only in the translucent pass.
+        if !self.water.is_empty() {
+            let frame = crate::water::FrameWater::new(view_proj, eye, self.time, size);
+            self.water.prepare(device, queue, &depth, &frame);
+        }
         // Lane V5-OUTLINE hook: the outline's mask target and uniform for this frame (`None`: no ink is drawn).
         let mask = self.post.outline.prepare(device, queue, &depth, size, view_proj);
         // Lane V5-CHAIN hook: this frame's post-process settings, and the HDR target the scene draws into; `target`
@@ -1870,6 +1895,12 @@ impl SceneRenderer {
                 {
                     pass.set_pipeline(terrain);
                     pass.set_bind_group(3, layers, &[]);
+                    bound.pipeline = None;
+                } else if let Some((water, group)) =
+                    self.water.binding(b.key.material, b.key.two_sided, b.key.mirrored) // Lane V2-WATER hook
+                {
+                    pass.set_pipeline(water);
+                    pass.set_bind_group(3, group, &[]);
                     bound.pipeline = None;
                 } else if bound.pipeline != Some(pipeline_key) {
                     pass.set_pipeline(pipeline);
@@ -2024,6 +2055,7 @@ impl SceneRenderer {
         if let Some(particles) = &mut self.particles {
             particles.encode(device, queue, encoder, target, &depth, view_proj, eye);
         }
+        self.water.finish_frame(); // Lane V2-WATER hook
         self.post.finish(device, queue, encoder, &depth, output, view_proj, eye);
     }
 
