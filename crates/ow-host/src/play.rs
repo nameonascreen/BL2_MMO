@@ -958,6 +958,8 @@ pub struct PlayDrawer {
     streamer: Option<crate::streaming::Streamer>,
     levels: crate::streaming::PlanLevels,
     level_requests: Vec<crate::streaming::KismetAction>,
+    /// Lane V4-PSYSSIM hook: the placed particle systems, until `attach` hands them to the renderer.
+    particles: Option<crate::particles::ParticleLayer>,
 }
 
 impl PlayDrawer {
@@ -995,7 +997,14 @@ impl PlayDrawer {
             streamer: None,
             levels: Default::default(),
             level_requests: Vec::new(),
+            particles: None, // Lane V4-PSYSSIM hook
         }
+    }
+
+    /// Lane V4-PSYSSIM hook: draws the placed particle systems too (`crate::particles`), stepped by the frame time.
+    pub fn with_particles(mut self, particles: Option<crate::particles::ParticleLayer>) -> PlayDrawer {
+        self.particles = particles;
+        self
     }
 
     /// Lane V2-MOVERS hook: draws the plan's movers at the poses of the world whose last frame `stats` holds.
@@ -1088,7 +1097,12 @@ impl Drawer for PlayDrawer {
             self.levels = std::mem::take(&mut plan.movers.levels);
             self.streamer = Some(crate::streaming::Streamer::new(&self.levels.streaming));
         }
-        let renderer = SceneRenderer::new(device, queue, format, &plan, self.lighting, &mut self.textures)?;
+        let mut renderer = SceneRenderer::new(device, queue, format, &plan, self.lighting, &mut self.textures)?;
+        // Lane V4-PSYSSIM hook: the particles' textures and pipelines, handed to the renderer.
+        if let Some(mut particles) = self.particles.take() {
+            particles.attach(device, queue);
+            renderer.particles = Some(particles);
+        }
         if let Some(arms) = &mut self.arms {
             arms.attach(device, format)?;
         }
@@ -1153,6 +1167,10 @@ impl Drawer for PlayDrawer {
         let vp = view_projection(&view, size.0, size.1).ok_or("the view's matrices are not finite")?;
         let renderer = self.renderer.as_mut().ok_or("the scene is not attached")?;
         renderer.advance_time(dt.as_secs_f64()); // Lane V2-FOLIAGE hook: the wind's clock
+        // Lane V4-PSYSSIM hook: the particles step by the frame's interval (at most PLAY_MAX_STEP, a host limit).
+        if let Some(particles) = &mut renderer.particles {
+            particles.world.step(dt.as_secs_f32().min(crate::particles::PLAY_MAX_STEP));
+        }
         if let Some(streamer) = &mut self.streamer {
             // Lane V2-STREAMING hook: levels shown and hidden by the view and the world's Kismet.
             let eye = view.eye.map(f64::from);
