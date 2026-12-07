@@ -52,7 +52,7 @@ fn a_mask_and_a_colour_draw_a_translucent_material_with_no_diffuse() {
     let source = decide(&m, &i, &ev, &vectors, &texture2d);
     assert_eq!(source, Some(Source::ColourMask { colour: [0.5, 0.25, 0.125], mask: "PkgA.Tex.Shape_A".into() }));
     assert_eq!(opacity_scalar(&i, &ev), Some(0.25));
-    let slot = SlotTranslucent { source, opacity: Some(0.25), skipped_instances: 0 };
+    let slot = SlotTranslucent { source, opacity: Some(0.25), skipped_instances: 0, water: None };
     assert_eq!(slot.uniform(), [1.0, 0.25, 1.0, 0.0]);
 }
 

@@ -112,6 +112,7 @@ pub mod texture_census;
 pub mod particle_census; // lane V4-PSYSREAD
 pub mod particles; // lane V4-PSYSSIM
 pub mod decals; // lane V4-DECALS
+pub mod water; // lane V2-WATER
 
 /// The scene loader moved to `ow_assets::scene` (lane LINK-2-HEADLESS-MOVER, decision 2026-11-19-66), so the
 /// headless mover in `ow-cli` loads maps the same way; re-exported so `crate::scene` paths are unchanged.

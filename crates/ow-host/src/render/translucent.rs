@@ -349,6 +349,8 @@ pub struct SlotTranslucent {
     pub opacity: Option<f32>,
     /// Section instances the plan left out because the slot draws nothing (counted by `DrawPlan::build`).
     pub skipped_instances: usize,
+    /// Lane V2-WATER hook: the slot's water rules, drawn by the water pass (`crate::water`).
+    pub water: Option<crate::water::SlotWater>,
 }
 
 impl SlotTranslucent {
@@ -359,6 +361,7 @@ impl SlotTranslucent {
             source: m.and_then(|m| m.source.clone()),
             opacity: m.and_then(|m| m.opacity),
             skipped_instances: 0,
+            water: library.and_then(|l| l.water.get(path)).cloned(), // Lane V2-WATER hook
         }
     }
 
@@ -497,8 +500,12 @@ pub fn census(
         }
         let batched = instances(i);
         let mode = format!("{:?}", s.blend);
-        let source = s.translucent.source.as_ref().map_or("diffuse", Source::label);
+        let mut source = s.translucent.source.as_ref().map_or("diffuse", Source::label);
+        if s.translucent.water.is_some() {
+            source = "water pass"; // Lane V2-WATER hook
+        }
         let (state, n, list) = match (&s.translucent.source, upload_skipped(i)) {
+            (Some(Source::Skipped(_)), None) if s.translucent.water.is_some() => ("drawn", batched, &mut drawn),
             (Some(Source::Skipped(_)), _) => ("skipped", s.translucent.skipped_instances, &mut skipped),
             (_, Some(why)) => (why, batched, &mut skipped),
             _ => ("drawn", batched, &mut drawn),

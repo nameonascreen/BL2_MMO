@@ -731,6 +731,10 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
             }
         }
     }
+    // Lane V2-WATER hook: the water census and what the water pass drew (crate::water).
+    for line in crate::water::census(&map, &library.water, Some(&plan)).iter().chain(&renderer.water.upload.lines()) {
+        println!("capture {line}");
+    }
     // Lane V3-SHADOWS hook: the dynamic shadow settings, casters and census (crate::lighting::shadows).
     let scene_shadows =
         crate::lighting::shadows::SceneShadows::read(&mut defs, &mut space, &scene, &lights, &plan, &pawns.archetypes());

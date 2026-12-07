@@ -1033,6 +1033,7 @@ impl DrawPlan {
                     ) && m.sky.is_none()
                         && m.constant.is_none()
                         && m.diffuse.is_empty()
+                        && m.translucent.water.is_none() // Lane V2-WATER hook: the water pass draws it
                 }) {
                     stats.blended_skipped += 1;
                     // Lane V1-TRANSLUCENT hook: counted by slot for the census.

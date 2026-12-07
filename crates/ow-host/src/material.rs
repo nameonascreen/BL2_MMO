@@ -273,6 +273,8 @@ pub struct MaterialLibrary {
     pub masters: masters::MasterInputs,
     /// Lane V1-ANIM hook: each driven material's parameters over time (`crate::material::animated`).
     pub animated: animated::AnimatedInputs,
+    /// Lane V2-WATER hook: the map's water classes and water materials (`crate::water`).
+    pub water: crate::water::WaterInputs,
 }
 
 impl MaterialLibrary {
@@ -321,10 +323,16 @@ impl MaterialLibrary {
         library.specular = specular::SpecularInputs::read(defs, space, scene, &library);
         // Lane V1-TRANSLUCENT hook: the blended bases' DiffuseColor, EmissiveColor, Opacity and OpacityMask inputs.
         library.translucent = crate::render::translucent::TranslucentInputs::read(defs, space, scene, &library);
+        // Lane V2-WATER hook: the water materials (after the parameters), and their cube faces as library textures.
+        library.water = crate::water::WaterInputs::read(defs, space, scene, &library);
+        for (path, texture) in std::mem::take(&mut library.water.faces) {
+            library.textures.insert(path, texture);
+        }
         // Lane V2-SKY hook: each sky dome's look from its base's flags (crate::sky).
         crate::sky::apply(defs, space, &mut library);
         // Lane V1-ANIM hook, last: Matinee tracks, time-varying instances and the motion census over the chains.
         library.animated = animated::AnimatedInputs::read(defs, space, scene, &library);
+        library.water.attach_drivers(&library.animated); // Lane V2-WATER hook
         library
     }
 
