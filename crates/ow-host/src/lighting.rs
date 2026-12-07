@@ -336,5 +336,8 @@ pub mod dynamic;
 // Lane V3-LIGHTENV hook: the pawns' light environments.
 pub mod environment;
 
+/// Lane V3-SHADOWS hook: dynamic shadows of pawns and movers from the dominant light.
+pub mod shadows;
+
 #[cfg(test)]
 mod tests;

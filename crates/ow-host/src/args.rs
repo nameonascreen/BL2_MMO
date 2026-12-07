@@ -119,6 +119,8 @@ pub enum Command {
     MastersCensus(crate::material::masters::CensusArgs),
     /// BL2_MMO fork, lane V3-DYNLIGHTS: the light census of each map (`crate::lighting::dynamic`).
     LightsCensus(crate::lighting::dynamic::CensusArgs),
+    /// BL2_MMO fork, lane V3-SHADOWS: the dynamic shadow census of each map (`crate::lighting::shadows`).
+    ShadowsCensus(crate::lighting::shadows::CensusArgs),
     /// BL2_MMO fork, lane V4-DECALS: the placed decal census of each map (`crate::decals`).
     DecalCensus(crate::decals::CensusArgs),
 }
@@ -155,6 +157,10 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
     // Hook (lane V3-DYNLIGHTS): `--lights-census` has its own flags, parsed in `crate::lighting::dynamic`.
     if args.iter().any(|a| a == "--lights-census") {
         return crate::lighting::dynamic::parse_args(args).map(Command::LightsCensus);
+    }
+    // Hook (lane V3-SHADOWS): `--shadows-census` has its own flags, parsed in `crate::lighting::shadows`.
+    if args.iter().any(|a| a == "--shadows-census") {
+        return crate::lighting::shadows::parse_args(args).map(Command::ShadowsCensus);
     }
     let mut game: Option<PathBuf> = None;
     let mut window = false;

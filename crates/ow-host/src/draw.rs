@@ -1057,6 +1057,7 @@ impl DrawPlan {
                 };
                 let list = batches.entry(batch).or_default();
                 plan_movers.slot(mover, batch, list.len()); // Lane V2-MOVERS hook
+                plan_movers.caster(p, key, batch, list.len()); // Lane V3-SHADOWS hook
                 if streamed {
                     // Lane V2-STREAMING hook.
                     plan_movers.levels.record(key.level, batch, list.len(), &Instance { world: drawn_world, ..instance });

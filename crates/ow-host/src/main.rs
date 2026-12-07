@@ -121,6 +121,11 @@ fn main() -> ExitCode {
             Ok(()) => ow_host::lighting::dynamic::run(&l),
             Err(code) => code,
         },
+        // Hook (lane V3-SHADOWS): the dynamic shadow census.
+        Command::ShadowsCensus(s) => match check(&s.game) {
+            Ok(()) => ow_host::lighting::shadows::run(&s),
+            Err(code) => code,
+        },
         _ => ExitCode::from(2),
     }
 }
@@ -743,6 +748,15 @@ fn play(
         ow_core::fmt::fmt_f(play::step_seconds(), 6),
         play::MAX_STEPS_PER_FRAME
     );
+    // Lane V3-SHADOWS hook: the dynamic shadow settings, the casters and their census (ow_host::lighting::shadows).
+    let archetypes: Vec<String> =
+        pawns.as_ref().map(|p| p.archetypes().iter().map(|a| a.to_string()).collect()).unwrap_or_default();
+    let archetypes: Vec<&str> = archetypes.iter().map(String::as_str).collect();
+    let scene_shadows =
+        ow_host::lighting::shadows::SceneShadows::read(&mut defs, &mut space, &scene, &lights, &plan, &archetypes);
+    for line in &scene_shadows.census {
+        println!("{line}");
+    }
     let source = Box::new(move |path: &str| texture_or_lighting(&defs, &scene, &library, &baked, path));
     let stats = Rc::new(RefCell::new(PlayStats::default()));
     let draw = Rc::new(RefCell::new(PlayDrawReport::default()));
@@ -764,6 +778,7 @@ fn play(
     .with_movers(Rc::clone(&stats)) // Lane V2-MOVERS hook
     .with_particles(particles) // Lane V4-PSYSSIM hook
     .with_dynamic_lights(dynamic_lights) // Lane V3-DYNLIGHTS hook
+    .with_shadows(scene_shadows) // Lane V3-SHADOWS hook
     .with_decals(Some(decals)); // Lane V4-DECALS hook
     let mut sim = PlayWorld::new(collision.world, mover, script, Rc::clone(&stats)).with_gun(gun, labels, !scripted);
     if let Some((link, pawns)) = world {

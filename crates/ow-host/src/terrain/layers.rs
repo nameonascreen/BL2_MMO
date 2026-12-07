@@ -456,9 +456,13 @@ fn fs_terrain(in: TerrainOut, @builtin(front_facing) front: bool) -> @location(0
     // Lane V3-DYNLIGHTS hook: fs_main's run-time lights on world geometry (crate::lighting::dynamic); no specular,
     // as fs_terrain draws none.
     let rt_light = dynamic_lights(in.world, unit, globals.camera.xyz - in.world, false, vec4<f32>(0.0), vec3<f32>(0.0));
+    // Lane V3-SHADOWS hook: fs_main's dynamic shadow (crate::lighting::shadows).
+    let dyn_visible = dyn_shadow(in.world, n);
+    visible = dyn_shadow_sun(visible, dyn_visible);
+    let shadow_factor = dyn_shadow_modulate(dyn_visible, visible);
     let light = (indirect + sun * visible + rt_light.diffuse) * globals.params.x;
     // Lane V3-FOG hook: fs_main's fog term, opaque (crate::fog).
-    return colour_output(vec4<f32>(fog_apply(base * light, in.world, 0.0), 1.0));
+    return colour_output(vec4<f32>(fog_apply(base * light * shadow_factor, in.world, 0.0), 1.0));
 }
 "#;
 

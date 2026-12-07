@@ -426,6 +426,9 @@ pub struct PlanMovers {
     pub lines: Vec<String>,
     /// Lane V2-STREAMING hook: the dynamic levels' instances (`crate::streaming`).
     pub levels: crate::streaming::PlanLevels,
+    /// Lane V3-SHADOWS hook: every mover placement's section instances (component, batch, index), animated or not:
+    /// the dynamic shadow casters (`crate::lighting::shadows`).
+    pub casters: Vec<(ExportKey, BatchKey, u32)>,
 }
 
 impl PlanMovers {
@@ -460,6 +463,13 @@ impl PlanMovers {
     pub fn slot(&mut self, entry: Option<usize>, batch: BatchKey, index: usize) {
         if let Some(e) = entry.and_then(|e| self.entries.get_mut(e)) {
             e.slots.push((batch, u32::try_from(index).unwrap_or(u32::MAX)));
+        }
+    }
+
+    /// Lane V3-SHADOWS hook: records a section instance of a mover placement as a dynamic shadow caster.
+    pub fn caster(&mut self, p: &Placement, key: &ExportKey, batch: BatchKey, index: usize) {
+        if is_mover(p) {
+            self.casters.push((*key, batch, u32::try_from(index).unwrap_or(u32::MAX)));
         }
     }
 

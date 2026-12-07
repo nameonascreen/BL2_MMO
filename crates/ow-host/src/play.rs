@@ -964,6 +964,8 @@ pub struct PlayDrawer {
     particles: Option<crate::particles::ParticleLayer>,
     /// Lane V3-DYNLIGHTS hook: the scene's lights and tracks, until `attach` hands them to the renderer.
     dynamic_lights: Option<crate::lighting::dynamic::DynamicLights>,
+    /// Lane V3-SHADOWS hook: the dynamic shadow settings and casters, until `attach` hands them to the renderer.
+    shadows: Option<crate::lighting::shadows::SceneShadows>,
     /// Lane V4-DECALS hook: the placed decals, until `attach` hands them to the renderer (`crate::decals`).
     decals: Option<crate::decals::DecalLayer>,
 }
@@ -972,6 +974,12 @@ impl PlayDrawer {
     /// Lane V3-DYNLIGHTS hook: the scene's lights, tracks and toggles (`crate::lighting::dynamic`).
     pub fn with_dynamic_lights(mut self, lights: crate::lighting::dynamic::DynamicLights) -> PlayDrawer {
         self.dynamic_lights = Some(lights);
+        self
+    }
+
+    /// Lane V3-SHADOWS hook: the dynamic shadow settings and casters (`crate::lighting::shadows`).
+    pub fn with_shadows(mut self, shadows: crate::lighting::shadows::SceneShadows) -> PlayDrawer {
+        self.shadows = Some(shadows);
         self
     }
 
@@ -1012,6 +1020,7 @@ impl PlayDrawer {
             level_requests: Vec::new(),
             particles: None, // Lane V4-PSYSSIM hook
             dynamic_lights: None, // Lane V3-DYNLIGHTS hook
+            shadows: None, // Lane V3-SHADOWS hook
             decals: None, // Lane V4-DECALS hook
         }
     }
@@ -1090,6 +1099,8 @@ fn draw_world(
     arms: &mut Option<crate::anim::arms::ArmsLayer>,
     pawns: &mut Option<crate::anim::pawns::PawnLayer>,
 ) -> Result<(), String> {
+    // Lane V3-SHADOWS hook: this frame's pawn casters, before the frame's lighting fits the map to them.
+    renderer.shadows.pawns = pawns.as_ref().map(|p| p.shadow_casters()).unwrap_or_default();
     // Lane V3-DYNLIGHTS hook: the pawns and arms take the frame's lighting (tracks and run-time lights applied).
     let (frame_lighting, _) = renderer.frame_lighting(vp, eye);
     let lighting = &frame_lighting;
@@ -1143,6 +1154,11 @@ impl Drawer for PlayDrawer {
         if let Some(pawns) = &mut self.pawns {
             // lane V2-PAWNS: textures upload through the queue; lane V5-CHAIN: drawn in the HDR scene pass.
             pawns.attach(device, queue, renderer.scene_format())?;
+            pawns.set_shadow_map(device, &renderer.shadows.view, &renderer.shadows.sampler); // Lane V3-SHADOWS hook
+        }
+        // Lane V3-SHADOWS hook: the dynamic shadow settings and mover casters.
+        if let Some(shadows) = self.shadows.take() {
+            renderer.set_shadows(&shadows);
         }
         self.format = Some(format);
         let mut report = self.report.borrow_mut();

@@ -952,6 +952,63 @@ impl PawnLayer {
         self.env.lines(&names)
     }
 
+    /// Lane V3-SHADOWS hook: each pawn's archetype (layer order), for its shadow flags (`crate::lighting::shadows`).
+    pub fn archetypes(&self) -> Vec<&str> {
+        self.pawns.iter().map(|s| s.pawn.def.archetype.as_str()).collect()
+    }
+
+    /// Lane V3-SHADOWS hook: binds the scene's dynamic shadow map on every attached mesh (receiving side).
+    pub fn set_shadow_map(&mut self, device: &wgpu::Device, view: &wgpu::TextureView, sampler: &wgpu::Sampler) {
+        for slot in &mut self.pawns {
+            for gpu in slot.body.iter_mut().chain(slot.extras.iter_mut()) {
+                gpu.set_shadow_map(device, view, sampler);
+            }
+        }
+    }
+
+    /// Lane V3-SHADOWS hook: every attached mesh as a shadow caster: its skinned buffers and its bind-pose bounding
+    /// sphere through its current placement, widened by `crate::lighting::shadows::PAWN_MARGIN` for the animation.
+    pub fn shadow_casters(&self) -> Vec<crate::lighting::shadows::PawnCaster> {
+        use crate::lighting::shadows::{PAWN_MARGIN, PawnCaster, world_sphere};
+        let bounds = |mesh: &SkeletalMesh| {
+            let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+            for v in &mesh.vertices {
+                for k in 0..3 {
+                    lo[k] = lo[k].min(v.position[k]);
+                    hi[k] = hi[k].max(v.position[k]);
+                }
+            }
+            let r = [0, 1, 2].map(|k| (hi[k] - lo[k]) * 0.5);
+            ([0, 1, 2].map(|k| (lo[k] + hi[k]) * 0.5), (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt() * PAWN_MARGIN)
+        };
+        let mut out = Vec::new();
+        for (index, slot) in self.pawns.iter().enumerate() {
+            let p = &slot.pawn;
+            let mut add = |gpu: &super::gpu::SkinnedMesh, mesh: &SkeletalMesh, at: Option<Affine>| {
+                let Some(at) = at else { return };
+                if mesh.vertices.is_empty() {
+                    return;
+                }
+                let (centre, radius) = bounds(mesh);
+                let (vertices, indices, index_count) = gpu.shadow_buffers();
+                out.push(PawnCaster {
+                    vertices: vertices.clone(),
+                    indices: indices.clone(),
+                    index_count,
+                    sphere: world_sphere(&at.to_engine(), centre, radius),
+                    pawn: index,
+                });
+            };
+            if let Some(gpu) = &slot.body {
+                add(gpu, &p.mesh, p.placement());
+            }
+            for (extra, gpu) in p.extras.iter().zip(&slot.extras) {
+                add(gpu, &extra.mesh, crate::frame::component_to_world(&extra.component_placement, &p.actor));
+            }
+        }
+        out
+    }
+
     /// Draws every pawn into the scene pass.
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
         for slot in &self.pawns {
