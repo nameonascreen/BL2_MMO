@@ -75,6 +75,12 @@ pub fn run(args: &ParticleArgs) -> ExitCode {
                 code = ExitCode::from(1);
             }
             print!("{}", census::report(&c, &r));
+            // Lane V4-PSYSTYPES hook: the type-data census over the distinct placed templates (each counted once).
+            let placed: Vec<(&particles::ParticleSystemDef, usize)> =
+                c.systems.iter().filter(|d| c.placed_templates.contains(&d.path)).map(|d| (d, 1)).collect();
+            for line in crate::particles::types::census::lines(&format!("{map} placed (distinct templates)"), placed) {
+                println!("{line}");
+            }
             continue;
         }
         let (levels, _) = census::levels(&mut r, map);

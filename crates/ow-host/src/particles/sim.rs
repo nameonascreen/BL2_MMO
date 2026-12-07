@@ -187,6 +187,8 @@ pub enum Module {
     KillHeight { height: f32, floor: bool, absolute: bool },
     /// VelocityInheritParent / SourceMovement: the owner's motion, zero for a static owner.
     StaticOwner,
+    /// Lane V4-PSYSTYPES hook: a type-specific module (mesh rotation; `types::TypedModule`).
+    Typed(super::types::TypedModule),
 }
 
 /// One emitter's LOD 0, compiled.
@@ -213,6 +215,8 @@ pub struct EmitterProgram {
     pub sort: SortMode,
     pub max_draw: Option<u32>,
     pub modules: Vec<Module>,
+    /// Lane V4-PSYSTYPES hook: mesh, beam or trail type data (`types::TypeData`; default: a sprite emitter).
+    pub types: super::types::TypeData,
 }
 
 /// Why an emitter is not simulated.
@@ -221,7 +225,7 @@ pub enum Skip {
     CookedOut,
     NoLod,
     LodDisabled,
-    /// A type-data module: mesh, beam, trail or PhysX emitters (lane V4-PSYSTYPES).
+    /// A type-data module not simulated, with why (lane V4-PSYSTYPES: `types::compile`).
     TypeData(String),
     NoRequired,
     NoSpawn,
@@ -313,9 +317,8 @@ impl EmitterProgram {
         if !lod.enabled {
             return Err(Skip::LodDisabled);
         }
-        if let Some(t) = &lod.type_data {
-            return Err(Skip::TypeData(t.short_class().to_string()));
-        }
+        // Lane V4-PSYSTYPES hook: mesh, beam and trail type data compiled (`types::compile`), or skipped with why.
+        let types = super::types::compile(lod, census)?;
         let req = lod.required.as_ref().ok_or(Skip::NoRequired)?;
         let spawn = lod.spawn.as_ref().ok_or(Skip::NoSpawn)?;
         let f = &req.fields;
@@ -377,6 +380,7 @@ impl EmitterProgram {
             sort,
             max_draw: flag(req, "bUseMaxDrawCount", false).then(|| f.i32("MaxDrawCount").unwrap_or(500).max(0) as u32),
             modules: Vec::new(),
+            types,
         };
         *census.implemented.entry("Required".into()).or_default() += 1;
         *census.implemented.entry("Spawn".into()).or_default() += 1;
@@ -395,6 +399,7 @@ impl EmitterProgram {
                 None => *census.skipped.entry(class).or_default() += 1,
             }
         }
+        super::types::finish(&mut p); // Lane V4-PSYSTYPES hook
         Ok(p)
     }
 }
@@ -495,7 +500,8 @@ fn compile_module(m: &ModuleDef, p: &mut EmitterProgram, census: &mut CompileCen
             return Some(None);
         }
         "VelocityInheritParent" | "SourceMovement" => Module::StaticOwner,
-        _ => return None,
+        // Lane V4-PSYSTYPES hook: mesh, beam and trail modules.
+        _ => return super::types::compile_module(m, p),
     };
     Some(Some(module))
 }
@@ -523,6 +529,8 @@ pub struct Particle {
     pub image: f32,
     /// Relative time of the last random image change.
     pub image_time: f32,
+    /// Lane V4-PSYSTYPES hook: mesh rotation, beam seed, spawn id, trail (`types::ParticleTyped`).
+    pub typed: super::types::ParticleTyped,
 }
 
 fn add(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
@@ -610,6 +618,8 @@ pub struct EmitterInstance {
     /// The loops are done: nothing more spawns.
     pub completed: bool,
     pub counts: StepCounts,
+    /// Lane V4-PSYSTYPES hook: spawn ids and trail sources (`types::InstanceTyped`).
+    pub typed: super::types::InstanceTyped,
 }
 
 impl EmitterInstance {
@@ -632,6 +642,7 @@ impl EmitterInstance {
             fired,
             completed: false,
             counts: StepCounts::default(),
+            typed: Default::default(),
         }
     }
 
@@ -739,7 +750,8 @@ impl EmitterInstance {
                     counts.capped += 1;
                     continue;
                 }
-                let q = spawn(&program, et, age, at, &mut self.rng);
+                let mut q = spawn(&program, et, age, at, &mut self.rng);
+                super::types::on_spawn(&program, &mut q, &mut self.typed, &mut self.rng); // Lane V4-PSYSTYPES hook
                 self.particles.push(q);
                 counts.spawned += 1;
             }
@@ -777,7 +789,8 @@ fn to_emitter(v: [f32; 3], p: &EmitterProgram, at: &Placement) -> [f32; 3] {
     if p.local_space { v } else { at.direction(v) }
 }
 
-fn spawn(p: &EmitterProgram, et: f32, age: f32, at: &Placement, rng: &mut Rng) -> Particle {
+/// One new particle (`pub(super)` for lane V4-PSYSTYPES's trail points).
+pub(super) fn spawn(p: &EmitterProgram, et: f32, age: f32, at: &Placement, rng: &mut Rng) -> Particle {
     let mut q = Particle {
         location: if p.local_space { [0.0; 3] } else { at.origin() },
         colour: [1.0; 4],
@@ -884,6 +897,7 @@ fn spawn(p: &EmitterProgram, et: f32, age: f32, at: &Placement, rng: &mut Rng) -
             | Module::SizeScaleByTime { .. } => {
                 let _ = update(m, &mut q, 0.0, et, p, at, rng);
             }
+            Module::Typed(t) => super::types::spawn_module(t, &mut q, et, rng), // Lane V4-PSYSTYPES hook
             Module::AccelerationOverLifetime { .. }
             | Module::VelocityOverLifetime { .. }
             | Module::KillHeight { .. }
@@ -1015,6 +1029,7 @@ fn update(m: &Module, q: &mut Particle, dt: f32, et: f32, p: &EmitterProgram, at
             let h = if *absolute { *height } else { height + at.origin()[2] };
             return if *floor { world[2] < h } else { world[2] > h };
         }
+        Module::Typed(t) => super::types::update_module(t, q, dt), // Lane V4-PSYSTYPES hook
         _ => {}
     }
     false
@@ -1120,6 +1135,8 @@ impl ParticleWorld {
                     e.step(dt, &at);
                 }
             }
+            // Lane V4-PSYSTYPES hook: trails fed by another emitter's particles lay their points; trails capped.
+            super::types::after_system_step(s, dt, |e| e.emitter_time.max(0.0));
         }
     }
 

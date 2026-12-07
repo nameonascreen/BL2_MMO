@@ -29,11 +29,12 @@
 //!
 //! **Entry points for the lanes after this one**: [`sim::ParticleWorld::spawn`] (a template and a world transform),
 //! [`ParticleLayer::world`] for the live systems, and [`render::LookSet::choose`] for the looks of new materials.
-//! Mesh, beam and trail type data (lane V4-PSYSTYPES) are skipped by [`sim::EmitterProgram::compile`] with their class.
+//! Mesh, beam and trail type data are compiled, simulated and drawn by lane V4-PSYSTYPES ([`types`]).
 
 pub mod placed; // Lane V4-MAPFX: what turns the placed emitters on and off
 pub mod render;
 pub mod sim;
+pub mod types; // Lane V4-PSYSTYPES: mesh, beam and trail emitters
 
 #[cfg(test)]
 mod tests;
@@ -91,6 +92,14 @@ pub struct PlacedParticles {
     /// Emitter materials: the reader's path to the scene's material path (`None`: not read into the scene).
     pub materials: BTreeMap<String, Option<String>>,
     pub looks: LookSet,
+    /// Lane V4-PSYSTYPES hook: mesh emitters' meshes, read by `types::prepare` (by the reader's path), and the meshes
+    /// that did not read, with why.
+    pub meshes: BTreeMap<String, Arc<types::ParticleMesh>>,
+    pub meshes_refused: Vec<String>,
+    /// Each mesh reference: the file of the package that names it, and the reference there.
+    pub mesh_sources: BTreeMap<String, (std::path::PathBuf, i32)>,
+    /// Typed materials not found in the store.
+    pub typed_materials: usize,
 }
 
 fn vector(v: Option<&Value>) -> Option<[f32; 3]> {
@@ -199,8 +208,29 @@ impl PlacedParticles {
                 None => out.refused.push(format!("{}: its template did not read", placed.actor)),
             }
         }
+        // Lane V4-PSYSTYPES hook: the meshes of the templates' mesh emitters (LOD 0), with the static mesh reader.
+        let mut mesh_refs = BTreeMap::new();
+        for def in out.templates.values() {
+            for e in &def.emitters {
+                let Some(td) = e.lods.first().and_then(|l| l.type_data.as_ref()) else { continue };
+                if td.short_class().starts_with("TypeDataMesh")
+                    && let Some(m) = td.fields.object("Mesh")
+                {
+                    mesh_refs.entry(m.path.clone()).or_insert_with(|| m.clone());
+                }
+            }
+        }
+        // Only where they are named: read later through the scene's store (`choose_looks`), so this store does not
+        // load the meshes' packages.
+        for (path, m) in mesh_refs {
+            let source = r.store.shared(m.package).source.clone();
+            out.mesh_sources.insert(path, (source, m.index));
+        }
         drop(r);
         drop(store);
+        // Lane V4-PSYSTYPES hook: the typed emitters' meshes and looks, in a store of their own dropped before the
+        // map's scene opens (`types::prepare`).
+        types::prepare(cooked, map, &mut out);
         out
     }
 
@@ -219,6 +249,10 @@ impl PlacedParticles {
                 let Ok(program) = sim::EmitterProgram::compile(e, &mut CompileCensus::default()) else {
                     continue;
                 };
+                // Lane V4-PSYSTYPES hook: typed emitters' looks were read by `types::prepare`.
+                if program.types.typed() {
+                    continue;
+                }
                 // Lane V4-MAPFX hook: the SubUV grid an emitter draws its material with (`placed::pick_unnamed`).
                 if let Some(m) = &program.material {
                     self.looks.grids.entry(m.clone()).or_insert((program.sub_images[0], program.sub_images[1]));
@@ -373,6 +407,31 @@ impl PlacedParticles {
             fmt(&modules.implemented)
         ));
         lines.push(format!("particles module classes skipped: {}", fmt(&modules.skipped)));
+        // Lane V4-PSYSTYPES hook: the type-data census over the placed and the spawned templates, and the meshes.
+        let mut placed_counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for p in &self.placed {
+            *placed_counts.entry(p.template.as_str()).or_default() += 1;
+        }
+        let mut spawned_counts: BTreeMap<&str, usize> = BTreeMap::new();
+        for s in &world.systems {
+            *spawned_counts.entry(s.template.as_str()).or_default() += 1;
+        }
+        let with = |counts: &BTreeMap<&str, usize>| -> Vec<(&ParticleSystemDef, usize)> {
+            counts.iter().filter_map(|(t, n)| self.templates.get(*t).map(|d| (d.as_ref(), *n))).collect()
+        };
+        lines.extend(types::census::lines("placed", with(&placed_counts)));
+        lines.extend(types::census::lines("spawned", with(&spawned_counts)));
+        lines.extend(types::world_lines(&world));
+        lines.push(format!(
+            "particle types meshes: {} read ({} triangles at LOD 0 in all), {} refused; {} typed materials not found",
+            self.meshes.len(),
+            self.meshes.values().map(|m| m.triangles()).sum::<usize>(),
+            self.meshes_refused.len(),
+            self.typed_materials
+        ));
+        for r in self.meshes_refused.iter().take(10) {
+            lines.push(format!("particle types refused: {r}"));
+        }
         lines.push(format!(
             "particles modules: {} disabled; required-module burst lists superseded by the spawn module's {}, used {}; \
              implemented properties with no value: {:?}; longest LOD 0 lifetime {longest} s, warm-up {WARMUP_SECONDS} s",
@@ -457,7 +516,7 @@ impl ParticleLayer {
         format!(
             "{} particles alive, {} drawn; {} systems drawn, {} beyond their MaxDrawDistance; {} particles of emitters \
              with no drawable look, {} over MaxDrawCount; {} emitters finished (finite loops); placed emitters turned \
-             on {} and off {} by the world (lane V4-MAPFX)",
+             on {} and off {} by the world (lane V4-MAPFX); {}",
             c.particles_alive,
             c.particles_drawn,
             c.systems_drawn,
@@ -466,7 +525,8 @@ impl ParticleLayer {
             c.particles_over_max_draw,
             finished,
             self.play.turned_on,
-            self.play.turned_off
+            self.play.turned_off,
+            c.types.line() // Lane V4-PSYSTYPES hook
         )
     }
 }
