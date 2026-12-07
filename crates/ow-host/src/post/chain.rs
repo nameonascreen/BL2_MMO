@@ -607,8 +607,10 @@ impl PostInputs {
                         e.stage.label(),
                         match e.kind {
                             EntryKind::EdgeDetection => "ported (post::outline)",
-                            // Lane V5-GRADE join: the scene colour part; the slot lines say what is installed.
-                            EntryKind::Uber => "scene colour ported (post::grade) when read, the rest passes through",
+                            // Lanes V5-BLOOM and V5-GRADE: the parts ported; the slot lines say what is installed.
+                            EntryKind::Uber => {
+                                "bloom (post::bloom) and scene colour (post::grade, when read) ported, the rest passes through"
+                            }
                             _ => "not ported, passes through",
                         },
                         values.join(" ")

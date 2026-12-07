@@ -709,6 +709,9 @@ pub struct SceneRenderer {
     /// Lane V5-CHAIN hook: the post-process chain (crate::post::chain): the HDR scene target, the resolved
     /// settings, and its passes, the first ported one BL2's ink outlines (lane V5-OUTLINE).
     pub post: PostChain,
+    /// Lane V5-BLOOM hook: the handle on the bloom pass installed in the chain's Uber slot (crate::post::bloom), for
+    /// the capture's census.
+    pub bloom: crate::post::bloom::BloomHandle,
     // Lane V5-OUTLINE hook: the mask pipelines of opted-out batches by (two-sided, mirrored), and whether each
     // material slot opts out.
     mask_pipelines: DetMap<(bool, bool), wgpu::RenderPipeline>,
@@ -1493,10 +1496,11 @@ impl SceneRenderer {
             (index < b.instances).then(|| b.instance_offset + u64::from(index) * INSTANCE_BYTES)
         });
 
-        // Lane V5-CHAIN hook: the post-process chain. Lane V5-GRADE hook (join): the Uber slot's passes, in order
-        // (crate::post::chain::UBER_ORDER_*): bloom, then the colour grade, which tone maps last.
+        // Lane V5-CHAIN hook: the post-process chain. Lane V5-BLOOM and V5-GRADE hooks: the Uber slot's passes, in
+        // order (crate::post::chain::UBER_ORDER_*): bloom first, then the colour grade, which tone maps last.
         let mut post = PostChain::new(device, output_format, plan.post.clone(), &plan.outline);
-        // Lane V5-BLOOM install point: `post.install_ordered(EntryKind::Uber, UBER_ORDER_BLOOM, ..)` here.
+        let (bloom_pass, bloom) = crate::post::bloom::BloomPass::new(device, post.effect(crate::post::chain::EntryKind::Uber).cloned());
+        post.install_ordered(crate::post::chain::EntryKind::Uber, crate::post::chain::UBER_ORDER_BLOOM, Box::new(bloom_pass));
         let grade = crate::post::grade::GradeInputs::of(&plan.post).map(|mut g| {
             g.decode_luts(&plan.post, textures);
             let pass = crate::post::grade::GradePass::new(device, queue, g.clone());
@@ -1509,6 +1513,7 @@ impl SceneRenderer {
         });
 
         Ok(SceneRenderer {
+            bloom, // Lane V5-BLOOM hook
             foliage,
             time: 0.0,
             format: output_format, // Lane V5-CHAIN hook

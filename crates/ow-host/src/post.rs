@@ -8,6 +8,7 @@
 //! AI-assisted (Claude Code). Decisions: `docs/decisions/2026-12/2026-12-06-10-ink-outlines-*`, the V5-CHAIN one and
 //! the V5-GRADE ones.
 
+pub mod bloom; // Lane V5-BLOOM: the Uber entry's bloom
 pub mod chain;
 pub mod grade; // Lane V5-GRADE: the colour grade (crate::post::grade)
 pub mod outline;
