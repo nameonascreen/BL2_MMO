@@ -753,6 +753,7 @@ fn light_maps_and_shadow_maps_light_the_surface_as_the_fit_says() {
         exposure: 1.0,
         fog: Default::default(), // Lane V3-FOG
         dynamic: Default::default(), // Lane V3-DYNLIGHTS
+        shadow: Default::default(), // Lane V3-SHADOWS hook
     };
     let near =
         |px: [u8; 4], want: [u8; 3]| px[..3].iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 3);
@@ -827,5 +828,67 @@ fn light_maps_and_shadow_maps_light_the_surface_as_the_fit_says() {
     let (px, upload) = lit_centre_with_upload(&device, &queue, light, broken, sky, &colours);
     assert_eq!((upload.lightings, upload.lighting_failed), (1, 1));
     assert!(near(px, [188, 188, 188]), "{px:?}");
+    assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
+}
+
+/// Lane V3-SHADOWS hook: a mover between the sun and a lit triangle darkens the triangle's sun term through the
+/// dynamic shadow map, and the same scene without the shadow settings is lit (invented geometry, rule 9).
+#[test]
+#[ignore = "needs a GPU adapter or the software fallback"]
+fn a_mover_casts_the_dominant_lights_dynamic_shadow() {
+    use crate::lighting::shadows::{MoverCaster, SceneShadows, ShadowSettings};
+    let Some((device, queue, errors)) = headless() else {
+        panic!("no adapter, not even the software fallback");
+    };
+    // The receiver: the probe triangle 200 uu ahead, facing the camera. The caster: a half-size copy at (100, 0, 100),
+    // out of the camera's view; the sun shines from -X and +Z, so its shadow covers the receiver's centre.
+    let (mut p, _) = plan(triangle(true), [1.0; 3], true);
+    p.meshes.push(triangle(true));
+    let caster_at = frame::Placement::new([100.0, 0.0, 100.0], Rotator::default(), 0.5, [1.0; 3]).affine().unwrap();
+    let caster_key = BatchKey { mesh: 1, ..p.batches[0].key };
+    p.batches.push(Batch { key: caster_key, instances: vec![Instance::new(&caster_at)] });
+    let s = std::f32::consts::FRAC_1_SQRT_2;
+    let lighting = Lighting {
+        sun_direction: [-s, 0.0, s],
+        sun: [0.502; 3],
+        sky_upper: [0.0; 3],
+        sky_lower: [0.0; 3],
+        exposure: 1.0,
+        fog: Default::default(),
+        dynamic: Default::default(),
+        shadow: Default::default(),
+    };
+    let centre = |shadows: Option<&SceneShadows>| {
+        let mut source = |_: &str| -> Result<TextureAsset, String> { Err("no textures".into()) };
+        let mut r =
+            SceneRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb, &p, lighting, &mut source).unwrap();
+        if let Some(s) = shadows {
+            r.set_shadows(s);
+        }
+        let camera = FlyCamera::at([0.0; 3], Rotator::default());
+        let vp = camera.view_projection(32, 32).unwrap();
+        let rgba = r.capture(&device, &queue, (32, 32), &vp, [0.0; 3]).unwrap();
+        let px = &rgba[(16 * 32 + 16) * 4..][..4];
+        (px[0], r.shadows.stats)
+    };
+    let mut settings = ShadowSettings { light: Some(("L".into(), "C".into())), ..Default::default() };
+    settings.derive();
+    assert!(settings.enabled);
+    let scene = SceneShadows {
+        settings,
+        movers: vec![MoverCaster {
+            batch: caster_key,
+            index: 0,
+            centre: [0.0, 50.0, 50.0],
+            radius: 150.0,
+            world: Instance::new(&caster_at).world,
+        }],
+        ..Default::default()
+    };
+    let (lit, _) = centre(None);
+    let (shadowed, stats) = centre(Some(&scene));
+    assert_eq!(stats.movers_drawn, 1);
+    assert!(lit > 100, "lit {lit}");
+    assert!(shadowed + 60 < lit, "lit {lit}, shadowed {shadowed}");
     assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
 }

@@ -724,7 +724,15 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
             }
         }
     }
+    // Lane V3-SHADOWS hook: the dynamic shadow settings, casters and census (crate::lighting::shadows).
+    let scene_shadows =
+        crate::lighting::shadows::SceneShadows::read(&mut defs, &mut space, &scene, &lights, &plan, &pawns.archetypes());
+    for line in &scene_shadows.census {
+        println!("capture {line}");
+    }
+    renderer.set_shadows(&scene_shadows);
     pawns.attach(&device, &queue, renderer.scene_format())?; // lane V2-PAWNS; lane V5-CHAIN: the HDR scene pass
+    pawns.set_shadow_map(&device, &renderer.shadows.view, &renderer.shadows.sampler); // Lane V3-SHADOWS hook
     particles.attach(&device, &queue); // Lane V4-PSYSSIM hook
     renderer.particles = Some(particles);
     decals.attach(&device, &queue); // Lane V4-DECALS hook
@@ -781,6 +789,7 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
             if let (Some(p), true) = (&mut renderer.particles, index > 0) {
                 p.world.step(FRAME_SECONDS as f32);
             }
+            renderer.shadows.pawns = pawns.shadow_casters(); // Lane V3-SHADOWS hook: this frame's pawn casters
             // Lane V3-DYNLIGHTS hook: the pawns take the frame's lighting (tracks and run-time lights applied).
             let (frame_lighting, _) = renderer.frame_lighting(&view_proj, eye);
             pawns.prepare(&queue, encoder, &view_proj, &frame_lighting)?;
@@ -825,6 +834,23 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
             view.name,
             renderer.dynamic_lights.view_line(&frame_lighting, &renderer.dynamic_frame)
         );
+        // Lane V3-SHADOWS hook: the casters drawn into the dynamic shadow map at this view's last frame, and receivers.
+        println!(
+            "capture shadows view {}: {}",
+            view.name,
+            renderer.shadows.view_line(
+                &frame_lighting.shadow,
+                &format!(
+                    "{} world batches and {} blended instances (fs_main, fs_terrain), {} pawn meshes (skin shader)",
+                    renderer.draw_calls(),
+                    renderer.blended_instances(),
+                    renderer.shadows.pawns.len()
+                )
+            )
+        );
+        if std::env::var_os("OW_SHADOW_DETAILS").is_some() {
+            renderer.shadows.pawn_lines().iter().for_each(|l| println!("capture shadows view {}: {l}", view.name));
+        }
         // Lane V4-PSYSSIM hook: the particles at this view.
         if let Some(p) = &renderer.particles {
             println!("capture particles view {}: {}", view.name, p.frame_line());

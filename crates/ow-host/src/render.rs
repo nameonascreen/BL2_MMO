@@ -130,7 +130,11 @@ pub const DISTANCE_FIELD_HALF_WIDTH: f32 = 0.05;
 /// Lane V1-SPEC hook: and the camera position (`crate::material::specular`).
 /// Lane V3-FOG hook: then the fog (`crate::fog::FOG_BYTES`), last.
 /// Lane V3-DYNLIGHTS hook: then the run-time lights (`crate::lighting::dynamic::DYNAMIC_BYTES`), after the fog.
-const GLOBALS_BYTES: u64 = 160 + crate::fog::FOG_BYTES as u64 + crate::lighting::dynamic::DYNAMIC_BYTES as u64;
+/// Lane V3-SHADOWS hook: then the dynamic shadow (`crate::lighting::shadows::SHADOW_BYTES`), last.
+const GLOBALS_BYTES: u64 = 160
+    + crate::fog::FOG_BYTES as u64
+    + crate::lighting::dynamic::DYNAMIC_BYTES as u64
+    + crate::lighting::shadows::SHADOW_BYTES as u64;
 
 const SHADER: &str = r#"
 struct Globals {
@@ -147,6 +151,11 @@ struct Globals {
     // Lane V3-DYNLIGHTS hook (after the fog): the run-time lights (crate::lighting::dynamic).
     dyn_head: vec4<f32>,
     dyn_lights: array<vec4<f32>, 256>,
+    // Lane V3-SHADOWS hook (after the run-time lights): the dynamic shadow (crate::lighting::shadows).
+    shadow_vp: mat4x4<f32>,
+    shadow_params: vec4<f32>,
+    shadow_mod: vec4<f32>,
+    shadow_extra: vec4<f32>,
 };
 
 struct Material {
@@ -339,6 +348,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     }
     var light = vec3<f32>(1.0, 1.0, 1.0);
     var specular = vec3<f32>(0.0, 0.0, 0.0); // Lane V1-SPEC hook
+    var shadow_factor = vec3<f32>(1.0, 1.0, 1.0); // Lane V3-SHADOWS hook
     if (material.params.y < 0.5) {
         var n = in.normal;
         if (!front) {
@@ -368,6 +378,10 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         } else if (in.l3.w > 0.5) {
             visible = shadow_texel;
         }
+        // Lane V3-SHADOWS hook: the movers' and pawns' shadow, no deeper than the baked one (crate::lighting::shadows).
+        let dyn_visible = dyn_shadow(in.world, n);
+        visible = dyn_shadow_sun(visible, dyn_visible);
+        shadow_factor = dyn_shadow_modulate(dyn_visible, visible);
         light = (indirect + sun * visible + rt_light.diffuse) * globals.params.x; // Lane V3-DYNLIGHTS hook
         // Lane V1-SPEC hook: the dominant light's highlight, shadowed as its diffuse is (crate::material::specular).
         let mask = select(vec3<f32>(1.0), spec_texel.rgb, material.spec_flags.x > 0.5);
@@ -380,7 +394,8 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     }
     // Lane V1-EMISSIVE hook: the emissive term after lighting, so light and shadow maps do not dim it; Lane V1-SPEC:
     // plus the specular term.
-    let lit_rgb = base.rgb * light + emissive_term(emissive_texel, material.emissive, material.emissive_channel) + specular;
+    let lit_rgb = (base.rgb * light + specular) * shadow_factor // Lane V3-SHADOWS hook
+        + emissive_term(emissive_texel, material.emissive, material.emissive_channel);
     // Lane V3-FOG hook: the height fog over every pass, by its alpha mode (crate::fog).
     let rgb = fog_apply(lit_rgb, in.world, material.params.w);
     // Lane V0-COLOUR hook: colour_output encodes for a plain target (crate::colour).
@@ -475,6 +490,7 @@ fn globals_bytes(view_proj: &Mat4, lighting: &Lighting, time: f32, eye: [f32; 3]
     }
     out.extend_from_slice(&lighting.fog.bytes()); // Lane V3-FOG hook
     out.extend_from_slice(&lighting.dynamic.bytes()); // Lane V3-DYNLIGHTS hook
+    out.extend_from_slice(&lighting.shadow.bytes()); // Lane V3-SHADOWS hook
     out
 }
 
@@ -563,6 +579,8 @@ pub struct Lighting {
     pub fog: crate::fog::FogUniform,
     /// Lane V3-DYNLIGHTS hook: the frame's run-time lights (`crate::lighting::dynamic`); the default draws none.
     pub dynamic: crate::lighting::dynamic::LightList,
+    /// Lane V3-SHADOWS hook: the frame's dynamic shadow (`crate::lighting::shadows`); the default draws none.
+    pub shadow: crate::lighting::shadows::ShadowFrame,
 }
 
 impl Lighting {
@@ -576,6 +594,7 @@ impl Lighting {
             exposure: 1.0,
             fog: Default::default(), // Lane V3-FOG hook
             dynamic: Default::default(), // Lane V3-DYNLIGHTS hook
+            shadow: Default::default(), // Lane V3-SHADOWS hook
         }
     }
 
@@ -611,6 +630,7 @@ impl Lighting {
             },
             fog: Default::default(), // Lane V3-FOG hook: the caller sets the scene's (crate::fog::SceneFog)
             dynamic: Default::default(), // Lane V3-DYNLIGHTS hook: set per frame (crate::lighting::dynamic)
+            shadow: Default::default(), // Lane V3-SHADOWS hook
         }
     }
 }
@@ -789,6 +809,9 @@ pub struct SceneRenderer {
     /// them, the default changes nothing), and what the last frame drew.
     pub dynamic_lights: crate::lighting::dynamic::DynamicLights,
     pub dynamic_frame: crate::lighting::dynamic::FrameStats,
+    /// Lane V3-SHADOWS hook: the dynamic shadow map, its casters and settings (`crate::lighting::shadows`; the caller
+    /// sets them with [`SceneRenderer::set_shadows`], the default draws none).
+    pub shadows: crate::lighting::shadows::Shadows,
 }
 
 /// Texture views by object path, each decoded once in its own colour space (`crate::colour`, lane V0-COLOUR), with
@@ -842,7 +865,8 @@ impl SceneRenderer {
             crate::draw::vertex_colour::SHADER, // Lane V1-VCOLOR hook
             crate::fog::SHADER, // Lane V3-FOG hook
             crate::material::masters::SHADER // Lane V1-MASTERS hook
-        ) + crate::lighting::dynamic::SHADER; // Lane V3-DYNLIGHTS hook
+        ) + crate::lighting::dynamic::SHADER // Lane V3-DYNLIGHTS hook
+            + crate::lighting::shadows::SHADER; // Lane V3-SHADOWS hook
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("scene shader"),
             source: wgpu::ShaderSource::Wgsl(scene_source.as_str().into()),
@@ -867,10 +891,13 @@ impl SceneRenderer {
             },
             count: None,
         };
+        // Lane V3-SHADOWS hook: the dynamic shadow map and its comparison sampler at bindings 1 and 2.
+        let [shadow_map_entry, shadow_sampler_entry] = crate::lighting::shadows::layout_entries();
         let globals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("globals"),
-            entries: &[uniform(0, wgpu::ShaderStages::VERTEX_FRAGMENT)],
+            entries: &[uniform(0, wgpu::ShaderStages::VERTEX_FRAGMENT), shadow_map_entry, shadow_sampler_entry],
         });
+        let shadows = crate::lighting::shadows::Shadows::new(device, VERTEX_BYTES as u64, INSTANCE_BYTES); // Lane V3-SHADOWS hook
         let material_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("material"),
             entries: &[
@@ -1043,10 +1070,15 @@ impl SceneRenderer {
         let globals_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("globals"),
             layout: &globals_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: globals.as_entire_binding(),
-            }],
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: globals.as_entire_binding(),
+                },
+                // Lane V3-SHADOWS hook.
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&shadows.view) },
+                wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&shadows.sampler) },
+            ],
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("material"),
@@ -1633,7 +1665,23 @@ impl SceneRenderer {
             animated: crate::material::animated::AnimatedGpu::new(plan.animated.clone(), anim_buffers), // Lane V1-ANIM hook
             dynamic_lights: Default::default(), // Lane V3-DYNLIGHTS hook
             dynamic_frame: Default::default(), // Lane V3-DYNLIGHTS hook
+            shadows, // Lane V3-SHADOWS hook
         })
+    }
+
+    /// Lane V3-SHADOWS hook: the scene's shadow settings and mover casters, each matched to its uploaded batch
+    /// (blended batches and batches not uploaded do not cast) (`crate::lighting::shadows`).
+    pub fn set_shadows(&mut self, scene: &crate::lighting::shadows::SceneShadows) {
+        self.shadows.settings = scene.settings.clone();
+        self.shadows.pawn_casts = scene.pawns.clone();
+        self.shadows.movers = scene
+            .movers
+            .iter()
+            .map(|m| {
+                let at = self.batches.iter().position(|b| b.key == m.batch && !b.pass.blended() && m.index < b.instances);
+                (m.clone(), at)
+            })
+            .collect();
     }
 
     /// Lane V2-MOVERS hook: rewrites the world and normal matrices of instance `index` of the batch `key`
@@ -1641,10 +1689,12 @@ impl SceneRenderer {
     /// the index is past it.
     pub fn write_instance(&mut self, queue: &wgpu::Queue, key: &BatchKey, index: u32, instance: &Instance) -> bool {
         let Some(buffer) = &self.instances else { return false };
-        let Some(b) = self.batches.iter_mut().find(|b| b.key == *key) else { return false };
+        let Some(at) = self.batches.iter().position(|b| b.key == *key) else { return false };
+        let b = &mut self.batches[at];
         if index >= b.instances {
             return false;
         }
+        self.shadows.moved(at, index, &instance.world); // Lane V3-SHADOWS hook
         let mut bytes = Vec::with_capacity(64);
         matrix_bytes(&instance.world, &mut bytes);
         let at = b.instance_offset + u64::from(index) * INSTANCE_BYTES;
@@ -1667,7 +1717,9 @@ impl SceneRenderer {
     /// `eye`: the scene's, with the light and fog tracks applied and the run-time light list
     /// (`crate::lighting::dynamic::DynamicLights::apply`). Pawns drawn in the scene pass take the same.
     pub fn frame_lighting(&self, view_proj: &Mat4, eye: [f32; 3]) -> (Lighting, crate::lighting::dynamic::FrameStats) {
-        self.dynamic_lights.apply(&self.lighting, self.time, view_proj, eye)
+        let (mut lit, stats) = self.dynamic_lights.apply(&self.lighting, self.time, view_proj, eye);
+        lit.shadow = self.shadows.frame(eye, lit.sun_direction).0; // Lane V3-SHADOWS hook
+        (lit, stats)
     }
 
     /// Lane V2-FOLIAGE hook: sets the clock the wind reads, seconds (the capture's fixed frame step).
@@ -1778,6 +1830,7 @@ impl SceneRenderer {
         let (frame_lighting, frame_stats) = self.frame_lighting(view_proj, eye);
         self.dynamic_frame = frame_stats;
         queue.write_buffer(&self.globals, 0, &globals_bytes(view_proj, &frame_lighting, self.time as f32, eye));
+        self.encode_shadow_casters(queue, encoder, &frame_lighting.shadow, eye); // Lane V3-SHADOWS hook
         // Lane V1-ANIM hook: the animated material parameters at this frame's clock, into the slots' uniforms.
         let emissive = &self.emissive;
         self.animated.write(queue, self.time, &|slot| emissive.slot(slot).1);
@@ -1967,6 +2020,33 @@ impl SceneRenderer {
             particles.encode(device, queue, encoder, target, &depth, view_proj, eye);
         }
         self.post.finish(device, queue, encoder, &depth, output, view_proj, eye);
+    }
+
+    /// Lane V3-SHADOWS hook: the dynamic shadow map's pass (the movers near `eye` from the instance buffer, then the
+    /// pawns), before the scene pass samples it.
+    fn encode_shadow_casters(
+        &mut self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        frame: &crate::lighting::shadows::ShadowFrame,
+        eye: [f32; 3],
+    ) {
+        let near = self.shadows.mover_draws(eye);
+        let statics: Vec<crate::lighting::shadows::StaticDraw<'_>> = near
+            .iter()
+            .filter_map(|&(at, index)| {
+                let b = self.batches.get(at)?;
+                let mesh = self.meshes.get(b.key.mesh as usize)?;
+                Some(crate::lighting::shadows::StaticDraw {
+                    vertices: &mesh.vertices,
+                    indices: &mesh.indices,
+                    first_index: b.first_index,
+                    index_count: b.index_count,
+                    instance: u32::try_from(b.instance_offset / INSTANCE_BYTES).ok()? + index,
+                })
+            })
+            .collect();
+        self.shadows.encode(queue, encoder, frame, eye, self.instances.as_ref(), &statics);
     }
 
     /// Lane V5-CHAIN hook: the format of the scene pass's colour target, which pipelines drawn by `encode_with`'s
