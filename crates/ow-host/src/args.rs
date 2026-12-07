@@ -51,6 +51,7 @@ pub const USAGE: &str = "usage: ow-host --game <Borderlands 2 install folder> [-
                          ow-host --game <Borderlands 2 install folder> --map NAME --play-script FILE [--weapon FILE] [--no-world]\n       \
                          ow-host --game <Borderlands 2 install folder> --capture VIEWS.toml [--map NAME] [--out DIR] [--view NAME]...\n       \
                          ow-host --game <Borderlands 2 install folder> --texture-census MAP [MAP]...\n       \
+                         ow-host --game <Borderlands 2 install folder> --particles MAP [MAP]... [--system NAME]...\n       \
                          ow-host --headless-probe";
 
 /// One `--pawn NAME DIR X Y Z YAW` (lane H-PAWNS): a pawn kind (`anim::pawns::KINDS`), the UModel export folder of
@@ -111,6 +112,8 @@ pub enum Command {
     Capture(crate::capture::CaptureArgs),
     /// BL2_MMO fork, lane V0-TEXFMT: the texture census of each map (`crate::texture_census`).
     TextureCensus(crate::texture_census::CensusArgs),
+    /// BL2_MMO fork, lane V4-PSYSREAD: the particle census or a system dump (`crate::particle_census`).
+    Particles(crate::particle_census::ParticleArgs),
 }
 
 /// `WxH` with both parts positive whole numbers.
@@ -129,6 +132,10 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
     // Hook (lane V0-TEXFMT): `--texture-census` has its own flags, parsed in `crate::texture_census`.
     if args.iter().any(|a| a == "--texture-census") {
         return crate::texture_census::parse_args(args).map(Command::TextureCensus);
+    }
+    // Hook (lane V4-PSYSREAD): `--particles` has its own flags, parsed in `crate::particle_census`.
+    if args.iter().any(|a| a == "--particles") {
+        return crate::particle_census::parse_args(args).map(Command::Particles);
     }
     let mut game: Option<PathBuf> = None;
     let mut window = false;
