@@ -316,6 +316,7 @@ fn drawn(format: wgpu::TextureFormat, diffuse: TextureAsset, vertex_red: Option<
         sky_lower: [0.0; 3],
         exposure: 1.0,
         fog: Default::default(), // Lane V3-FOG
+        dynamic: Default::default(), // Lane V3-DYNLIGHTS
     };
     let mut diffuse = Some(diffuse);
     let mut source = |_: &str| diffuse.take().ok_or_else(|| "decoded once".to_string());

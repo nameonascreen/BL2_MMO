@@ -116,6 +116,8 @@ pub enum Command {
     Particles(crate::particle_census::ParticleArgs),
     /// BL2_MMO fork, lane V1-MASTERS: the master material census (`crate::material::masters`).
     MastersCensus(crate::material::masters::CensusArgs),
+    /// BL2_MMO fork, lane V3-DYNLIGHTS: the light census of each map (`crate::lighting::dynamic`).
+    LightsCensus(crate::lighting::dynamic::CensusArgs),
 }
 
 /// `WxH` with both parts positive whole numbers.
@@ -142,6 +144,10 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
     // Hook (lane V1-MASTERS): `--masters-census` has its own flags, parsed in `crate::material::masters`.
     if args.iter().any(|a| a == "--masters-census") {
         return crate::material::masters::parse_args(args).map(Command::MastersCensus);
+    }
+    // Hook (lane V3-DYNLIGHTS): `--lights-census` has its own flags, parsed in `crate::lighting::dynamic`.
+    if args.iter().any(|a| a == "--lights-census") {
+        return crate::lighting::dynamic::parse_args(args).map(Command::LightsCensus);
     }
     let mut game: Option<PathBuf> = None;
     let mut window = false;

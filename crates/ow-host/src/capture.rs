@@ -558,6 +558,12 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
         println!("capture {line}");
     }
     lighting.fog = fog.uniform().0;
+    // Lane V3-DYNLIGHTS hook: every light, which the light maps hold and which run at run time, the light and fog
+    // tracks and the load toggles (crate::lighting::dynamic).
+    let dynamic_lights = crate::lighting::dynamic::DynamicLights::read(&mut defs, &mut space, &scene, &lights, &fog);
+    for line in dynamic_lights.census() {
+        println!("capture {line}");
+    }
     // Lane V2-SKY hook: the sky census (crate::sky).
     for line in crate::sky::census(&mut defs, &mut space, &scene, &library, &plan, Some(&visibility)) {
         println!("capture sky: {line}");
@@ -598,6 +604,7 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
         }
     };
     let mut renderer = SceneRenderer::new(&device, &queue, FORMAT, &plan, lighting, &mut source)?;
+    renderer.dynamic_lights = dynamic_lights; // Lane V3-DYNLIGHTS hook
     let u = renderer.upload;
     println!(
         "capture upload: {} meshes, {} textures ({} failed, {} from a lower mip), {} materials grey, {} lighting slots",
@@ -756,7 +763,9 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
             if let (Some(p), true) = (&mut renderer.particles, index > 0) {
                 p.world.step(FRAME_SECONDS as f32);
             }
-            pawns.prepare(&queue, encoder, &view_proj, &lighting)?;
+            // Lane V3-DYNLIGHTS hook: the pawns take the frame's lighting (tracks and run-time lights applied).
+            let (frame_lighting, _) = renderer.frame_lighting(&view_proj, eye);
+            pawns.prepare(&queue, encoder, &view_proj, &frame_lighting)?;
             renderer.encode_with(&device, &queue, encoder, target, set.size, &view_proj, eye, &mut |pass| {
                 pawns.draw(pass)
             });
@@ -790,6 +799,13 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
             "capture animated view {}: {}",
             view.name,
             plan.animated.view_line(f64::from(last) * FRAME_SECONDS, &plan.slots)
+        );
+        // Lane V3-DYNLIGHTS hook: the lights and tracks at this view's last frame.
+        let (frame_lighting, _) = renderer.frame_lighting(&view_proj, eye);
+        println!(
+            "capture dynamic lights view {}: {}",
+            view.name,
+            renderer.dynamic_lights.view_line(&frame_lighting, &renderer.dynamic_frame)
         );
         // Lane V4-PSYSSIM hook: the particles at this view.
         if let Some(p) = &renderer.particles {

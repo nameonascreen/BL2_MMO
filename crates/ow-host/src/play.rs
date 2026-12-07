@@ -960,9 +960,17 @@ pub struct PlayDrawer {
     level_requests: Vec<crate::streaming::KismetAction>,
     /// Lane V4-PSYSSIM hook: the placed particle systems, until `attach` hands them to the renderer.
     particles: Option<crate::particles::ParticleLayer>,
+    /// Lane V3-DYNLIGHTS hook: the scene's lights and tracks, until `attach` hands them to the renderer.
+    dynamic_lights: Option<crate::lighting::dynamic::DynamicLights>,
 }
 
 impl PlayDrawer {
+    /// Lane V3-DYNLIGHTS hook: the scene's lights, tracks and toggles (`crate::lighting::dynamic`).
+    pub fn with_dynamic_lights(mut self, lights: crate::lighting::dynamic::DynamicLights) -> PlayDrawer {
+        self.dynamic_lights = Some(lights);
+        self
+    }
+
     pub fn new(
         plan: DrawPlan,
         lighting: Lighting,
@@ -998,6 +1006,7 @@ impl PlayDrawer {
             levels: Default::default(),
             level_requests: Vec::new(),
             particles: None, // Lane V4-PSYSSIM hook
+            dynamic_lights: None, // Lane V3-DYNLIGHTS hook
         }
     }
 
@@ -1064,11 +1073,14 @@ fn draw_world(
     size: (u32, u32),
     vp: &Mat4,
     eye: [f32; 3],
-    lighting: &crate::render::Lighting,
+    _lighting: &crate::render::Lighting, // Lane V3-DYNLIGHTS hook: the renderer's frame lighting is used instead
     renderer: &mut SceneRenderer,
     arms: &mut Option<crate::anim::arms::ArmsLayer>,
     pawns: &mut Option<crate::anim::pawns::PawnLayer>,
 ) -> Result<(), String> {
+    // Lane V3-DYNLIGHTS hook: the pawns and arms take the frame's lighting (tracks and run-time lights applied).
+    let (frame_lighting, _) = renderer.frame_lighting(vp, eye);
+    let lighting = &frame_lighting;
     match pawns {
         Some(pawns) => {
             pawns.prepare(queue, encoder, vp, lighting)?;
@@ -1098,6 +1110,10 @@ impl Drawer for PlayDrawer {
             self.streamer = Some(crate::streaming::Streamer::new(&self.levels.streaming));
         }
         let mut renderer = SceneRenderer::new(device, queue, format, &plan, self.lighting, &mut self.textures)?;
+        // Lane V3-DYNLIGHTS hook: the scene's lights, tracks and toggles.
+        if let Some(d) = self.dynamic_lights.take() {
+            renderer.dynamic_lights = d;
+        }
         // Lane V4-PSYSSIM hook: the particles' textures and pipelines, handed to the renderer.
         if let Some(mut particles) = self.particles.take() {
             particles.attach(device, queue);

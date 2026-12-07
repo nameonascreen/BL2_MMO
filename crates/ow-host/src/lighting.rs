@@ -331,5 +331,8 @@ fn read_sky(
     })
 }
 
+/// Lane V3-DYNLIGHTS hook: the run-time point and spot lights, the light census and the light and fog tracks.
+pub mod dynamic;
+
 #[cfg(test)]
 mod tests;

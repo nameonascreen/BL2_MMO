@@ -111,6 +111,11 @@ fn main() -> ExitCode {
             Ok(()) => ow_host::material::masters::run(&m),
             Err(code) => code,
         },
+        // Hook (lane V3-DYNLIGHTS): the light census.
+        Command::LightsCensus(l) => match check(&l.game) {
+            Ok(()) => ow_host::lighting::dynamic::run(&l),
+            Err(code) => code,
+        },
         _ => ExitCode::from(2),
     }
 }
@@ -652,6 +657,11 @@ fn play(
         println!("{line}");
     }
     lighting.fog = fog.uniform().0;
+    // Lane V3-DYNLIGHTS hook: the lights, which run at run time, the light and fog tracks (ow_host::lighting::dynamic).
+    let dynamic_lights = ow_host::lighting::dynamic::DynamicLights::read(&mut defs, &mut space, &scene, &lights, &fog);
+    for line in dynamic_lights.census().iter().take(8) {
+        println!("{line}");
+    }
     let baked = SceneLighting::read(&defs, &scene, lights.sun.as_ref().and_then(|s| s.light_guid));
     println!(
         "materials and lights read in {} ms: {} materials; exposure {}; {} components with baked lighting",
@@ -733,7 +743,8 @@ fn play(
     .with_arms(arms)
     .with_pawns(pawns)
     .with_movers(Rc::clone(&stats)) // Lane V2-MOVERS hook
-    .with_particles(particles); // Lane V4-PSYSSIM hook
+    .with_particles(particles) // Lane V4-PSYSSIM hook
+    .with_dynamic_lights(dynamic_lights); // Lane V3-DYNLIGHTS hook
     let mut sim = PlayWorld::new(collision.world, mover, script, Rc::clone(&stats)).with_gun(gun, labels, !scripted);
     if let Some((link, pawns)) = world {
         sim = sim.with_world(link, pawns);

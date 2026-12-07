@@ -129,7 +129,8 @@ pub const DISTANCE_FIELD_HALF_WIDTH: f32 = 0.05;
 /// Bytes of the per-frame uniforms: view-projection, sun direction, sun, sky upper, sky lower, exposure.
 /// Lane V1-SPEC hook: and the camera position (`crate::material::specular`).
 /// Lane V3-FOG hook: then the fog (`crate::fog::FOG_BYTES`), last.
-const GLOBALS_BYTES: u64 = 160 + crate::fog::FOG_BYTES as u64;
+/// Lane V3-DYNLIGHTS hook: then the run-time lights (`crate::lighting::dynamic::DYNAMIC_BYTES`), after the fog.
+const GLOBALS_BYTES: u64 = 160 + crate::fog::FOG_BYTES as u64 + crate::lighting::dynamic::DYNAMIC_BYTES as u64;
 
 const SHADER: &str = r#"
 struct Globals {
@@ -141,8 +142,11 @@ struct Globals {
     params: vec4<f32>,
     // Lane V1-SPEC hook: the camera position (crate::material::specular).
     camera: vec4<f32>,
-    // Lane V3-FOG hook (keep last): the height fog (crate::fog).
+    // Lane V3-FOG hook: the height fog (crate::fog).
     fog: array<vec4<f32>, 12>,
+    // Lane V3-DYNLIGHTS hook (after the fog): the run-time lights (crate::lighting::dynamic).
+    dyn_head: vec4<f32>,
+    dyn_lights: array<vec4<f32>, 256>,
 };
 
 struct Material {
@@ -349,6 +353,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             unit = perturb_normal(unit, in.tangent, in.binormal, normal_texel, material.flags.z);
             sun = globals.sun.rgb * max(dot(unit, normalize(globals.sun_dir.xyz)), 0.0);
         }
+        // Lane V3-DYNLIGHTS hook: the run-time lights reaching world geometry, with their specular.
+        let spec_mask = select(vec3<f32>(1.0), spec_texel.rgb, material.spec_flags.x > 0.5);
+        let rt_light = dynamic_lights(in.world, unit, globals.camera.xyz - in.world, false, material.spec, spec_mask);
         var indirect = mix(globals.sky_lower.rgb, globals.sky_upper.rgb, unit.z * 0.5 + 0.5);
         if (in.l2.w > 1.5) {
             indirect = coefficient_0 * in.l2.xyz + coefficient_1 * in.l3.xyz;
@@ -361,7 +368,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         } else if (in.l3.w > 0.5) {
             visible = shadow_texel;
         }
-        light = (indirect + sun * visible) * globals.params.x;
+        light = (indirect + sun * visible + rt_light.diffuse) * globals.params.x; // Lane V3-DYNLIGHTS hook
         // Lane V1-SPEC hook: the dominant light's highlight, shadowed as its diffuse is (crate::material::specular).
         let mask = select(vec3<f32>(1.0), spec_texel.rgb, material.spec_flags.x > 0.5);
         let to_eye = globals.camera.xyz - in.world;
@@ -369,6 +376,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             specular = specular_term(unit, normalize(globals.sun_dir.xyz), normalize(to_eye), globals.sun.rgb * visible,
                 material.spec, mask) * globals.params.x;
         }
+        specular = specular + rt_light.specular * globals.params.x; // Lane V3-DYNLIGHTS hook
     }
     // Lane V1-EMISSIVE hook: the emissive term after lighting, so light and shadow maps do not dim it; Lane V1-SPEC:
     // plus the specular term.
@@ -466,6 +474,7 @@ fn globals_bytes(view_proj: &Mat4, lighting: &Lighting, time: f32, eye: [f32; 3]
         }
     }
     out.extend_from_slice(&lighting.fog.bytes()); // Lane V3-FOG hook
+    out.extend_from_slice(&lighting.dynamic.bytes()); // Lane V3-DYNLIGHTS hook
     out
 }
 
@@ -552,6 +561,8 @@ pub struct Lighting {
     pub exposure: f32,
     /// Lane V3-FOG hook: the levels' fog (`crate::fog`); the default draws none.
     pub fog: crate::fog::FogUniform,
+    /// Lane V3-DYNLIGHTS hook: the frame's run-time lights (`crate::lighting::dynamic`); the default draws none.
+    pub dynamic: crate::lighting::dynamic::LightList,
 }
 
 impl Lighting {
@@ -564,6 +575,7 @@ impl Lighting {
             sky_lower: [AMBIENT; 3],
             exposure: 1.0,
             fog: Default::default(), // Lane V3-FOG hook
+            dynamic: Default::default(), // Lane V3-DYNLIGHTS hook
         }
     }
 
@@ -598,6 +610,7 @@ impl Lighting {
                 1.0
             },
             fog: Default::default(), // Lane V3-FOG hook: the caller sets the scene's (crate::fog::SceneFog)
+            dynamic: Default::default(), // Lane V3-DYNLIGHTS hook: set per frame (crate::lighting::dynamic)
         }
     }
 }
@@ -769,6 +782,10 @@ pub struct SceneRenderer {
     /// Lane V1-ANIM hook: the animated material parameters and the slots' uniform buffers they write each frame
     /// (`crate::material::animated`).
     pub animated: crate::material::animated::AnimatedGpu,
+    /// Lane V3-DYNLIGHTS hook: the scene's lights, tracks and toggles (`crate::lighting::dynamic`; the caller sets
+    /// them, the default changes nothing), and what the last frame drew.
+    pub dynamic_lights: crate::lighting::dynamic::DynamicLights,
+    pub dynamic_frame: crate::lighting::dynamic::FrameStats,
 }
 
 /// Texture views by object path, each decoded once in its own colour space (`crate::colour`, lane V0-COLOUR), with
@@ -822,7 +839,7 @@ impl SceneRenderer {
             crate::draw::vertex_colour::SHADER, // Lane V1-VCOLOR hook
             crate::fog::SHADER, // Lane V3-FOG hook
             crate::material::masters::SHADER // Lane V1-MASTERS hook
-        );
+        ) + crate::lighting::dynamic::SHADER; // Lane V3-DYNLIGHTS hook
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("scene shader"),
             source: wgpu::ShaderSource::Wgsl(scene_source.as_str().into()),
@@ -1610,6 +1627,8 @@ impl SceneRenderer {
             vertex_colour: colour_upload, // Lane V1-VCOLOR hook
             particles: None, // Lane V4-PSYSSIM hook
             animated: crate::material::animated::AnimatedGpu::new(plan.animated.clone(), anim_buffers), // Lane V1-ANIM hook
+            dynamic_lights: Default::default(), // Lane V3-DYNLIGHTS hook
+            dynamic_frame: Default::default(), // Lane V3-DYNLIGHTS hook
         })
     }
 
@@ -1638,6 +1657,13 @@ impl SceneRenderer {
             *o = translucent::world_point(&instance.world, centre); // Lane V1-TRANSLUCENT hook
         }
         true
+    }
+
+    /// Lane V3-DYNLIGHTS hook: the lighting a frame at the renderer's clock draws with, seen through `view_proj` from
+    /// `eye`: the scene's, with the light and fog tracks applied and the run-time light list
+    /// (`crate::lighting::dynamic::DynamicLights::apply`). Pawns drawn in the scene pass take the same.
+    pub fn frame_lighting(&self, view_proj: &Mat4, eye: [f32; 3]) -> (Lighting, crate::lighting::dynamic::FrameStats) {
+        self.dynamic_lights.apply(&self.lighting, self.time, view_proj, eye)
     }
 
     /// Lane V2-FOLIAGE hook: sets the clock the wind reads, seconds (the capture's fixed frame step).
@@ -1744,7 +1770,10 @@ impl SceneRenderer {
         eye: [f32; 3],
         world: &mut dyn FnMut(&mut wgpu::RenderPass<'_>),
     ) {
-        queue.write_buffer(&self.globals, 0, &globals_bytes(view_proj, &self.lighting, self.time as f32, eye));
+        // Lane V3-DYNLIGHTS hook: the frame's lighting (tracks, toggles and run-time lights applied).
+        let (frame_lighting, frame_stats) = self.frame_lighting(view_proj, eye);
+        self.dynamic_frame = frame_stats;
+        queue.write_buffer(&self.globals, 0, &globals_bytes(view_proj, &frame_lighting, self.time as f32, eye));
         // Lane V1-ANIM hook: the animated material parameters at this frame's clock, into the slots' uniforms.
         let emissive = &self.emissive;
         self.animated.write(queue, self.time, &|slot| emissive.slot(slot).1);
