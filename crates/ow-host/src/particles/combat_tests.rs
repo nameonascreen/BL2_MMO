@@ -135,6 +135,22 @@ fn fire_spawns_muzzle_and_tracer_ahead_of_the_eye() {
     assert!(plan.unresolved.is_empty());
 }
 
+/// Lane V2-VIEWMODEL: with a drawn muzzle the flash and tracer start there and face the shot's end.
+#[test]
+fn fire_from_a_drawn_muzzle_starts_there_and_faces_the_end() {
+    let t = table();
+    let event = CombatEvent::Fire { origin: [0.0; 3], direction: [0.0, 1.0, 0.0], end: [0.0, 500.0, 0.0] };
+    let plan = t.plan_at(&event, &mut Stream::new(1), Some([30.0, 100.0, 0.0]));
+    assert_eq!(plan.spawns.len(), 2);
+    for s in &plan.spawns {
+        let Spawn::Particle { affine, .. } = s else { panic!() };
+        assert_eq!(affine.translation, [30.0, 100.0, 0.0]);
+        // X runs from the muzzle to the end: (-30, 400, 0) normalised.
+        let x = affine.rows[0];
+        assert!((x[0] + 30.0 / 401.1234).abs() < 1e-3 && (x[1] - 400.0 / 401.1234).abs() < 1e-3, "{x:?}");
+    }
+}
+
 #[test]
 fn hit_uses_the_surface_chain_then_the_fallback() {
     let t = table();

@@ -970,9 +970,20 @@ pub struct PlayDrawer {
     decals: Option<crate::decals::DecalLayer>,
     /// Lane V4-COMBATFX hook: the combat effects, the run's stats whose shots drive them, and the shots handled.
     combat: Option<(crate::particles::combat::CombatFx, Rc<RefCell<PlayStats>>, usize)>,
+    /// Lane V2-VIEWMODEL hook: the first-person arms and weapon from the packages (`crate::weapon::view`), and whether
+    /// its census was printed.
+    view_model: Option<crate::weapon::view::ViewModel>,
+    view_model_reported: bool,
 }
 
 impl PlayDrawer {
+    /// Lane V2-VIEWMODEL hook: draws the first-person view model (`crate::weapon::view`) and gives the combat effects its
+    /// muzzle.
+    pub fn with_view_model(mut self, vm: Option<crate::weapon::view::ViewModel>) -> PlayDrawer {
+        self.view_model = vm;
+        self
+    }
+
     /// Lane V4-COMBATFX hook: spawns the combat effects of every shot `stats` records (`crate::particles::combat`).
     pub fn with_combat(mut self, fx: Option<crate::particles::combat::CombatFx>, stats: Rc<RefCell<PlayStats>>) -> PlayDrawer {
         self.combat = fx.map(|fx| (fx, stats, 0));
@@ -1031,6 +1042,8 @@ impl PlayDrawer {
             shadows: None, // Lane V3-SHADOWS hook
             decals: None, // Lane V4-DECALS hook
             combat: None, // Lane V4-COMBATFX hook
+            view_model: None, // Lane V2-VIEWMODEL hook
+            view_model_reported: false,
         }
     }
 
@@ -1071,10 +1084,12 @@ impl PlayDrawer {
         let eye = view.eye;
         let lighting = self.lighting;
         let (arms, pawns) = (&mut self.arms, &mut self.pawns);
+        let view_model = &mut self.view_model; // Lane V2-VIEWMODEL hook
         let mut rgba = match self.format {
-            Some(format) if arms.is_some() || pawns.is_some() => {
+            Some(format) if arms.is_some() || pawns.is_some() || view_model.is_some() => {
                 crate::anim::arms::capture_with(device, queue, format, size, &mut |encoder, target| {
-                    draw_world(device, queue, encoder, target, size, &vp, eye, &lighting, renderer, arms, pawns)
+                    let vm = view_model.as_mut().and_then(|v| v.last.map(|f| (v, f)));
+                    draw_world(device, queue, encoder, target, size, &vp, eye, &lighting, renderer, arms, pawns, vm)
                 })?
             }
             _ => renderer.capture(device, queue, size, &vp, eye)?,
@@ -1107,19 +1122,33 @@ fn draw_world(
     renderer: &mut SceneRenderer,
     arms: &mut Option<crate::anim::arms::ArmsLayer>,
     pawns: &mut Option<crate::anim::pawns::PawnLayer>,
+    view_model: Option<(&mut crate::weapon::view::ViewModel, crate::weapon::view::ViewFrame)>, // Lane V2-VIEWMODEL hook
 ) -> Result<(), String> {
     // Lane V3-SHADOWS hook: this frame's pawn casters, before the frame's lighting fits the map to them.
     renderer.shadows.pawns = pawns.as_ref().map(|p| p.shadow_casters()).unwrap_or_default();
     // Lane V3-DYNLIGHTS hook: the pawns and arms take the frame's lighting (tracks and run-time lights applied).
     let (frame_lighting, _) = renderer.frame_lighting(vp, eye);
     let lighting = &frame_lighting;
+    // Lane V2-VIEWMODEL hook: the view model drawn on the HDR image before the after-scene post entries.
+    let mut view_model = view_model;
+    let mut fg_error = None;
+    let mut foreground = |encoder: &mut wgpu::CommandEncoder, hdr: &wgpu::TextureView| {
+        if let Some((vm, f)) = &mut view_model
+            && let Err(e) = vm.encode(device, queue, encoder, hdr, size, f, lighting)
+        {
+            fg_error = Some(e);
+        }
+    };
     match pawns {
         Some(pawns) => {
             // Lane V3-LIGHTENV hook: each pawn lit by its own light environment, on the renderer's clock.
             pawns.prepare_lit(queue, encoder, vp, lighting, Some((&renderer.dynamic_lights, renderer.clock())))?;
-            renderer.encode_with(device, queue, encoder, target, size, vp, eye, &mut |pass| pawns.draw(pass));
+            renderer.encode_with_foreground(device, queue, encoder, target, size, vp, eye, &mut |pass| pawns.draw(pass), &mut foreground);
         }
-        None => renderer.encode(device, queue, encoder, target, size, vp, eye),
+        None => renderer.encode_with_foreground(device, queue, encoder, target, size, vp, eye, &mut |_| {}, &mut foreground),
+    }
+    if let Some(e) = fg_error {
+        return Err(e);
     }
     if let Some(arms) = arms {
         arms.encode(device, queue, encoder, target, size, lighting)?;
@@ -1160,6 +1189,9 @@ impl Drawer for PlayDrawer {
         if let Some(arms) = &mut self.arms {
             arms.attach(device, format)?;
         }
+        if let Some(vm) = &mut self.view_model {
+            vm.attach(device, queue, renderer.scene_format())?; // Lane V2-VIEWMODEL hook: drawn on the HDR image
+        }
         if let Some(pawns) = &mut self.pawns {
             // lane V2-PAWNS: textures upload through the queue; lane V5-CHAIN: drawn in the HDR scene pass.
             pawns.attach(device, queue, renderer.scene_format())?;
@@ -1189,6 +1221,9 @@ impl Drawer for PlayDrawer {
         }
         if let Some(arms) = &mut self.arms {
             arms.snapshot(snapshot.view, snapshot.sim_time);
+        }
+        if let Some(vm) = &mut self.view_model {
+            vm.snapshot(snapshot.view, snapshot.sim_time); // Lane V2-VIEWMODEL hook
         }
         if let Some(pawns) = &mut self.pawns {
             pawns.snapshot(snapshot.sim_time);
@@ -1227,6 +1262,14 @@ impl Drawer for PlayDrawer {
         let vp = view_projection(&view, size.0, size.1).ok_or("the view's matrices are not finite")?;
         let renderer = self.renderer.as_mut().ok_or("the scene is not attached")?;
         renderer.advance_time(dt.as_secs_f64()); // Lane V2-FOLIAGE hook: the wind's clock
+        // Lane V2-VIEWMODEL hook: the view model's pose and placements, and its muzzle for this frame's shots.
+        let view_frame = match &mut self.view_model {
+            Some(vm) => Some(vm.frame(size, vertical_fov_deg() as f32)?),
+            None => None,
+        };
+        if let (Some(f), Some((fx, _, _))) = (&view_frame, &mut self.combat) {
+            fx.muzzle = f.muzzle.map(|m| m.at);
+        }
         // Lane V4-PSYSSIM hook: the particles step by the frame's interval (at most PLAY_MAX_STEP, a host limit).
         if let Some(particles) = &mut renderer.particles {
             particles.hear_world(&self.emitter_flags); // Lane V4-MAPFX hook: the world's emitter flags
@@ -1257,7 +1300,8 @@ impl Drawer for PlayDrawer {
             animator.apply(&mut crate::draw::movers::RenderSink { renderer, queue, missed: 0 });
         }
         let lighting = self.lighting;
-        draw_world(device, queue, encoder, target, size, &vp, view.eye, &lighting, renderer, &mut self.arms, &mut self.pawns)?;
+        let vm = self.view_model.as_mut().zip(view_frame); // Lane V2-VIEWMODEL hook
+        draw_world(device, queue, encoder, target, size, &vp, view.eye, &lighting, renderer, &mut self.arms, &mut self.pawns, vm)?;
         if let Some(overlay) = &self.overlay {
             let mut rects = crate::overlay::rects(size.0, size.1, self.shot.as_ref(), &vp);
             rects.extend(crate::overlay::use_prompt(size.0, size.1, crate::world::touch::usable_nearby()));
@@ -1291,6 +1335,14 @@ impl Drawer for PlayDrawer {
                 println!("{}", streamer.summary()); // Lane V2-STREAMING hook
             }
             self.movers_reported = true;
+        }
+        // Lane V2-VIEWMODEL hook: the view model's census, once the run finishes.
+        if self.finished
+            && !self.view_model_reported
+            && let Some(vm) = &self.view_model
+        {
+            vm.census_lines().iter().for_each(|l| println!("play {l}"));
+            self.view_model_reported = true;
         }
         // Lane V4-COMBATFX hook: what the combat effects spawned, once the run finishes.
         if self.finished

@@ -13,8 +13,9 @@
 //!   `ParticleEffects` are `{Expression, ParticleEffect}`. The expressions are not evaluated: an entry is taken for a
 //!   weapon of element E when its evaluator's `Expression.AttributeOperand1` names E (`WeaponDamage_Is_<E>`; `Amp` is
 //!   slag), else the entry with no expression (WEAPON_VISUALS.md section 18). Placed at the eye plus the type's
-//!   `PlayerViewOffset` (forward, right, up), facing the shot: the muzzle socket of a drawn weapon mesh is not
-//!   available to the play loop (`MuzzleFlashSocket` is read and reported).
+//!   `PlayerViewOffset` (forward, right, up), facing the shot, unless a drawn view model gives its muzzle socket's
+//!   point ([`CombatFx::muzzle`], lane V2-VIEWMODEL: `crate::weapon::view`); then flash and tracer start there,
+//!   facing the shot's end, and the tracer's beams run from there to the shot's end (`types::set_beam_ends`).
 //! - **Tracer**: the firing mode's `PartSysTemplate` (FiringModeDefinition; WEAPON_PROJECTILES.md section 11), the
 //!   firing mode being the barrel part's `CustomFiringModeDefinition`, else the elemental part's, else the type's
 //!   `DefaultFiringModeDefinition` (the rule of `ow_combat::hit::shot::firing_mode`). Spawned at the muzzle along the
@@ -409,6 +410,12 @@ impl CombatDefs {
 
     /// The spawns `event` maps to. `rng` draws decal scales and rolls.
     pub fn plan(&self, event: &CombatEvent, rng: &mut Stream) -> Plan {
+        self.plan_at(event, rng, None)
+    }
+
+    /// Lane V2-VIEWMODEL hook: [`CombatDefs::plan`] with the drawn weapon's muzzle point (`crate::weapon::view`): a
+    /// shot's flash and tracer start there, facing the shot's end, instead of at the eye plus `PlayerViewOffset`.
+    pub fn plan_at(&self, event: &CombatEvent, rng: &mut Stream, muzzle_at: Option<[f32; 3]>) -> Plan {
         let mut plan = Plan::default();
         match event {
             CombatEvent::Fire { origin, direction, end } => {
@@ -417,10 +424,14 @@ impl CombatDefs {
                     return plan;
                 };
                 let frame = facing(*origin, d, 1.0);
-                let muzzle = match &frame {
-                    Some(f) => add(*origin, f.rows.map(|r| r.map(|c| c as f32)).iter().zip(self.view_offset).fold([0.0; 3], |acc, (axis, o)| add(acc, scale(*axis, o)))),
-                    None => *origin,
+                let muzzle = match (&frame, muzzle_at) {
+                    (_, Some(m)) => m, // Lane V2-VIEWMODEL hook
+                    (Some(f), None) => add(*origin, f.rows.map(|r| r.map(|c| c as f32)).iter().zip(self.view_offset).fold([0.0; 3], |acc, (axis, o)| add(acc, scale(*axis, o)))),
+                    (None, None) => *origin,
                 };
+                // Lane V2-VIEWMODEL hook: from a drawn muzzle the effects face the shot's end (the eye's direction would
+                // miss it from off the eye).
+                let d = if muzzle_at.is_some() { norm(sub(*end, muzzle)).unwrap_or(d) } else { d };
                 match (self.muzzle_for(self.weapon_element()), facing(muzzle, d, 1.0)) {
                     (Some(t), Some(affine)) => plan.spawns.push(Spawn::Particle { what: "muzzle", template: t.into(), affine }),
                     (None, _) => plan.unresolved.push(("muzzle", self.missing("MuzzleFlashPSTemplates"))),
@@ -1083,6 +1094,11 @@ pub struct Census {
     pub unresolved: BTreeMap<(&'static str, String), usize>,
     /// Slots reused.
     pub reused: usize,
+    /// Lane V2-VIEWMODEL hook: tracer beam emitters given the shot's source and end (`types::set_beam_ends`), tracers
+    /// spawned with no beam emitter, and shots whose flash and tracer started at the drawn muzzle.
+    pub beams_set: usize,
+    pub tracers_without_beam: usize,
+    pub from_drawn_muzzle: usize,
 }
 
 /// The combat effects of a scene: the table, the systems it can spawn, and what it did.
@@ -1096,6 +1112,9 @@ pub struct CombatFx {
     /// World indices of the systems this module spawned, with their status pawn and element if any.
     slots: Vec<(usize, Option<(String, Element)>)>,
     rng: Option<Stream>,
+    /// Lane V2-VIEWMODEL hook: the drawn weapon's muzzle point for the next shots (`crate::weapon::view`), set each
+    /// frame; `None`: the eye plus `PlayerViewOffset`.
+    pub muzzle: Option<[f32; 3]>,
 }
 
 impl CombatFx {
@@ -1107,7 +1126,8 @@ impl CombatFx {
         world.systems.get(index).is_some_and(|s| s.emitters.iter().all(|e| e.finished() && e.particles.is_empty()))
     }
 
-    fn spawn_system(&mut self, world: &mut ParticleWorld, def: &ParticleSystemDef, affine: Affine, label: &str, status: Option<(String, Element)>) {
+    /// Spawns `def` and returns the world index it ended in (lane V2-VIEWMODEL hook: the index, for the beam ends).
+    fn spawn_system(&mut self, world: &mut ParticleWorld, def: &ParticleSystemDef, affine: Affine, label: &str, status: Option<(String, Element)>) -> usize {
         let index = world.spawn(def, affine, label);
         // Reuse a finished slot of ours: the new system moves into it and the world shrinks back.
         if let Some(pos) = self.slots.iter().position(|(i, _)| *i < index && Self::finished(world, *i))
@@ -1118,10 +1138,11 @@ impl CombatFx {
                 world.systems[slot] = new;
                 self.slots[pos] = (slot, status);
                 self.census.reused += 1;
-                return;
+                return slot;
             }
         }
         self.slots.push((index, status));
+        index
     }
 
     /// Spawns what `event` maps to into `world` and `decals` (when given), counting each outcome.
@@ -1136,7 +1157,10 @@ impl CombatFx {
             return;
         }
         let mut rng = self.rng.take().unwrap_or_else(|| Stream::new(0xC0BA_7F11));
-        let plan = self.defs.plan(event, &mut rng);
+        let plan = self.defs.plan_at(event, &mut rng, self.muzzle); // Lane V2-VIEWMODEL hook: the drawn muzzle
+        if matches!(event, CombatEvent::Fire { .. }) && self.muzzle.is_some() {
+            self.census.from_drawn_muzzle += 1;
+        }
         self.rng = Some(rng);
         for (what, why) in plan.unresolved {
             *self.census.unresolved.entry((what, why)).or_default() += 1;
@@ -1149,8 +1173,21 @@ impl CombatFx {
             match s {
                 Spawn::Particle { what, template, affine } => match self.templates.get(&template).cloned() {
                     Some(def) => {
-                        self.spawn_system(world, &def, affine, &format!("combat {what}: {template}"), status.clone());
+                        let index = self.spawn_system(world, &def, affine, &format!("combat {what}: {template}"), status.clone());
                         *self.census.spawned.entry(what).or_default() += 1;
+                        // Lane V2-VIEWMODEL hook: the tracer's beams run from its spawn point to the shot's end.
+                        if let (true, CombatEvent::Fire { end, .. }) = (what == "tracer", event)
+                            && let Some(system) = world.systems.get_mut(index)
+                        {
+                            let ends = crate::particles::types::BeamEnds {
+                                source: Some(affine.translation.map(|c| c as f32)),
+                                target: Some(*end),
+                            };
+                            match crate::particles::types::set_beam_ends(system, ends) {
+                                0 => self.census.tracers_without_beam += 1,
+                                n => self.census.beams_set += n,
+                            }
+                        }
                     }
                     None => {
                         let why = self.refused.iter().find(|r| r.starts_with(&template)).cloned();
@@ -1212,6 +1249,11 @@ impl CombatFx {
         lines.push(format!(
             "combat fx events {:?}; systems spawned {:?}; decals spawned {:?}; slots reused {}",
             c.events, c.spawned, c.decals, c.reused
+        ));
+        // Lane V2-VIEWMODEL hook.
+        lines.push(format!(
+            "combat fx tracer beams set {} (tracers with no beam emitter {}); shots from the drawn muzzle {}",
+            c.beams_set, c.tracers_without_beam, c.from_drawn_muzzle
         ));
         for ((what, why), n) in &c.unresolved {
             lines.push(format!("combat fx unresolved {what} x{n}: {why}"));

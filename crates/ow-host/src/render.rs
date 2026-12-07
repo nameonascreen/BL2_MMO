@@ -1831,6 +1831,25 @@ impl SceneRenderer {
         eye: [f32; 3],
         world: &mut dyn FnMut(&mut wgpu::RenderPass<'_>),
     ) {
+        self.encode_with_foreground(device, queue, encoder, target, size, view_proj, eye, world, &mut |_, _| {});
+    }
+
+    /// Lane V2-VIEWMODEL hook: [`SceneRenderer::encode_with`] with `foreground` called on the HDR scene image after the
+    /// world (its ink, translucency and particles) and before the post-process chain's after-scene entries, so the
+    /// first-person view model takes bloom and the grade (`crate::weapon::view`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_with_foreground(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        size: (u32, u32),
+        view_proj: &Mat4,
+        eye: [f32; 3],
+        world: &mut dyn FnMut(&mut wgpu::RenderPass<'_>),
+        foreground: &mut dyn FnMut(&mut wgpu::CommandEncoder, &wgpu::TextureView),
+    ) {
         // Lane V3-DYNLIGHTS hook: the frame's lighting (tracks, toggles and run-time lights applied).
         let (frame_lighting, frame_stats) = self.frame_lighting(view_proj, eye);
         self.dynamic_frame = frame_stats;
@@ -2024,6 +2043,7 @@ impl SceneRenderer {
         if let Some(particles) = &mut self.particles {
             particles.encode(device, queue, encoder, target, &depth, view_proj, eye);
         }
+        foreground(encoder, target); // Lane V2-VIEWMODEL hook: the view model, on the HDR image
         self.post.finish(device, queue, encoder, &depth, output, view_proj, eye);
     }
 
