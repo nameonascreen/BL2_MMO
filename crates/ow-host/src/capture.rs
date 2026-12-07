@@ -605,6 +605,11 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
     for line in plan.post.census().iter().chain(&renderer.post.slot_lines()) {
         println!("capture post {line}");
     }
+    // Lane V5-GRADE hook (joined with V5-CHAIN): what the colour grade draws, from the chain's settings.
+    match &renderer.grade {
+        Ok(g) => g.census(&plan.post).iter().for_each(|line| println!("capture {line}")),
+        Err(e) => println!("capture grade: not drawn: {e}"),
+    }
     println!("capture terrain upload: {}", renderer.terrain_layers.upload);
     println!("capture terrain light upload: {}", renderer.terrain_layers.light); // Lane V2-TERRAINLIGHT hook
     // Lane V1-PARAMS hook: the parameter census, and the plan's slots drawn tinted.
@@ -728,6 +733,10 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
         }
         // Lane V5-CHAIN hook: the post-process settings in effect at this view.
         println!("capture post view {}: {}", view.name, renderer.post.settings_line());
+        // Lane V5-GRADE hook: the grade drawn at this view, from the chain's resolution.
+        if let Ok(g) = &renderer.grade {
+            println!("capture {}", g.view_line(&view.name, &renderer.post));
+        }
         // Lane V5-BLOOM hook: the bloom in effect at this view, its threshold and the pixels above it.
         match renderer.bloom.read(&device)? {
             Some(c) => println!("capture bloom view {}: {}", view.name, c.line(width)),

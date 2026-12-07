@@ -716,6 +716,9 @@ pub struct SceneRenderer {
     // material slot opts out.
     mask_pipelines: DetMap<(bool, bool), wgpu::RenderPipeline>,
     edge_disabled: Vec<bool>,
+    /// Lane V5-GRADE hook (joined with V5-CHAIN): the colour grade's inputs, its pass installed in the chain's Uber
+    /// slot, or why it is not drawn (crate::post::grade).
+    pub grade: Result<crate::post::grade::GradeInputs, String>,
     /// Lane V2-TERRAINLAYERS hook: the blended terrains (crate::terrain::layers).
     pub terrain_layers: crate::terrain::layers::TerrainLayersGpu,
     /// Lane V1-NORMAL hook: normal maps by slot and tangent buffers by mesh (crate::material::normal).
@@ -1493,11 +1496,21 @@ impl SceneRenderer {
             (index < b.instances).then(|| b.instance_offset + u64::from(index) * INSTANCE_BYTES)
         });
 
-        // Lane V5-CHAIN hook: the chain; lane V5-BLOOM hook: bloom installed in its Uber slot, first, so colour
-        // grading (lane V5-GRADE), installed after it, runs on the bloomed image.
+        // Lane V5-CHAIN hook: the post-process chain. Lane V5-BLOOM and V5-GRADE hooks: the Uber slot's passes, in
+        // order (crate::post::chain::UBER_ORDER_*): bloom first, then the colour grade, which tone maps last.
         let mut post = PostChain::new(device, output_format, plan.post.clone(), &plan.outline);
         let (bloom_pass, bloom) = crate::post::bloom::BloomPass::new(device, post.effect(crate::post::chain::EntryKind::Uber).cloned());
-        post.install(crate::post::chain::EntryKind::Uber, Box::new(bloom_pass));
+        post.install_ordered(crate::post::chain::EntryKind::Uber, crate::post::chain::UBER_ORDER_BLOOM, Box::new(bloom_pass));
+        let grade = crate::post::grade::GradeInputs::of(&plan.post).map(|mut g| {
+            g.decode_luts(&plan.post, textures);
+            let pass = crate::post::grade::GradePass::new(device, queue, g.clone());
+            post.install_ordered(
+                crate::post::chain::EntryKind::Uber,
+                crate::post::chain::UBER_ORDER_GRADE,
+                Box::new(pass),
+            );
+            g
+        });
 
         Ok(SceneRenderer {
             bloom, // Lane V5-BLOOM hook
@@ -1523,6 +1536,7 @@ impl SceneRenderer {
             post, // Lane V5-CHAIN hook
             mask_pipelines,
             edge_disabled: plan.slots.iter().map(|s| plan.outline.is_disabled(&s.path)).collect(),
+            grade, // Lane V5-GRADE hook
             terrain_layers,
             normals,
             emissive, // Lane V1-EMISSIVE hook

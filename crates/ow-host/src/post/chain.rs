@@ -41,7 +41,8 @@
 //! the chain's entries run in the packages' order, each at its stage ([`Stage`], from its `SceneDPG`): the edge
 //! detection (lane V5-OUTLINE's [`OutlinePass`], the one ported entry) before translucency, as its
 //! `SDPG_WorldPreAlphaPostProcess` says; the others after the scene. An entry with no port passes the image through
-//! untouched and is labelled `not ported`; a post lane installs its pass in its slot ([`PostChain::install`]). The
+//! untouched and is labelled `not ported`; a post lane installs its pass in its slot ([`PostChain::install`];
+//! several passes may share a slot, run in [`PassOrder`]: the Uber slot holds bloom, then the grade). The
 //! last pass ([`OUTPUT_SHADER`]) writes the swapchain or capture target through lane V0-COLOUR's output transform
 //! (`crate::colour::shader_prelude`: sRGB encode in the shader on a plain target, by the hardware on an sRGB one).
 //! First-person arms and the overlay are drawn after it, onto the output target, as before.
@@ -604,7 +605,14 @@ impl PostInputs {
                         e.use_world_settings.map_or("unread".into(), |b| b.to_string()),
                         e.scene_dpg.as_deref().unwrap_or("unread"),
                         e.stage.label(),
-                        if e.kind == EntryKind::EdgeDetection { "ported (post::outline)" } else { "not ported, passes through" },
+                        match e.kind {
+                            EntryKind::EdgeDetection => "ported (post::outline)",
+                            // Lanes V5-BLOOM and V5-GRADE: the parts ported; the slot lines say what is installed.
+                            EntryKind::Uber => {
+                                "bloom (post::bloom) and scene colour (post::grade, when read) ported, the rest passes through"
+                            }
+                            _ => "not ported, passes through",
+                        },
                         values.join(" ")
                     ));
                 }
@@ -1040,15 +1048,25 @@ pub trait PostPass {
     );
 }
 
+/// Where a pass goes among the passes of one slot: lower runs first, equal keeps install order (lane V5-GRADE join).
+/// [`PostChain::install`] uses [`ORDER_DEFAULT`].
+pub type PassOrder = u32;
+/// The order [`PostChain::install`] gives a pass.
+pub const ORDER_DEFAULT: PassOrder = 0;
+/// The Uber slot's bloom (lane V5-BLOOM): before the grade, which tone maps. [`ORDER_DEFAULT`] also runs before it.
+pub const UBER_ORDER_BLOOM: PassOrder = 10;
+/// The Uber slot's colour grade (lane V5-GRADE, `crate::post::grade`): last in the slot, after bloom, since it tone
+/// maps the HDR image into display range (UDK's Uber effect: bloom is added before the tone curve; UNVERIFIED).
+pub const UBER_ORDER_GRADE: PassOrder = 100;
+
 /// What fills a slot.
 pub enum SlotPass {
     /// No port: the image passes through untouched.
     NotPorted,
     /// The edge detection: lane V5-OUTLINE's pass, drawn by the scene renderer before translucency.
     Outline,
-    /// Lane V5-BLOOM hook: the ported passes of the slot, run in install order (the Uber slot holds bloom, then lane
-    /// V5-GRADE's colour grading; the coordinator orders the two installs at merge).
-    Pass(Vec<Box<dyn PostPass>>),
+    /// Ported passes, run in [`PassOrder`] (lane V5-GRADE join: the Uber entry holds bloom and the grade).
+    Passes(Vec<(PassOrder, Box<dyn PostPass>)>),
 }
 
 /// One entry of the host's chain.
@@ -1062,7 +1080,7 @@ impl Slot {
         match self.pass {
             SlotPass::NotPorted => "not ported",
             SlotPass::Outline => "ported (post::outline)",
-            SlotPass::Pass(_) => "ported",
+            SlotPass::Passes(_) => "ported",
         }
     }
 }
@@ -1193,19 +1211,23 @@ impl PostChain {
         }
     }
 
-    /// Puts `pass` in the first slot of `kind` (a post lane's port), after any pass already installed there (lane
-    /// V5-BLOOM hook: several post lanes share the Uber slot). `false` when the chain has no such slot.
+    /// Puts `pass` in the first slot of `kind` (a post lane's port), at [`ORDER_DEFAULT`]. `false` when the chain has
+    /// no such slot.
     pub fn install(&mut self, kind: EntryKind, pass: Box<dyn PostPass>) -> bool {
-        match self.slots.iter_mut().find(|s| s.effect.kind == kind) {
-            Some(slot) => {
-                match &mut slot.pass {
-                    SlotPass::Pass(passes) => passes.push(pass),
-                    other => *other = SlotPass::Pass(vec![pass]),
-                }
-                true
-            }
-            None => false,
+        self.install_ordered(kind, ORDER_DEFAULT, pass)
+    }
+
+    /// Puts `pass` in the first slot of `kind` at `order` among the slot's passes (lane V5-GRADE join: several lanes
+    /// port parts of the Uber entry). `false` when the chain has no such slot or the slot is the edge detection's.
+    pub fn install_ordered(&mut self, kind: EntryKind, order: PassOrder, pass: Box<dyn PostPass>) -> bool {
+        let Some(slot) = self.slots.iter_mut().find(|s| s.effect.kind == kind) else { return false };
+        if matches!(slot.pass, SlotPass::NotPorted) {
+            slot.pass = SlotPass::Passes(Vec::new());
         }
+        let SlotPass::Passes(passes) = &mut slot.pass else { return false };
+        let at = passes.iter().position(|(o, _)| *o > order).unwrap_or(passes.len());
+        passes.insert(at, (order, pass));
+        true
     }
 
     /// The settings in effect this frame (after [`PostChain::begin`]): every field of the struct, by name.
@@ -1261,9 +1283,8 @@ impl PostChain {
             if slot.effect.stage != Stage::AfterScene {
                 continue;
             }
-            let SlotPass::Pass(passes) = &mut slot.pass else { continue };
-            // Lane V5-BLOOM hook: each pass of the slot in turn, alternating the two targets.
-            for pass in passes {
+            let SlotPass::Passes(passes) = &mut slot.pass else { continue };
+            for (_, pass) in passes {
                 if targets.views.len() < 2 {
                     targets.views.push(hdr_target(device, size, &self.layout));
                 }
