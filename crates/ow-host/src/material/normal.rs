@@ -213,7 +213,7 @@ impl PlanNormals {
         let mut out = PlanNormals::default();
         for mesh in meshes {
             let lod = match scene.meshes.get(mesh.path.as_str()).map(|m| &m.status) {
-                Some(MeshStatus::Decoded(asset)) => asset.lods.first(),
+                Some(MeshStatus::Decoded(asset)) => asset.lods.get(mesh.lod), // Lane V2-CULL hook: its own LOD
                 _ => None,
             };
             let tangents = match lod.filter(|l| l.vertices.len() == mesh.vertices.len()) {

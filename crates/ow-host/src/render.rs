@@ -1,5 +1,5 @@
 //! Owner: lane H2-DRAW (host track, stage 2). The scene renderer on wgpu: it uploads a [`DrawPlan`] once (LOD 0
-//! vertex and index buffers, one instance buffer, the textures) and draws it: each opaque, masked or sky batch as one
+//! vertex and index buffers, and lane V2-CULL's LODs past 0 as their own meshes, one instance buffer, the textures) and draws it: each opaque, masked or sky batch as one
 //! instanced, indexed draw, each blended instance on its own (lane H8-MATERIALS, below). Nothing here claims BL2's
 //! look (no normal maps, lightmaps, fog or shadows).
 //!
@@ -730,8 +730,9 @@ pub struct SceneRenderer {
     pub normals: crate::material::normal::NormalMaps,
     /// Lane V1-EMISSIVE hook: emissive textures and uniform values by slot (crate::material::emissive).
     pub emissive: crate::material::emissive::EmissiveMaps,
-    /// Lane V2-FOLIAGE hook: the foliage cull list (crate::foliage) and the clock the wind reads, seconds.
-    pub foliage: crate::foliage::FoliageGpu,
+    /// Lane V2-CULL hook (it took over lane V2-FOLIAGE's foliage cull list): every placement's draw distance and LOD
+    /// (crate::draw::cull). Lane V2-FOLIAGE hook: the clock the wind reads, seconds.
+    pub cull: crate::draw::cull::CullGpu,
     time: f64,
     /// Lane V1-SPEC hook: what the specular upload drew (crate::material::specular).
     pub specular: crate::material::specular::SpecularUpload,
@@ -1495,8 +1496,8 @@ impl SceneRenderer {
             })
         });
 
-        // Lane V2-FOLIAGE hook: the cull entries at their instance-buffer offsets.
-        let foliage = crate::foliage::FoliageGpu::new(&plan.foliage, &|key, index| {
+        // Lane V2-CULL hook: the cull and LOD groups at their instance-buffer offsets.
+        let cull = crate::draw::cull::CullGpu::new(&plan.cull, &|key, index| {
             let b = batches.iter().find(|b| b.key == *key)?;
             (index < b.instances).then(|| b.instance_offset + u64::from(index) * INSTANCE_BYTES)
         });
@@ -1519,7 +1520,7 @@ impl SceneRenderer {
 
         Ok(SceneRenderer {
             bloom, // Lane V5-BLOOM hook
-            foliage,
+            cull, // Lane V2-CULL hook
             time: 0.0,
             format: output_format, // Lane V5-CHAIN hook
             pipelines,
@@ -1562,9 +1563,9 @@ impl SceneRenderer {
         let mut bytes = Vec::with_capacity(64);
         matrix_bytes(&instance.world, &mut bytes);
         let at = b.instance_offset + u64::from(index) * INSTANCE_BYTES;
-        // Lane V2-STREAMING hook: a foliage instance keeps its cull state (`FoliageGpu::rewritten`).
+        // Lane V2-STREAMING hook: a culled or LOD-switched instance keeps its state (lane V2-CULL: `CullGpu::rewritten`).
         let world: [u8; 64] = bytes.as_slice().try_into().unwrap_or([0; 64]);
-        queue.write_buffer(buffer, at, &self.foliage.rewritten(at, world));
+        queue.write_buffer(buffer, at, &self.cull.rewritten(at, world));
         // Lane V2-FOLIAGE hook: the normal columns without their padding, which keeps the uploaded wind range.
         for (k, col) in instance.normal.iter().enumerate() {
             let col: Vec<u8> = col.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -1682,9 +1683,10 @@ impl SceneRenderer {
         world: &mut dyn FnMut(&mut wgpu::RenderPass<'_>),
     ) {
         queue.write_buffer(&self.globals, 0, &globals_bytes(view_proj, &self.lighting, self.time as f32, eye));
-        // Lane V2-FOLIAGE hook: foliage beyond its cull distance from `eye` is hidden, and shown again within it.
+        // Lane V2-CULL hook (lane V2-FOLIAGE's foliage cull, generalised): a placement beyond its draw distance from
+        // `eye` is hidden, and each other one shows the LOD its screen size picks.
         if let Some(buffer) = &self.instances {
-            self.foliage.cull(eye, &mut |offset, bytes| queue.write_buffer(buffer, offset, bytes));
+            self.cull.update(eye, view_proj, &mut |offset, bytes| queue.write_buffer(buffer, offset, bytes));
         }
         let depth = self.depth_view(device, size.0, size.1);
         // Lane V5-OUTLINE hook: the outline's mask target and uniform for this frame (`None`: no ink is drawn).

@@ -248,6 +248,7 @@ fn centre(device: &wgpu::Device, queue: &wgpu::Queue, source: EmissiveSource, te
         indices: vec![0, 1, 2],
         sections: vec![SectionRange { first_index: 0, index_count: 3 }],
         lightmap_uvs: false,
+        lod: 0, // Lane V2-CULL hook
     };
     let affine = crate::frame::Placement::new([200.0, 0.0, 0.0], Rotator::default(), 1.0, [1.0; 3]).affine().unwrap();
     let slot = MaterialSlot {
@@ -279,6 +280,7 @@ fn centre(device: &wgpu::Device, queue: &wgpu::Queue, source: EmissiveSource, te
         emissive: PlanEmissive { slots: vec![SlotEmissive { source }], sources: Default::default() },
         movers: Default::default(),
         foliage: Default::default(),
+        cull: Default::default(), // Lane V2-CULL
     };
     let mut decode = |_: &str| Ok::<_, String>(texture_of(&texel.repeat(16)));
     let dark = Lighting { sun_direction: [0.0, 0.0, 1.0], sun: [0.0; 3], sky_upper: [0.0; 3], sky_lower: [0.0; 3], exposure: 1.0, fog: Default::default() }; // Lane V3-FOG

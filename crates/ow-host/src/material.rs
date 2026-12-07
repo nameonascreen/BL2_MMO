@@ -263,6 +263,8 @@ pub struct MaterialLibrary {
     pub specular: specular::SpecularInputs,
     /// Lane V1-TRANSLUCENT hook: each blended material's base inputs (`crate::render::translucent`).
     pub translucent: crate::render::translucent::TranslucentInputs,
+    /// Lane V2-CULL hook: draw distance tags, cull distance volumes and mesh LOD tags (`crate::draw::cull`).
+    pub cull: crate::draw::cull::CullInputs,
 }
 
 impl MaterialLibrary {
@@ -298,6 +300,7 @@ impl MaterialLibrary {
         // Lane V5-OUTLINE hook.
         library.outline = crate::post::outline::OutlineInputs::read(defs, space, scene);
         library.post = crate::post::chain::PostInputs::read(defs, space, scene); // Lane V5-CHAIN hook
+        library.cull = crate::draw::cull::CullInputs::read(defs, scene); // Lane V2-CULL hook
         // Lane V2-FOLIAGE hook, last: it reads the chains read above.
         library.foliage = crate::foliage::FoliageInputs::read(defs, space, scene, &library);
         // Lane V1-PARAMS hook: it reads the chains read above.

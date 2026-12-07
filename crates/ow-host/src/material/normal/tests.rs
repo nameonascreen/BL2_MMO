@@ -108,6 +108,7 @@ fn quad(flip_v: bool) -> MeshData {
         indices: vec![0, 2, 1, 1, 2, 3],
         sections: vec![SectionRange { first_index: 0, index_count: 6 }],
         lightmap_uvs: false,
+        lod: 0, // Lane V2-CULL hook
     }
 }
 
@@ -191,6 +192,7 @@ fn lit_red(device: &wgpu::Device, queue: &wgpu::Queue, normal_x: Option<f32>) ->
         indices: vec![0, 1, 2],
         sections: vec![SectionRange { first_index: 0, index_count: 3 }],
         lightmap_uvs: false,
+        lod: 0, // Lane V2-CULL hook
     };
     let affine = crate::frame::Placement::new([200.0, 0.0, 0.0], Rotator::default(), 1.0, [1.0; 3]).affine().unwrap();
     let slot = crate::draw::MaterialSlot {
@@ -230,6 +232,7 @@ fn lit_red(device: &wgpu::Device, queue: &wgpu::Queue, normal_x: Option<f32>) ->
         emissive: Default::default(), // lane V1-EMISSIVE
         movers: Default::default(), // Lane V2-MOVERS
         foliage: Default::default(), // Lane V2-FOLIAGE
+        cull: Default::default(), // Lane V2-CULL
     };
     let x = normal_x.unwrap_or(0.0);
     let mut source = |_: &str| Ok::<_, String>(texture_of("PF_A8R8G8B8", &[255, 128, pack(x), 255].repeat(16)));

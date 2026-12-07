@@ -147,6 +147,7 @@ fn the_sort_point_is_the_section_bounds_centre_through_the_world() {
         indices: vec![0, 1, 2, 3, 3, 3],
         sections: vec![SectionRange { first_index: 0, index_count: 3 }],
         lightmap_uvs: false,
+        lod: 0, // Lane V2-CULL hook
     };
     assert_eq!(section_centre(&mesh, 0, 3), [5.0, 10.0, 2.0]);
     let mut world = crate::frame::Mat4 { cols: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0; 4]] };

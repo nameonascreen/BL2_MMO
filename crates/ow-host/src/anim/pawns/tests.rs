@@ -147,6 +147,7 @@ fn wall() -> DrawPlan {
                 index_count: 6,
             }],
             lightmap_uvs: false,
+            lod: 0, // Lane V2-CULL hook
         }],
         slots: Vec::new(),
         lightings: Vec::new(),
@@ -170,6 +171,7 @@ fn wall() -> DrawPlan {
         emissive: Default::default(), // lane V1-EMISSIVE
         movers: Default::default(), // Lane V2-MOVERS
         foliage: Default::default(), // Lane V2-FOLIAGE
+        cull: Default::default(), // Lane V2-CULL
     }
 }
 

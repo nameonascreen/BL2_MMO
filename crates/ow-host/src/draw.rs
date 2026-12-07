@@ -231,6 +231,8 @@ pub struct MeshData {
     pub sections: Vec<SectionRange>,
     /// Every vertex has the light-map UV set asked for ([`MeshData::from_lod_with`]).
     pub lightmap_uvs: bool,
+    /// Lane V2-CULL hook: the LOD of the decoded mesh it was read from (0 for LOD 0 and for non-static meshes).
+    pub lod: usize,
 }
 
 impl MeshData {
@@ -283,6 +285,7 @@ impl MeshData {
             indices: lod.indices.clone(),
             sections,
             lightmap_uvs,
+            lod: 0,
         })
     }
 
@@ -640,6 +643,8 @@ pub struct DrawPlan {
     pub foliage: crate::foliage::PlanFoliage,
     /// Lane V1-VCOLOR hook: each mesh's colours and each slot's vertex paint ([`vertex_colour`]).
     pub vertex_colour: vertex_colour::PlanColours,
+    /// Lane V2-CULL hook: draw distances, LOD meshes and the groups the renderer culls and switches ([`cull`]).
+    pub cull: cull::PlanCull,
 }
 
 /// A terrain's height field as one mesh in its actor's local space (BL2_MMO fork): one vertex per sample at
@@ -697,6 +702,7 @@ pub fn terrain_mesh_scaled(path: &str, field: &ow_assets::terrain::Heightfield, 
         indices,
         sections: vec![SectionRange { first_index: 0, index_count: count }],
         lightmap_uvs: false,
+        lod: 0, // Lane V2-CULL hook
     })
 }
 
@@ -808,6 +814,9 @@ impl DrawPlan {
         let foliage_inputs = library.map(|l| &l.foliage);
         let mut foliage = crate::foliage::PlanFoliage::default();
         let mut colour_stats = vertex_colour::ColourStats::default(); // Lane V1-VCOLOR hook
+        // Lane V2-CULL hook: the library's distance inputs, and the plan's LOD meshes and groups.
+        let cull_inputs = library.map(|l| &l.cull);
+        let mut cull = cull::PlanCull::default();
         for (key, p) in scene.placements.iter() {
             stats.placements += 1;
             let is_foliage = foliage.read(foliage_inputs, scene, p); // Lane V2-FOLIAGE hook
@@ -868,6 +877,10 @@ impl DrawPlan {
                 foliage.stats.bad_transform += usize::from(is_foliage); // Lane V2-FOLIAGE hook
                 continue;
             };
+            // Lane V2-CULL hook: the mesh's LODs past 0, converted once (with LOD 0's light-map UV set).
+            let lod_set = lighting.map_or(Some(0), |l| l.uv_sets.get(p.mesh.as_str()).copied());
+            let lod_ids = cull.lod_meshes(scene, &p.mesh, lod_set, &mut meshes);
+            let mut lod0: Vec<cull::Lod0Slot> = Vec::new();
             stats.drawn += usize::from(!start_hidden);
             let mirrored = affine.mirrors();
             stats.mirrored += usize::from(mirrored);
@@ -1037,9 +1050,36 @@ impl DrawPlan {
                 // Lane V2-FOLIAGE hook: counted, and registered for culling at its index in the batch.
                 let drawn_as = made.map_or((Blend::Opaque, DEFAULT_CLIP), |m| (m.blend, m.clip));
                 foliage.section(&placed, batch, list.len(), &instance, drawn_as);
+                lod0.push((batch, list.len(), path.map(str::to_string))); // Lane V2-CULL hook
                 list.push(instance);
                 stats.instances += 1;
             }
+            // Lane V2-CULL hook: the placement's draw distance and usable LODs (movers are neither culled nor LODed).
+            let mut add_lighting = |slot: LightingSlot| -> u32 {
+                if slot.samples.is_some() || slot.colours.is_some() {
+                    lightings.push(slot);
+                    return u32::try_from(lightings.len() - 1).unwrap_or(u32::MAX);
+                }
+                let id = (slot.textures[0].clone(), slot.textures[1].clone(), slot.shadow.clone());
+                *lighting_ids.entry(id).or_insert_with(|| {
+                    lightings.push(slot);
+                    u32::try_from(lightings.len() - 1).unwrap_or(u32::MAX)
+                })
+            };
+            let drawn = cull::DrawnPlacement {
+                key,
+                placement: p,
+                mesh_id,
+                affine: &affine,
+                instance: &instance,
+                light: lighting.and_then(|l| l.components.get(key)),
+                mover: mover.is_some() || movers::is_mover(p),
+                foliage: is_foliage,
+                foliage_distance: placed.cull.map(|(_, d)| d),
+                lod0: &lod0,
+            };
+            let parts = cull::PlanParts { meshes: &meshes, slots: &slots, batches: &mut batches, add_lighting: &mut add_lighting };
+            cull.placement(cull_inputs, scene, &drawn, &lod_ids, parts);
         }
         // Terrain (BL2_MMO fork, decision 2026-12-05-11): each actor whose height field reads is one mesh under its
         // actor's pose, drawn opaque and lit, two-sided. A stand-in visual. UNVERIFIED.
@@ -1172,6 +1212,7 @@ impl DrawPlan {
         // Lane V1-VCOLOR hook: mesh colours and vertex paint by slot.
         let vertex_colour = vertex_colour::PlanColours::build(scene, library, &slots, &meshes, colour_stats);
         DrawPlan {
+            cull, // Lane V2-CULL hook
             vertex_colour,
             foliage,
             normals,
@@ -1192,6 +1233,8 @@ impl DrawPlan {
     }
 }
 
+/// Lane V2-CULL: draw distances and static mesh LODs.
+pub mod cull;
 /// Lane V2-MOVERS: start visibility and animated movers.
 pub mod movers;
 /// Lane V1-VCOLOR hook: static mesh vertex colours.

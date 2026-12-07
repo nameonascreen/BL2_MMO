@@ -622,6 +622,7 @@ fn baked_lighting_goes_to_each_instance_and_splits_the_batches() {
                 shadow_factor: false,
             }),
             override_colours: None,
+            lods: Vec::new(), // Lane V2-CULL hook
         },
     );
     let vertex = |n| ComponentLight {
@@ -631,6 +632,7 @@ fn baked_lighting_goes_to_each_instance_and_splits_the_batches() {
         }),
         shadow: None,
         override_colours: None,
+        lods: Vec::new(), // Lane V2-CULL hook
     };
     l.components.insert(key(2), vertex(3));
     l.components.insert(key(3), vertex(2));

@@ -632,10 +632,22 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
         println!("capture foliage material {line}");
     }
     println!("capture foliage {}", plan.foliage.summary());
+    // Lane V2-CULL hook: the foliage entries are culled by the cull groups now (crate::draw::cull).
     println!(
-        "capture foliage upload: {} cull entries uploaded, {} in batches not uploaded",
-        renderer.foliage.len(),
-        renderer.foliage.not_uploaded
+        "capture foliage upload: {} foliage section instances with a distance in cull groups",
+        renderer.cull.foliage_instances()
+    );
+    // Lane V2-CULL hook: what the distances and LODs read, plan and upload.
+    for line in library.cull.summary().iter().chain(&plan.cull.summary()) {
+        println!("capture cull {line}");
+    }
+    if std::env::var_os("OW_CULL_DETAILS").is_some() {
+        library.cull.details().iter().for_each(|line| println!("capture cull {line}"));
+    }
+    println!(
+        "capture cull upload: {} groups, {} section instances in batches not uploaded",
+        renderer.cull.len(),
+        renderer.cull.not_uploaded
     );
     // Lane V1-NORMAL hook: what the normal maps read, draw and skip.
     let ns = &plan.normals.stats;
@@ -746,13 +758,15 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
             Some(c) => println!("capture bloom view {}: {}", view.name, c.line(width)),
             None => println!("capture bloom view {}: no bloom pass ran", view.name),
         }
-        // Lane V2-FOLIAGE hook: what the cull distances removed at this view.
+        // Lane V2-FOLIAGE hook: what the cull distances removed at this view (lane V2-CULL: from the cull groups).
         println!(
             "capture foliage view {}: {} of {} foliage section instances culled by distance",
             view.name,
-            renderer.foliage.culled,
-            renderer.foliage.len()
+            renderer.cull.foliage_culled,
+            renderer.cull.foliage_instances()
         );
+        // Lane V2-CULL hook: placements culled and LODs picked at this view.
+        println!("capture cull view {}: {}", view.name, renderer.cull.view_line());
         let png = ow_assets::png::encode(width, height, &rgba).map_err(|e| e.to_string())?;
         let path: PathBuf = args.out.join(format!("{}.png", view.name));
         std::fs::write(&path, &png).map_err(|e| format!("{}: {e}", path.display()))?;

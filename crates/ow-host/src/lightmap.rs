@@ -320,6 +320,9 @@ pub struct ComponentLight {
     pub shadow: Option<ShadowMap>,
     /// Lane V1-VCOLOR hook: LOD 0's per-vertex override colours, 4 bytes each as stored (`crate::draw::vertex_colour`).
     pub override_colours: Option<Vec<[u8; 4]>>,
+    /// Lane V2-CULL hook: LODs 1 and up of the component's tail, read by the same rules (their own `lods` empty), for
+    /// the mesh's LODs past 0 (`crate::draw::cull`). Not counted in the census.
+    pub lods: Vec<ComponentLight>,
 }
 
 /// What [`SceneLighting::read`] counted.
@@ -477,6 +480,25 @@ impl SceneLighting {
         };
         self.census.shadow_vertex_buffers += lod.shadow_vertex_buffers.len();
         self.census.override_colors += usize::from(lod.override_colors.is_some());
+        let mut light = self.lod_light(pkg, package, export, lod, sun_guid)?;
+        // Lane V2-CULL hook: the other LODs by the same rules; the census stays LOD 0's (restored after them).
+        let census = self.census;
+        for other in lods.iter().skip(1) {
+            light.lods.push(self.lod_light(pkg, package, export, other, sun_guid)?);
+        }
+        self.census = census;
+        Ok(light)
+    }
+
+    /// Lane V2-CULL hook (moved out of `component`, unchanged): one LOD of a component's tail, references resolved.
+    fn lod_light(
+        &mut self,
+        pkg: &Package,
+        package: ow_package::PackageId,
+        export: i32,
+        lod: &RawLod,
+        sun_guid: Option<[i32; 4]>,
+    ) -> Result<ComponentLight, String> {
         let light_map = match &lod.light_map {
             RawLightMap::None => None,
             RawLightMap::Vertex {
@@ -527,7 +549,7 @@ impl SceneLighting {
         }
         // Lane V1-VCOLOR hook.
         let override_colours = lod.override_colors.map(|_| lod.override_data.clone());
-        Ok(ComponentLight { light_map, shadow, override_colours })
+        Ok(ComponentLight { light_map, shadow, override_colours, lods: Vec::new() })
     }
 
     /// Lane V2-TERRAINLIGHT hook (moved out of `component`, unchanged): shadow map export `r` of `pkg` when its

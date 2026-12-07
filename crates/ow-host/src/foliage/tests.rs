@@ -53,28 +53,7 @@ fn the_wind_lands_in_the_uniform_after_the_flags() {
     assert!(params.iter().all(|b| *b == 0));
 }
 
-fn entry(center: [f32; 3], distance: f32) -> CullEntry {
-    CullEntry { batch: BatchKey { mesh: 0, section: 0, material: None, lighting: None, two_sided: true, mirrored: false }, index: 0, center, distance, world: Mat4::IDENTITY }
-}
-
-#[test]
-fn culling_hides_past_the_distance_and_restores_within_it_writing_only_changes() {
-    let plan = PlanFoliage { entries: vec![entry([0.0; 3], 100.0), entry([1000.0, 0.0, 0.0], 100.0)], ..Default::default() };
-    let mut gpu = FoliageGpu::new(&plan, &|_, _| Some(176));
-    assert_eq!((gpu.len(), gpu.not_uploaded), (2, 0));
-    let mut writes: Vec<(u64, bool)> = Vec::new();
-    let mut record = |o: u64, b: &[u8]| writes.push((o, b.iter().all(|x| *x == 0)));
-    // At the origin: the far one goes, the near one stays (no write for it).
-    gpu.cull([0.0; 3], &mut record);
-    assert_eq!(gpu.culled, 1);
-    // Exactly at the distance stays drawn; nothing changes, nothing is written.
-    gpu.cull([0.0, 0.0, 0.0], &mut record);
-    gpu.cull([900.0, 0.0, 0.0], &mut record);
-    assert_eq!(gpu.culled, 1);
-    assert_eq!(writes, vec![(176, true), (176, true), (176, false)]);
-    let none = FoliageGpu::new(&plan, &|_, _| None);
-    assert_eq!((none.len(), none.not_uploaded), (0, 2));
-}
+// Lane V2-CULL hook: the cull list's test moved with it to `crate::draw::cull`'s tests.
 
 /// A two-triangle mesh from Z 0 to 40.
 fn tall_mesh() -> SceneMesh {
