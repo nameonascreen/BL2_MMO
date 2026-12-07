@@ -1095,7 +1095,8 @@ fn draw_world(
     let lighting = &frame_lighting;
     match pawns {
         Some(pawns) => {
-            pawns.prepare(queue, encoder, vp, lighting)?;
+            // Lane V3-LIGHTENV hook: each pawn lit by its own light environment, on the renderer's clock.
+            pawns.prepare_lit(queue, encoder, vp, lighting, Some((&renderer.dynamic_lights, renderer.clock())))?;
             renderer.encode_with(device, queue, encoder, target, size, vp, eye, &mut |pass| pawns.draw(pass));
         }
         None => renderer.encode(device, queue, encoder, target, size, vp, eye),

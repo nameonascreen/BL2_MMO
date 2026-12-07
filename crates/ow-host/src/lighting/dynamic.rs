@@ -45,7 +45,9 @@
 //! `Dynamic` / `CompositeDynamic` channel, `bCanAffectDynamicPrimitivesOutsideDynamicChannel`, or a
 //! `LAC_STATIC_AFFECTING` light whose BL2 flag `bAllowCompositingIntoDLE` is not false (read from its name as
 //! "composited into the dynamic light environment"; UNVERIFIED). The game composites them into the pawn's light
-//! environment; drawing each per pixel is a host simplification, UNVERIFIED. A light whose `LightingChannels` has
+//! environment; drawing each per pixel is a host simplification, UNVERIFIED. (Lane V3-LIGHTENV: the skin shader now
+//! takes each pawn's own set from `crate::lighting::environment`, chosen at the pawn's bounds; the frame's list below
+//! stays for world geometry and the first-person arms.) A light whose `LightingChannels` has
 //! `bInitialized` false and no channel set, and no static classification (the dominant point lights of Frost), is
 //! read as having UE3's default channels, initialised at load: it reaches world and pawns (UNVERIFIED).
 //!
@@ -1520,6 +1522,23 @@ impl DynamicLights {
         stats.drawn = list.count;
         lit.dynamic = list;
         (lit, stats)
+    }
+
+    /// Lane V3-LIGHTENV hook: every light that reaches pawns at clock `t` (tracks applied, positive brightness and
+    /// radius), as (record index, shader form), in read order and with no view test, for the pawns' light
+    /// environments (`crate::lighting::environment`).
+    pub fn pawn_candidates(&self, t: f64) -> Vec<(usize, GpuLight)> {
+        let mut stats = FrameStats::default();
+        let overrides = self.overrides_at(t, &mut stats);
+        self.records
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.pawn)
+            .filter_map(|(i, r)| {
+                let o = overrides.get(&i).copied().unwrap_or_default();
+                r.gpu(&o, false, true).map(|g| (i, g))
+            })
+            .collect()
     }
 
     /// Records by treatment label.

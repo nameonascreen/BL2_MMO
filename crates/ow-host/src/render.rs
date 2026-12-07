@@ -1670,6 +1670,11 @@ impl SceneRenderer {
         self.dynamic_lights.apply(&self.lighting, self.time, view_proj, eye)
     }
 
+    /// Lane V3-LIGHTENV hook: the renderer's clock, seconds (the light environments' update rule reads it).
+    pub fn clock(&self) -> f64 {
+        self.time
+    }
+
     /// Lane V2-FOLIAGE hook: sets the clock the wind reads, seconds (the capture's fixed frame step).
     pub fn set_time(&mut self, seconds: f64) {
         self.time = seconds;

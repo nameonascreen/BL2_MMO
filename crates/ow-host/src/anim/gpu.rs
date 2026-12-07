@@ -53,7 +53,11 @@ const PARAMS_BYTES: u64 = 80;
 /// Lane V1-SPEC hook: and the camera position (`crate::material::specular`).
 /// Lane V3-FOG hook: then the fog (`crate::fog::FOG_BYTES`), last.
 /// Lane V3-DYNLIGHTS hook: then the run-time lights (`crate::lighting::dynamic::DYNAMIC_BYTES`), after the fog.
-const GLOBALS_BYTES: u64 = 176 + crate::fog::FOG_BYTES as u64 + crate::lighting::dynamic::DYNAMIC_BYTES as u64;
+/// Lane V3-LIGHTENV hook: then the pawn's light environment (`crate::lighting::environment::ENV_BYTES`), last.
+const GLOBALS_BYTES: u64 = 176
+    + crate::fog::FOG_BYTES as u64
+    + crate::lighting::dynamic::DYNAMIC_BYTES as u64
+    + crate::lighting::environment::ENV_BYTES as u64;
 
 const SHADER: &str = r#"
 struct Params {
@@ -107,6 +111,8 @@ struct Globals {
     // Lane V3-DYNLIGHTS hook (after the fog): the run-time lights (crate::lighting::dynamic).
     dyn_head: vec4<f32>,
     dyn_lights: array<vec4<f32>, 256>,
+    // Lane V3-LIGHTENV hook (after the run-time lights): the pawn's light environment (crate::lighting::environment).
+    env: array<vec4<f32>, 4>,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -169,7 +175,8 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let sky = mix(globals.sky_lower.rgb, globals.sky_upper.rgb, unit.z * 0.5 + 0.5);
     // Lane V3-DYNLIGHTS hook: the lights that reach pawns (dynamic primitives), with their specular.
     let rt_light = dynamic_lights(in.world, unit, globals.camera.xyz - in.world, true, section.spec, spec_texel.rgb);
-    let light = (sky + sun + rt_light.diffuse) * globals.params.x;
+    // Lane V3-LIGHTENV hook: the light environment's SH term and AmbientGlow (zero when none is set).
+    let light = (sky + sun + rt_light.diffuse + light_environment(unit)) * globals.params.x;
     // Lane V1-SPEC hook: the scene shader's specular term from the sun (no shadow map here).
     var specular = vec3<f32>(0.0);
     let to_eye = globals.camera.xyz - in.world;
@@ -382,7 +389,8 @@ impl SkinnedMesh {
         // Lane V1-SPEC hook: the specular term after the shader.
         let source = format!("{}\n{SHADER}{}", crate::colour::shader_prelude(format), crate::material::specular::SHADER)
             + crate::fog::SHADER // Lane V3-FOG hook
-            + crate::lighting::dynamic::SHADER; // Lane V3-DYNLIGHTS hook
+            + crate::lighting::dynamic::SHADER // Lane V3-DYNLIGHTS hook
+            + crate::lighting::environment::SHADER; // Lane V3-LIGHTENV hook
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("skin shader"),
             source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -800,6 +808,18 @@ impl SkinnedMesh {
 
     /// Writes the draw's view-projection, lighting and colour, for [`SkinnedMesh::draw_in`] (call before the pass).
     pub fn set_view(&self, queue: &wgpu::Queue, view_proj: &Mat4, lighting: &Lighting) {
+        self.set_view_env(queue, view_proj, lighting, None);
+    }
+
+    /// Lane V3-LIGHTENV hook: [`SkinnedMesh::set_view`] with a pawn's light environment, whose per-pawn light list
+    /// replaces `lighting.dynamic` and whose SH term is drawn (`None`: the camera list and no term).
+    pub fn set_view_env(
+        &self,
+        queue: &wgpu::Queue,
+        view_proj: &Mat4,
+        lighting: &Lighting,
+        env: Option<&crate::lighting::environment::EnvResult>,
+    ) {
         let mut globals = palette_bytes(std::slice::from_ref(view_proj));
         for v3 in [
             lighting.sun_direction,
@@ -815,7 +835,9 @@ impl SkinnedMesh {
         let eye = crate::material::specular::camera_position(view_proj).unwrap_or([0.0; 3]);
         globals.extend(floats(&[eye[0], eye[1], eye[2], 1.0]));
         globals.extend(lighting.fog.bytes()); // Lane V3-FOG hook
-        globals.extend(lighting.dynamic.bytes()); // Lane V3-DYNLIGHTS hook
+        // Lane V3-DYNLIGHTS hook; lane V3-LIGHTENV hook: a pawn's own list where it has an environment.
+        globals.extend(env.map_or(&lighting.dynamic, |e| &e.list).bytes());
+        globals.extend(env.map_or_else(|| vec![0u8; crate::lighting::environment::ENV_BYTES], |e| e.bytes()));
         queue.write_buffer(&self.globals, 0, &globals);
     }
 
