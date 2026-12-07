@@ -106,6 +106,11 @@ fn main() -> ExitCode {
             Ok(()) => ow_host::particle_census::run(&p),
             Err(code) => code,
         },
+        // Hook (lane V1-MASTERS): the master material census.
+        Command::MastersCensus(m) => match check(&m.game) {
+            Ok(()) => ow_host::material::masters::run(&m),
+            Err(code) => code,
+        },
         _ => ExitCode::from(2),
     }
 }

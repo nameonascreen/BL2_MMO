@@ -150,6 +150,7 @@ fn slot(path: &str) -> MaterialSlot {
         tint: [1.0; 3],
         specular: Default::default(), // Lane V1-SPEC
         translucent: Default::default(),
+        master: Default::default(), // Lane V1-MASTERS
     }
 }
 

@@ -624,6 +624,10 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
     }
     println!("capture terrain upload: {}", renderer.terrain_layers.upload);
     println!("capture terrain light upload: {}", renderer.terrain_layers.light); // Lane V2-TERRAINLIGHT hook
+    // Lane V1-MASTERS hook: the per-master rule census (crate::material::masters).
+    for line in crate::material::masters::plan_census(&plan) {
+        println!("capture {line}");
+    }
     // Lane V1-PARAMS hook: the parameter census, and the plan's slots drawn tinted.
     for line in library.params.census(&library).lines() {
         println!("capture {line}");
@@ -814,7 +818,8 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
 
 /// Lane V2-PAWNS: the map's placed pawns (`crate::anim::pawns::placed`, read from the packages; the capture runs no
 /// world), each loaded with its mesh from its package, in the bind pose (the capture is given no AnimSet exports).
-fn capture_pawns(defs: &mut DefStore, space: &mut ow_object::heap::ObjectSpace, scene: &mut Scene) -> crate::anim::pawns::PawnLayer {
+// Lane V1-MASTERS hook: pub(crate), so the master census loads the pawns as a capture does.
+pub(crate) fn capture_pawns(defs: &mut DefStore, space: &mut ow_object::heap::ObjectSpace, scene: &mut Scene) -> crate::anim::pawns::PawnLayer {
     use crate::anim::pawns;
     let (placed, refused) = pawns::placed::placed_pawns(defs, space, scene);
     let mut loaded = Vec::new();

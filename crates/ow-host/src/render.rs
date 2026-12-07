@@ -170,6 +170,14 @@ struct Material {
     // Lane V1-VCOLOR hook (after the specular): rgb the vertex paint colour multiplier, w 1 where binding 8 holds the
     // paint texture (crate::draw::vertex_colour).
     paint: vec4<f32>,
+    // Lane V1-MASTERS hook (after the paint): (rule mode, diffuse U and V scale, 0), then the rule's values: UV scales
+    // of bindings 9 and 10, two colours (w: snow amount / mask inverted; noise scale and offset), channel weights
+    // (crate::material::masters).
+    master: vec4<f32>,
+    master_a: vec4<f32>,
+    master_b: vec4<f32>,
+    master_c: vec4<f32>,
+    master_chan: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -187,6 +195,9 @@ struct Material {
 @group(1) @binding(7) var spec_map: texture_2d<f32>;
 // Lane V1-VCOLOR hook: the slot's vertex paint texture (crate::draw::vertex_colour).
 @group(1) @binding(8) var paint_map: texture_2d<f32>;
+// Lane V1-MASTERS hook: the rule's layer (snow) and mask (snow noise or colour mask) textures (crate::material::masters).
+@group(1) @binding(9) var master_layer: texture_2d<f32>;
+@group(1) @binding(10) var master_mask: texture_2d<f32>;
 @group(2) @binding(0) var light_map_0: texture_2d<f32>;
 @group(2) @binding(1) var light_map_1: texture_2d<f32>;
 @group(2) @binding(2) var shadow_map: texture_2d<f32>;
@@ -275,7 +286,8 @@ fn vs_main(v: VertexIn) -> VertexOut {
 @fragment
 fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     // Every sample first, in uniform control flow.
-    let texel = textureSample(colour, colour_sampler, in.uv);
+    // Lane V1-MASTERS hook: the diffuse at its permutation's lookup scale.
+    let texel = textureSample(colour, colour_sampler, master_uv(in.uv));
     let strip_sky = textureSample(colour, strip_sampler, vec2<f32>(material.sky.x, in.uv.y));
     let strip_cloud = textureSample(colour, strip_sampler, vec2<f32>(material.sky.x, material.flags.y));
     let cloud = textureSample(data, colour_sampler, in.uv).r;
@@ -290,6 +302,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let spec_texel = textureSample(spec_map, colour_sampler, in.uv);
     // Lane V1-VCOLOR hook.
     let paint_texel = textureSample(paint_map, colour_sampler, in.uv);
+    // Lane V1-MASTERS hook.
+    let master_layer_texel = textureSample(master_layer, colour_sampler, in.uv * material.master_a.xy);
+    let master_mask_texel = textureSample(master_mask, colour_sampler, in.uv * material.master_a.zw);
     if (material.flags.x > 0.5) {
         // The sky record's formula (NATIVE_SKY_APPROXIMATION.md): the strip at the time-of-day column and the dome's
         // V, the clouds' colour from the strip's horizon row, mixed by the cloud texture's R times the cap opacity.
@@ -303,7 +318,14 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         return colour_output(vec4<f32>(select(sky_rgb, fogged, material.flags.w > 0.5), 1.0));
     }
     // Lane V1-PARAMS hook: the parameters' diffuse tint.
-    let tinted = texel * material.color * vec4<f32>(material.tint.rgb, 1.0);
+    let tinted0 = texel * material.color * vec4<f32>(material.tint.rgb, 1.0);
+    // Lane V1-MASTERS hook: the per-master rule over the tinted diffuse; the geometric normal's world Z for "up".
+    var geo = in.normal;
+    if (!front) {
+        geo = -geo;
+    }
+    let up = select(0.0, normalize(geo).z, length(geo) > 0.0);
+    let tinted = vec4<f32>(master_rule(tinted0.rgb, master_layer_texel, master_mask_texel, up), tinted0.a);
     // Lane V1-VCOLOR hook: the vertex paint layer over the diffuse (by name, UNVERIFIED).
     let painted = vec4<f32>(vertex_paint(tinted.rgb, paint_texel, in.vcolour, material.paint), tinted.a);
     // Lane V1-TRANSLUCENT hook: a mask source's colour and alpha, and the opacity scalar.
@@ -365,7 +387,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
 // materials discard as fs_main does.
 @fragment
 fn fs_mask(in: VertexOut) -> @location(0) vec4<f32> {
-    let base = textureSample(colour, colour_sampler, in.uv) * material.color;
+    let base = textureSample(colour, colour_sampler, master_uv(in.uv)) * material.color; // Lane V1-MASTERS hook
     if (material.params.z > 0.5 && base.a < material.params.x) {
         discard;
     }
@@ -629,7 +651,8 @@ const MATERIAL_BYTES: u64 = 64
     + crate::material::emissive::EMISSIVE_BYTES as u64
     + crate::material::specular::SPEC_BYTES as u64
     + translucent::TRANSLUCENT_BYTES as u64 // Lane V1-TRANSLUCENT hook
-    + crate::draw::vertex_colour::PAINT_BYTES as u64; // Lane V1-VCOLOR hook
+    + crate::draw::vertex_colour::PAINT_BYTES as u64 // Lane V1-VCOLOR hook
+    + crate::material::masters::MASTER_BYTES as u64; // Lane V1-MASTERS hook
 
 /// A slot's uniform (the shader's `Material`).
 fn material_bytes(slot: Option<&MaterialSlot>, pass: Pass) -> Vec<u8> {
@@ -660,6 +683,8 @@ fn material_bytes(slot: Option<&MaterialSlot>, pass: Pass) -> Vec<u8> {
     if let Some(s) = slot {
         translucent::set_uniform(&mut bytes, &s.translucent);
     }
+    // Lane V1-MASTERS hook: the defaults (diffuse scale 1, generic); the upload sets the slot's rule.
+    crate::material::masters::set_uniform(&mut bytes, None, false, false);
     bytes
 }
 
@@ -784,7 +809,7 @@ impl SceneRenderer {
         // Lane V0-COLOUR hook: the colour prelude for this target format.
         // Lane V1-NORMAL hook: the normal perturbation function after the scene shader.
         let scene_source = format!(
-            "{}{SHADER}{}{}{}{}{}{}{}",
+            "{}{SHADER}{}{}{}{}{}{}{}{}",
             crate::colour::shader_prelude(format),
             crate::material::normal::SHADER,
             crate::foliage::SHADER, // Lane V2-FOLIAGE hook
@@ -792,7 +817,8 @@ impl SceneRenderer {
             crate::material::specular::SHADER, // Lane V1-SPEC hook
             translucent::SHADER, // Lane V1-TRANSLUCENT hook
             crate::draw::vertex_colour::SHADER, // Lane V1-VCOLOR hook
-            crate::fog::SHADER // Lane V3-FOG hook
+            crate::fog::SHADER, // Lane V3-FOG hook
+            crate::material::masters::SHADER // Lane V1-MASTERS hook
         );
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("scene shader"),
@@ -849,6 +875,9 @@ impl SceneRenderer {
                 texture_entry(7),
                 // Lane V1-VCOLOR hook.
                 texture_entry(8),
+                // Lane V1-MASTERS hook.
+                texture_entry(9),
+                texture_entry(10),
             ],
         });
         let lighting_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1025,6 +1054,7 @@ impl SceneRenderer {
                      emissive: &wgpu::TextureView,
                      spec: &wgpu::TextureView, // Lane V1-SPEC hook
                      paint: &wgpu::TextureView, // Lane V1-VCOLOR hook
+                     masters: [&wgpu::TextureView; 2], // Lane V1-MASTERS hook
                      params: &[u8]| {
             let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("material"),
@@ -1072,6 +1102,15 @@ impl SceneRenderer {
                     wgpu::BindGroupEntry {
                         binding: 8,
                         resource: wgpu::BindingResource::TextureView(paint),
+                    },
+                    // Lane V1-MASTERS hook.
+                    wgpu::BindGroupEntry {
+                        binding: 9,
+                        resource: wgpu::BindingResource::TextureView(masters[0]),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 10,
+                        resource: wgpu::BindingResource::TextureView(masters[1]),
                     },
                 ],
             })
@@ -1129,6 +1168,7 @@ impl SceneRenderer {
             &emissive.black,
             &white, // Lane V1-SPEC hook
             &white, // Lane V1-VCOLOR hook
+            [&white, &white], // Lane V1-MASTERS hook
             &material_bytes(None, Pass::Opaque),
         );
         let mut uploaded: Uploaded = DetMap::new();
@@ -1217,6 +1257,13 @@ impl SceneRenderer {
             crate::draw::vertex_colour::set_paint(&mut params, paint, paint_view.is_some());
             let paint_view = paint_view.unwrap_or_else(|| white.clone());
             let paint_view = &paint_view;
+            // Lane V1-MASTERS hook: the rule's layer and mask textures (each in its own colour space); a rule whose
+            // texture does not decode is drawn generic.
+            let master_layer = slot.master.layer.as_deref().and_then(|p| fetch(p, &mut upload).map(|v| v.0));
+            let master_mask = slot.master.mask.as_deref().and_then(|p| fetch(p, &mut upload).map(|v| v.0));
+            crate::material::masters::set_uniform(&mut params, Some(&slot.master), master_layer.is_some(), master_mask.is_some());
+            let (master_layer, master_mask) = (master_layer.unwrap_or_else(|| white.clone()), master_mask.unwrap_or_else(|| white.clone()));
+            let masters = [&master_layer, &master_mask];
             if let Some(sky) = &slot.sky {
                 // Each in the space its package gives it (crate::colour): on Sanctuary both sRGB (no SRGB tag).
                 let strip = fetch(&sky.strip, &mut upload);
@@ -1224,16 +1271,16 @@ impl SceneRenderer {
                 sky_complete.push(strip.is_some() && clouds.is_some());
                 let strip = strip.map_or_else(|| grey.clone(), |s| s.0);
                 let clouds = clouds.map_or_else(|| grey.clone(), |c| c.0);
-                material_groups.push(group(&strip, &clouds, normal, emissive_view, spec, paint_view, &params));
+                material_groups.push(group(&strip, &clouds, normal, emissive_view, spec, paint_view, masters, &params));
                 continue;
             }
             sky_complete.push(false);
             if slot.constant.is_some() {
-                material_groups.push(group(&white, &grey, normal, emissive_view, spec, paint_view, &params));
+                material_groups.push(group(&white, &grey, normal, emissive_view, spec, paint_view, masters, &params));
                 continue;
             }
             if slot.diffuse.is_empty() {
-                material_groups.push(group(&grey, &grey, normal, emissive_view, spec, paint_view, &params));
+                material_groups.push(group(&grey, &grey, normal, emissive_view, spec, paint_view, masters, &params));
                 continue;
             }
             let best = pick_from(&slot.diffuse, &|_| true).map(|c| c.path.clone());
@@ -1264,7 +1311,7 @@ impl SceneRenderer {
                             *w = Some("translucent texture with no alpha, opacity stripped");
                         }
                     }
-                    material_groups.push(group(&view, &grey, normal, emissive_view, spec, paint_view, &params));
+                    material_groups.push(group(&view, &grey, normal, emissive_view, spec, paint_view, masters, &params));
                 }
                 None => {
                     upload.grey_materials += 1;
@@ -1277,7 +1324,7 @@ impl SceneRenderer {
                             *w = Some("no candidate decoded");
                         }
                     }
-                    material_groups.push(group(&grey, &grey, normal, emissive_view, spec, paint_view, &params));
+                    material_groups.push(group(&grey, &grey, normal, emissive_view, spec, paint_view, masters, &params));
                 }
             }
         }

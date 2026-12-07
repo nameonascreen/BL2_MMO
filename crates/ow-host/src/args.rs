@@ -114,6 +114,8 @@ pub enum Command {
     TextureCensus(crate::texture_census::CensusArgs),
     /// BL2_MMO fork, lane V4-PSYSREAD: the particle census or a system dump (`crate::particle_census`).
     Particles(crate::particle_census::ParticleArgs),
+    /// BL2_MMO fork, lane V1-MASTERS: the master material census (`crate::material::masters`).
+    MastersCensus(crate::material::masters::CensusArgs),
 }
 
 /// `WxH` with both parts positive whole numbers.
@@ -136,6 +138,10 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
     // Hook (lane V4-PSYSREAD): `--particles` has its own flags, parsed in `crate::particle_census`.
     if args.iter().any(|a| a == "--particles") {
         return crate::particle_census::parse_args(args).map(Command::Particles);
+    }
+    // Hook (lane V1-MASTERS): `--masters-census` has its own flags, parsed in `crate::material::masters`.
+    if args.iter().any(|a| a == "--masters-census") {
+        return crate::material::masters::parse_args(args).map(Command::MastersCensus);
     }
     let mut game: Option<PathBuf> = None;
     let mut window = false;
