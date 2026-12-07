@@ -325,3 +325,99 @@ fn compiled_templates_are_shared_by_path() {
     assert_eq!(w.compiled.len(), 1);
     assert!(Arc::ptr_eq(&w.systems[0].emitters[0].program, &w.systems[1].emitters[0].program));
 }
+
+// Lane V4-MAPFX: placed emitter activation and unnamed looks (`super::placed`), synthetic values (rule 9).
+
+use super::placed::{self, Activation, ActorRef, PlayActivation, PlayEntry, Source, UnnamedPick};
+
+fn actions(a: &[&str]) -> Vec<String> {
+    a.iter().map(|s| s.to_string()).collect()
+}
+
+#[test]
+fn toggle_actions_apply_in_order_from_auto_activate() {
+    assert!(!placed::apply_actions(true, &actions(&["Turn Off"])));
+    assert!(placed::apply_actions(false, &actions(&["Turn On"])));
+    assert!(placed::apply_actions(true, &actions(&["toggle", "TOGGLE"])));
+    assert!(!placed::apply_actions(false, &actions(&["Turn On", "Toggle"])));
+    assert!(placed::apply_actions(true, &actions(&["Unknown"])));
+}
+
+#[test]
+fn an_emitter_is_classified_by_the_events_upstream_of_what_names_it() {
+    let mut a = Activation::default();
+    let (load, mission, touch, toggle_a, toggle_b, toggle_c, mat) = ((0, 1), (0, 2), (0, 3), (0, 10), (0, 11), (0, 12), (0, 13));
+    a.events.insert(load, "Engine.SeqEvent_LevelLoaded".into());
+    a.events.insert(mission, "WillowGame.WillowSeqEvent_MissionRemoteEvent".into());
+    a.events.insert(touch, "Engine.SeqEvent_Touch".into());
+    a.sources.entry(toggle_a).or_default().insert(mission);
+    a.sources.entry(toggle_b).or_default().insert(touch);
+    a.sources.entry(toggle_c).or_default().insert(load);
+    a.sources.entry(mat).or_default().insert(mission);
+    let r = |op, class: &str| ActorRef { op, class: class.into(), path: String::new(), desc: "Target".into(), toggle_track: Some(true) };
+    a.refs.insert((0, "E_Mission".into()), vec![r(toggle_a, placed::TOGGLE_CLASS)]);
+    a.refs.insert((0, "E_Touch".into()), vec![r(toggle_b, placed::TOGGLE_CLASS)]);
+    a.refs.insert((0, "E_LoadNotRun".into()), vec![r(toggle_c, placed::TOGGLE_CLASS)]);
+    a.refs.insert((0, "E_Matinee".into()), vec![r(toggle_b, placed::TOGGLE_CLASS), r(mat, placed::MATINEE_CLASS)]);
+    a.at_load.insert((0, "E_Off".into()), actions(&["Turn Off"]));
+    assert_eq!(a.classify(Some(0), "E_Mission", false), (false, Source::Mission));
+    assert_eq!(a.classify(Some(0), "E_Touch", false), (false, Source::Interaction));
+    assert_eq!(a.classify(Some(0), "E_LoadNotRun", false), (false, Source::LoadPathNotRun));
+    assert_eq!(a.classify(Some(0), "E_Matinee", false), (false, Source::Matinee { toggle: true, start: "mission-driven" }));
+    assert_eq!(a.classify(Some(0), "E_None", false), (false, Source::NoReference));
+    assert_eq!(a.classify(Some(0), "E_None", true), (true, Source::AutoActivate));
+    assert_eq!(a.classify(Some(0), "E_Off", true), (false, Source::ToggledAtLoad { later: None }));
+    // A level the scene does not know: nothing is looked up.
+    assert_eq!(a.classify(None, "E_Mission", false), (false, Source::NoReference));
+}
+
+#[test]
+fn the_world_flag_spawns_and_stops_an_emitter_only_when_it_changes() {
+    let mut w = ParticleWorld::new(3);
+    let def = Arc::new(system(vec![steady(10.0, 2.0)]));
+    let mut play = PlayActivation::default();
+    play.add("L.Emitter_0".into(), PlayEntry { template: Arc::clone(&def), affine: at([0.0; 3]), label: "e".into(), system: None, active: false });
+    // The first read-back is the start state: nothing happens, whatever it says; nor does the same flag again.
+    play.hear(&[("L.Emitter_0".into(), true)], &mut w);
+    play.hear(&[("L.Emitter_0".into(), false)], &mut w);
+    assert_eq!(w.systems.len(), 0);
+    play.hear(&[("L.Emitter_0".into(), true)], &mut w);
+    assert_eq!((w.systems.len(), play.turned_on), (1, 1));
+    w.warm_up(1.0, 0.1);
+    assert!(w.alive() > 0);
+    play.hear(&[("L.Emitter_0".into(), false)], &mut w);
+    assert_eq!(play.turned_off, 1);
+    // Off: nothing spawns, the live particles die out.
+    w.warm_up(3.0, 0.1);
+    assert_eq!(w.alive(), 0);
+    play.hear(&[("L.Emitter_0".into(), true)], &mut w);
+    w.warm_up(1.0, 0.1);
+    assert!(w.alive() > 0 && w.systems.len() == 1);
+}
+
+#[test]
+fn unnamed_looks_follow_the_package_evidence_rules() {
+    let s = |v: &[&str]| v.iter().map(|t| t.to_string()).collect::<Vec<_>>();
+    let params = vec![("ColumnTexture".to_string(), "Fx.Tex.Tiling_Smoke_Dif".to_string())];
+    assert_eq!(
+        placed::pick_unnamed(&params, &s(&["Fx.Tex.A_Dif", "Fx.Tex.Tiling_Smoke_Dif"]), &[], None),
+        Some(UnnamedPick::SoleParameter("Fx.Tex.Tiling_Smoke_Dif".into()))
+    );
+    let cooked = s(&["Fx.Tex.Noise_Nrm", "Fx.Tex.SubUV_2X2_Smoke_Dif", "Fx.Tex.Tiling_Smoke_Dif"]);
+    assert_eq!(placed::pick_unnamed(&[], &cooked, &[], Some((2, 2))), Some(UnnamedPick::CookedGrid("Fx.Tex.SubUV_2X2_Smoke_Dif".into())));
+    assert_eq!(placed::pick_unnamed(&[], &cooked, &[], None), Some(UnnamedPick::CookedFirstDif("Fx.Tex.Tiling_Smoke_Dif".into())));
+    assert_eq!(placed::pick_unnamed(&[], &cooked, &[], Some((4, 4))), Some(UnnamedPick::CookedFirstDif("Fx.Tex.SubUV_2X2_Smoke_Dif".into())));
+    let exprs = s(&["Engine.MaterialExpressionScalarParameter"]);
+    assert_eq!(placed::pick_unnamed(&[], &[], &exprs, None), Some(UnnamedPick::Procedural));
+    assert_eq!(placed::pick_unnamed(&[], &[], &s(&["Engine.MaterialExpressionTextureSample"]), None), None);
+    assert_eq!(placed::pick_unnamed(&[], &s(&["Fx.Tex.Packed_Mask"]), &exprs, None), None);
+    assert_eq!(placed::name_grid("Fx.Tex.SubUV_2X2_Smoke_Dif"), Some((2, 2)));
+    assert_eq!(placed::name_grid("Fx.Tex.Tex_SmokeGreyPack"), None);
+    assert_eq!(placed::event_bucket("WillowGame.WillowSeqEvent_MissionRemoteEvent"), "mission");
+    assert_eq!(placed::event_bucket("Engine.SeqEvent_LevelStartup"), "load");
+    assert_eq!(placed::event_bucket("Engine.SeqEvent_Used"), "interaction");
+    assert!(placed::needs_falloff(None, false));
+    assert!(placed::needs_falloff(Some("Fx.Tex.Tiling_Smoke_Dif"), false));
+    assert!(!placed::needs_falloff(Some("Fx.Tex.Tiling_Smoke_Dif"), true));
+    assert!(!placed::needs_falloff(Some("Fx.Tex.SubUV_2X2_Smoke_Dif"), false));
+}

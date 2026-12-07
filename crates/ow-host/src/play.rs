@@ -953,6 +953,8 @@ pub struct PlayDrawer {
     movers: Option<crate::draw::movers::MoverAnimator>,
     mover_source: Option<Rc<RefCell<PlayStats>>>,
     movers_reported: bool,
+    /// Lane V4-MAPFX hook: the world's latest emitter flags (`crate::particles::placed`).
+    emitter_flags: Vec<(String, bool)>,
     /// Lane V2-STREAMING hook: the dynamic levels shown and hidden in play (`crate::streaming`), their instances, and
     /// the world's Kismet level requests so far.
     streamer: Option<crate::streaming::Streamer>,
@@ -994,6 +996,7 @@ impl PlayDrawer {
             movers: None,
             mover_source: None,
             movers_reported: false,
+            emitter_flags: Vec::new(),
             streamer: None,
             levels: Default::default(),
             level_requests: Vec::new(),
@@ -1144,6 +1147,7 @@ impl Drawer for PlayDrawer {
             && let Some(w) = stats.borrow().world.as_ref()
         {
             animator.hear(&w.last.movers);
+            self.emitter_flags.clone_from(&w.last.emitters); // Lane V4-MAPFX hook
             // Lane V2-STREAMING hook: the world's level requests (a list that only grows).
             if w.last.level_requests.len() != self.level_requests.len() {
                 self.level_requests.clone_from(&w.last.level_requests);
@@ -1169,6 +1173,7 @@ impl Drawer for PlayDrawer {
         renderer.advance_time(dt.as_secs_f64()); // Lane V2-FOLIAGE hook: the wind's clock
         // Lane V4-PSYSSIM hook: the particles step by the frame's interval (at most PLAY_MAX_STEP, a host limit).
         if let Some(particles) = &mut renderer.particles {
+            particles.hear_world(&self.emitter_flags); // Lane V4-MAPFX hook: the world's emitter flags
             particles.world.step(dt.as_secs_f32().min(crate::particles::PLAY_MAX_STEP));
         }
         if let Some(streamer) = &mut self.streamer {
@@ -1212,6 +1217,10 @@ impl Drawer for PlayDrawer {
             && let Some(animator) = &self.movers
         {
             println!("{}", animator.summary());
+            // Lane V4-MAPFX hook: what the world's emitter flags did to the placed particles.
+            if let Some(p) = self.renderer.as_ref().and_then(|r| r.particles.as_ref()) {
+                println!("play particles: {}", p.frame_line());
+            }
             if let Some(streamer) = &self.streamer {
                 println!("{}", streamer.summary()); // Lane V2-STREAMING hook
             }

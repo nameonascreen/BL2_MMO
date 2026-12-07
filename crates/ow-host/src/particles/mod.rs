@@ -14,7 +14,9 @@
 //! (`ow_assets::placement::component_to_world`, the static meshes' rule). A component is not spawned when its
 //! `bAutoActivate` is false (UE3's class default true is assumed when absent, UNVERIFIED), when its `HiddenGame` or
 //! its owner's `bHidden` is set (after the load pass's Toggle Hidden actions, lane V2-MOVERS), or when its level is
-//! hidden at start (lane V2-STREAMING); each is counted.
+//! hidden at start (lane V2-STREAMING); each is counted. Lane V4-MAPFX: the start state is no longer `bAutoActivate`
+//! alone but [`placed::Activation::classify`] (the load pass's `SeqAct_Toggle` actions over it), and the census counts
+//! every component by its activation source.
 //!
 //! **Clocks**: a capture view starts every system from its spawn state, warms up [`WARMUP_SECONDS`] in steps of
 //! `capture::FRAME_SECONDS`, then steps one `FRAME_SECONDS` per frame, with the seeded random stream, so captures stay
@@ -29,6 +31,7 @@
 //! [`ParticleLayer::world`] for the live systems, and [`render::LookSet::choose`] for the looks of new materials.
 //! Mesh, beam and trail type data (lane V4-PSYSTYPES) are skipped by [`sim::EmitterProgram::compile`] with their class.
 
+pub mod placed; // Lane V4-MAPFX: what turns the placed emitters on and off
 pub mod render;
 pub mod sim;
 
@@ -206,13 +209,19 @@ impl PlacedParticles {
     /// over it, so the map's library, plan and census are not changed by them; both are dropped after. Call after the
     /// map's scene is loaded, while its store is alive.
     pub fn choose_looks(&mut self, defs: &mut DefStore, space: &mut ObjectSpace, scene: &Scene) {
-        // Only the emitters that can draw: those of a template some auto-activated component names, that compile.
+        // Only the emitters that can draw: those of a template some placed component names, that compile. Lane
+        // V4-MAPFX hook: every placed component's, not only the auto-activated ones' (Kismet turns the others on at
+        // load or in play, `placed`).
         let mut materials = BTreeSet::new();
-        let active: BTreeSet<&str> = self.placed.iter().filter(|p| p.auto_activate).map(|p| p.template.as_str()).collect();
+        let active: BTreeSet<&str> = self.placed.iter().map(|p| p.template.as_str()).collect();
         for def in self.templates.values().filter(|d| active.contains(d.path.as_str())) {
             for e in &def.emitters {
-                if sim::EmitterProgram::compile(e, &mut CompileCensus::default()).is_err() {
+                let Ok(program) = sim::EmitterProgram::compile(e, &mut CompileCensus::default()) else {
                     continue;
+                };
+                // Lane V4-MAPFX hook: the SubUV grid an emitter draws its material with (`placed::pick_unnamed`).
+                if let Some(m) = &program.material {
+                    self.looks.grids.entry(m.clone()).or_insert((program.sub_images[0], program.sub_images[1]));
                 }
                 if let Some(m) = e.lods.first().and_then(|l| l.required.as_ref()).and_then(|m| m.fields.object("Material")) {
                     materials.insert(m.path.clone());
@@ -249,13 +258,42 @@ impl PlacedParticles {
         let mut world = ParticleWorld::new(SEED);
         let mut outcomes: BTreeMap<&'static str, usize> = BTreeMap::new();
         let mut spawned_templates = BTreeSet::new();
+        // Lane V4-MAPFX hook: the start state and its source (`placed`), and the emitters play can turn on and off.
+        let none = placed::Activation::default();
+        let activation = start.map_or(&none, |s| &s.particle_activation);
+        let mut sources: BTreeMap<(String, &'static str), usize> = BTreeMap::new();
+        let mut play = placed::PlayActivation::default();
+        let details = std::env::var_os("OW_PARTICLE_DETAILS").is_some();
+        let mut detail_lines = Vec::new();
         for p in &self.placed {
             let level = scene.levels.iter().position(|l| l.name.eq_ignore_ascii_case(&p.level)).map(|i| i as u32);
             let level_hidden = level.zip(start).is_some_and(|(l, s)| s.hidden_levels.contains_key(&l));
             let toggles = level.zip(start).and_then(|(l, s)| s.toggled.get(&(l, p.actor.clone())));
             let owner_hidden = crate::draw::movers::apply_toggles(p.owner_hidden, toggles.map_or(&[][..], |t| t.as_slice()));
-            let why = if !p.auto_activate {
-                Some("not auto-activated")
+            let (active, source) = activation.classify(level, &p.actor, p.auto_activate);
+            let state = if active { "on at start" } else { "off at start" };
+            *sources.entry((source.label(), state)).or_default() += 1;
+            if details {
+                let actions = level.and_then(|l| activation.at_load.get(&(l, p.actor.clone())));
+                detail_lines.push(format!(
+                    "particles placed {} {} ({}): bAutoActivate {}, {state}, {}, load actions {:?}",
+                    p.level,
+                    p.actor,
+                    p.template,
+                    p.auto_activate,
+                    source.label(),
+                    actions
+                ));
+            }
+            if let Some(def) = self.templates.get(&p.template) {
+                let level_name = scene.levels.get(level.unwrap_or(u32::MAX) as usize).map_or(p.level.as_str(), |l| l.name.as_str());
+                play.add(
+                    format!("{level_name}.{}", p.actor),
+                    placed::PlayEntry { template: Arc::clone(def), affine: p.affine, label: p.actor.clone(), system: None, active: false },
+                );
+            }
+            let why = if !active {
+                Some(if p.auto_activate { "turned off at load" } else { "not activated at start" })
             } else if p.hidden_game {
                 Some("component HiddenGame")
             } else if owner_hidden {
@@ -270,7 +308,12 @@ impl PlacedParticles {
                 continue;
             }
             let Some(def) = self.templates.get(&p.template) else { continue };
-            world.spawn(def, p.affine, &p.actor);
+            let index = world.spawn(def, p.affine, &p.actor);
+            let level_name = scene.levels.get(level.unwrap_or(u32::MAX) as usize).map_or(p.level.as_str(), |l| l.name.as_str());
+            if let Some(e) = play.entries.get_mut(&format!("{level_name}.{}", p.actor)).and_then(|v| v.last_mut()) {
+                e.system = Some(index);
+                e.active = true;
+            }
             spawned_templates.insert(p.template.clone());
             *outcomes.entry("spawned").or_default() += 1;
         }
@@ -283,6 +326,10 @@ impl PlacedParticles {
             self.templates.len(),
             outcomes
         ));
+        // Lane V4-MAPFX hook: placed components by activation source and start state.
+        for ((source, state), n) in &sources {
+            lines.push(format!("particles activation: {n} {state}: {source}"));
+        }
         for r in self.refused.iter().take(10) {
             lines.push(format!("particles refused: {r}"));
         }
@@ -352,11 +399,12 @@ impl PlacedParticles {
                     l.alpha
                 ));
             }
+            lines.append(&mut detail_lines);
             for s in &world.systems {
                 lines.push(format!("particles system {} at {:?}: {}", s.template, s.at.origin(), s.label));
             }
         }
-        ParticleLayer { world, looks: self.looks, gpu: None, last: FrameCounts::default(), census: lines }
+        ParticleLayer { world, looks: self.looks, gpu: None, last: FrameCounts::default(), census: lines, play }
     }
 }
 
@@ -369,9 +417,16 @@ pub struct ParticleLayer {
     pub last: FrameCounts,
     /// The load census, one line each.
     pub census: Vec<String>,
+    /// Lane V4-MAPFX hook: the placed emitters play turns on and off (`placed`).
+    pub play: placed::PlayActivation,
 }
 
 impl ParticleLayer {
+    /// Lane V4-MAPFX hook: follows the world's emitter flags (`placed::PlayActivation::hear`).
+    pub fn hear_world(&mut self, flags: &[(String, bool)]) {
+        self.play.hear(flags, &mut self.world);
+    }
+
     /// Uploads the looks' textures and builds the pipelines.
     pub fn attach(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         self.gpu = Some(ParticleGpu::new(device, queue, &mut self.looks));
@@ -401,14 +456,17 @@ impl ParticleLayer {
         let finished = self.world.systems.iter().flat_map(|s| &s.emitters).filter(|e| e.finished()).count();
         format!(
             "{} particles alive, {} drawn; {} systems drawn, {} beyond their MaxDrawDistance; {} particles of emitters \
-             with no drawable look, {} over MaxDrawCount; {} emitters finished (finite loops)",
+             with no drawable look, {} over MaxDrawCount; {} emitters finished (finite loops); placed emitters turned \
+             on {} and off {} by the world (lane V4-MAPFX)",
             c.particles_alive,
             c.particles_drawn,
             c.systems_drawn,
             c.systems_culled,
             c.particles_no_look,
             c.particles_over_max_draw,
-            finished
+            finished,
+            self.play.turned_on,
+            self.play.turned_off
         )
     }
 }

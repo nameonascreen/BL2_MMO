@@ -106,6 +106,10 @@ pub struct Look {
     /// RGB multiplier and the opacity scalar.
     pub colour: [f32; 4],
     pub clip: f32,
+    /// Lane V4-MAPFX: alpha times a round falloff from the quad's centre (the shader's `flags.w`): a host stand-in
+    /// for the mask a stripped graph applies, for a look with no texture or an opaque tiling texture
+    /// (`placed::needs_falloff`). UNVERIFIED.
+    pub falloff: bool,
     /// What it draws from, or why not.
     pub outcome: Result<&'static str, String>,
 }
@@ -119,6 +123,7 @@ impl Look {
             alpha: AlphaFrom::Colour,
             colour: [1.0; 4],
             clip: 0.0,
+            falloff: false,
             outcome: Err(why.to_string()),
         }
     }
@@ -138,6 +143,10 @@ pub struct LookSet {
     pub decoded: Vec<ow_assets::texture::TextureAsset>,
     by_path: DetMap<String, Option<usize>>,
     pub textures_failed: usize,
+    /// Lane V4-MAPFX hook: by emitter material key, the SubUV grid (horizontal, vertical images) of an emitter that
+    /// draws it, for `placed::pick_unnamed`; and the grid of the material being chosen.
+    pub grids: BTreeMap<String, (u32, u32)>,
+    grid: Option<(u32, u32)>,
 }
 
 fn opaque(t: &ow_assets::texture::TextureAsset) -> bool {
@@ -181,6 +190,7 @@ impl LookSet {
             if self.looks.contains_key(key) {
                 continue;
             }
+            self.grid = self.grids.get(key).copied(); // Lane V4-MAPFX hook
             let look = match path {
                 Some(path) => self.one(path, scene, library, decode),
                 None => Look::refused("material not found in the store"),
@@ -307,6 +317,34 @@ impl LookSet {
                 (EmissiveSource::Constant(c) | EmissiveSource::Vector(_, c), None) => {
                     look.colour[..3].copy_from_slice(c);
                     look.outcome = Ok("emissive colour, untextured");
+                }
+                // Lane V4-MAPFX hook: a material with no named colour texture, picked from package evidence
+                // (`placed::pick_unnamed`; UNVERIFIED, counted by rule).
+                _ if let Some(pick) = super::placed::pick_unnamed(
+                    &read.textures.iter().map(|t| (t.parameter.clone().unwrap_or_default(), t.path.clone())).collect::<Vec<_>>(),
+                    library.materials.get(path).map_or(&[][..], |i| i.cooked_textures.as_slice()),
+                    &library.materials.get(path).map_or(Vec::new(), |i| i.expression_classes.clone()),
+                    self.grid,
+                ) =>
+                {
+                    match pick.texture().map(|t| t.to_string()) {
+                        Some(t) => match self.fetch(&t, decode) {
+                            Some(i) => {
+                                look.texture = Some(i);
+                                let has_alpha = self.decoded.get(i).is_some_and(|t| !opaque(t));
+                                if look.mode == Mode::Translucent && !has_alpha {
+                                    look.alpha = AlphaFrom::ColourR;
+                                }
+                                look.falloff = super::placed::needs_falloff(Some(&t), has_alpha);
+                                look.outcome = Ok(pick.label());
+                            }
+                            None => look.outcome = Err("unnamed pick did not decode".into()),
+                        },
+                        None => {
+                            look.falloff = true;
+                            look.outcome = Ok(pick.label());
+                        }
+                    }
                 }
                 _ => {
                     let cooked = library.materials.get(path).map_or(0, |i| i.cooked_textures.len());
@@ -586,11 +624,16 @@ struct VOut {
     @location(1) uv_next: vec2<f32>,
     @location(2) colour: vec4<f32>,
     @location(3) blend: f32,
+    // Lane V4-MAPFX: the corner's place on its quad (0..1), for the falloff.
+    @location(4) quad: vec2<f32>,
 };
 
 @vertex
-fn vs_sprite(v: VIn) -> VOut {
+fn vs_sprite(v: VIn, @builtin(vertex_index) index: u32) -> VOut {
     var out: VOut;
+    // Lane V4-MAPFX: corners are written (0,0), (1,0), (1,1), (0,1) per quad (`build`).
+    let corner = index % 4u;
+    out.quad = vec2<f32>(select(0.0, 1.0, corner == 1u || corner == 2u), select(0.0, 1.0, corner >= 2u));
     out.clip = globals.view_proj * vec4<f32>(v.position, 1.0);
     out.uv = v.uv;
     out.uv_next = v.uv_next;
@@ -610,6 +653,11 @@ fn fs_sprite(in: VOut) -> @location(0) vec4<f32> {
         alpha = t.r;
     } else if (look.flags.z > 0.5) {
         alpha = o.r;
+    }
+    if (look.flags.w > 0.5) {
+        // Lane V4-MAPFX: the round falloff stand-in, over the quad.
+        let r = clamp(1.0 - length(in.quad * 2.0 - vec2<f32>(1.0)), 0.0, 1.0);
+        alpha = alpha * r * r;
     }
     var c = vec4<f32>(t.rgb * look.colour.rgb, alpha) * in.colour;
     c.a = clamp(c.a * look.colour.a, 0.0, 1.0);
@@ -806,7 +854,7 @@ impl ParticleGpu {
                 continue;
             };
             let mut bytes = Vec::with_capacity(32);
-            for v in look.colour.into_iter().chain([look.mode.index(), look.clip, look.alpha.index(), 0.0]) {
+            for v in look.colour.into_iter().chain([look.mode.index(), look.clip, look.alpha.index(), if look.falloff { 1.0 } else { 0.0 }]) {
                 bytes.extend_from_slice(&v.to_le_bytes());
             }
             let buffer = device.create_buffer(&wgpu::BufferDescriptor {

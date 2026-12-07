@@ -115,6 +115,9 @@ pub struct StartVisibility {
     /// Lane V2-STREAMING hook: the map's streamed levels, their start state and what play can change
     /// (`crate::streaming`); it decides [`StartVisibility::hidden_levels`].
     pub streaming: crate::streaming::Streaming,
+    /// Lane V4-MAPFX hook: the load pass's `SeqAct_Toggle` actions and the Kismet that names each placed emitter
+    /// (`crate::particles::placed`).
+    pub particle_activation: crate::particles::placed::Activation,
 }
 
 /// One recorded world-acting op of a load pass.
@@ -173,6 +176,7 @@ pub fn read_start_visibility(cooked: &Path, scene: &Scene) -> StartVisibility {
     let mut named: crate::streaming::Named = DetMap::new();
     let level_actions: Rc<RefCell<Vec<crate::streaming::KismetAction>>> = Rc::default();
     let recorded: Rc<RefCell<Vec<Recorded>>> = Rc::default();
+    let mut particle_scan = crate::particles::placed::LoadScan::default(); // Lane V4-MAPFX hook
     let mut level_packages: DetMap<PackageId, u32> = DetMap::new();
     let (mut sequences, mut unread, mut events, mut errors) = (0usize, 0usize, 0usize, 0usize);
     let mut error_kinds: DetMap<String, usize> = DetMap::new();
@@ -201,6 +205,9 @@ pub fn read_start_visibility(cooked: &Path, scene: &Scene) -> StartVisibility {
             // Lane V2-STREAMING hook: the level ops (visibility and streaming) are counted and recorded there.
             crate::streaming::scan_ops(&k, &cx, &mut named);
             crate::streaming::handle_ops(&mut k, &level_actions);
+            // Lane V4-MAPFX hook: SeqAct_Toggle at load, and the ops that name placed emitters.
+            particle_scan.bind(&mut k);
+            particle_scan.scan(&mut k, &mut cx);
             let sink = Rc::clone(&recorded);
             k.handle(
                 TOGGLE_HIDDEN_CLASS,
@@ -244,6 +251,7 @@ pub fn read_start_visibility(cooked: &Path, scene: &Scene) -> StartVisibility {
                     break;
                 }
             }
+            particle_scan.ran(&k); // Lane V4-MAPFX hook
             errors += k.errors.len();
             for e in &k.errors {
                 // The error's kind: its text after the op's name.
@@ -263,6 +271,9 @@ pub fn read_start_visibility(cooked: &Path, scene: &Scene) -> StartVisibility {
         }
     }
     out.lines.extend(streaming.lines.iter().cloned());
+    // Lane V4-MAPFX hook: the placed emitters' activation, by level index.
+    out.particle_activation = particle_scan.finish(&level_packages);
+    out.lines.extend(out.particle_activation.lines.iter().cloned());
     out.streaming = streaming;
     for r in recorded.iter() {
         if let Recorded::Hidden { package, actor, desc } = r

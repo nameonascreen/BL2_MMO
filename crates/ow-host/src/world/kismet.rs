@@ -1188,6 +1188,26 @@ impl Kismet {
                 self.fire_output(vm, op, 0);
                 Some(true)
             }
+            // Lane V4-MAPFX hook: "Turn On", "Turn Off", "Toggle" on each target, as a toggle track key does (an
+            // emitter's `bCurrentlyActive`, a light's `bEnabled`); the host's particles follow the emitter flag
+            // (`crate::particles::placed`). UNVERIFIED in game.
+            "Engine.SeqAct_Toggle" => {
+                let desc = input_desc();
+                let action = match desc.as_str() {
+                    "turn on" => "ETTA_On",
+                    "turn off" => "ETTA_Off",
+                    "toggle" => "ETTA_Toggle",
+                    _ => "",
+                };
+                let links = self.variable_links(vm, op);
+                for var in linked(&links, "Target") {
+                    let _ = vm.defs.ensure_loaded(&mut vm.space, var);
+                    let Some(Value::Object(Some(actor))) = read(&vm.space, var, "ObjValue") else { continue };
+                    self.apply_toggle(vm, actor, action);
+                }
+                self.fire_output(vm, op, 0);
+                Some(true)
+            }
             // Lane V2-STREAMING hook: the level ops record a request for the drawer (`crate::streaming`); every level
             // is resident, so "Finished" (output 0) fires at once. UNVERIFIED: the game fires it when the load ends.
             "Engine.SeqAct_LevelStreaming" | "Engine.SeqAct_MultiLevelStreaming" | "Engine.SeqAct_LevelVisibility" => {
