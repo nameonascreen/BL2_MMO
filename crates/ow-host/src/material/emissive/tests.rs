@@ -259,6 +259,7 @@ fn centre(device: &wgpu::Device, queue: &wgpu::Queue, source: EmissiveSource, te
         clip: crate::material::DEFAULT_CLIP,
         sky: None,
         tint: [1.0; 3],
+        translucent: Default::default(),
     };
     let plan = DrawPlan {
         meshes: vec![mesh],

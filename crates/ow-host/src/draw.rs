@@ -528,6 +528,8 @@ pub struct MaterialSlot {
     pub sky: Option<SkyInputs>,
     /// Lane V1-PARAMS hook: the diffuse colour multiplier its parameters give (`crate::material::params`).
     pub tint: [f32; 3],
+    /// Lane V1-TRANSLUCENT hook: what a blended slot shows and its opacity (`crate::render::translucent`).
+    pub translucent: crate::render::translucent::SlotTranslucent,
 }
 
 impl MaterialSlot {
@@ -554,6 +556,7 @@ impl MaterialSlot {
             clip: DEFAULT_CLIP,
             sky: None,
             tint: crate::material::params::NO_TINT,
+            translucent: Default::default(),
         };
         if let Some(info) = info {
             slot.blend = info.blend;
@@ -573,6 +576,10 @@ impl MaterialSlot {
                     slot.constant = Some(c);
                 }
             }
+            // Lane V1-TRANSLUCENT hook: a blended slot with no diffuse takes its source's texture.
+            let translucent = crate::render::translucent::SlotTranslucent::of(path, library);
+            translucent.apply(&mut slot);
+            slot.translucent = translucent;
         }
         slot
     }
@@ -1013,6 +1020,10 @@ impl DrawPlan {
                         && m.diffuse.is_empty()
                 }) {
                     stats.blended_skipped += 1;
+                    // Lane V1-TRANSLUCENT hook: counted by slot for the census.
+                    if let Some(s) = index.and_then(|i| slots.get_mut(i as usize)) {
+                        s.translucent.skipped_instances += 1;
+                    }
                     foliage.skipped_section(&placed); // Lane V2-FOLIAGE hook
                     continue;
                 }

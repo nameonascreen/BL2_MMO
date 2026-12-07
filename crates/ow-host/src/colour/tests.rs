@@ -277,6 +277,7 @@ fn drawn(format: wgpu::TextureFormat, diffuse: TextureAsset, vertex_red: Option<
         clip: crate::material::DEFAULT_CLIP,
         sky: None,
         tint: [1.0; 3],
+        translucent: Default::default(),
     };
     let plan = DrawPlan {
         meshes: vec![mesh],

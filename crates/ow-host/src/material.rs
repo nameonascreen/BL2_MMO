@@ -253,6 +253,8 @@ pub struct MaterialLibrary {
     pub params: params::ParamInputs,
     /// Lane V1-EMISSIVE hook: each material's emissive evidence (`crate::material::emissive`).
     pub emissive: emissive::EmissiveInputs,
+    /// Lane V1-TRANSLUCENT hook: each blended material's base inputs (`crate::render::translucent`).
+    pub translucent: crate::render::translucent::TranslucentInputs,
 }
 
 impl MaterialLibrary {
@@ -293,6 +295,8 @@ impl MaterialLibrary {
         library.params = params::ParamInputs::read(defs, space, scene, &library);
         // Lane V1-EMISSIVE hook, after the chains: the base's EmissiveColor input and the chain's vectors.
         library.emissive = emissive::EmissiveInputs::read(defs, space, &library);
+        // Lane V1-TRANSLUCENT hook: the blended bases' DiffuseColor, EmissiveColor, Opacity and OpacityMask inputs.
+        library.translucent = crate::render::translucent::TranslucentInputs::read(defs, space, scene, &library);
         library
     }
 

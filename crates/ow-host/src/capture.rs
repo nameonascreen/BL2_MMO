@@ -608,6 +608,24 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
         "capture emissive: slots by source {:?}; upload: {}",
         plan.emissive.sources, renderer.emissive.upload
     );
+    // Lane V1-TRANSLUCENT hook: the blended materials, what each shows, and what is drawn and skipped.
+    {
+        let mut counts = vec![0usize; plan.slots.len()];
+        for b in &plan.batches {
+            if let Some(n) = b.key.material.and_then(|m| counts.get_mut(m as usize)) {
+                *n += b.instances.len();
+            }
+        }
+        let why = |i: usize| renderer.translucent_skipped.get(i).copied().flatten();
+        for line in crate::render::translucent::census(&library, &plan.slots, &|i| counts.get(i).copied().unwrap_or(0), &why) {
+            println!("capture {line}");
+        }
+        if std::env::var_os("OW_TRANSLUCENT_DETAILS").is_some() {
+            for line in crate::render::translucent::evidence(&scene, &library) {
+                println!("capture {line}");
+            }
+        }
+    }
     pawns.attach(&device, &queue, FORMAT)?; // lane V2-PAWNS
     if let Some(e) = take_errors(&errors).first() {
         return Err(format!("the device reported an error during upload: {e}"));
