@@ -280,7 +280,7 @@ fn centre(device: &wgpu::Device, queue: &wgpu::Queue, source: EmissiveSource, te
         foliage: Default::default(),
     };
     let mut decode = |_: &str| Ok::<_, String>(texture_of(&texel.repeat(16)));
-    let dark = Lighting { sun_direction: [0.0, 0.0, 1.0], sun: [0.0; 3], sky_upper: [0.0; 3], sky_lower: [0.0; 3], exposure: 1.0 };
+    let dark = Lighting { sun_direction: [0.0, 0.0, 1.0], sun: [0.0; 3], sky_upper: [0.0; 3], sky_lower: [0.0; 3], exposure: 1.0, fog: Default::default() }; // Lane V3-FOG
     let mut r = SceneRenderer::new(device, queue, wgpu::TextureFormat::Rgba8Unorm, &plan, dark, &mut decode).unwrap();
     let camera = crate::camera::FlyCamera::at([0.0; 3], Rotator::default());
     let vp = camera.view_projection(32, 32).unwrap();

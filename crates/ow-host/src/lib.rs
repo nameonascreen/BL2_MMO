@@ -22,6 +22,7 @@ pub mod render;
 pub mod camera;
 pub mod material;
 pub mod lighting;
+pub mod fog; // Lane V3-FOG
 pub mod lightmap;
 /// Lane V2-BSPLIGHT: root BSP models' baked lighting.
 pub mod bsp_light;

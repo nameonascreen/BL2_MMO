@@ -216,7 +216,13 @@ fn scene_window(
         library.materials.len(),
         library.textures.len()
     );
-    let lighting = Lighting::from_scene(&lights);
+    let mut lighting = Lighting::from_scene(&lights);
+    // Lane V3-FOG hook: the levels' fog (ow_host::fog), its census printed.
+    let fog = ow_host::fog::SceneFog::read(&mut defs, &mut space, &scene);
+    for line in fog.census() {
+        println!("{line}");
+    }
+    lighting.fog = fog.uniform().0;
     match &lights.sun {
         Some(sun) => println!(
             "sun {}:{}, brightness {}, toward {:?}; sky light {}; exposure {}",
@@ -622,7 +628,13 @@ fn play(
     let read_started = Instant::now();
     let library = MaterialLibrary::read(&mut defs, &mut space, &scene);
     let lights = SceneLights::read(&mut defs, &mut space, &scene);
-    let lighting = Lighting::from_scene(&lights);
+    let mut lighting = Lighting::from_scene(&lights);
+    // Lane V3-FOG hook: the levels' fog (ow_host::fog), its census printed.
+    let fog = ow_host::fog::SceneFog::read(&mut defs, &mut space, &scene);
+    for line in fog.census() {
+        println!("{line}");
+    }
+    lighting.fog = fog.uniform().0;
     let baked = SceneLighting::read(&defs, &scene, lights.sun.as_ref().and_then(|s| s.light_guid));
     println!(
         "materials and lights read in {} ms: {} materials; exposure {}; {} components with baked lighting",

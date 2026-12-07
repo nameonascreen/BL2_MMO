@@ -51,7 +51,8 @@ pub const OUT_VERTEX_BYTES: u64 = 32;
 const PARAMS_BYTES: u64 = 80;
 /// Bytes of the draw uniform: view-projection, sun direction, sun, sky upper, sky lower, exposure, colour.
 /// Lane V1-SPEC hook: and the camera position (`crate::material::specular`).
-const GLOBALS_BYTES: u64 = 176;
+/// Lane V3-FOG hook: then the fog (`crate::fog::FOG_BYTES`), last.
+const GLOBALS_BYTES: u64 = 176 + crate::fog::FOG_BYTES as u64;
 
 const SHADER: &str = r#"
 struct Params {
@@ -100,6 +101,8 @@ struct Globals {
     color: vec4<f32>,
     // Lane V1-SPEC hook: the camera position (crate::material::specular).
     camera: vec4<f32>,
+    // Lane V3-FOG hook (keep last): the height fog (crate::fog).
+    fog: array<vec4<f32>, 12>,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -168,7 +171,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         specular = specular_term(unit, normalize(globals.sun_dir.xyz), normalize(to_eye), globals.sun.rgb, section.spec,
             spec_texel.rgb) * globals.params.x;
     }
-    return colour_output(vec4<f32>(globals.color.rgb * section.tint.rgb * texel.rgb * light + specular, 1.0));
+    // Lane V3-FOG hook: the scene's fog term, opaque (crate::fog).
+    let lit = globals.color.rgb * section.tint.rgb * texel.rgb * light + specular;
+    return colour_output(vec4<f32>(fog_apply(lit, in.world, 0.0), 1.0));
 }
 "#;
 
@@ -368,7 +373,8 @@ impl SkinnedMesh {
         });
         // Lane V2-PAWNS: the colour prelude, so the output is encoded as the scene shader encodes it.
         // Lane V1-SPEC hook: the specular term after the shader.
-        let source = format!("{}\n{SHADER}{}", crate::colour::shader_prelude(format), crate::material::specular::SHADER);
+        let source = format!("{}\n{SHADER}{}", crate::colour::shader_prelude(format), crate::material::specular::SHADER)
+            + crate::fog::SHADER; // Lane V3-FOG hook
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("skin shader"),
             source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -800,6 +806,7 @@ impl SkinnedMesh {
         // Lane V1-SPEC hook: the camera position, solved from the view-projection.
         let eye = crate::material::specular::camera_position(view_proj).unwrap_or([0.0; 3]);
         globals.extend(floats(&[eye[0], eye[1], eye[2], 1.0]));
+        globals.extend(lighting.fog.bytes()); // Lane V3-FOG hook
         queue.write_buffer(&self.globals, 0, &globals);
     }
 
