@@ -78,6 +78,8 @@ pub struct RawLod {
     pub light_map: RawLightMap,
     /// The count of per-vertex override colours that follow, when the flag byte says they do.
     pub override_colors: Option<u32>,
+    /// Lane V1-VCOLOR hook: those colours, 4 bytes each as stored (`crate::draw::vertex_colour`).
+    pub override_data: Vec<[u8; 4]>,
 }
 
 /// A bounds-checked little-endian cursor over a tail.
@@ -226,6 +228,7 @@ pub fn parse_lods(tail: &[u8], tail_at: usize) -> Result<Vec<RawLod>, String> {
             }
             k => return Err(format!("light map type {k}")),
         };
+        let mut override_data = Vec::new(); // Lane V1-VCOLOR hook
         let override_colors = match c.take(1)?[0] {
             0 => None,
             1 => {
@@ -238,7 +241,11 @@ pub fn parse_lods(tail: &[u8], tail_at: usize) -> Result<Vec<RawLod>, String> {
                         "an override colour stream {stride} {n} {element} {count}"
                     ));
                 }
-                c.take(count * 4)?;
+                override_data = c
+                    .take(count * 4)?
+                    .chunks_exact(4)
+                    .map(|b| [b[0], b[1], b[2], b[3]])
+                    .collect();
                 Some(u32::try_from(count).map_err(|_| "a colour count past u32")?)
             }
             b => return Err(format!("an override colour flag {b}")),
@@ -248,6 +255,7 @@ pub fn parse_lods(tail: &[u8], tail_at: usize) -> Result<Vec<RawLod>, String> {
             shadow_vertex_buffers,
             light_map,
             override_colors,
+            override_data,
         });
     }
     if c.at != tail.len() {
@@ -295,6 +303,8 @@ pub struct ShadowMap {
 pub struct ComponentLight {
     pub light_map: Option<LightMap>,
     pub shadow: Option<ShadowMap>,
+    /// Lane V1-VCOLOR hook: LOD 0's per-vertex override colours, 4 bytes each as stored (`crate::draw::vertex_colour`).
+    pub override_colours: Option<Vec<[u8; 4]>>,
 }
 
 /// What [`SceneLighting::read`] counted.
@@ -316,7 +326,7 @@ pub struct LightingCensus {
     /// A component's second (or later) shadow map of the dominant light: not used, the first one is (none on
     /// Sanctuary; review r1 of PR #365).
     pub second_sun_shadow_maps: usize,
-    /// Components whose LOD carries per-vertex override colours (counted, not read).
+    /// Components whose LOD 0 carries per-vertex override colours (kept in [`ComponentLight::override_colours`]).
     pub override_colors: usize,
     /// Decoded meshes whose tags did not read, or whose `LightMapCoordinateIndex` is negative: no light-map UV set
     /// is known for them, so their components' light maps are not applied (first reasons in `errors`).
@@ -523,7 +533,9 @@ impl SceneLighting {
                     .unwrap_or(true),
             });
         }
-        Ok(ComponentLight { light_map, shadow })
+        // Lane V1-VCOLOR hook.
+        let override_colours = lod.override_colors.map(|_| lod.override_data.clone());
+        Ok(ComponentLight { light_map, shadow, override_colours })
     }
 
     /// The key of export `index` of `pkg`, which must be of class `class`; recorded with its holder.

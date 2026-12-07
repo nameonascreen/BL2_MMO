@@ -620,6 +620,7 @@ fn baked_lighting_goes_to_each_instance_and_splits_the_batches() {
                 uv_bias: [0.0, 0.5],
                 shadow_factor: false,
             }),
+            override_colours: None,
         },
     );
     let vertex = |n| ComponentLight {
@@ -628,6 +629,7 @@ fn baked_lighting_goes_to_each_instance_and_splits_the_batches() {
             scales: [[2.0; 3], [3.0; 3], [0.0; 3]],
         }),
         shadow: None,
+        override_colours: None,
     };
     l.components.insert(key(2), vertex(3));
     l.components.insert(key(3), vertex(2));

@@ -105,6 +105,8 @@ fn a_vertex_light_map_checks_its_bulk_offsets_and_override_colours() {
     let lods = parse_lods(&t.bytes, t.at).unwrap();
     assert_eq!(lods[0].shadow_vertex_buffers, vec![9]);
     assert_eq!(lods[0].override_colors, Some(2));
+    // Lane V1-VCOLOR: the colours are kept as stored (-1 and -2 as little-endian words).
+    assert_eq!(lods[0].override_data, vec![[0xFF; 4], [0xFE, 0xFF, 0xFF, 0xFF]]);
     match &lods[0].light_map {
         RawLightMap::Vertex {
             owner,
