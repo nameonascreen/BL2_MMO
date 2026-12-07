@@ -957,6 +957,8 @@ fn a_bsp_mesh_reverses_each_fan_triangle() {
         base: [0.0, 0.0, 0.0],
         texture_u: [1.0, 0.0, 0.0],
         texture_v: [0.0, 1.0, 0.0],
+        lightmap_uvs: vec![],  // Lane V2-BSPLIGHT
+        component: [0, 0],
     };
     let model = ow_assets::bsp::BspModel {
         polygons: vec![polygon.clone(), polygon],

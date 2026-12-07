@@ -367,6 +367,8 @@ pub struct SceneLighting {
     pub errors: Vec<String>,
     /// Lane V2-TERRAINLIGHT hook: the terrain components' light maps and shadow maps (`crate::terrain::light`).
     pub terrains: crate::terrain::light::TerrainLighting,
+    /// Lane V2-BSPLIGHT hook: the root BSP models' lighting (`crate::bsp_light`).
+    pub bsp: crate::bsp_light::BspLighting,
 }
 
 /// How many refusal reasons [`SceneLighting::errors`] keeps.
@@ -435,6 +437,8 @@ impl SceneLighting {
         // Lane V2-TERRAINLIGHT hook: the terrains' components, their atlases recorded with the rest.
         let terrains = crate::terrain::light::TerrainLighting::read(defs, scene, sun_guid, &mut out);
         out.terrains = terrains;
+        // Lane V2-BSPLIGHT hook: the BSP models' components, their textures registered with the static meshes'.
+        out.bsp = crate::bsp_light::BspLighting::read(defs, scene, sun_guid, &mut out);
         out
     }
 
@@ -623,7 +627,8 @@ impl SceneLighting {
 }
 
 /// The class name of export `index` (an export of a class the file imports or exports).
-fn class_of(pkg: &Package, index: i32) -> Result<String, String> {
+/// (Lane V2-BSPLIGHT hook: crate-visible.)
+pub(crate) fn class_of(pkg: &Package, index: i32) -> Result<String, String> {
     if index <= 0 {
         return Err(format!("reference {index} is not an export"));
     }
@@ -666,7 +671,8 @@ fn float_of(entries: &[PropEntry], name: &str) -> Option<f32> {
 }
 
 /// A `Vector2D` struct property's (X, Y).
-fn vector2_of(entries: &[PropEntry], name: &str) -> Option<[f32; 2]> {
+/// (Lane V2-BSPLIGHT hook: crate-visible.)
+pub(crate) fn vector2_of(entries: &[PropEntry], name: &str) -> Option<[f32; 2]> {
     let f = struct_fields(entries, name)?;
     Some([float_of(f, "X")?, float_of(f, "Y")?])
 }

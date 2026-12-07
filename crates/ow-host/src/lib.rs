@@ -23,6 +23,8 @@ pub mod camera;
 pub mod material;
 pub mod lighting;
 pub mod lightmap;
+/// Lane V2-BSPLIGHT: root BSP models' baked lighting.
+pub mod bsp_light;
 pub mod colour;
 // Lane V5-OUTLINE: post-process passes (BL2's ink outlines).
 pub mod post;

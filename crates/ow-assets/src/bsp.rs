@@ -1,6 +1,7 @@
 //! Owner: BL2_MMO fork. A level's root BSP `Engine.Model`: its convex polygons, for the host's collision and drawing. A
 //! port of `tools/bsp_decode.py` `read_arrays`, `decode_model` and `polygon_triangles`, with the tool's checks. No
-//! BSP solver, no light maps, no `ModelComponent` membership (the tool's `decode_component`) are read here.
+//! BSP solver is read here; `ModelComponent` membership and light maps are read by `ow-host`'s `bsp_light` (lane
+//! V2-BSPLIGHT).
 //!
 //! AI-assisted (Claude Code). Decision: `docs/decisions/2026-12/2026-12-05-12-*`.
 //!
@@ -21,6 +22,11 @@
 //! its plane, every point within 0.02 of the node plane. It becomes a triangle fan from its first point, leaving out
 //! zero-area triangles. Anything else refuses the whole model. The surface's int 0 is kept as the material reference,
 //! and ints 2, 4 and 5 as the texture base point and axes (each must index its pool, as the tool checks).
+//!
+//! Lane V2-BSPLIGHT hook: each polygon vertex's light-map UV, read as the first float pair after a vertex record's
+//! two ints (a pair with a non-finite value leaves the polygon's list empty; the geometry is read as before), and the
+//! node's int 3 (the tool's `n[7]`, counting the plane's four floats) as its component ordinal (low 16 bits) and position in that component (high 16 bits), the back
+//! references `tools/bsp_decode.py` checks. Both are fits checked by `ow-host`'s `bsp_light` oracles: **UNVERIFIED**.
 
 use std::fmt;
 
@@ -50,6 +56,10 @@ pub struct Polygon {
     pub base: [f64; 3],
     pub texture_u: [f64; 3],
     pub texture_v: [f64; 3],
+    /// Lane V2-BSPLIGHT hook: each point's light-map UV (empty where a value was not finite); module notes.
+    pub lightmap_uvs: Vec<[f64; 2]>,
+    /// Lane V2-BSPLIGHT hook: the node's component ordinal and position in it (node int 3); module notes.
+    pub component: [u16; 2],
 }
 
 /// A root model's polygons, by node.
@@ -215,10 +225,14 @@ pub fn read_root_model(package: &Package, index: i32) -> Result<BspModel, BspErr
     }
     let n = count(&mut r, 24, true)?;
     let mut vertex_points = Vec::with_capacity(n);
+    let mut vertex_uvs = Vec::with_capacity(n); // Lane V2-BSPLIGHT hook
     for _ in 0..n {
         let point = r.i32()?;
-        r.take(20)?;
+        r.take(4)?;
+        let uv = [f32::from_bits(r.u32()?), f32::from_bits(r.u32()?)];
+        r.take(8)?;
         vertex_points.push(point);
+        vertex_uvs.push(uv.iter().all(|v| v.is_finite()).then(|| [f64::from(uv[0]), f64::from(uv[1])]));
     }
     let mut polygons = Vec::with_capacity(nodes.len());
     for (plane, ints) in &nodes {
@@ -259,7 +273,20 @@ pub fn read_root_model(package: &Package, index: i32) -> Result<BspModel, BspErr
         let (Some(base), Some(texture_u), Some(texture_v)) = (point_at(s_ints[2]), vector_at(s_ints[4]), vector_at(s_ints[5])) else {
             return Err(BspError::Bad("an invalid surface texture reference"));
         };
-        polygons.push(Polygon { points: polygon, plane: *plane, triangles, material: s_ints[0], base, texture_u, texture_v });
+        // Lane V2-BSPLIGHT hook: the light-map UVs and the component back references.
+        let lightmap_uvs = vertex_uvs[first..first + n].iter().copied().collect::<Option<Vec<_>>>().unwrap_or_default();
+        let component = [(ints[3] & 0xffff) as u16, ((ints[3] >> 16) & 0xffff) as u16];
+        polygons.push(Polygon {
+            points: polygon,
+            plane: *plane,
+            triangles,
+            material: s_ints[0],
+            base,
+            texture_u,
+            texture_v,
+            lightmap_uvs,
+            component,
+        });
     }
     Ok(BspModel { polygons, material_paths: Vec::new() })
 }

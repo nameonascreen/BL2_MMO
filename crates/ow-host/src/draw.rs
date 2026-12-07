@@ -492,6 +492,8 @@ pub struct PlanStats {
     /// Drawn placements whose shadow map was not applied because the mesh lacks the light-map UV set (review r1 of
     /// PR #365).
     pub shadow_no_uvs: usize,
+    /// Lane V2-BSPLIGHT hook: what BSP sections were drawn with (`crate::bsp_light`).
+    pub bsp_light: crate::bsp_light::BspDrawStats,
 }
 
 impl PlanStats {
@@ -701,48 +703,9 @@ pub const BSP_TEXEL_SCALE: f64 = 128.0;
 /// per distinct material path (`BspModel::material_paths`, `None` for a polygon without one), in first-use order; the
 /// second value is each section's material path. `None` for a model with no triangle or too many vertices.
 pub fn bsp_mesh(path: &str, model: &ow_assets::bsp::BspModel) -> Option<(MeshData, Vec<Option<String>>)> {
-    let mut vertices = Vec::new();
-    let mut by_material: Vec<(Option<String>, Vec<u32>)> = Vec::new();
-    for (k, polygon) in model.polygons.iter().enumerate() {
-        let base = u32::try_from(vertices.len()).ok()?;
-        let normal = [polygon.plane[0] as f32, polygon.plane[1] as f32, polygon.plane[2] as f32];
-        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-        for p in &polygon.points {
-            let d = [p[0] - polygon.base[0], p[1] - polygon.base[1], p[2] - polygon.base[2]];
-            let uv = [(dot(d, polygon.texture_u) / BSP_TEXEL_SCALE) as f32, (dot(d, polygon.texture_v) / BSP_TEXEL_SCALE) as f32];
-            vertices.push(Vertex { position: [p[0] as f32, p[1] as f32, p[2] as f32], normal, uv, lightmap_uv: uv });
-        }
-        let material = model.material_paths.get(k).cloned().flatten();
-        let slot = match by_material.iter().position(|(m, _)| *m == material) {
-            Some(i) => i,
-            None => {
-                by_material.push((material, Vec::new()));
-                by_material.len() - 1
-            }
-        };
-        for t in &polygon.triangles {
-            for &i in [t[0], t[2], t[1]].iter() {
-                by_material[slot].1.push(base + u32::try_from(i).ok()?);
-            }
-        }
-    }
-    let mut indices = Vec::new();
-    let mut sections = Vec::new();
-    let mut materials = Vec::new();
-    for (m, list) in by_material {
-        if list.is_empty() {
-            continue;
-        }
-        let first = u32::try_from(indices.len()).ok()?;
-        let count = u32::try_from(list.len()).ok()?;
-        indices.extend(list);
-        sections.push(SectionRange { first_index: first, index_count: count });
-        materials.push(m);
-    }
-    if indices.is_empty() {
-        return None;
-    }
-    Some((MeshData { path: path.to_string(), vertices, indices, sections, lightmap_uvs: false }, materials))
+    // Lane V2-BSPLIGHT hook: built by crate::bsp_light::mesh, which also groups by element when lit.
+    let (mesh, keys) = crate::bsp_light::mesh(path, model, None)?;
+    Some((mesh, keys.into_iter().map(|(m, _)| m).collect()))
 }
 
 /// The world transform of a placement pose (module documentation), or `None` where the boundary refuses it.
@@ -1133,14 +1096,48 @@ impl DrawPlan {
             stats.instances += 1;
         }
         // BSP (BL2_MMO fork, decisions 2026-12-05-12 and -16): each root model is one mesh in world space, one section
-        // per material with UVs from the surfaces' texture axes, two-sided. Light maps are not applied.
+        // per material with UVs from the surfaces' texture axes, two-sided. Lane V2-BSPLIGHT hook: with the model's
+        // lighting, one section per (material, element), lit by the element's light map and shadow map.
         for (key, model) in scene.bsp.iter() {
             let Ok(model) = model else { continue };
-            let Some((data, materials)) = bsp_mesh(&format!("BSP {}:{}", key.level, key.export), model) else { continue };
+            let model_light = lighting.and_then(|l| l.bsp.models.get(key));
+            let Some((data, materials)) =
+                crate::bsp_light::mesh(&format!("BSP {}:{}", key.level, key.export), model, model_light)
+            else {
+                continue;
+            };
             meshes.push(data);
             let mesh_id = u32::try_from(meshes.len() - 1).unwrap_or(u32::MAX);
             let Some(identity) = frame::Placement::default().affine() else { continue };
-            for (section, path) in materials.iter().enumerate() {
+            for (section, (path, element)) in materials.iter().enumerate() {
+                // Lane V2-BSPLIGHT hook: the element's lighting slot, shared as the static meshes' are.
+                let mut instance = Instance::new(&identity);
+                let lit = match (model_light, element) {
+                    (Some(l), Some(e)) => l.elements.get(*e as usize).and_then(crate::bsp_light::element_slot),
+                    _ => None,
+                };
+                let bl = &mut stats.bsp_light;
+                let lighting_id = match lit {
+                    Some((light, slot)) => {
+                        bl.lit += usize::from(light.mode == LightMode::Texture);
+                        bl.shadowed += usize::from(light.shadow != ShadowMode::None);
+                        instance.light = light;
+                        let id = (slot.textures[0].clone(), slot.textures[1].clone(), slot.shadow.clone());
+                        Some(*lighting_ids.entry(id).or_insert_with(|| {
+                            lightings.push(slot);
+                            u32::try_from(lightings.len() - 1).unwrap_or(u32::MAX)
+                        }))
+                    }
+                    None => {
+                        bl.unlit += 1;
+                        match (model_light, element) {
+                            (None, _) => bl.no_model_light += 1,
+                            (Some(_), None) => bl.uncovered += 1,
+                            (Some(_), Some(_)) => bl.element_unlit += 1,
+                        }
+                        None
+                    }
+                };
                 let material = path.as_ref().and_then(|path| {
                     let sm = scene.materials.get(path.as_str())?;
                     Some(*slot_ids.entry(path.clone()).or_insert_with(|| {
@@ -1152,11 +1149,11 @@ impl DrawPlan {
                     mesh: mesh_id,
                     section: u32::try_from(section).unwrap_or(u32::MAX),
                     material,
-                    lighting: None,
+                    lighting: lighting_id,
                     two_sided: true,
                     mirrored: false,
                 };
-                batches.entry(batch).or_default().push(Instance::new(&identity));
+                batches.entry(batch).or_default().push(instance);
                 stats.instances += 1;
             }
             stats.bsp_meshes += 1;
