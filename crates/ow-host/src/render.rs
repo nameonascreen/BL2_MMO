@@ -766,6 +766,9 @@ pub struct SceneRenderer {
     /// Lane V4-PSYSSIM hook: the live particles and their sprites (`crate::particles`), drawn after the blended
     /// meshes; the caller installs and steps them.
     pub particles: Option<crate::particles::ParticleLayer>,
+    /// Lane V1-ANIM hook: the animated material parameters and the slots' uniform buffers they write each frame
+    /// (`crate::material::animated`).
+    pub animated: crate::material::animated::AnimatedGpu,
 }
 
 /// Texture views by object path, each decoded once in its own colour space (`crate::colour`, lane V0-COLOUR), with
@@ -1046,6 +1049,8 @@ impl SceneRenderer {
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
+        // Lane V1-ANIM hook: every material uniform buffer `group` makes, kept for the per-frame animated writes.
+        let anim_buffers: std::cell::RefCell<Vec<wgpu::Buffer>> = std::cell::RefCell::new(Vec::new());
         // Lane V1-NORMAL hook: `normal` is the slot's normal map (binding 5).
         // Lane V1-EMISSIVE hook: `emissive` is the slot's emissive texture (binding 6).
         let group = |colour: &wgpu::TextureView,
@@ -1059,8 +1064,10 @@ impl SceneRenderer {
             let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("material"),
                 contents: params,
-                usage: wgpu::BufferUsages::UNIFORM,
+                // Lane V1-ANIM hook: COPY_DST for the animated writes (crate::material::animated).
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             });
+            anim_buffers.borrow_mut().push(buffer.clone()); // Lane V1-ANIM hook
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("material"),
                 layout: &material_layout,
@@ -1171,6 +1178,7 @@ impl SceneRenderer {
             [&white, &white], // Lane V1-MASTERS hook
             &material_bytes(None, Pass::Opaque),
         );
+        anim_buffers.borrow_mut().clear(); // Lane V1-ANIM hook: the default group is not a slot
         let mut uploaded: Uploaded = DetMap::new();
         let mut staged = 0u64;
         // Decodes and uploads `path` once, in the colour space its package gives it (crate::colour); `None` when it
@@ -1329,6 +1337,8 @@ impl SceneRenderer {
             }
         }
         upload.slots = material_groups.len();
+        // Lane V1-ANIM hook: the slots' uniform buffers, aligned with `material_groups`.
+        let anim_buffers = anim_buffers.into_inner();
 
         // Lighting (lane H9): one group per lighting slot, the atlases in their packages' space (lane V0-COLOUR:
         // light maps sRGB, shadow maps linear on Sanctuary); a per-vertex slot's samples in a
@@ -1599,6 +1609,7 @@ impl SceneRenderer {
             specular, // Lane V1-SPEC hook
             vertex_colour: colour_upload, // Lane V1-VCOLOR hook
             particles: None, // Lane V4-PSYSSIM hook
+            animated: crate::material::animated::AnimatedGpu::new(plan.animated.clone(), anim_buffers), // Lane V1-ANIM hook
         })
     }
 
@@ -1734,6 +1745,9 @@ impl SceneRenderer {
         world: &mut dyn FnMut(&mut wgpu::RenderPass<'_>),
     ) {
         queue.write_buffer(&self.globals, 0, &globals_bytes(view_proj, &self.lighting, self.time as f32, eye));
+        // Lane V1-ANIM hook: the animated material parameters at this frame's clock, into the slots' uniforms.
+        let emissive = &self.emissive;
+        self.animated.write(queue, self.time, &|slot| emissive.slot(slot).1);
         // Lane V2-CULL hook (lane V2-FOLIAGE's foliage cull, generalised): a placement beyond its draw distance from
         // `eye` is hidden, and each other one shows the LOD its screen size picks.
         if let Some(buffer) = &self.instances {

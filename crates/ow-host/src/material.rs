@@ -60,6 +60,8 @@ pub mod emissive;
 pub mod specular;
 // Lane V1-MASTERS hook: per-master rules (crate::material::masters).
 pub mod masters;
+// Lane V1-ANIM hook: animated materials (crate::material::animated).
+pub mod animated;
 
 use crate::draw::{Channel, channel_for_parameter, diffuse_candidates};
 use crate::scene::{
@@ -269,6 +271,8 @@ pub struct MaterialLibrary {
     pub cull: crate::draw::cull::CullInputs,
     /// Lane V1-MASTERS hook: each chain's master, drawn permutation and rule (`crate::material::masters`).
     pub masters: masters::MasterInputs,
+    /// Lane V1-ANIM hook: each driven material's parameters over time (`crate::material::animated`).
+    pub animated: animated::AnimatedInputs,
 }
 
 impl MaterialLibrary {
@@ -319,6 +323,8 @@ impl MaterialLibrary {
         library.translucent = crate::render::translucent::TranslucentInputs::read(defs, space, scene, &library);
         // Lane V2-SKY hook: each sky dome's look from its base's flags (crate::sky).
         crate::sky::apply(defs, space, &mut library);
+        // Lane V1-ANIM hook, last: Matinee tracks, time-varying instances and the motion census over the chains.
+        library.animated = animated::AnimatedInputs::read(defs, space, scene, &library);
         library
     }
 

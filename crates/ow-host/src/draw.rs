@@ -649,6 +649,8 @@ pub struct DrawPlan {
     pub normals: crate::material::normal::PlanNormals,
     /// Lane V1-EMISSIVE hook: each slot's emissive source (`crate::material::emissive`).
     pub emissive: crate::material::emissive::PlanEmissive,
+    /// Lane V1-ANIM hook: each slot's animated parameters and the uniform fields they write.
+    pub animated: crate::material::animated::PlanAnimated,
     /// Lane V2-MOVERS hook: the start visibility's counts and the movers kept for animation ([`movers`]).
     pub movers: movers::PlanMovers,
     /// Lane V2-FOLIAGE hook: foliage cull entries, wind by slot and counts (`crate::foliage`).
@@ -1222,6 +1224,8 @@ impl DrawPlan {
         stats.masters_normal_gated = crate::material::masters::gate_normals(scene, library, &slots, &mut normals);
         // Lane V1-EMISSIVE hook: emissive sources by slot.
         let emissive = crate::material::emissive::PlanEmissive::build(scene, library, &slots);
+        // Lane V1-ANIM hook: after the emissive sources, whose colours a driver may scale.
+        let animated = crate::material::animated::PlanAnimated::build(library, &slots, &emissive);
         foliage.finish(foliage_inputs, &slots); // Lane V2-FOLIAGE hook
         // Lane V1-VCOLOR hook: mesh colours and vertex paint by slot.
         let vertex_colour = vertex_colour::PlanColours::build(scene, library, &slots, &meshes, colour_stats);
@@ -1231,6 +1235,7 @@ impl DrawPlan {
             foliage,
             normals,
             emissive,
+            animated, // Lane V1-ANIM hook
             meshes,
             slots,
             lightings,
