@@ -113,7 +113,8 @@ pub fn parameter_priority(name: &str) -> i32 {
 }
 
 /// A placeholder texture the tool never prefers over a real one (`prepare_level.py`, `'common_textures.stub.'`).
-fn is_stub(texture: &str) -> bool {
+// Lane V1-MASTERS hook: pub(crate), for the permutation gate's census.
+pub(crate) fn is_stub(texture: &str) -> bool {
     texture.to_lowercase().contains("common_textures.stub.")
 }
 
@@ -497,6 +498,9 @@ pub struct PlanStats {
     pub shadow_no_uvs: usize,
     /// Lane V2-BSPLIGHT hook: what BSP sections were drawn with (`crate::bsp_light`).
     pub bsp_light: crate::bsp_light::BspDrawStats,
+    /// Lane V1-MASTERS hook: slots whose normal map the drawn permutation does not sample (`crate::material::masters`).
+    /// (dropped, of which not stubs).
+    pub masters_normal_gated: (usize, usize),
 }
 
 impl PlanStats {
@@ -539,6 +543,8 @@ pub struct MaterialSlot {
     pub specular: crate::material::specular::SlotSpecular,
     /// Lane V1-TRANSLUCENT hook: what a blended slot shows and its opacity (`crate::render::translucent`).
     pub translucent: crate::render::translucent::SlotTranslucent,
+    /// Lane V1-MASTERS hook: the per-master rule and the diffuse's coordinate scale (`crate::material::masters`).
+    pub master: crate::material::masters::SlotMaster,
 }
 
 impl MaterialSlot {
@@ -567,6 +573,7 @@ impl MaterialSlot {
             tint: crate::material::params::NO_TINT,
             specular: Default::default(), // Lane V1-SPEC hook
             translucent: Default::default(),
+            master: Default::default(), // Lane V1-MASTERS hook
         };
         if let Some(info) = info {
             slot.blend = info.blend;
@@ -596,6 +603,11 @@ impl MaterialSlot {
             let translucent = crate::render::translucent::SlotTranslucent::of(path, library);
             translucent.apply(&mut slot);
             slot.translucent = translucent;
+            // Lane V1-MASTERS hook: the rule table, once the diffuse candidates are final.
+            if let Some(l) = library {
+                let best = pick_from(&slot.diffuse, &|_| true).map(|c| c.path.clone());
+                slot.master = crate::material::masters::SlotMaster::of(path, material, l, best.as_deref());
+            }
         }
         slot
     }
@@ -1205,7 +1217,9 @@ impl DrawPlan {
             stats.bsp_meshes += 1;
         }
         // Lane V1-NORMAL hook: tangents by mesh and normal maps by slot.
-        let normals = crate::material::normal::PlanNormals::build(scene, library, &slots, &meshes);
+        let mut normals = crate::material::normal::PlanNormals::build(scene, library, &slots, &meshes);
+        // Lane V1-MASTERS hook: a normal map the drawn permutation does not sample is not drawn.
+        stats.masters_normal_gated = crate::material::masters::gate_normals(scene, library, &slots, &mut normals);
         // Lane V1-EMISSIVE hook: emissive sources by slot.
         let emissive = crate::material::emissive::PlanEmissive::build(scene, library, &slots);
         foliage.finish(foliage_inputs, &slots); // Lane V2-FOLIAGE hook

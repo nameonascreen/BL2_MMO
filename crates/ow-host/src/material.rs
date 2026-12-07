@@ -58,6 +58,8 @@ pub mod params;
 pub mod emissive;
 // Lane V1-SPEC hook: specular highlights (crate::material::specular).
 pub mod specular;
+// Lane V1-MASTERS hook: per-master rules (crate::material::masters).
+pub mod masters;
 
 use crate::draw::{Channel, channel_for_parameter, diffuse_candidates};
 use crate::scene::{
@@ -265,6 +267,8 @@ pub struct MaterialLibrary {
     pub translucent: crate::render::translucent::TranslucentInputs,
     /// Lane V2-CULL hook: draw distance tags, cull distance volumes and mesh LOD tags (`crate::draw::cull`).
     pub cull: crate::draw::cull::CullInputs,
+    /// Lane V1-MASTERS hook: each chain's master, drawn permutation and rule (`crate::material::masters`).
+    pub masters: masters::MasterInputs,
 }
 
 impl MaterialLibrary {
@@ -305,6 +309,8 @@ impl MaterialLibrary {
         library.foliage = crate::foliage::FoliageInputs::read(defs, space, scene, &library);
         // Lane V1-PARAMS hook: it reads the chains read above.
         library.params = params::ParamInputs::read(defs, space, scene, &library);
+        // Lane V1-MASTERS hook: after the parameters, whose switches and vectors it reads.
+        library.masters = masters::MasterInputs::read(defs, space, &library);
         // Lane V1-EMISSIVE hook, after the chains: the base's EmissiveColor input and the chain's vectors.
         library.emissive = emissive::EmissiveInputs::read(defs, space, &library);
         // Lane V1-SPEC hook: after the parameters, which it reads.
