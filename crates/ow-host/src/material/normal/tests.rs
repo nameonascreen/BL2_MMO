@@ -223,6 +223,7 @@ fn lit_red(device: &wgpu::Device, queue: &wgpu::Queue, normal_x: Option<f32>) ->
         outline: Default::default(),
         terrain_layers: Default::default(),
         normals,
+        emissive: Default::default(), // lane V1-EMISSIVE
         movers: Default::default(), // Lane V2-MOVERS
         foliage: Default::default(), // Lane V2-FOLIAGE
     };

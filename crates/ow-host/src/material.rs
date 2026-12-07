@@ -54,6 +54,8 @@ use ow_package::PackageId;
 pub mod normal;
 // Lane V1-PARAMS hook: instance scalar and vector parameters and the diffuse tint (crate::material::params).
 pub mod params;
+// Lane V1-EMISSIVE hook: emissive sources (crate::material::emissive).
+pub mod emissive;
 
 use crate::draw::{Channel, channel_for_parameter, diffuse_candidates};
 use crate::scene::{
@@ -249,6 +251,8 @@ pub struct MaterialLibrary {
     pub foliage: crate::foliage::FoliageInputs,
     /// Lane V1-PARAMS hook: each chain's vector parameters and diffuse tint (`crate::material::params`).
     pub params: params::ParamInputs,
+    /// Lane V1-EMISSIVE hook: each material's emissive evidence (`crate::material::emissive`).
+    pub emissive: emissive::EmissiveInputs,
 }
 
 impl MaterialLibrary {
@@ -287,6 +291,8 @@ impl MaterialLibrary {
         library.foliage = crate::foliage::FoliageInputs::read(defs, space, scene, &library);
         // Lane V1-PARAMS hook: it reads the chains read above.
         library.params = params::ParamInputs::read(defs, space, scene, &library);
+        // Lane V1-EMISSIVE hook, after the chains: the base's EmissiveColor input and the chain's vectors.
+        library.emissive = emissive::EmissiveInputs::read(defs, space, &library);
         library
     }
 

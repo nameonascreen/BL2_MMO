@@ -147,6 +147,9 @@ struct Material {
     wind_dir: vec4<f32>,
     // Lane V1-PARAMS hook: rgb, the diffuse tint its parameters give (crate::material::params); w 1.
     tint: vec4<f32>,
+    // Lane V1-EMISSIVE hook: (colour, mode) and the channel weights (crate::material::emissive).
+    emissive: vec4<f32>,
+    emissive_channel: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -158,6 +161,8 @@ struct Material {
 @group(1) @binding(4) var strip_sampler: sampler;
 // Lane V1-NORMAL hook: the slot's normal map, linear (crate::material::normal); its form is material.flags.z.
 @group(1) @binding(5) var normal_map: texture_2d<f32>;
+// Lane V1-EMISSIVE hook: the slot's emissive texture, in its package's colour space (crate::material::emissive).
+@group(1) @binding(6) var emissive_map: texture_2d<f32>;
 @group(2) @binding(0) var light_map_0: texture_2d<f32>;
 @group(2) @binding(1) var light_map_1: texture_2d<f32>;
 @group(2) @binding(2) var shadow_map: texture_2d<f32>;
@@ -244,6 +249,8 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let shadow_texel = textureSample(shadow_map, light_sampler, in.light_uv * in.l1.xy + in.l1.zw).r;
     // Lane V1-NORMAL hook.
     let normal_texel = textureSample(normal_map, colour_sampler, in.uv);
+    // Lane V1-EMISSIVE hook.
+    let emissive_texel = textureSample(emissive_map, colour_sampler, in.uv);
     if (material.flags.x > 0.5) {
         // The sky record's formula (NATIVE_SKY_APPROXIMATION.md): the strip at the time-of-day column and the dome's
         // V, the clouds' colour from the strip's horizon row, mixed by the cloud texture's R times the cap opacity.
@@ -286,7 +293,8 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         }
         light = (indirect + sun * visible) * globals.params.x;
     }
-    let rgb = base.rgb * light;
+    // Lane V1-EMISSIVE hook: the emissive term after lighting, so light and shadow maps do not dim it.
+    let rgb = base.rgb * light + emissive_term(emissive_texel, material.emissive, material.emissive_channel);
     // Lane V0-COLOUR hook: colour_output encodes for a plain target (crate::colour).
     if (material.params.w > 0.5 && material.params.w < 1.5) {
         return colour_output(vec4<f32>(rgb, base.a));
@@ -548,8 +556,12 @@ impl Pass {
 }
 
 /// Bytes of one material uniform: colour, parameters, sky inputs, flags, and (lane V2-FOLIAGE) the wind's two vec4s.
-/// Lane V1-PARAMS hook: and the parameters' tint `vec4` (`crate::material::params`).
-const MATERIAL_BYTES: u64 = 64 + crate::foliage::WIND_BYTES as u64 + crate::material::params::TINT_BYTES as u64;
+/// Lane V1-PARAMS hook: and the parameters' tint `vec4` (`crate::material::params`); Lane V1-EMISSIVE hook: plus
+/// the emissive's two vec4s after it.
+const MATERIAL_BYTES: u64 = 64
+    + crate::foliage::WIND_BYTES as u64
+    + crate::material::params::TINT_BYTES as u64
+    + crate::material::emissive::EMISSIVE_BYTES as u64;
 
 /// A slot's uniform (the shader's `Material`).
 fn material_bytes(slot: Option<&MaterialSlot>, pass: Pass) -> Vec<u8> {
@@ -630,6 +642,8 @@ pub struct SceneRenderer {
     pub terrain_layers: crate::terrain::layers::TerrainLayersGpu,
     /// Lane V1-NORMAL hook: normal maps by slot and tangent buffers by mesh (crate::material::normal).
     pub normals: crate::material::normal::NormalMaps,
+    /// Lane V1-EMISSIVE hook: emissive textures and uniform values by slot (crate::material::emissive).
+    pub emissive: crate::material::emissive::EmissiveMaps,
     /// Lane V2-FOLIAGE hook: the foliage cull list (crate::foliage) and the clock the wind reads, seconds.
     pub foliage: crate::foliage::FoliageGpu,
     time: f64,
@@ -673,10 +687,11 @@ impl SceneRenderer {
         // Lane V0-COLOUR hook: the colour prelude for this target format.
         // Lane V1-NORMAL hook: the normal perturbation function after the scene shader.
         let scene_source = format!(
-            "{}{SHADER}{}{}",
+            "{}{SHADER}{}{}{}",
             crate::colour::shader_prelude(format),
             crate::material::normal::SHADER,
-            crate::foliage::SHADER // Lane V2-FOLIAGE hook
+            crate::foliage::SHADER, // Lane V2-FOLIAGE hook
+            crate::material::emissive::SHADER // Lane V1-EMISSIVE hook
         );
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("scene shader"),
@@ -727,6 +742,8 @@ impl SceneRenderer {
                 },
                 // Lane V1-NORMAL hook.
                 texture_entry(5),
+                // Lane V1-EMISSIVE hook.
+                texture_entry(6),
             ],
         });
         let lighting_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -894,9 +911,11 @@ impl SceneRenderer {
             ..Default::default()
         });
         // Lane V1-NORMAL hook: `normal` is the slot's normal map (binding 5).
+        // Lane V1-EMISSIVE hook: `emissive` is the slot's emissive texture (binding 6).
         let group = |colour: &wgpu::TextureView,
                      data: &wgpu::TextureView,
                      normal: &wgpu::TextureView,
+                     emissive: &wgpu::TextureView,
                      params: &[u8]| {
             let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("material"),
@@ -931,6 +950,10 @@ impl SceneRenderer {
                         binding: 5,
                         resource: wgpu::BindingResource::TextureView(normal),
                     },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: wgpu::BindingResource::TextureView(emissive),
+                    },
                 ],
             })
         };
@@ -961,7 +984,32 @@ impl SceneRenderer {
             },
             flat,
         );
-        let default_group = group(&grey, &grey, &normals.flat, &material_bytes(None, Pass::Opaque));
+        // Lane V1-EMISSIVE hook: emissive textures, each in its package's colour space.
+        let emissive_black = upload_rgba(device, queue, &[(1, 1, &[0, 0, 0, 255][..])], true)
+            .create_view(&Default::default());
+        let emissive = crate::material::emissive::EmissiveMaps::new(
+            plan,
+            textures,
+            &mut |t: &TextureAsset, srgb: bool| {
+                let chain = mip_chain(t, max_dimension);
+                if chain.is_empty() {
+                    return None;
+                }
+                let levels: Vec<(u32, u32, &[u8])> = chain
+                    .iter()
+                    .map(|&i| (t.mips[i].width, t.mips[i].height, t.mips[i].rgba.as_slice()))
+                    .collect();
+                Some(upload_rgba(device, queue, &levels, srgb).create_view(&Default::default()))
+            },
+            emissive_black,
+        );
+        let default_group = group(
+            &grey,
+            &grey,
+            &normals.flat,
+            &emissive.black,
+            &material_bytes(None, Pass::Opaque),
+        );
         let mut uploaded: Uploaded = DetMap::new();
         let mut staged = 0u64;
         // Decodes and uploads `path` once, in the colour space its package gives it (crate::colour); `None` when it
@@ -1019,6 +1067,9 @@ impl SceneRenderer {
             // Lane V1-NORMAL hook: the slot's normal map and its form.
             let (normal, form) = normals.slot(index);
             crate::material::normal::set_form(&mut params, form);
+            // Lane V1-EMISSIVE hook: the slot's emissive texture and uniform values.
+            let (emissive_view, emissive_values) = emissive.slot(index);
+            crate::material::emissive::set_uniform(&mut params, emissive_values);
             // Lane V2-FOLIAGE hook: the slot's wind.
             crate::foliage::set_wind(&mut params, plan.foliage.wind.get(index).and_then(Option::as_ref));
             if let Some(sky) = &slot.sky {
@@ -1028,16 +1079,16 @@ impl SceneRenderer {
                 sky_complete.push(strip.is_some() && clouds.is_some());
                 let strip = strip.map_or_else(|| grey.clone(), |s| s.0);
                 let clouds = clouds.map_or_else(|| grey.clone(), |c| c.0);
-                material_groups.push(group(&strip, &clouds, normal, &params));
+                material_groups.push(group(&strip, &clouds, normal, emissive_view, &params));
                 continue;
             }
             sky_complete.push(false);
             if slot.constant.is_some() {
-                material_groups.push(group(&white, &grey, normal, &params));
+                material_groups.push(group(&white, &grey, normal, emissive_view, &params));
                 continue;
             }
             if slot.diffuse.is_empty() {
-                material_groups.push(group(&grey, &grey, normal, &params));
+                material_groups.push(group(&grey, &grey, normal, emissive_view, &params));
                 continue;
             }
             let best = pick_from(&slot.diffuse, &|_| true).map(|c| c.path.clone());
@@ -1064,7 +1115,7 @@ impl SceneRenderer {
                             *s = true;
                         }
                     }
-                    material_groups.push(group(&view, &grey, normal, &params));
+                    material_groups.push(group(&view, &grey, normal, emissive_view, &params));
                 }
                 None => {
                     upload.grey_materials += 1;
@@ -1074,7 +1125,7 @@ impl SceneRenderer {
                             *s = true;
                         }
                     }
-                    material_groups.push(group(&grey, &grey, normal, &params));
+                    material_groups.push(group(&grey, &grey, normal, emissive_view, &params));
                 }
             }
         }
@@ -1323,6 +1374,7 @@ impl SceneRenderer {
             edge_disabled: plan.slots.iter().map(|s| plan.outline.is_disabled(&s.path)).collect(),
             terrain_layers,
             normals,
+            emissive, // Lane V1-EMISSIVE hook
         })
     }
 
