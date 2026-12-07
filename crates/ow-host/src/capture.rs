@@ -628,6 +628,10 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
     for line in crate::material::masters::plan_census(&plan) {
         println!("capture {line}");
     }
+    // Lane V1-ANIM hook: what animates materials, what the plan writes each frame, and what is not drawn.
+    for line in library.animated.census().iter().chain(&plan.animated.census(&plan.slots)) {
+        println!("capture {line}");
+    }
     // Lane V1-PARAMS hook: the parameter census, and the plan's slots drawn tinted.
     for line in library.params.census(&library).lines() {
         println!("capture {line}");
@@ -781,6 +785,12 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
             Some(c) => println!("capture bloom view {}: {}", view.name, c.line(width)),
             None => println!("capture bloom view {}: no bloom pass ran", view.name),
         }
+        // Lane V1-ANIM hook: the animated values at this view's last frame.
+        println!(
+            "capture animated view {}: {}",
+            view.name,
+            plan.animated.view_line(f64::from(last) * FRAME_SECONDS, &plan.slots)
+        );
         // Lane V4-PSYSSIM hook: the particles at this view.
         if let Some(p) = &renderer.particles {
             println!("capture particles view {}: {}", view.name, p.frame_line());

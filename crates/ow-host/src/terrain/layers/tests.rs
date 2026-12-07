@@ -255,6 +255,7 @@ fn two_layers_blend_by_their_weights_when_drawn() {
         normals: Default::default(),
         vertex_colour: Default::default(), // Lane V1-VCOLOR
         emissive: Default::default(), // lane V1-EMISSIVE
+        animated: Default::default(), // lane V1-ANIM
         movers: Default::default(), // Lane V2-MOVERS
         foliage: Default::default(), // Lane V2-FOLIAGE
         cull: Default::default(), // Lane V2-CULL

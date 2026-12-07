@@ -20,8 +20,8 @@
 //!   survives, so none is applied (no panner speed is invented).
 //! - A day-night Matinee in each map's `_Light` level (`InterpData` of length 200) drives the dome's `Time_of_Day`
 //!   (75..180), `sky_brightness` (5..25), `p_CouldBrightness`, `Sun_spot_brightness` and `cloud_cap_opacity`, the
-//!   moon's parameters and, on Frost, the aurora's `p_EnableAurara`. Read and printed ([`material_tracks`]); not
-//!   applied, as the Matinee's position at start (the game's time of day) is not read.
+//!   moon's parameters and, on Frost, the aurora's `p_EnableAurara`. Read and printed ([`material_tracks`]). Lane
+//!   V1-ANIM hook: applied from the Matinee's start position over time by `crate::material::animated`.
 //! - The aurora (`Common_Materials.Sky.Master_ArauraBorealis` on `BorealisMesh`, additive) carries
 //!   `p_EnableAurara`: 0 on Sanctuary's day-night instances, 1 as Glacial's base default.
 //!
@@ -429,8 +429,8 @@ pub fn census(
         driving += 1;
         let (lo, hi) = t.keys.iter().fold((f32::INFINITY, f32::NEG_INFINITY), |(a, b), k| (a.min(k.value), b.max(k.value)));
         lines.push(format!(
-            "material track {}:{} drives {} of [{}]: {} keys over {:?}, values {lo}..{hi}; not applied (the Matinee's position \
-             at start is not read)",
+            "material track {}:{} drives {} of [{}]: {} keys over {:?}, values {lo}..{hi}; applied by lane V1-ANIM \
+             where its op starts and a slot draws the target (crate::material::animated)",
             t.level,
             t.path,
             t.parameter,
