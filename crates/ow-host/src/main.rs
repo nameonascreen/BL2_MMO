@@ -478,6 +478,9 @@ fn play(
             return ExitCode::from(1);
         }
     };
+    // Lane V4-PSYSSIM hook: the placed particle systems, read (their store dropped) before the scene's store opens;
+    // drawn only with a window.
+    let mut particles = window.as_ref().map(|_| ow_host::particles::PlacedParticles::read(&install.cooked, &map));
     let loaded = match sanctuary::load_at(&install.cooked, &map, map_file.as_deref()) {
         Ok(loaded) => loaded,
         Err(e) => {
@@ -632,6 +635,10 @@ fn play(
     // Drawn with the materials and lights as `scene_window` draws them (lane H8); drawing never feeds the simulation.
     let read_started = Instant::now();
     let library = MaterialLibrary::read(&mut defs, &mut space, &scene);
+    // Lane V4-PSYSSIM hook: the emitters' material looks, read through a scene and library of their own.
+    if let Some(p) = &mut particles {
+        p.choose_looks(&mut defs, &mut space, &scene);
+    }
     let lights = SceneLights::read(&mut defs, &mut space, &scene);
     let mut lighting = Lighting::from_scene(&lights);
     // Lane V3-FOG hook: the levels' fog (ow_host::fog), its census printed.
@@ -682,6 +689,15 @@ fn play(
     for line in plan.movers.lines.iter().chain([&plan.movers.summary()]) {
         println!("{line}");
     }
+    // Lane V4-PSYSSIM hook: the systems that start active and shown, spawned and warmed up; their census.
+    let particles = particles.map(|p| {
+        let mut layer = p.spawn(Some(&visibility.start), &scene);
+        layer.world.warm_up(ow_host::particles::WARMUP_SECONDS, ow_host::capture::FRAME_SECONDS);
+        for line in &layer.census {
+            println!("{line}");
+        }
+        layer
+    });
     println!(
         "draw plan: {} drawn, {} batches, {} section instances; eye {} uu above the pawn's centre, vertical FOV {} \
          degrees, step {} s, at most {} steps a frame",
@@ -711,7 +727,8 @@ fn play(
     )
     .with_arms(arms)
     .with_pawns(pawns)
-    .with_movers(Rc::clone(&stats)); // Lane V2-MOVERS hook
+    .with_movers(Rc::clone(&stats)) // Lane V2-MOVERS hook
+    .with_particles(particles); // Lane V4-PSYSSIM hook
     let mut sim = PlayWorld::new(collision.world, mover, script, Rc::clone(&stats)).with_gun(gun, labels, !scripted);
     if let Some((link, pawns)) = world {
         sim = sim.with_world(link, pawns);

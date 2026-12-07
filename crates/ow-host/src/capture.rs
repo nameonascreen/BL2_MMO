@@ -510,6 +510,8 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
     let (map, map_file) =
         crate::movement::sanctuary::resolve_map(&install.cooked, map).map_err(|e| e.to_string())?;
     let name = PackageName::parse(&map).map_err(|_| format!("{map:?} is not a package name"))?;
+    // Lane V4-PSYSSIM hook: the placed particle systems, read (and their store dropped) before the scene's store opens.
+    let mut particles = crate::particles::PlacedParticles::read(&install.cooked, &map);
     // As `--map` reads it: ParityMode::Off, the materials, lights and baked lighting, then the lit plan.
     let mut defs = DefStore::open(install.cooked.clone(), IdentityPolicy::FirstInScanOrder, ParityMode::Off)
         .map_err(|e| e.to_string())?;
@@ -520,6 +522,7 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
     // Lane V2-PAWNS hook: the placed pawns, loaded before the library so their materials are read with the scene's.
     let mut pawns = capture_pawns(&mut defs, &mut space, &mut scene);
     let library = MaterialLibrary::read(&mut defs, &mut space, &scene);
+    particles.choose_looks(&mut defs, &mut space, &scene); // Lane V4-PSYSSIM hook: the emitters' material looks
     pawns.choose_looks(&scene, &library, &mut |p| decode_texture(&defs, &scene, &library, p));
     for line in pawns.report() {
         println!("capture {line}");
@@ -535,6 +538,11 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
     let visibility = crate::draw::movers::Visibility::new(start, false);
     let plan = DrawPlan::build_visible(&scene, Some(&library), Some(&baked), Some(&visibility));
     for line in plan.movers.lines.iter().chain([&plan.movers.summary()]) {
+        println!("capture {line}");
+    }
+    // Lane V4-PSYSSIM hook: the systems that start active and shown, spawned; their census.
+    let mut particles = particles.spawn(Some(&visibility.start), &scene);
+    for line in &particles.census {
         println!("capture {line}");
     }
     // Lane V2-BSPLIGHT hook: the BSP lighting census and what the plan drew with it.
@@ -677,6 +685,8 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
         }
     }
     pawns.attach(&device, &queue, renderer.scene_format())?; // lane V2-PAWNS; lane V5-CHAIN: the HDR scene pass
+    particles.attach(&device, &queue); // Lane V4-PSYSSIM hook
+    renderer.particles = Some(particles);
     if let Some(e) = take_errors(&errors).first() {
         return Err(format!("the device reported an error during upload: {e}"));
     }
@@ -705,6 +715,11 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
         // Lane V2-PAWNS hook: the pawns skinned before and drawn inside the scene pass, their clock at
         // `FRAME_SECONDS` per frame from 0 at each view's first frame (module documentation, "Frames").
         pawns.reset_clock();
+        // Lane V4-PSYSSIM hook: every system from its spawn state, warmed up, then one FRAME_SECONDS a frame.
+        if let Some(p) = &mut renderer.particles {
+            p.world.reset();
+            p.world.warm_up(crate::particles::WARMUP_SECONDS, FRAME_SECONDS);
+        }
         let mut frame = |encoder: &mut wgpu::CommandEncoder,
                          target: &wgpu::TextureView,
                          index: u32,
@@ -713,6 +728,10 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
             pawns.snapshot(std::time::Duration::from_secs_f64(FRAME_SECONDS * f64::from(index)));
             // Lane V2-FOLIAGE hook: the wind's clock, FRAME_SECONDS per frame from 0 at each view's first frame.
             renderer.set_time(f64::from(index) * FRAME_SECONDS);
+            // Lane V4-PSYSSIM hook: frame 0 is the warm-up's end.
+            if let (Some(p), true) = (&mut renderer.particles, index > 0) {
+                p.world.step(FRAME_SECONDS as f32);
+            }
             pawns.prepare(&queue, encoder, &view_proj, &lighting)?;
             renderer.encode_with(&device, &queue, encoder, target, set.size, &view_proj, eye, &mut |pass| {
                 pawns.draw(pass)
@@ -741,6 +760,10 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
         match renderer.bloom.read(&device)? {
             Some(c) => println!("capture bloom view {}: {}", view.name, c.line(width)),
             None => println!("capture bloom view {}: no bloom pass ran", view.name),
+        }
+        // Lane V4-PSYSSIM hook: the particles at this view.
+        if let Some(p) = &renderer.particles {
+            println!("capture particles view {}: {}", view.name, p.frame_line());
         }
         // Lane V2-FOLIAGE hook: what the cull distances removed at this view.
         println!(

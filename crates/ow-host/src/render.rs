@@ -732,6 +732,9 @@ pub struct SceneRenderer {
     pub specular: crate::material::specular::SpecularUpload,
     /// Lane V1-VCOLOR hook: what the vertex colours uploaded (`crate::draw::vertex_colour`).
     pub vertex_colour: crate::draw::vertex_colour::ColourUpload,
+    /// Lane V4-PSYSSIM hook: the live particles and their sprites (`crate::particles`), drawn after the blended
+    /// meshes; the caller installs and steps them.
+    pub particles: Option<crate::particles::ParticleLayer>,
 }
 
 /// Texture views by object path, each decoded once in its own colour space (`crate::colour`, lane V0-COLOUR), with
@@ -1542,6 +1545,7 @@ impl SceneRenderer {
             emissive, // Lane V1-EMISSIVE hook
             specular, // Lane V1-SPEC hook
             vertex_colour: colour_upload, // Lane V1-VCOLOR hook
+            particles: None, // Lane V4-PSYSSIM hook
         })
     }
 
@@ -1833,6 +1837,10 @@ impl SceneRenderer {
                     draw(&mut pass, &mut bound, b, k..k + 1);
                 }
             }
+        }
+        // Lane V4-PSYSSIM hook: the particle sprites over the blended meshes, depth-tested (crate::particles).
+        if let Some(particles) = &mut self.particles {
+            particles.encode(device, queue, encoder, target, &depth, view_proj, eye);
         }
         self.post.finish(device, queue, encoder, &depth, output, view_proj, eye);
     }
