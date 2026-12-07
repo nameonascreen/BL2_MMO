@@ -102,6 +102,7 @@ fn plan(mesh: MeshData, scale3d: [f32; 3], two_sided: bool) -> (DrawPlan, Affine
         outline: Default::default(),
         terrain_layers: Default::default(),
         normals: Default::default(),
+        emissive: Default::default(), // lane V1-EMISSIVE
         movers: Default::default(), // Lane V2-MOVERS
         foliage: Default::default(), // Lane V2-FOLIAGE
     };
@@ -456,6 +457,7 @@ fn centre_sorted_from(
         outline: Default::default(),
         terrain_layers: Default::default(),
         normals: Default::default(),
+        emissive: Default::default(), // lane V1-EMISSIVE
         movers: Default::default(), // Lane V2-MOVERS
         foliage: Default::default(), // Lane V2-FOLIAGE
     };

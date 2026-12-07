@@ -605,6 +605,8 @@ pub struct DrawPlan {
     pub terrain_layers: crate::terrain::layers::PlanLayers,
     /// Lane V1-NORMAL hook: each mesh's tangents and each slot's normal map (`crate::material::normal`).
     pub normals: crate::material::normal::PlanNormals,
+    /// Lane V1-EMISSIVE hook: each slot's emissive source (`crate::material::emissive`).
+    pub emissive: crate::material::emissive::PlanEmissive,
     /// Lane V2-MOVERS hook: the start visibility's counts and the movers kept for animation ([`movers`]).
     pub movers: movers::PlanMovers,
     /// Lane V2-FOLIAGE hook: foliage cull entries, wind by slot and counts (`crate::foliage`).
@@ -1110,10 +1112,13 @@ impl DrawPlan {
         }
         // Lane V1-NORMAL hook: tangents by mesh and normal maps by slot.
         let normals = crate::material::normal::PlanNormals::build(scene, library, &slots, &meshes);
+        // Lane V1-EMISSIVE hook: emissive sources by slot.
+        let emissive = crate::material::emissive::PlanEmissive::build(scene, library, &slots);
         foliage.finish(foliage_inputs, &slots); // Lane V2-FOLIAGE hook
         DrawPlan {
             foliage,
             normals,
+            emissive,
             meshes,
             slots,
             lightings,

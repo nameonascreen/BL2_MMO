@@ -248,6 +248,7 @@ fn two_layers_blend_by_their_weights_when_drawn() {
         outline: Default::default(),
         terrain_layers: PlanLayers { blends: vec![blend], stats },
         normals: Default::default(),
+        emissive: Default::default(), // lane V1-EMISSIVE
         movers: Default::default(), // Lane V2-MOVERS
         foliage: Default::default(), // Lane V2-FOLIAGE
     };

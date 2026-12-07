@@ -52,6 +52,8 @@ use ow_package::PackageId;
 
 // Lane V1-NORMAL hook: normal maps (crate::material::normal).
 pub mod normal;
+// Lane V1-EMISSIVE hook: emissive sources (crate::material::emissive).
+pub mod emissive;
 
 use crate::draw::{Channel, channel_for_parameter, diffuse_candidates};
 use crate::scene::{
@@ -245,6 +247,8 @@ pub struct MaterialLibrary {
     pub outline: crate::post::outline::OutlineInputs,
     /// Lane V2-FOLIAGE hook: foliage flags, wind and cull distances (`crate::foliage`).
     pub foliage: crate::foliage::FoliageInputs,
+    /// Lane V1-EMISSIVE hook: each material's emissive evidence (`crate::material::emissive`).
+    pub emissive: emissive::EmissiveInputs,
 }
 
 impl MaterialLibrary {
@@ -281,6 +285,8 @@ impl MaterialLibrary {
         library.outline = crate::post::outline::OutlineInputs::read(defs, space, scene);
         // Lane V2-FOLIAGE hook, last: it reads the chains read above.
         library.foliage = crate::foliage::FoliageInputs::read(defs, space, scene, &library);
+        // Lane V1-EMISSIVE hook, after the chains: the base's EmissiveColor input and the chain's vectors.
+        library.emissive = emissive::EmissiveInputs::read(defs, space, &library);
         library
     }
 

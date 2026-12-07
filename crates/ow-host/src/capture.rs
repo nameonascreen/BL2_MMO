@@ -594,6 +594,11 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
         "capture normals: slots by source {:?}; meshes {} packed tangents, {} derived, {} none; upload: {}",
         ns.sources, ns.packed_meshes, ns.derived_meshes, ns.no_tangent_meshes, renderer.normals.upload
     );
+    // Lane V1-EMISSIVE hook: what the emissive reads, draws and skips.
+    println!(
+        "capture emissive: slots by source {:?}; upload: {}",
+        plan.emissive.sources, renderer.emissive.upload
+    );
     pawns.attach(&device, &queue, FORMAT)?; // lane V2-PAWNS
     if let Some(e) = take_errors(&errors).first() {
         return Err(format!("the device reported an error during upload: {e}"));

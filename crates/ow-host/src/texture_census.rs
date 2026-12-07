@@ -224,6 +224,11 @@ fn census(args: &CensusArgs, map: &str) -> Result<(Vec<Row>, Vec<Row>), String> 
         "{}",
         crate::material::normal::census_report(&map, &plan, &mut |p| decode_texture(&defs, &scene, &library, p))
     );
+    // Lane V1-EMISSIVE hook: the emissive census.
+    print!(
+        "{}",
+        crate::material::emissive::census_report(&map, &scene, &library, &plan, &mut |p| decode_texture(&defs, &scene, &library, p))
+    );
     let mut paths: Vec<&String> = scene.textures.keys().chain(library.textures.keys()).collect();
     paths.sort();
     paths.dedup();
