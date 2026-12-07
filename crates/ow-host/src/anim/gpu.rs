@@ -50,7 +50,8 @@ pub const OUT_VERTEX_BYTES: u64 = 32;
 /// Bytes of the compute uniform: the placement (mat4) and the vertex count (vec4<u32>).
 const PARAMS_BYTES: u64 = 80;
 /// Bytes of the draw uniform: view-projection, sun direction, sun, sky upper, sky lower, exposure, colour.
-const GLOBALS_BYTES: u64 = 160;
+/// Lane V1-SPEC hook: and the camera position (`crate::material::specular`).
+const GLOBALS_BYTES: u64 = 176;
 
 const SHADER: &str = r#"
 struct Params {
@@ -97,6 +98,8 @@ struct Globals {
     sky_lower: vec4<f32>,
     params: vec4<f32>,
     color: vec4<f32>,
+    // Lane V1-SPEC hook: the camera position (crate::material::specular).
+    camera: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -105,17 +108,23 @@ struct Globals {
 @group(1) @binding(0) var section_texture: texture_2d<f32>;
 @group(1) @binding(1) var section_sampler: sampler;
 @group(1) @binding(2) var<uniform> section: Section;
+// Lane V1-SPEC hook: the section's specular texture (white without one).
+@group(1) @binding(3) var section_spec: texture_2d<f32>;
 
 struct Section {
     tint: vec4<f32>,
     // x: 1 when the section has a texture; y: the opacity-mask clip (0 for none).
     flags: vec4<f32>,
+    // Lane V1-SPEC hook: rgb the specular colour, w the power (crate::material::specular).
+    spec: vec4<f32>,
 };
 
 struct VertexOut {
     @builtin(position) clip: vec4<f32>,
     @location(0) normal: vec3<f32>,
     @location(1) uv: vec2<f32>,
+    // Lane V1-SPEC hook: the world position.
+    @location(2) world: vec3<f32>,
 };
 
 @vertex
@@ -124,12 +133,14 @@ fn vs_main(@location(0) position: vec4<f32>, @location(1) normal: vec4<f32>, @lo
     out.clip = globals.view_proj * vec4<f32>(position.xyz, 1.0);
     out.normal = normal.xyz;
     out.uv = uv;
+    out.world = position.xyz; // Lane V1-SPEC hook
     return out;
 }
 
 @fragment
 fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     var texel = textureSample(section_texture, section_sampler, in.uv);
+    let spec_texel = textureSample(section_spec, section_sampler, in.uv); // Lane V1-SPEC hook
     if (section.flags.x == 0.0) {
         texel = vec4<f32>(1.0);
     }
@@ -150,7 +161,14 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     }
     let sky = mix(globals.sky_lower.rgb, globals.sky_upper.rgb, unit.z * 0.5 + 0.5);
     let light = (sky + sun) * globals.params.x;
-    return colour_output(vec4<f32>(globals.color.rgb * section.tint.rgb * texel.rgb * light, 1.0));
+    // Lane V1-SPEC hook: the scene shader's specular term from the sun (no shadow map here).
+    var specular = vec3<f32>(0.0);
+    let to_eye = globals.camera.xyz - in.world;
+    if (len > 0.0 && length(to_eye) > 0.0) {
+        specular = specular_term(unit, normalize(globals.sun_dir.xyz), normalize(to_eye), globals.sun.rgb, section.spec,
+            spec_texel.rgb) * globals.params.x;
+    }
+    return colour_output(vec4<f32>(globals.color.rgb * section.tint.rgb * texel.rgb * light + specular, 1.0));
 }
 "#;
 
@@ -162,6 +180,10 @@ pub struct SectionLook<'a> {
     pub texture: Option<&'a wgpu::TextureView>,
     pub tint: [f32; 3],
     pub clip: f32,
+    /// Lane V1-SPEC hook: the specular colour (RGB, zero for none) and power (A), and the specular texture (none:
+    /// white) (`crate::material::specular`).
+    pub specular: [f32; 4],
+    pub specular_texture: Option<&'a wgpu::TextureView>,
 }
 
 /// One section's draw: its index range and its bind group (texture, sampler, tint).
@@ -345,7 +367,8 @@ impl SkinnedMesh {
             mapped_at_creation: false,
         });
         // Lane V2-PAWNS: the colour prelude, so the output is encoded as the scene shader encodes it.
-        let source = format!("{}\n{SHADER}", crate::colour::shader_prelude(format));
+        // Lane V1-SPEC hook: the specular term after the shader.
+        let source = format!("{}\n{SHADER}{}", crate::colour::shader_prelude(format), crate::material::specular::SHADER);
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("skin shader"),
             source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -476,6 +499,17 @@ impl SkinnedMesh {
                     },
                     count: None,
                 },
+                // Lane V1-SPEC hook: the section's specular texture.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -581,7 +615,7 @@ impl SkinnedMesh {
         };
         mesh.set_sections(
             device,
-            &[SectionLook { first_index: 0, index_count, texture: None, tint: [1.0; 3], clip: 0.0 }],
+            &[SectionLook { first_index: 0, index_count, texture: None, tint: [1.0; 3], clip: 0.0, specular: [0.0; 4], specular_texture: None }],
         )?;
         Ok(mesh)
     }
@@ -605,6 +639,11 @@ impl SkinnedMesh {
                     look.clip,
                     0.0,
                     0.0,
+                    // Lane V1-SPEC hook.
+                    look.specular[0],
+                    look.specular[1],
+                    look.specular[2],
+                    look.specular[3],
                 ]),
                 usage: wgpu::BufferUsages::UNIFORM,
             });
@@ -618,6 +657,11 @@ impl SkinnedMesh {
                     },
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&self.sampler) },
                     wgpu::BindGroupEntry { binding: 2, resource: tint.as_entire_binding() },
+                    // Lane V1-SPEC hook.
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(look.specular_texture.unwrap_or(&self.white)),
+                    },
                 ],
             });
             sections.push(GpuSection { first: look.first_index, count: look.index_count, group, _tint: tint });
@@ -753,6 +797,9 @@ impl SkinnedMesh {
         }
         globals.extend(floats(&[lighting.exposure, 0.0, 0.0, 0.0]));
         globals.extend(floats(&[self.color[0], self.color[1], self.color[2], 1.0]));
+        // Lane V1-SPEC hook: the camera position, solved from the view-projection.
+        let eye = crate::material::specular::camera_position(view_proj).unwrap_or([0.0; 3]);
+        globals.extend(floats(&[eye[0], eye[1], eye[2], 1.0]));
         queue.write_buffer(&self.globals, 0, &globals);
     }
 

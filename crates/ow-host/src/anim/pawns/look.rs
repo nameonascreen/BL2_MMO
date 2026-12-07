@@ -28,6 +28,9 @@ pub struct SectionChoice {
     pub tint: [f32; 3],
     pub clip: f32,
     pub outcome: Outcome,
+    /// Lane V1-SPEC hook: the specular colour and power, and its texture's index into the layer's decoded textures.
+    pub specular: [f32; 4],
+    pub specular_texture: Option<usize>,
 }
 
 /// Why a section looks as it does (the report counts these).
@@ -109,6 +112,8 @@ pub fn choose(
                 tint: flat,
                 clip: 0.0,
                 outcome: Outcome::Untextured(String::new()),
+                specular: [0.0; 4],
+                specular_texture: None,
             };
             let Some(path) = material else {
                 c.outcome = Outcome::Untextured("no material".into());
@@ -126,6 +131,12 @@ pub fn choose(
                 }
                 Blend::Masked => c.clip = slot.clip,
                 Blend::Opaque => {}
+            }
+            // Lane V1-SPEC hook: the material's specular (crate::material::specular), its texture through the cache.
+            if slot.specular.lit() {
+                let s = &slot.specular;
+                c.specular = [s.colour[0], s.colour[1], s.colour[2], s.power];
+                c.specular_texture = crate::material::specular::pick(s, &mut |p| cache.fetch(p, decode));
             }
             if let Some(constant) = slot.constant {
                 c.tint = constant;

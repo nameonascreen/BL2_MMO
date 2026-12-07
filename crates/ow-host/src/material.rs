@@ -54,6 +54,8 @@ use ow_package::PackageId;
 pub mod normal;
 // Lane V1-PARAMS hook: instance scalar and vector parameters and the diffuse tint (crate::material::params).
 pub mod params;
+// Lane V1-SPEC hook: specular highlights (crate::material::specular).
+pub mod specular;
 
 use crate::draw::{Channel, channel_for_parameter, diffuse_candidates};
 use crate::scene::{
@@ -249,6 +251,8 @@ pub struct MaterialLibrary {
     pub foliage: crate::foliage::FoliageInputs,
     /// Lane V1-PARAMS hook: each chain's vector parameters and diffuse tint (`crate::material::params`).
     pub params: params::ParamInputs,
+    /// Lane V1-SPEC hook: each chain's specular texture, colour and power (`crate::material::specular`).
+    pub specular: specular::SpecularInputs,
 }
 
 impl MaterialLibrary {
@@ -287,6 +291,8 @@ impl MaterialLibrary {
         library.foliage = crate::foliage::FoliageInputs::read(defs, space, scene, &library);
         // Lane V1-PARAMS hook: it reads the chains read above.
         library.params = params::ParamInputs::read(defs, space, scene, &library);
+        // Lane V1-SPEC hook: after the parameters, which it reads.
+        library.specular = specular::SpecularInputs::read(defs, space, scene, &library);
         library
     }
 

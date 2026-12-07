@@ -122,7 +122,8 @@ const VERTEX_LIGHT_BYTES: u64 = 8;
 /// (a host choice: the game's penumbra scale is not read; UNVERIFIED).
 pub const DISTANCE_FIELD_HALF_WIDTH: f32 = 0.05;
 /// Bytes of the per-frame uniforms: view-projection, sun direction, sun, sky upper, sky lower, exposure.
-const GLOBALS_BYTES: u64 = 144;
+/// Lane V1-SPEC hook: and the camera position (`crate::material::specular`).
+const GLOBALS_BYTES: u64 = 160;
 
 const SHADER: &str = r#"
 struct Globals {
@@ -132,6 +133,8 @@ struct Globals {
     sky_upper: vec4<f32>,
     sky_lower: vec4<f32>,
     params: vec4<f32>,
+    // Lane V1-SPEC hook: the camera position (crate::material::specular).
+    camera: vec4<f32>,
 };
 
 struct Material {
@@ -147,6 +150,10 @@ struct Material {
     wind_dir: vec4<f32>,
     // Lane V1-PARAMS hook: rgb, the diffuse tint its parameters give (crate::material::params); w 1.
     tint: vec4<f32>,
+    // Lane V1-SPEC hook (keep last): rgb the specular colour, w the power; spec_flags.x 1 where binding 7 holds the
+    // specular texture (crate::material::specular).
+    spec: vec4<f32>,
+    spec_flags: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -158,6 +165,8 @@ struct Material {
 @group(1) @binding(4) var strip_sampler: sampler;
 // Lane V1-NORMAL hook: the slot's normal map, linear (crate::material::normal); its form is material.flags.z.
 @group(1) @binding(5) var normal_map: texture_2d<f32>;
+// Lane V1-SPEC hook: the slot's specular texture (crate::material::specular); binding 6 is lane V1-EMISSIVE's.
+@group(1) @binding(7) var spec_map: texture_2d<f32>;
 @group(2) @binding(0) var light_map_0: texture_2d<f32>;
 @group(2) @binding(1) var light_map_1: texture_2d<f32>;
 @group(2) @binding(2) var shadow_map: texture_2d<f32>;
@@ -203,6 +212,8 @@ struct VertexOut {
     // Lane V1-NORMAL hook: the tangent through the model matrix (w: 1 where the mesh has one), and the binormal.
     @location(9) tangent: vec4<f32>,
     @location(10) binormal: vec3<f32>,
+    // Lane V1-SPEC hook: the world position, for the view direction.
+    @location(11) world: vec3<f32>,
 };
 
 @vertex
@@ -210,7 +221,10 @@ fn vs_main(v: VertexIn) -> VertexOut {
     let model = mat4x4<f32>(v.m0, v.m1, v.m2, v.m3);
     var out: VertexOut;
     // Lane V2-FOLIAGE hook: the material's wind sway (crate::foliage), its height range in the normal columns' w.
-    out.clip = globals.view_proj * foliage_wind(model, v.position, v.n0.w, v.n1.w);
+    let world = foliage_wind(model, v.position, v.n0.w, v.n1.w);
+    out.clip = globals.view_proj * world;
+    // Lane V1-SPEC hook.
+    out.world = world.xyz;
     let normal_matrix = mat3x3<f32>(v.n0.xyz, v.n1.xyz, v.n2.xyz);
     out.normal = normal_matrix * v.normal;
     out.uv = v.uvs.xy;
@@ -244,6 +258,8 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let shadow_texel = textureSample(shadow_map, light_sampler, in.light_uv * in.l1.xy + in.l1.zw).r;
     // Lane V1-NORMAL hook.
     let normal_texel = textureSample(normal_map, colour_sampler, in.uv);
+    // Lane V1-SPEC hook.
+    let spec_texel = textureSample(spec_map, colour_sampler, in.uv);
     if (material.flags.x > 0.5) {
         // The sky record's formula (NATIVE_SKY_APPROXIMATION.md): the strip at the time-of-day column and the dome's
         // V, the clouds' colour from the strip's horizon row, mixed by the cloud texture's R times the cap opacity.
@@ -258,6 +274,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         discard;
     }
     var light = vec3<f32>(1.0, 1.0, 1.0);
+    var specular = vec3<f32>(0.0, 0.0, 0.0); // Lane V1-SPEC hook
     if (material.params.y < 0.5) {
         var n = in.normal;
         if (!front) {
@@ -285,8 +302,15 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             visible = shadow_texel;
         }
         light = (indirect + sun * visible) * globals.params.x;
+        // Lane V1-SPEC hook: the dominant light's highlight, shadowed as its diffuse is (crate::material::specular).
+        let mask = select(vec3<f32>(1.0), spec_texel.rgb, material.spec_flags.x > 0.5);
+        let to_eye = globals.camera.xyz - in.world;
+        if (len > 0.0 && length(to_eye) > 0.0) {
+            specular = specular_term(unit, normalize(globals.sun_dir.xyz), normalize(to_eye), globals.sun.rgb * visible,
+                material.spec, mask) * globals.params.x;
+        }
     }
-    let rgb = base.rgb * light;
+    let rgb = base.rgb * light + specular;
     // Lane V0-COLOUR hook: colour_output encodes for a plain target (crate::colour).
     if (material.params.w > 0.5 && material.params.w < 1.5) {
         return colour_output(vec4<f32>(rgb, base.a));
@@ -361,7 +385,8 @@ pub fn capture_order(format: wgpu::TextureFormat) -> Option<bool> {
 
 /// The per-frame uniforms for `view_proj` and `lighting`.
 /// Lane V2-FOLIAGE hook: `params.y` is the renderer's time, seconds.
-fn globals_bytes(view_proj: &Mat4, lighting: &Lighting, time: f32) -> Vec<u8> {
+/// Lane V1-SPEC hook: `eye`, the camera position, last.
+fn globals_bytes(view_proj: &Mat4, lighting: &Lighting, time: f32, eye: [f32; 3]) -> Vec<u8> {
     let mut out = Vec::with_capacity(GLOBALS_BYTES as usize);
     matrix_bytes(view_proj, &mut out);
     for v3 in [
@@ -370,6 +395,7 @@ fn globals_bytes(view_proj: &Mat4, lighting: &Lighting, time: f32) -> Vec<u8> {
         lighting.sky_upper,
         lighting.sky_lower,
         [lighting.exposure, time, 0.0],
+        eye,
     ] {
         for v in v3.iter().chain(&[0.0]) {
             out.extend_from_slice(&v.to_le_bytes());
@@ -549,7 +575,11 @@ impl Pass {
 
 /// Bytes of one material uniform: colour, parameters, sky inputs, flags, and (lane V2-FOLIAGE) the wind's two vec4s.
 /// Lane V1-PARAMS hook: and the parameters' tint `vec4` (`crate::material::params`).
-const MATERIAL_BYTES: u64 = 64 + crate::foliage::WIND_BYTES as u64 + crate::material::params::TINT_BYTES as u64;
+/// Lane V1-SPEC hook: and the specular's two `vec4`s, last (`crate::material::specular`).
+const MATERIAL_BYTES: u64 = 64
+    + crate::foliage::WIND_BYTES as u64
+    + crate::material::params::TINT_BYTES as u64
+    + crate::material::specular::SPEC_BYTES as u64;
 
 /// A slot's uniform (the shader's `Material`).
 fn material_bytes(slot: Option<&MaterialSlot>, pass: Pass) -> Vec<u8> {
@@ -633,6 +663,8 @@ pub struct SceneRenderer {
     /// Lane V2-FOLIAGE hook: the foliage cull list (crate::foliage) and the clock the wind reads, seconds.
     pub foliage: crate::foliage::FoliageGpu,
     time: f64,
+    /// Lane V1-SPEC hook: what the specular upload drew (crate::material::specular).
+    pub specular: crate::material::specular::SpecularUpload,
 }
 
 /// Texture views by object path, each decoded once in its own colour space (`crate::colour`, lane V0-COLOUR), with
@@ -673,10 +705,11 @@ impl SceneRenderer {
         // Lane V0-COLOUR hook: the colour prelude for this target format.
         // Lane V1-NORMAL hook: the normal perturbation function after the scene shader.
         let scene_source = format!(
-            "{}{SHADER}{}{}",
+            "{}{SHADER}{}{}{}",
             crate::colour::shader_prelude(format),
             crate::material::normal::SHADER,
-            crate::foliage::SHADER // Lane V2-FOLIAGE hook
+            crate::foliage::SHADER, // Lane V2-FOLIAGE hook
+            crate::material::specular::SHADER // Lane V1-SPEC hook
         );
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("scene shader"),
@@ -727,6 +760,8 @@ impl SceneRenderer {
                 },
                 // Lane V1-NORMAL hook.
                 texture_entry(5),
+                // Lane V1-SPEC hook.
+                texture_entry(7),
             ],
         });
         let lighting_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -897,6 +932,7 @@ impl SceneRenderer {
         let group = |colour: &wgpu::TextureView,
                      data: &wgpu::TextureView,
                      normal: &wgpu::TextureView,
+                     spec: &wgpu::TextureView, // Lane V1-SPEC hook
                      params: &[u8]| {
             let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("material"),
@@ -931,6 +967,11 @@ impl SceneRenderer {
                         binding: 5,
                         resource: wgpu::BindingResource::TextureView(normal),
                     },
+                    // Lane V1-SPEC hook.
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: wgpu::BindingResource::TextureView(spec),
+                    },
                 ],
             })
         };
@@ -961,7 +1002,7 @@ impl SceneRenderer {
             },
             flat,
         );
-        let default_group = group(&grey, &grey, &normals.flat, &material_bytes(None, Pass::Opaque));
+        let default_group = group(&grey, &grey, &normals.flat, &white, &material_bytes(None, Pass::Opaque));
         let mut uploaded: Uploaded = DetMap::new();
         let mut staged = 0u64;
         // Decodes and uploads `path` once, in the colour space its package gives it (crate::colour); `None` when it
@@ -1011,6 +1052,7 @@ impl SceneRenderer {
             view
         };
         let mut material_groups = Vec::with_capacity(plan.slots.len());
+        let mut specular = crate::material::specular::SpecularUpload::default(); // Lane V1-SPEC hook
         let mut sky_complete = Vec::with_capacity(plan.slots.len());
         let mut skipped = vec![false; plan.slots.len()];
         for (index, slot) in plan.slots.iter().enumerate() {
@@ -1021,6 +1063,17 @@ impl SceneRenderer {
             crate::material::normal::set_form(&mut params, form);
             // Lane V2-FOLIAGE hook: the slot's wind.
             crate::foliage::set_wind(&mut params, plan.foliage.wind.get(index).and_then(Option::as_ref));
+            // Lane V1-SPEC hook: the slot's specular texture (the best candidate that decodes, in its own colour
+            // space) and its colour and power; white where it has none.
+            let spec_view = if slot.specular.lit() {
+                crate::material::specular::pick(&slot.specular, &mut |p| fetch(p, &mut upload).map(|v| v.0))
+            } else {
+                None
+            };
+            specular.count(&slot.specular, spec_view.is_some());
+            crate::material::specular::set_specular(&mut params, &slot.specular, spec_view.is_some());
+            let spec = spec_view.unwrap_or_else(|| white.clone());
+            let spec = &spec;
             if let Some(sky) = &slot.sky {
                 // Each in the space its package gives it (crate::colour): on Sanctuary both sRGB (no SRGB tag).
                 let strip = fetch(&sky.strip, &mut upload);
@@ -1028,16 +1081,16 @@ impl SceneRenderer {
                 sky_complete.push(strip.is_some() && clouds.is_some());
                 let strip = strip.map_or_else(|| grey.clone(), |s| s.0);
                 let clouds = clouds.map_or_else(|| grey.clone(), |c| c.0);
-                material_groups.push(group(&strip, &clouds, normal, &params));
+                material_groups.push(group(&strip, &clouds, normal, spec, &params));
                 continue;
             }
             sky_complete.push(false);
             if slot.constant.is_some() {
-                material_groups.push(group(&white, &grey, normal, &params));
+                material_groups.push(group(&white, &grey, normal, spec, &params));
                 continue;
             }
             if slot.diffuse.is_empty() {
-                material_groups.push(group(&grey, &grey, normal, &params));
+                material_groups.push(group(&grey, &grey, normal, spec, &params));
                 continue;
             }
             let best = pick_from(&slot.diffuse, &|_| true).map(|c| c.path.clone());
@@ -1064,7 +1117,7 @@ impl SceneRenderer {
                             *s = true;
                         }
                     }
-                    material_groups.push(group(&view, &grey, normal, &params));
+                    material_groups.push(group(&view, &grey, normal, spec, &params));
                 }
                 None => {
                     upload.grey_materials += 1;
@@ -1074,7 +1127,7 @@ impl SceneRenderer {
                             *s = true;
                         }
                     }
-                    material_groups.push(group(&grey, &grey, normal, &params));
+                    material_groups.push(group(&grey, &grey, normal, spec, &params));
                 }
             }
         }
@@ -1323,6 +1376,7 @@ impl SceneRenderer {
             edge_disabled: plan.slots.iter().map(|s| plan.outline.is_disabled(&s.path)).collect(),
             terrain_layers,
             normals,
+            specular, // Lane V1-SPEC hook
         })
     }
 
@@ -1457,7 +1511,7 @@ impl SceneRenderer {
         eye: [f32; 3],
         world: &mut dyn FnMut(&mut wgpu::RenderPass<'_>),
     ) {
-        queue.write_buffer(&self.globals, 0, &globals_bytes(view_proj, &self.lighting, self.time as f32));
+        queue.write_buffer(&self.globals, 0, &globals_bytes(view_proj, &self.lighting, self.time as f32, eye));
         // Lane V2-FOLIAGE hook: foliage beyond its cull distance from `eye` is hidden, and shown again within it.
         if let Some(buffer) = &self.instances {
             self.foliage.cull(eye, &mut |offset, bytes| queue.write_buffer(buffer, offset, bytes));
