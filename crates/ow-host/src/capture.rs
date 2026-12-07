@@ -505,6 +505,91 @@ pub fn run(args: &CaptureArgs) -> ExitCode {
     }
 }
 
+/// Lane V4-COMBATFX: the weapon type and shield `OW_CAPTURE_FX` reads when `OW_COMBAT_WEAPON` / `OW_COMBAT_SHIELD`
+/// name none: the Maliwan pistol type of the weapon records (WEAPON_VISUALS.md) and the standard shield (test inputs,
+/// names of game objects only).
+const FX_WEAPON: &str = "GD_Weap_Pistol.A_Weapons.WeaponType_Maliwan_Pistol";
+const FX_SHIELD: &str = "GD_Shields.A_Item.Shield_Standard";
+/// Lane V4-COMBATFX: how far a capture view traces for its combat hit, uu.
+const FX_RANGE: f64 = 20_000.0;
+
+/// Lane V4-COMBATFX: one view's combat hit: eye, forward, hit point, normal, surface.
+type FxHit = ([f32; 3], [f32; 3], [f32; 3], [f32; 3], crate::particles::combat::Surface);
+
+/// Lane V4-COMBATFX: each chosen view's hit along its view against the scene's collision (built and dropped here),
+/// and the first section material of each placement hit (the others `None`, so the table reads only those).
+fn capture_fx_hits(
+    set: &ViewSet,
+    args: &CaptureArgs,
+    only: Option<&str>,
+    scene: &Scene,
+    defs: &mut DefStore,
+    space: &mut ow_object::heap::ObjectSpace,
+) -> (std::collections::BTreeMap<String, FxHit>, Vec<Option<String>>) {
+    use crate::particles::combat::Surface;
+    let c = crate::movement::level::build(scene, defs, space);
+    let all = crate::particles::combat::placement_materials(scene);
+    let mut materials = vec![None; all.len()];
+    let mut hits = std::collections::BTreeMap::new();
+    let ray = crate::movement::collide::Shape::Cylinder { radius: 0.0, half_height: 0.0 };
+    let f = |v: [f64; 3]| v.map(|c| c as f32);
+    for view in set.views.iter().filter(|v| args.only.is_empty() || args.only.contains(&v.name)) {
+        if only.is_some_and(|o| o != view.name) {
+            continue;
+        }
+        let camera = FlyCamera::at(view.position, view.rotation);
+        let forward = crate::frame::rotator_axes(camera.rotation())[0];
+        let start = camera.position.map(f64::from);
+        let hit = c.world.trace(&ray, start, [0, 1, 2].map(|i| start[i] + forward[i] * FX_RANGE));
+        let surface = match hit.brush.and_then(|b| c.world.brushes().get(b as usize)).map(|b| b.source) {
+            Some(s) if s != u32::MAX => {
+                if let (Some(slot), Some(m)) = (materials.get_mut(s as usize), all.get(s as usize)) {
+                    slot.clone_from(m);
+                }
+                Surface::Placement(s)
+            }
+            _ => Surface::Unknown,
+        };
+        let normal = if hit.brush.is_some() { f(hit.normal) } else { f(forward.map(|c| -c)) };
+        hits.insert(view.name.clone(), (camera.position, f(forward), f(hit.end), normal, surface));
+    }
+    (hits, materials)
+}
+
+/// Lane V4-COMBATFX: the combat table for the capture (`OW_COMBAT_WEAPON` / `OW_COMBAT_SHIELD`, else [`FX_WEAPON`] and
+/// [`FX_SHIELD`]) through a store of its own, the systems it names and the capture's chosen system paths, their looks
+/// in `looks`, and its decal materials' looks in `decals`; the store is dropped before it returns.
+fn capture_fx(
+    cooked: &std::path::Path,
+    map: &str,
+    assets: SceneAssets,
+    items: &[String],
+    placement_materials: &[Option<String>],
+    looks: &mut crate::particles::render::LookSet,
+    decals: &mut crate::decals::DecalLayer,
+) -> Result<crate::particles::combat::CombatFx, String> {
+    use crate::particles::combat;
+    let mut defs = DefStore::open(cooked.to_path_buf(), IdentityPolicy::FirstInScanOrder, ParityMode::Off).map_err(|e| e.to_string())?;
+    let mut space = ow_object::heap::ObjectSpace::new();
+    let sources = combat::Sources {
+        weapon: Some(std::env::var("OW_COMBAT_WEAPON").unwrap_or_else(|_| FX_WEAPON.to_string())),
+        parts: Vec::new(),
+        shield: Some(std::env::var("OW_COMBAT_SHIELD").unwrap_or_else(|_| FX_SHIELD.to_string())),
+    };
+    let table = combat::CombatDefs::read(&mut defs, &mut space, placement_materials, &sources);
+    let mut own = Scene::empty(map, assets);
+    let decal_materials = combat::read_decal_materials(&table, &mut defs, &mut space, &mut own);
+    let mut paths = table.templates();
+    paths.extend(items.iter().filter(|i| i.contains('.')).cloned());
+    let (templates, refused) = combat::read_templates(cooked, &paths);
+    combat::choose_looks(&templates, looks, &mut defs, &mut space, &own);
+    let library = MaterialLibrary::read(&mut defs, &mut space, &own);
+    decals.prepare(&decal_materials, &own, &library, &mut |p| decode_texture(&defs, &own, &library, p));
+    let fx = combat::CombatFx::new(table, templates, refused);
+    fx.census_lines().iter().for_each(|l| println!("capture {l}"));
+    Ok(fx)
+}
+
 fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
     let install = crate::find_install(&args.game).map_err(|e| e.to_string())?;
     let (map, map_file) =
@@ -519,6 +604,14 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
     let assets = SceneAssets::new(install.cooked.clone());
     let mut scene = Scene::load_at(&mut defs, &mut space, &assets, &name, map_file.as_deref())
         .map_err(|e| format!("loading {map}: {e}"))?;
+    // Lane V4-COMBATFX hook: `OW_CAPTURE_FX` (crate::particles::combat::parse_capture_spec) spawns combat effects at
+    // each chosen view's hit, traced now against the collision (dropped at once: captures run near the memory
+    // limit); the table is read after the upload by a store of its own (`capture_fx`).
+    let fx_spec = match std::env::var("OW_CAPTURE_FX") {
+        Ok(spec) => Some(crate::particles::combat::parse_capture_spec(&spec)?),
+        Err(_) => None,
+    };
+    let fx_hits = fx_spec.as_ref().map(|(_, only)| capture_fx_hits(set, args, only.as_deref(), &scene, &mut defs, &mut space));
     // Lane V2-PAWNS hook: the placed pawns, loaded before the library so their materials are read with the scene's.
     let mut pawns = capture_pawns(&mut defs, &mut space, &mut scene);
     // Lane V4-DECALS hook: the placed decals, read before the library so their materials are read with the scene's.
@@ -745,17 +838,26 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
     }
     pawns.env.every_frame = true;
     pawns.set_shadow_map(&device, &renderer.shadows.view, &renderer.shadows.sampler); // Lane V3-SHADOWS hook
-    particles.attach(&device, &queue); // Lane V4-PSYSSIM hook
-    renderer.particles = Some(particles);
     decals.attach(&device, &queue); // Lane V4-DECALS hook
-    renderer.decals = Some(decals);
     // Lane V4-DECALS hook: nothing reads the store, the scene or the library after the upload; dropped to lower the
     // frames' footprint (captures run near the machine's 6 GiB limit; the saving is not measured).
     drop(library);
     drop(baked);
+    let assets = scene.assets.clone(); // Lane V4-COMBATFX hook
     drop(scene);
     drop(space);
     drop(defs);
+    // Lane V4-COMBATFX hook: the combat table, its systems and looks, read by a store of its own now that the map's is
+    // gone; the particles are attached after it so the combat looks upload with theirs.
+    let mut fx = match (&fx_spec, fx_hits) {
+        (Some((items, _)), Some((hits, materials))) => {
+            Some(capture_fx(&install.cooked, &map, assets, items, &materials, &mut particles.looks, &mut decals)?).map(|fx| (fx, hits))
+        }
+        _ => None,
+    };
+    particles.attach(&device, &queue); // Lane V4-PSYSSIM hook
+    renderer.particles = Some(particles);
+    renderer.decals = Some(decals);
     if let Some(e) = take_errors(&errors).first() {
         return Err(format!("the device reported an error during upload: {e}"));
     }
@@ -789,6 +891,24 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
             p.world.reset();
             p.world.warm_up(crate::particles::WARMUP_SECONDS, FRAME_SECONDS);
         }
+        // Lane V4-COMBATFX hook: the events at this view's traced hit, spawned `OW_CAPTURE_FX_FRAMES` frames (default 1)
+        // before the last frame; the world is truncated after the view.
+        let systems_before = renderer.particles.as_ref().map_or(0, |p| p.world.systems.len());
+        // Lane V4-COMBATFX hook: `OW_CAPTURE_FX_SHOOTER=RIGHT,UP,FORWARD` (uu) moves the shot's origin off the eye.
+        let fx_shooter: [f32; 3] = std::env::var("OW_CAPTURE_FX_SHOOTER")
+            .ok()
+            .map(|v| v.split(',').filter_map(|x| x.trim().parse::<f32>().ok()).collect::<Vec<_>>())
+            .filter(|v| v.len() == 3)
+            .map_or([0.0; 3], |v| [v[0], v[1], v[2]]);
+        let fx_events = match (&fx, &fx_spec) {
+            (Some((_, hits)), Some((items, _))) => hits.get(&view.name).map_or_else(Vec::new, |h| {
+                println!("capture combat fx view {}: hit at [{:.0}, {:.0}, {:.0}], surface {:?}", view.name, h.2[0], h.2[1], h.2[2], h.4);
+                crate::particles::combat::capture_events(items, h.0, h.1, h.2, h.3, h.4.clone(), fx_shooter)
+            }),
+            _ => Vec::new(),
+        };
+        let fx_frames: u32 = std::env::var("OW_CAPTURE_FX_FRAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+        let fx_spawn_at = set.frames.saturating_sub(1).saturating_sub(fx_frames);
         let mut frame = |encoder: &mut wgpu::CommandEncoder,
                          target: &wgpu::TextureView,
                          index: u32,
@@ -800,6 +920,14 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
             // Lane V4-PSYSSIM hook: frame 0 is the warm-up's end.
             if let (Some(p), true) = (&mut renderer.particles, index > 0) {
                 p.world.step(FRAME_SECONDS as f32);
+            }
+            // Lane V4-COMBATFX hook: the view's combat events.
+            if index == fx_spawn_at
+                && let (Some((fx, _)), Some(p)) = (&mut fx, &mut renderer.particles)
+            {
+                for e in &fx_events {
+                    fx.handle(e, &mut p.world, renderer.decals.as_mut().map(|d| &mut d.decals));
+                }
             }
             renderer.shadows.pawns = pawns.shadow_casters(); // Lane V3-SHADOWS hook: this frame's pawn casters
             // Lane V3-DYNLIGHTS hook: the pawns take the frame's lighting (tracks and run-time lights applied).
@@ -875,6 +1003,19 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
         // Lane V4-DECALS hook: the decals at this view.
         if let Some(d) = &renderer.decals {
             println!("capture decals view {}: {}", view.name, d.frame_line());
+        }
+        // Lane V4-COMBATFX hook: what the view's combat events spawned; the world and decals back as they were.
+        if let Some((fx, _)) = &mut fx
+            && !fx_events.is_empty()
+        {
+            fx.census_lines().iter().for_each(|l| println!("capture view {}: {l}", view.name));
+            fx.forget();
+            if let Some(p) = &mut renderer.particles {
+                p.world.systems.truncate(systems_before);
+            }
+            if let Some(d) = &mut renderer.decals {
+                d.decals.clear_spawned();
+            }
         }
         // Lane V2-FOLIAGE hook: what the cull distances removed at this view (lane V2-CULL: from the cull groups).
         println!(

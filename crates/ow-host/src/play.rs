@@ -968,9 +968,17 @@ pub struct PlayDrawer {
     shadows: Option<crate::lighting::shadows::SceneShadows>,
     /// Lane V4-DECALS hook: the placed decals, until `attach` hands them to the renderer (`crate::decals`).
     decals: Option<crate::decals::DecalLayer>,
+    /// Lane V4-COMBATFX hook: the combat effects, the run's stats whose shots drive them, and the shots handled.
+    combat: Option<(crate::particles::combat::CombatFx, Rc<RefCell<PlayStats>>, usize)>,
 }
 
 impl PlayDrawer {
+    /// Lane V4-COMBATFX hook: spawns the combat effects of every shot `stats` records (`crate::particles::combat`).
+    pub fn with_combat(mut self, fx: Option<crate::particles::combat::CombatFx>, stats: Rc<RefCell<PlayStats>>) -> PlayDrawer {
+        self.combat = fx.map(|fx| (fx, stats, 0));
+        self
+    }
+
     /// Lane V3-DYNLIGHTS hook: the scene's lights, tracks and toggles (`crate::lighting::dynamic`).
     pub fn with_dynamic_lights(mut self, lights: crate::lighting::dynamic::DynamicLights) -> PlayDrawer {
         self.dynamic_lights = Some(lights);
@@ -1022,6 +1030,7 @@ impl PlayDrawer {
             dynamic_lights: None, // Lane V3-DYNLIGHTS hook
             shadows: None, // Lane V3-SHADOWS hook
             decals: None, // Lane V4-DECALS hook
+            combat: None, // Lane V4-COMBATFX hook
         }
     }
 
@@ -1222,6 +1231,16 @@ impl Drawer for PlayDrawer {
         if let Some(particles) = &mut renderer.particles {
             particles.hear_world(&self.emitter_flags); // Lane V4-MAPFX hook: the world's emitter flags
             particles.world.step(dt.as_secs_f32().min(crate::particles::PLAY_MAX_STEP));
+            // Lane V4-COMBATFX hook: the effects of the shots fired since the last frame.
+            if let Some((fx, stats, seen)) = &mut self.combat {
+                let stats = stats.borrow();
+                for (shot, _) in stats.shots.iter().skip(*seen) {
+                    for event in crate::particles::combat::shot_events(shot) {
+                        fx.handle(&event, &mut particles.world, renderer.decals.as_mut().map(|d| &mut d.decals));
+                    }
+                }
+                *seen = stats.shots.len();
+            }
         }
         if let Some(streamer) = &mut self.streamer {
             // Lane V2-STREAMING hook: levels shown and hidden by the view and the world's Kismet.
@@ -1272,6 +1291,14 @@ impl Drawer for PlayDrawer {
                 println!("{}", streamer.summary()); // Lane V2-STREAMING hook
             }
             self.movers_reported = true;
+        }
+        // Lane V4-COMBATFX hook: what the combat effects spawned, once the run finishes.
+        if self.finished
+            && let Some((fx, _, seen)) = &mut self.combat
+            && *seen != usize::MAX
+        {
+            fx.census_lines().iter().for_each(|l| println!("play {l}"));
+            *seen = usize::MAX;
         }
         match self.start_shot.take() {
             Some((frame, path)) if start_shot_due(frame, self.presented, self.finished) => {
