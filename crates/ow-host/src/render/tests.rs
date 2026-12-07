@@ -100,6 +100,7 @@ fn plan(mesh: MeshData, scale3d: [f32; 3], two_sided: bool) -> (DrawPlan, Affine
         }],
         stats: Default::default(),
         outline: Default::default(),
+        post: Default::default(), // Lane V5-CHAIN hook
         terrain_layers: Default::default(),
         normals: Default::default(),
         vertex_colour: Default::default(), // Lane V1-VCOLOR
@@ -459,6 +460,7 @@ fn centre_sorted_from(
         batches,
         stats: Default::default(),
         outline: Default::default(),
+        post: Default::default(), // Lane V5-CHAIN hook
         terrain_layers: Default::default(),
         normals: Default::default(),
         vertex_colour: Default::default(), // Lane V1-VCOLOR

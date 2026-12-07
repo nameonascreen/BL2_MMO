@@ -93,7 +93,8 @@ use crate::draw::{
 use crate::frame::Mat4;
 use crate::lighting::SceneLights;
 use crate::material::{Blend, SKY_HORIZON_ROW};
-use crate::post::outline::{self, OutlinePass};
+use crate::post::outline;
+use crate::post::chain::{PostChain, SCENE_FORMAT}; // Lane V5-CHAIN hook
 
 /// The front face of a draw whose transform does not mirror (module documentation).
 pub const FRONT_FACE: wgpu::FrontFace = wgpu::FrontFace::Ccw;
@@ -694,9 +695,11 @@ pub struct SceneRenderer {
     pub upload: UploadStats,
     /// Lane V1-TRANSLUCENT hook: by plan slot, why the upload left a blended slot out (`None`: kept).
     pub translucent_skipped: Vec<Option<&'static str>>,
-    // Lane V5-OUTLINE hook: BL2's ink outlines (crate::post::outline), the mask pipelines of opted-out batches by
-    // (two-sided, mirrored), and whether each material slot opts out.
-    outline: OutlinePass,
+    /// Lane V5-CHAIN hook: the post-process chain (crate::post::chain): the HDR scene target, the resolved
+    /// settings, and its passes, the first ported one BL2's ink outlines (lane V5-OUTLINE).
+    pub post: PostChain,
+    // Lane V5-OUTLINE hook: the mask pipelines of opted-out batches by (two-sided, mirrored), and whether each
+    // material slot opts out.
     mask_pipelines: DetMap<(bool, bool), wgpu::RenderPipeline>,
     edge_disabled: Vec<bool>,
     /// Lane V2-TERRAINLAYERS hook: the blended terrains (crate::terrain::layers).
@@ -749,6 +752,9 @@ impl SceneRenderer {
                 Ok(())
             }
         };
+        // Lane V5-CHAIN hook: the scene draws into the chain's HDR target; `format` is the output's.
+        let output_format = format;
+        let format = SCENE_FORMAT;
         // Lane V0-COLOUR hook: the colour prelude for this target format.
         // Lane V1-NORMAL hook: the normal perturbation function after the scene shader.
         let scene_source = format!(
@@ -1475,7 +1481,7 @@ impl SceneRenderer {
         Ok(SceneRenderer {
             foliage,
             time: 0.0,
-            format,
+            format: output_format, // Lane V5-CHAIN hook
             pipelines,
             globals,
             globals_group,
@@ -1492,7 +1498,7 @@ impl SceneRenderer {
             depth: None,
             upload,
             translucent_skipped: skipped_why, // Lane V1-TRANSLUCENT hook
-            outline: OutlinePass::new(device, format, &plan.outline),
+            post: PostChain::new(device, output_format, plan.post.clone(), &plan.outline), // Lane V5-CHAIN hook
             mask_pipelines,
             edge_disabled: plan.slots.iter().map(|s| plan.outline.is_disabled(&s.path)).collect(),
             terrain_layers,
@@ -1563,7 +1569,7 @@ impl SceneRenderer {
                         .unwrap_or(false)
             })
             .count();
-        (self.outline.active(), masked)
+        (self.post.outline.active(), masked)
     }
 
     /// Blended instances, each its own draw in back-to-front order.
@@ -1641,7 +1647,12 @@ impl SceneRenderer {
         }
         let depth = self.depth_view(device, size.0, size.1);
         // Lane V5-OUTLINE hook: the outline's mask target and uniform for this frame (`None`: no ink is drawn).
-        let mask = self.outline.prepare(device, queue, &depth, size, view_proj);
+        let mask = self.post.outline.prepare(device, queue, &depth, size, view_proj);
+        // Lane V5-CHAIN hook: this frame's post-process settings, and the HDR target the scene draws into; `target`
+        // is written by the chain's output pass at the end.
+        let output = target;
+        let hdr = self.post.begin(device, size, eye, self.time);
+        let target = &hdr;
         let draw = |pass: &mut wgpu::RenderPass<'_>,
                     bound: &mut Bound,
                     b: &GpuBatch,
@@ -1715,7 +1726,7 @@ impl SceneRenderer {
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(crate::colour::clear_colour(self.format, CLEAR)),
+                        load: wgpu::LoadOp::Clear(crate::colour::clear_colour(SCENE_FORMAT, CLEAR)), // Lane V5-CHAIN hook
                         store: wgpu::StoreOp::Store,
                     },
                 })],
@@ -1753,41 +1764,47 @@ impl SceneRenderer {
         // SDPG_WorldPreAlphaPostProcess; crate::post::outline).
         if let Some(mask) = &mask {
             self.encode_outline_mask(encoder, mask, &depth);
-            self.outline.encode(encoder, target);
+            self.post.outline.encode(encoder, target);
         }
-        let Some(instances) = &self.instances else {
-            return;
-        };
-        if blended.is_empty() {
-            return;
-        }
-        // The blended instances, back to front, over the scene and its ink, depth-tested against the scene's depth.
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("scene translucency"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: target,
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                view: &depth,
-                depth_ops: None,
-                stencil_ops: None,
-            }),
-            ..Default::default()
-        });
-        pass.set_bind_group(0, &self.globals_group, &[]);
-        pass.set_vertex_buffer(1, instances.slice(..));
-        let mut bound = Bound::default();
-        for (i, k) in back_to_front(&blended, eye) {
-            if let Some(b) = self.batches.get(i) {
-                draw(&mut pass, &mut bound, b, k..k + 1);
+        // Lane V5-CHAIN hook: the translucency (when there is any), then the chain's passes and its output pass.
+        if let Some(instances) = &self.instances
+            && !blended.is_empty()
+        {
+            // The blended instances, back to front, over the scene and its ink, depth-tested against the scene's depth.
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("scene translucency"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth,
+                    depth_ops: None,
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            pass.set_bind_group(0, &self.globals_group, &[]);
+            pass.set_vertex_buffer(1, instances.slice(..));
+            let mut bound = Bound::default();
+            for (i, k) in back_to_front(&blended, eye) {
+                if let Some(b) = self.batches.get(i) {
+                    draw(&mut pass, &mut bound, b, k..k + 1);
+                }
             }
         }
+        self.post.finish(device, queue, encoder, &depth, output, view_proj, eye);
+    }
+
+    /// Lane V5-CHAIN hook: the format of the scene pass's colour target, which pipelines drawn by `encode_with`'s
+    /// `world` callback must target ([`crate::post::chain::SCENE_FORMAT`]).
+    pub fn scene_format(&self) -> wgpu::TextureFormat {
+        SCENE_FORMAT
     }
 
     /// Lane V5-OUTLINE hook: draws every opted-out opaque or masked batch into `mask` (cleared first), depth-tested

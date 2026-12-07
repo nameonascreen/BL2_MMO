@@ -622,6 +622,8 @@ pub struct DrawPlan {
     pub stats: PlanStats,
     /// Lane V5-OUTLINE hook: the library's outline inputs (`crate::post::outline`); not read without a library.
     pub outline: crate::post::outline::OutlineInputs,
+    /// Lane V5-CHAIN hook: the library's post-process inputs (`crate::post::chain`); not read without a library.
+    pub post: crate::post::chain::PostInputs,
     /// Lane V2-TERRAINLAYERS hook: each terrain mesh's layer blend (`crate::terrain::layers`).
     pub terrain_layers: crate::terrain::layers::PlanLayers,
     /// Lane V1-NORMAL hook: each mesh's tangents and each slot's normal map (`crate::material::normal`).
@@ -1179,6 +1181,7 @@ impl DrawPlan {
                 .collect(),
             stats,
             outline: library.map(|l| l.outline.clone()).unwrap_or_default(),
+            post: library.map(|l| l.post.clone()).unwrap_or_default(), // Lane V5-CHAIN hook
             terrain_layers,
             movers: plan_movers,
         }

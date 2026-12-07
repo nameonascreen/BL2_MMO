@@ -187,6 +187,7 @@ fn scene(opt_out: bool) -> DrawPlan {
             disabled: if opt_out { vec!["Mats.Square".into()] } else { Vec::new() },
             ..OutlineInputs::default()
         },
+        post: Default::default(), // Lane V5-CHAIN hook
         terrain_layers: Default::default(),
         normals: Default::default(),
         vertex_colour: Default::default(), // Lane V1-VCOLOR

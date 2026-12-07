@@ -229,9 +229,13 @@ pub fn linear_to_srgb(c: f32) -> f32 {
     }
 }
 
-/// Whether the scene shader must encode its linear output itself: the target is not an sRGB format.
+/// Whether the scene shader must encode its linear output itself: the target is not an sRGB format. Lane V5-CHAIN
+/// hook: a floating-point target (the HDR scene target, `crate::post::chain::SCENE_FORMAT`) holds linear values and
+/// is encoded once, by the chain's output pass.
 pub fn encodes_in_shader(format: wgpu::TextureFormat) -> bool {
-    !format.is_srgb()
+    use wgpu::TextureFormat as F;
+    let float = matches!(format, F::Rgba16Float | F::Rgba32Float | F::Rg11b10Ufloat);
+    !format.is_srgb() && !float
 }
 
 /// The clear colour `linear` as a target of `format` should be cleared to: as is on an sRGB target (the hardware

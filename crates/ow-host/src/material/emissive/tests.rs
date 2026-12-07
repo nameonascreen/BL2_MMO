@@ -272,6 +272,7 @@ fn centre(device: &wgpu::Device, queue: &wgpu::Queue, source: EmissiveSource, te
         }],
         stats: Default::default(),
         outline: Default::default(),
+        post: Default::default(), // Lane V5-CHAIN hook
         terrain_layers: Default::default(),
         normals: Default::default(),
         vertex_colour: Default::default(), // Lane V1-VCOLOR
