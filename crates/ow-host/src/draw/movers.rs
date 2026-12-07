@@ -15,6 +15,8 @@
 //!   town on `Prop_Skybox.Meshes.SanctuarySky`, `InterpActor_29` and its neighbours): its only "Make Visible" is fired
 //!   by the mission remote event `SanctuaryFlying` of `GD_Episode08.M_Ep8_SanctuaryTakesOff`, and `SanctuaryGround`
 //!   hides it again (both read with `ow-package --kismet-run`). UNVERIFIED in game.
+//!   Lane V2-STREAMING: the level decision is now `crate::streaming`'s (this rule is its fourth step), and the load
+//!   pass records every level op (`SeqAct_LevelStreaming`, `SeqAct_MultiLevelStreaming`, `SeqAct_LevelVisibility`).
 //! - **Toggle Hidden at load.** `Engine.SeqAct_ToggleHidden` ops the load pass reaches set their `Target` actors'
 //!   hidden state ("Hide", "UnHide", "Toggle"), applied in the order they run over the owner's serialized `bHidden`.
 //!   UNVERIFIED in game.
@@ -110,12 +112,14 @@ pub struct StartVisibility {
     pub toggled: DetMap<(u32, String), Vec<String>>,
     /// Report lines: sequences run, visibility ops found, errors.
     pub lines: Vec<String>,
+    /// Lane V2-STREAMING hook: the map's streamed levels, their start state and what play can change
+    /// (`crate::streaming`); it decides [`StartVisibility::hidden_levels`].
+    pub streaming: crate::streaming::Streaming,
 }
 
 /// One recorded world-acting op of a load pass.
 #[derive(Debug, Clone)]
 enum Recorded {
-    Level { name: String, desc: String },
     Hidden { package: PackageId, actor: String, desc: String },
 }
 
@@ -135,14 +139,6 @@ pub fn apply_toggles(serialized: bool, actions: &[String]) -> bool {
     })
 }
 
-fn text(space: &ObjectSpace, v: &Value) -> String {
-    match v {
-        Value::Str(s) => s.to_string(),
-        Value::Name(n) => space.names.get(*n).map(|t| t.into_owned()).unwrap_or_default(),
-        _ => String::new(),
-    }
-}
-
 /// Reads the start visibility of `scene`'s levels from their Kismet, through a store of `cooked` of its own (module
 /// documentation). Failures are reported in [`StartVisibility::lines`] and leave the levels as they were.
 pub fn read_start_visibility(cooked: &Path, scene: &Scene) -> StartVisibility {
@@ -158,7 +154,7 @@ pub fn read_start_visibility(cooked: &Path, scene: &Scene) -> StartVisibility {
     let mut space = ObjectSpace::new();
     let mut state = DecodeState::new();
     let mut cx = ValueCx::new(&mut store, &mut code, &mut space, &mut state, ParityMode::Off);
-    let (Ok(sequence_class), Ok(visibility_class)) = (
+    let (Ok(sequence_class), Ok(_visibility_class)) = (
         cx.code.find_class(cx.store, "Engine.Sequence"),
         cx.code.find_class(cx.store, LEVEL_VISIBILITY_CLASS),
     ) else {
@@ -173,8 +169,9 @@ pub fn read_start_visibility(cooked: &Path, scene: &Scene) -> StartVisibility {
             Err(e) => out.lines.push(format!("start visibility: load event class {class} does not resolve ({e})")),
         }
     }
-    // Every visibility op's level, and the load pass's recorded actions.
-    let mut named: DetMap<String, usize> = DetMap::new();
+    // Lane V2-STREAMING hook: every level op's levels, and the load pass's level actions (`crate::streaming`).
+    let mut named: crate::streaming::Named = DetMap::new();
+    let level_actions: Rc<RefCell<Vec<crate::streaming::KismetAction>>> = Rc::default();
     let recorded: Rc<RefCell<Vec<Recorded>>> = Rc::default();
     let mut level_packages: DetMap<PackageId, u32> = DetMap::new();
     let (mut sequences, mut unread, mut events, mut errors) = (0usize, 0usize, 0usize, 0usize);
@@ -201,24 +198,9 @@ pub fn read_start_visibility(cooked: &Path, scene: &Scene) -> StartVisibility {
                 unread += 1;
                 continue;
             };
-            for op in 0..k.ops().len() {
-                if cx.code.is_child_of(k.ops()[op].class, visibility_class)
-                    && let Ok(Some(v)) = k.prop(&cx, op, "LevelName")
-                {
-                    *named.entry(text(cx.space, &v).to_ascii_lowercase()).or_default() += 1;
-                }
-            }
-            let sink = Rc::clone(&recorded);
-            k.handle(
-                LEVEL_VISIBILITY_CLASS,
-                Rc::new(move |k: &mut Kismet, cx: &mut ValueCx<'_>, op: usize, input: i32| {
-                    let desc = k.input_desc(cx, op, input)?;
-                    let name = k.prop(cx, op, "LevelName")?.map(|v| text(cx.space, &v)).unwrap_or_default();
-                    sink.borrow_mut().push(Recorded::Level { name, desc });
-                    let _ = k.fire(cx, op, 0);
-                    Ok(())
-                }),
-            );
+            // Lane V2-STREAMING hook: the level ops (visibility and streaming) are counted and recorded there.
+            crate::streaming::scan_ops(&k, &cx, &mut named);
+            crate::streaming::handle_ops(&mut k, &level_actions);
             let sink = Rc::clone(&recorded);
             k.handle(
                 TOGGLE_HIDDEN_CLASS,
@@ -272,34 +254,16 @@ pub fn read_start_visibility(cooked: &Path, scene: &Scene) -> StartVisibility {
             }
         }
     }
-    // Level decisions.
+    // Lane V2-STREAMING hook: the streamed levels' start states decide which levels are hidden at start.
     let recorded = recorded.borrow();
-    for (li, level) in scene.levels.iter().enumerate() {
-        let key = level.name.to_ascii_lowercase();
-        let Some(ops) = named.get(&key) else { continue };
-        let actions: Vec<String> = recorded
-            .iter()
-            .filter_map(|r| match r {
-                Recorded::Level { name, desc } if name.eq_ignore_ascii_case(&level.name) => Some(desc.clone()),
-                _ => None,
-            })
-            .collect();
-        let hidden = level_hidden_at_start(&actions);
-        out.lines.push(format!(
-            "level {}: named by {ops} visibility op(s); load pass actions [{}]; {}",
-            level.name,
-            actions.join(", "),
-            if hidden { "hidden at start" } else { "visible" }
-        ));
-        if hidden {
-            let why = if actions.is_empty() {
-                format!("{ops} visibility op(s) name it and none is reached at load")
-            } else {
-                format!("its last load-time visibility action is {}", actions.last().map_or("", String::as_str))
-            };
-            out.hidden_levels.insert(li as u32, why);
+    let streaming = crate::streaming::read(&mut cx, scene, &level_actions.borrow(), &named);
+    for level in &streaming.levels {
+        if !level.start.shown() {
+            out.hidden_levels.insert(level.scene, level.why.clone());
         }
     }
+    out.lines.extend(streaming.lines.iter().cloned());
+    out.streaming = streaming;
     for r in recorded.iter() {
         if let Recorded::Hidden { package, actor, desc } = r
             && let Some(&li) = level_packages.get(package)
@@ -315,9 +279,9 @@ pub fn read_start_visibility(cooked: &Path, scene: &Scene) -> StartVisibility {
         out.lines.push(format!("load pass executor error x{n}: {kind}"));
     }
     out.lines.push(format!(
-        "load pass: {sequences} sequences ({unread} unread), {events} load events, {} visibility op(s) over {} level(s), \
+        "load pass: {sequences} sequences ({unread} unread), {events} load events, {} level op(s) over {} level(s), \
          {} Toggle Hidden target(s), {errors} executor error(s)",
-        named.values().sum::<usize>(),
+        named.values().flat_map(|m| m.values()).sum::<usize>(),
         named.len(),
         out.toggled.len()
     ));
@@ -361,8 +325,28 @@ impl Visibility {
             return StartState::Hidden(HiddenBy::ComponentFlag);
         }
         if self.start.hidden_levels.contains_key(&key.level) {
+            // Lane V2-STREAMING hook: in play, a level play can show is uploaded hidden (its own flags still apply).
+            if self.streams(key.level) {
+                return match self.owner_hidden(key, p) {
+                    Some(why) => self.hidden(p, why),
+                    None => StartState::HiddenMover(HiddenBy::Level),
+                };
+            }
             return StartState::Hidden(HiddenBy::Level);
         }
+        match self.owner_hidden(key, p) {
+            Some(why) => self.hidden(p, why),
+            None => StartState::Drawn,
+        }
+    }
+
+    /// Lane V2-STREAMING hook: whether play may show and hide level `level` (a dynamic level, and the plan animates).
+    pub fn streams(&self, level: u32) -> bool {
+        self.animate && self.start.streaming.dynamic.contains(&level)
+    }
+
+    /// Why `p`'s owner is hidden at start, whatever its level (its serialized flag and the load-time toggles).
+    pub fn owner_hidden(&self, key: &ExportKey, p: &Placement) -> Option<HiddenBy> {
         let toggles = actor_path(p).and_then(|a| self.start.toggled.get(&(key.level, a.to_string())));
         let owner = match toggles {
             Some(t) => apply_toggles(p.hidden.owner_hidden, t).then_some(HiddenBy::ToggledAtLoad),
@@ -370,9 +354,8 @@ impl Visibility {
         };
         match owner {
             // A serialized bHidden toggled to the same state is still the owner flag's.
-            Some(HiddenBy::ToggledAtLoad) if p.hidden.owner_hidden => self.hidden(p, HiddenBy::OwnerFlag),
-            Some(why) => self.hidden(p, why),
-            None => StartState::Drawn,
+            Some(HiddenBy::ToggledAtLoad) if p.hidden.owner_hidden => Some(HiddenBy::OwnerFlag),
+            other => other,
         }
     }
 
@@ -410,6 +393,9 @@ pub struct MoverEntry {
     pub component: ComponentPose,
     /// Hidden at start (uploaded as a zero matrix).
     pub hidden_at_start: bool,
+    /// Lane V2-STREAMING hook: its level's name, and whether its owner is hidden at start whatever its level.
+    pub level: String,
+    pub owner_hidden_at_start: bool,
     /// The start transform mirrors.
     pub mirrored: bool,
     /// Each section's batch and instance slot.
@@ -427,6 +413,8 @@ pub struct PlanMovers {
     pub hidden_movers: usize,
     /// The level visibility and load pass lines.
     pub lines: Vec<String>,
+    /// Lane V2-STREAMING hook: the dynamic levels' instances (`crate::streaming`).
+    pub levels: crate::streaming::PlanLevels,
 }
 
 impl PlanMovers {
@@ -448,6 +436,8 @@ impl PlanMovers {
             start: actor,
             component,
             hidden_at_start: hidden,
+            level: level.name.clone(),
+            owner_hidden_at_start: visibility.is_some_and(|v| v.owner_hidden(key, p).is_some()),
             mirrored,
             slots: Vec::new(),
         });
@@ -710,6 +700,10 @@ pub struct MoverAnimator {
     matched: Vec<bool>,
     starts: DetMap<String, ActorPose>,
     pending: Option<Vec<MoverActor>>,
+    /// Lane V2-STREAMING hook: the hidden levels (lower case), the last actors heard, and whether a level changed.
+    hidden_levels: ow_core::DetSet<String>,
+    last_actors: Vec<MoverActor>,
+    levels_changed: bool,
     pub stats: AnimatorStats,
 }
 
@@ -749,8 +743,18 @@ impl MoverAnimator {
             matched: vec![false; n],
             starts,
             pending: None,
+            hidden_levels: plan.levels.hidden_at_start.clone(),
+            last_actors: Vec::new(),
+            levels_changed: false,
             stats: AnimatorStats { entries: n, ..AnimatorStats::default() },
         }
+    }
+
+    /// Lane V2-STREAMING hook: hides or shows the movers of level `level` from the next [`MoverAnimator::apply`].
+    pub fn set_level_hidden(&mut self, level: &str, hidden: bool) {
+        let key = level.to_ascii_lowercase();
+        let changed = if hidden { self.hidden_levels.insert(key) } else { self.hidden_levels.remove(&key) };
+        self.levels_changed |= changed;
     }
 
     /// Keeps the world's latest movers for the next [`MoverAnimator::apply`].
@@ -760,7 +764,16 @@ impl MoverAnimator {
 
     /// Writes every instance whose state changed since the last frame.
     pub fn apply(&mut self, sink: &mut dyn InstanceSink) {
-        let Some(actors) = self.pending.take() else { return };
+        // Lane V2-STREAMING hook: a level change re-applies the last actors heard.
+        let actors = match self.pending.take() {
+            Some(a) => {
+                self.last_actors.clone_from(&a);
+                a
+            }
+            None if self.levels_changed => self.last_actors.clone(),
+            None => return,
+        };
+        self.levels_changed = false;
         for a in &actors {
             self.starts.entry(a.path.clone()).or_insert(ActorPose {
                 location: a.location,
@@ -771,8 +784,17 @@ impl MoverAnimator {
         }
         let by_path: DetMap<&str, &MoverActor> = actors.iter().map(|a| (a.path.as_str(), a)).collect();
         for (i, e) in self.entries.iter().enumerate() {
-            let Some((hidden, affine)) = entry_pose(e, &by_path, &self.starts) else { continue };
-            self.matched[i] = true;
+            // Lane V2-STREAMING hook: a mover of a hidden level is hidden; one the world does not report keeps its
+            // start pose and owner flag.
+            let level_hidden = self.hidden_levels.contains(&e.level.to_ascii_lowercase());
+            let (hidden, affine) = match entry_pose(e, &by_path, &self.starts) {
+                Some(s) => {
+                    self.matched[i] = true;
+                    s
+                }
+                None => (e.owner_hidden_at_start, world_affine(&Pose::Attached { actor: e.start, component: e.component })),
+            };
+            let hidden = hidden || level_hidden;
             let state = (hidden, affine);
             let start_state = self.last[i].unwrap_or((e.hidden_at_start, world_affine(&Pose::Attached { actor: e.start, component: e.component })));
             if self.last[i].is_none() && state == start_state {

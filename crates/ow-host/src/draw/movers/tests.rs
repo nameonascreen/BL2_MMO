@@ -184,6 +184,34 @@ fn the_animator_writes_only_what_the_world_changed() {
     assert_eq!(animator.stats.matched, 2, "the set piece's actor ({set}) is not in the world's list");
 }
 
+/// Lane V2-STREAMING: a dynamic level hidden at start is uploaded hidden, and shown by its level.
+#[test]
+fn a_streamed_level_hidden_at_start_is_uploaded_and_shown_by_its_level() {
+    let scene = scene();
+    let mut start = StartVisibility::default();
+    start.hidden_levels.insert(1, "an invented reason".into());
+    let mut level = crate::streaming::StreamingLevel::new("Test_Set", 1, crate::streaming::Kind::Kismet);
+    level.dynamic = true;
+    start.streaming.levels.push(level);
+    start.streaming.dynamic.insert(1);
+    let plan = DrawPlan::build_visible(&scene, None, None, Some(&Visibility::new(start, true)));
+    let set = plan.movers.entries.iter().find(|e| e.level == "Test_Set").expect("the set piece is kept");
+    assert!(set.hidden_at_start && !set.owner_hidden_at_start);
+    assert!(plan.movers.levels.hidden_at_start.contains("test_set"));
+    let mut animator = MoverAnimator::new(&plan.movers);
+    let mut sink = Sink::default();
+    animator.hear(&[]);
+    animator.apply(&mut sink);
+    assert!(sink.0.is_empty(), "still hidden while its level is");
+    animator.set_level_hidden("Test_Set", false);
+    animator.apply(&mut sink);
+    assert_eq!(sink.0.len(), 1);
+    assert_ne!(sink.0[0].2.world, zero_instance().world);
+    animator.set_level_hidden("Test_Set", true);
+    animator.apply(&mut sink);
+    assert_eq!(sink.0[1].2.world, zero_instance().world);
+}
+
 #[test]
 fn an_actor_follows_its_moving_base() {
     let base_start = actor([0.0, 0.0, 0.0], 0);
@@ -192,6 +220,8 @@ fn an_actor_follows_its_moving_base() {
         start: actor([100.0, 0.0, 0.0], 0),
         component: component(),
         hidden_at_start: false,
+        level: "L".into(),
+        owner_hidden_at_start: false,
         mirrored: false,
         slots: vec![],
     };

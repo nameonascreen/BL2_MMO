@@ -953,6 +953,11 @@ pub struct PlayDrawer {
     movers: Option<crate::draw::movers::MoverAnimator>,
     mover_source: Option<Rc<RefCell<PlayStats>>>,
     movers_reported: bool,
+    /// Lane V2-STREAMING hook: the dynamic levels shown and hidden in play (`crate::streaming`), their instances, and
+    /// the world's Kismet level requests so far.
+    streamer: Option<crate::streaming::Streamer>,
+    levels: crate::streaming::PlanLevels,
+    level_requests: Vec<crate::streaming::KismetAction>,
 }
 
 impl PlayDrawer {
@@ -987,6 +992,9 @@ impl PlayDrawer {
             movers: None,
             mover_source: None,
             movers_reported: false,
+            streamer: None,
+            levels: Default::default(),
+            level_requests: Vec::new(),
         }
     }
 
@@ -1072,10 +1080,13 @@ impl Drawer for PlayDrawer {
 
     fn attach(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Result<(), String> {
         let started = Instant::now();
-        let plan = self.plan.take().ok_or("the scene is attached already")?;
+        let mut plan = self.plan.take().ok_or("the scene is attached already")?;
         // Lane V2-MOVERS hook.
         if self.mover_source.is_some() {
             self.movers = Some(crate::draw::movers::MoverAnimator::new(&plan.movers));
+            // Lane V2-STREAMING hook.
+            self.levels = std::mem::take(&mut plan.movers.levels);
+            self.streamer = Some(crate::streaming::Streamer::new(&self.levels.streaming));
         }
         let renderer = SceneRenderer::new(device, queue, format, &plan, self.lighting, &mut self.textures)?;
         if let Some(arms) = &mut self.arms {
@@ -1118,6 +1129,10 @@ impl Drawer for PlayDrawer {
             && let Some(w) = stats.borrow().world.as_ref()
         {
             animator.hear(&w.last.movers);
+            // Lane V2-STREAMING hook: the world's level requests (a list that only grows).
+            if w.last.level_requests.len() != self.level_requests.len() {
+                self.level_requests.clone_from(&w.last.level_requests);
+            }
         }
     }
 
@@ -1137,6 +1152,16 @@ impl Drawer for PlayDrawer {
         let vp = view_projection(&view, size.0, size.1).ok_or("the view's matrices are not finite")?;
         let renderer = self.renderer.as_mut().ok_or("the scene is not attached")?;
         renderer.advance_time(dt.as_secs_f64()); // Lane V2-FOLIAGE hook: the wind's clock
+        if let Some(streamer) = &mut self.streamer {
+            // Lane V2-STREAMING hook: levels shown and hidden by the view and the world's Kismet.
+            let eye = view.eye.map(f64::from);
+            for (level, name, shown) in streamer.update(dt.as_secs_f64(), eye, &self.level_requests) {
+                self.levels.show(level, shown, &mut crate::draw::movers::RenderSink { renderer, queue, missed: 0 });
+                if let Some(animator) = &mut self.movers {
+                    animator.set_level_hidden(&name, !shown);
+                }
+            }
+        }
         if let Some(animator) = &mut self.movers {
             // Lane V2-MOVERS hook.
             animator.apply(&mut crate::draw::movers::RenderSink { renderer, queue, missed: 0 });
@@ -1168,6 +1193,9 @@ impl Drawer for PlayDrawer {
             && let Some(animator) = &self.movers
         {
             println!("{}", animator.summary());
+            if let Some(streamer) = &self.streamer {
+                println!("{}", streamer.summary()); // Lane V2-STREAMING hook
+            }
             self.movers_reported = true;
         }
         match self.start_shot.take() {

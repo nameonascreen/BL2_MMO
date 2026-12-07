@@ -716,6 +716,8 @@ pub struct FoliageGpu {
     pub not_uploaded: usize,
     /// Entries culled by the last frame, of [`FoliageGpu::len`].
     pub culled: usize,
+    /// Lane V2-STREAMING hook: each entry's place by its offset.
+    by_offset: ow_core::DetMap<u64, usize>,
 }
 
 #[derive(Debug)]
@@ -740,6 +742,7 @@ impl FoliageGpu {
             for (chunk, v) in world.chunks_exact_mut(4).zip(e.world.cols.iter().flatten()) {
                 chunk.copy_from_slice(&v.to_le_bytes());
             }
+            gpu.by_offset.insert(offset, gpu.entries.len()); // Lane V2-STREAMING hook
             gpu.entries.push(GpuEntry {
                 offset,
                 center: e.center,
@@ -753,6 +756,19 @@ impl FoliageGpu {
 
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// Lane V2-STREAMING hook: the instance at `offset` is rewritten with `world` (a level shown or hidden,
+    /// `crate::streaming`): the entry keeps it for its next cull change, and the bytes to write now are returned (zeros
+    /// while the entry is culled). `world` itself for an offset that is no entry.
+    pub fn rewritten(&mut self, offset: u64, world: [u8; 64]) -> [u8; 64] {
+        match self.by_offset.get(&offset).and_then(|&i| self.entries.get_mut(i)) {
+            Some(e) => {
+                e.world = world;
+                if e.culled { [0; 64] } else { world }
+            }
+            None => world,
+        }
     }
 
     pub fn is_empty(&self) -> bool {
