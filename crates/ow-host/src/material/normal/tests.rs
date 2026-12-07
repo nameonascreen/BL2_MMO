@@ -238,6 +238,7 @@ fn lit_red(device: &wgpu::Device, queue: &wgpu::Queue, normal_x: Option<f32>) ->
         sky_upper: [0.0; 3],
         sky_lower: [0.0; 3],
         exposure: 1.0,
+        fog: Default::default(), // Lane V3-FOG
     };
     let mut r =
         SceneRenderer::new(device, queue, wgpu::TextureFormat::Rgba8UnormSrgb, &plan, lighting, &mut source).unwrap();

@@ -127,7 +127,8 @@ const VERTEX_LIGHT_BYTES: u64 = crate::draw::vertex_colour::LIGHT_WORDS_BYTES;
 pub const DISTANCE_FIELD_HALF_WIDTH: f32 = 0.05;
 /// Bytes of the per-frame uniforms: view-projection, sun direction, sun, sky upper, sky lower, exposure.
 /// Lane V1-SPEC hook: and the camera position (`crate::material::specular`).
-const GLOBALS_BYTES: u64 = 160;
+/// Lane V3-FOG hook: then the fog (`crate::fog::FOG_BYTES`), last.
+const GLOBALS_BYTES: u64 = 160 + crate::fog::FOG_BYTES as u64;
 
 const SHADER: &str = r#"
 struct Globals {
@@ -139,6 +140,8 @@ struct Globals {
     params: vec4<f32>,
     // Lane V1-SPEC hook: the camera position (crate::material::specular).
     camera: vec4<f32>,
+    // Lane V3-FOG hook (keep last): the height fog (crate::fog).
+    fog: array<vec4<f32>, 12>,
 };
 
 struct Material {
@@ -292,7 +295,8 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         let sky = strip_sky.rgb * material.sky.y;
         let cloud_colour = strip_cloud.rgb * material.sky.y * material.sky.z;
         let coverage = clamp(cloud * material.sky.w, 0.0, 1.0);
-        return colour_output(vec4<f32>(mix(sky, cloud_colour, coverage), 1.0));
+        // Lane V3-FOG hook: the sky dome is fogged as any mesh (crate::fog).
+        return colour_output(vec4<f32>(fog_apply(mix(sky, cloud_colour, coverage), in.world, 0.0), 1.0));
     }
     // Lane V1-PARAMS hook: the parameters' diffuse tint.
     let tinted = texel * material.color * vec4<f32>(material.tint.rgb, 1.0);
@@ -342,7 +346,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     }
     // Lane V1-EMISSIVE hook: the emissive term after lighting, so light and shadow maps do not dim it; Lane V1-SPEC:
     // plus the specular term.
-    let rgb = base.rgb * light + emissive_term(emissive_texel, material.emissive, material.emissive_channel) + specular;
+    let lit_rgb = base.rgb * light + emissive_term(emissive_texel, material.emissive, material.emissive_channel) + specular;
+    // Lane V3-FOG hook: the height fog over every pass, by its alpha mode (crate::fog).
+    let rgb = fog_apply(lit_rgb, in.world, material.params.w);
     // Lane V0-COLOUR hook: colour_output encodes for a plain target (crate::colour).
     if (material.params.w > 0.5 && material.params.w < 1.5) {
         return colour_output(vec4<f32>(rgb, base.a));
@@ -433,6 +439,7 @@ fn globals_bytes(view_proj: &Mat4, lighting: &Lighting, time: f32, eye: [f32; 3]
             out.extend_from_slice(&v.to_le_bytes());
         }
     }
+    out.extend_from_slice(&lighting.fog.bytes()); // Lane V3-FOG hook
     out
 }
 
@@ -517,6 +524,8 @@ pub struct Lighting {
     pub sky_lower: [f32; 3],
     /// What the lit sum is multiplied by.
     pub exposure: f32,
+    /// Lane V3-FOG hook: the levels' fog (`crate::fog`); the default draws none.
+    pub fog: crate::fog::FogUniform,
 }
 
 impl Lighting {
@@ -528,6 +537,7 @@ impl Lighting {
             sky_upper: [AMBIENT; 3],
             sky_lower: [AMBIENT; 3],
             exposure: 1.0,
+            fog: Default::default(), // Lane V3-FOG hook
         }
     }
 
@@ -561,6 +571,7 @@ impl Lighting {
             } else {
                 1.0
             },
+            fog: Default::default(), // Lane V3-FOG hook: the caller sets the scene's (crate::fog::SceneFog)
         }
     }
 }
@@ -752,14 +763,15 @@ impl SceneRenderer {
         // Lane V0-COLOUR hook: the colour prelude for this target format.
         // Lane V1-NORMAL hook: the normal perturbation function after the scene shader.
         let scene_source = format!(
-            "{}{SHADER}{}{}{}{}{}{}",
+            "{}{SHADER}{}{}{}{}{}{}{}",
             crate::colour::shader_prelude(format),
             crate::material::normal::SHADER,
             crate::foliage::SHADER, // Lane V2-FOLIAGE hook
             crate::material::emissive::SHADER, // Lane V1-EMISSIVE hook
             crate::material::specular::SHADER, // Lane V1-SPEC hook
             translucent::SHADER, // Lane V1-TRANSLUCENT hook
-            crate::draw::vertex_colour::SHADER // Lane V1-VCOLOR hook
+            crate::draw::vertex_colour::SHADER, // Lane V1-VCOLOR hook
+            crate::fog::SHADER // Lane V3-FOG hook
         );
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("scene shader"),

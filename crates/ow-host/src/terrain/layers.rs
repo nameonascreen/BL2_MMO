@@ -358,6 +358,8 @@ struct TerrainOut {
     @location(6) @interpolate(flat) l3: vec4<f32>,
     @location(7) s0: vec3<f32>,
     @location(8) s1: vec3<f32>,
+    // Lane V3-FOG hook: the world position, for the fog (crate::fog).
+    @location(9) world: vec3<f32>,
 };
 
 // `vs_main`'s work (render.rs), copied as an entry point cannot call another: keep in step. Plus the local position.
@@ -365,7 +367,9 @@ struct TerrainOut {
 fn vs_terrain(v: VertexIn) -> TerrainOut {
     let model = mat4x4<f32>(v.m0, v.m1, v.m2, v.m3);
     var out: TerrainOut;
-    out.clip = globals.view_proj * (model * vec4<f32>(v.position, 1.0));
+    let world = model * vec4<f32>(v.position, 1.0); // Lane V3-FOG hook
+    out.clip = globals.view_proj * world;
+    out.world = world.xyz;
     let normal_matrix = mat3x3<f32>(v.n0.xyz, v.n1.xyz, v.n2.xyz);
     out.normal = normal_matrix * v.normal;
     out.local = v.position;
@@ -450,7 +454,8 @@ fn fs_terrain(in: TerrainOut, @builtin(front_facing) front: bool) -> @location(0
         visible = terrain_shadow;
     }
     let light = (indirect + sun * visible) * globals.params.x;
-    return colour_output(vec4<f32>(base * light, 1.0));
+    // Lane V3-FOG hook: fs_main's fog term, opaque (crate::fog).
+    return colour_output(vec4<f32>(fog_apply(base * light, in.world, 0.0), 1.0));
 }
 "#;
 

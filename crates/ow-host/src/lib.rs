@@ -22,6 +22,7 @@ pub mod render;
 pub mod camera;
 pub mod material;
 pub mod lighting;
+pub mod fog; // Lane V3-FOG
 pub mod lightmap;
 pub mod colour;
 // Lane V5-OUTLINE: post-process passes (BL2's ink outlines).

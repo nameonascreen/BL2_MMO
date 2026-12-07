@@ -537,7 +537,14 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
     for line in plan.movers.lines.iter().chain([&plan.movers.summary()]) {
         println!("capture {line}");
     }
-    let lighting = Lighting::from_scene(&lights);
+    let mut lighting = Lighting::from_scene(&lights);
+    // Lane V3-FOG hook: the levels' fog actors, their census, and the fog drawn (crate::fog).
+    let fog = crate::fog::SceneFog::read(&mut defs, &mut space, &scene);
+    for line in fog.census() {
+        println!("capture {line}");
+    }
+    lighting.fog = fog.uniform().0;
+    println!("capture fog: scene exposure {} (the fog's inscattered colour is drawn without it)", lighting.exposure);
     println!(
         "capture {map}: {} placements, {} drawn, {} batches; {} views at {}x{}, {} frames each",
         plan.stats.placements,
