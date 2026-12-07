@@ -147,6 +147,8 @@ pub struct LookSet {
     /// draws it, for `placed::pick_unnamed`; and the grid of the material being chosen.
     pub grids: BTreeMap<String, (u32, u32)>,
     grid: Option<(u32, u32)>,
+    /// Lane V4-PSYSTYPES hook: mesh emitters' meshes by the reader's path (`types::ParticleMesh`).
+    pub meshes: BTreeMap<String, std::sync::Arc<super::types::ParticleMesh>>,
 }
 
 fn opaque(t: &ow_assets::texture::TextureAsset) -> bool {
@@ -422,6 +424,33 @@ pub struct FrameCounts {
     pub particles_no_look: usize,
     /// Particles beyond an emitter's `MaxDrawCount`.
     pub particles_over_max_draw: usize,
+    /// Lane V4-PSYSTYPES hook: what mesh, beam and trail emitters drew.
+    pub types: super::types::TypeCounts,
+}
+
+/// Lane V4-PSYSTYPES hook: the frame's vertex stream as typed emitters append to it.
+#[derive(Debug, Default)]
+pub struct FrameDraw {
+    pub vertices: Vec<Vertex>,
+    pub ranges: Vec<Range>,
+    pub types: super::types::TypeCounts,
+}
+
+impl FrameDraw {
+    pub fn quads(&self) -> u32 {
+        (self.vertices.len() / 4) as u32
+    }
+    /// Closes a range of look `key` from quad `first` to the end (merged into the last range when it continues it).
+    pub fn push_range(&mut self, key: &str, first: u32) {
+        let quads = self.quads() - first;
+        if quads == 0 {
+            return;
+        }
+        match self.ranges.last_mut() {
+            Some(last) if last.material == key && last.first_quad + last.quads == first => last.quads += quads,
+            _ => self.ranges.push(Range { material: key.to_string(), first_quad: first, quads }),
+        }
+    }
 }
 
 fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
@@ -508,6 +537,13 @@ pub fn build(world: &ParticleWorld, looks: &LookSet, view_proj: &Mat4, eye: [f32
         let comp_scale = at.scale();
         for e in &s.emitters {
             let p = &e.program;
+            // Lane V4-PSYSTYPES hook: mesh, beam and trail emitters draw through `types::build_emitter`.
+            if p.types.typed() {
+                let mut d = FrameDraw { vertices: std::mem::take(&mut vertices), ranges: std::mem::take(&mut ranges), types: std::mem::take(&mut counts.types) };
+                super::types::build_emitter(e, s, looks, eye, &mut d);
+                (vertices, ranges, counts.types) = (d.vertices, d.ranges, d.types);
+                continue;
+            }
             let Some(look_material) = p.material.as_deref().filter(|m| looks.drawable(Some(m)).is_some()) else {
                 counts.particles_no_look += e.particles.len();
                 continue;
@@ -681,9 +717,12 @@ fn fs_sprite(in: VOut) -> @location(0) vec4<f32> {
 /// The GPU side: pipelines by mode, one bind group per drawable look, and the frame's vertex and index buffers.
 pub struct ParticleGpu {
     pipelines: BTreeMap<Mode, wgpu::RenderPipeline>,
+    /// Lane V4-PSYSTYPES hook: alpha-tested typed draws (mesh particles) write depth.
+    tested_depth: Option<wgpu::RenderPipeline>,
     globals: wgpu::Buffer,
     globals_group: wgpu::BindGroup,
-    groups: BTreeMap<String, (Mode, wgpu::BindGroup)>,
+    /// By look key: its mode, its bind group, and whether it is a typed draw (lane V4-PSYSTYPES).
+    groups: BTreeMap<String, (Mode, wgpu::BindGroup, bool)>,
     vertices: Option<(wgpu::Buffer, u64)>,
     indices: Option<(wgpu::Buffer, u32)>,
     /// Textures that did not upload (no mip fits the device).
@@ -750,7 +789,9 @@ impl ParticleGpu {
             attributes: &attributes,
         })];
         let mut pipelines = BTreeMap::new();
-        for mode in [Mode::Translucent, Mode::Additive, Mode::Modulate, Mode::Tested] {
+        let mut tested_depth = None;
+        // Lane V4-PSYSTYPES hook: a fifth pass, alpha-tested with depth write, for typed draws.
+        for (mode, write_depth) in [(Mode::Translucent, false), (Mode::Additive, false), (Mode::Modulate, false), (Mode::Tested, false), (Mode::Tested, true)] {
             let colour = |src, dst| wgpu::BlendComponent { src_factor: src, dst_factor: dst, operation: wgpu::BlendOperation::Add };
             let blend = match mode {
                 Mode::Translucent => wgpu::BlendState::ALPHA_BLENDING,
@@ -776,7 +817,7 @@ impl ParticleGpu {
                 primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: None, ..Default::default() },
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: crate::render::DEPTH_FORMAT,
-                    depth_write_enabled: Some(false),
+                    depth_write_enabled: Some(write_depth),
                     // Reverse-Z, as the scene's blended passes.
                     depth_compare: Some(wgpu::CompareFunction::Greater),
                     stencil: Default::default(),
@@ -796,7 +837,11 @@ impl ParticleGpu {
                 multiview_mask: None,
                 cache: None,
             });
-            pipelines.insert(mode, pipeline);
+            if write_depth {
+                tested_depth = Some(pipeline);
+            } else {
+                pipelines.insert(mode, pipeline);
+            }
         }
         let globals = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("particle globals"),
@@ -814,6 +859,17 @@ impl ParticleGpu {
             address_mode_u: wgpu::AddressMode::ClampToEdge,
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
+        });
+        // Lane V4-PSYSTYPES hook: typed draws (mesh UVs, tiled beams and trails) sample with a repeating address.
+        let repeat_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("particle typed"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            address_mode_w: wgpu::AddressMode::Repeat,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
@@ -864,19 +920,21 @@ impl ParticleGpu {
                 mapped_at_creation: false,
             });
             queue.write_buffer(&buffer, 0, &bytes);
+            let typed = path.starts_with(super::types::TYPED_KEY);
+            let sampler = if typed { &repeat_sampler } else { &sampler };
             let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("particle look"),
                 layout: &look_layout,
                 entries: &[
                     wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(view) },
-                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&sampler) },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
                     wgpu::BindGroupEntry { binding: 2, resource: buffer.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(opacity_view) },
                 ],
             });
-            groups.insert(path.clone(), (look.mode, group));
+            groups.insert(path.clone(), (look.mode, group, typed));
         }
-        ParticleGpu { pipelines, globals, globals_group, groups, vertices: None, indices: None, textures_not_uploaded: not_uploaded }
+        ParticleGpu { pipelines, tested_depth, globals, globals_group, groups, vertices: None, indices: None, textures_not_uploaded: not_uploaded }
     }
 
     /// Draws `vertices` by `ranges` into `target` (the scene's HDR colour) against `depth` (read only).
@@ -946,19 +1004,28 @@ impl ParticleGpu {
                 resolve_target: None,
                 ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
             })],
-            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment { view: depth, depth_ops: None, stencil_ops: None }),
+            // Lane V4-PSYSTYPES hook: depth loaded and stored, so alpha-tested mesh particles can write it (the sprite
+            // pipelines still do not).
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth,
+                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                stencil_ops: None,
+            }),
             ..Default::default()
         });
         pass.set_bind_group(0, &self.globals_group, &[]);
         pass.set_vertex_buffer(0, vbuf.slice(..));
         pass.set_index_buffer(ibuf.slice(..), wgpu::IndexFormat::Uint32);
-        let mut bound: Option<Mode> = None;
+        let mut bound: Option<(Mode, bool)> = None;
         for r in ranges {
-            let Some((mode, group)) = self.groups.get(&r.material) else { continue };
-            let Some(pipeline) = self.pipelines.get(mode) else { continue };
-            if bound != Some(*mode) {
+            let Some((mode, group, typed)) = self.groups.get(&r.material) else { continue };
+            // Lane V4-PSYSTYPES hook: alpha-tested typed draws take the depth-writing pipeline.
+            let depth = *typed && *mode == Mode::Tested;
+            let pipeline = if depth { self.tested_depth.as_ref() } else { self.pipelines.get(mode) };
+            let Some(pipeline) = pipeline else { continue };
+            if bound != Some((*mode, depth)) {
                 pass.set_pipeline(pipeline);
-                bound = Some(*mode);
+                bound = Some((*mode, depth));
             }
             pass.set_bind_group(1, group, &[]);
             pass.draw_indexed(r.first_quad * 6..(r.first_quad + r.quads) * 6, 0, 0..1);

@@ -239,7 +239,8 @@ fn unknown_and_type_data_modules_are_counted_not_guessed() {
     assert_eq!(c.implemented.get("Lifetime"), Some(&1));
     assert_eq!(p.modules.len(), 3);
     e.lods[0].type_data = Some(module("TypeDataMesh", vec![]));
-    assert_eq!(EmitterProgram::compile(&e, &mut c), Err(Skip::TypeData("TypeDataMesh".into())));
+    // Lane V4-PSYSTYPES: a mesh emitter compiles now; one with no Mesh is skipped with why.
+    assert_eq!(EmitterProgram::compile(&e, &mut c), Err(Skip::TypeData("TypeDataMesh: no Mesh".into())));
 }
 
 #[test]
