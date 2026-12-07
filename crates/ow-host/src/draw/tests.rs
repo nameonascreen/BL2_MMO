@@ -431,6 +431,7 @@ fn library(scene: &Scene) -> MaterialLibrary {
         sky_brightness: 1.0,
         cloud_brightness: 1.0,
         cloud_cap_opacity: 1.0,
+        look: Default::default(), // Lane V2-SKY
     };
     l.materials.insert(
         "Mats.Glass".into(),

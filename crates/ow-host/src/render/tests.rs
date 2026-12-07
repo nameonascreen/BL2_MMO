@@ -613,6 +613,7 @@ fn blend_modes_draw_as_their_material_says() {
         sky_brightness: 1.0,
         cloud_brightness: 1.0,
         cloud_cap_opacity: 0.0,
+        look: Default::default(), // Lane V2-SKY
     });
     assert_eq!(
         centre_of(&device, &queue, vec![sky.clone()], 200.0, &colours),

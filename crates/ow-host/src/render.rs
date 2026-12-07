@@ -151,7 +151,7 @@ struct Material {
     params: vec4<f32>,
     // x strip column, y sky brightness, z cloud brightness, w cloud cap opacity
     sky: vec4<f32>,
-    // x sky, y the strip row the clouds take their colour from
+    // x sky, y the strip row the clouds take their colour from; Lane V2-SKY hook: w 1 where the sky is fogged
     flags: vec4<f32>,
     // Lane V2-FOLIAGE hook: (amplitude, frequency, wavelength, kind) and (direction, secondary) (crate::foliage).
     wind: vec4<f32>,
@@ -296,8 +296,11 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         let sky = strip_sky.rgb * material.sky.y;
         let cloud_colour = strip_cloud.rgb * material.sky.y * material.sky.z;
         let coverage = clamp(cloud * material.sky.w, 0.0, 1.0);
-        // Lane V3-FOG hook: the sky dome is fogged as any mesh (crate::fog).
-        return colour_output(vec4<f32>(fog_apply(mix(sky, cloud_colour, coverage), in.world, 0.0), 1.0));
+        // Lane V3-FOG hook: the sky dome is fogged as any mesh (crate::fog). Lane V2-SKY hook: unless its base sets
+        // bAllowFog false (material.flags.w 0; crate::sky::SkyLook).
+        let sky_rgb = mix(sky, cloud_colour, coverage);
+        let fogged = fog_apply(sky_rgb, in.world, 0.0);
+        return colour_output(vec4<f32>(select(sky_rgb, fogged, material.flags.w > 0.5), 1.0));
     }
     // Lane V1-PARAMS hook: the parameters' diffuse tint.
     let tinted = texel * material.color * vec4<f32>(material.tint.rgb, 1.0);
@@ -646,6 +649,8 @@ fn material_bytes(slot: Option<&MaterialSlot>, pass: Pass) -> Vec<u8> {
             v[11] = sky.cloud_cap_opacity;
             v[12] = 1.0;
             v[13] = SKY_HORIZON_ROW;
+            // Lane V2-SKY hook: flags.w, 1 where height fog is drawn over the dome (crate::sky::SkyLook::fog).
+            v[15] = f32::from(u8::from(sky.look.fog));
         }
     }
     let mut bytes: Vec<u8> = v.iter().flat_map(|f| f.to_le_bytes()).collect();
