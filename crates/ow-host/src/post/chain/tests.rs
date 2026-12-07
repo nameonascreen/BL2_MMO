@@ -233,6 +233,11 @@ fn stubs_pass_through_and_an_installed_pass_runs_in_its_slot() {
     assert!(!chain.install(EntryKind::Other, Box::new(Fill([0.0; 4]))));
     let px = run(&device, &queue, &mut chain, scene);
     assert_eq!(px, [0, 0, 255, 255]);
+    // Lane V5-GRADE join: a pass at the grade's order runs last in the slot whatever the install order.
+    assert!(chain.install_ordered(EntryKind::Uber, UBER_ORDER_GRADE, Box::new(Fill([1.0, 0.0, 0.0, 1.0]))));
+    assert!(chain.install(EntryKind::Uber, Box::new(Fill([0.0, 1.0, 0.0, 1.0]))));
+    let px = run(&device, &queue, &mut chain, scene);
+    assert_eq!(px, [255, 0, 0, 255]);
 }
 
 /// The census on the installed game: `OW_BL2_ROOT` is the install folder, `OW_POST_MAPS` the maps (default

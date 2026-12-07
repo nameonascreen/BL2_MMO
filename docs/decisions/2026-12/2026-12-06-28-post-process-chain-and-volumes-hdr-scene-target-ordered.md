@@ -56,3 +56,6 @@ like the game until a real-game reference capture is compared.
 UNVERIFIED: the selection, replacement and blend rules; the override-flag rule; which stage each depth priority
 group maps to (a `SDPG_PostProcess` entry is put after the whole scene, before the first-person arms, which UE3
 draws in the foreground group); the brush transform for rotated or scaled volumes (none occur on these maps).
+
+Joined with lane V5-GRADE on 2026-12-06: the Uber slot holds the colour grade, and a slot may hold several ordered
+passes; see `docs/decisions/2026-12/2026-12-06-30-colour-grade-joined-to-the-post-process-chain.md`.
