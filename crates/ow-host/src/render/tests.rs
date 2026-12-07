@@ -74,6 +74,7 @@ fn triangle(against: bool) -> MeshData {
             index_count: 3,
         }],
         lightmap_uvs: true,
+        lod: 0, // Lane V2-CULL hook
     }
 }
 
@@ -107,6 +108,7 @@ fn plan(mesh: MeshData, scale3d: [f32; 3], two_sided: bool) -> (DrawPlan, Affine
         emissive: Default::default(), // lane V1-EMISSIVE
         movers: Default::default(), // Lane V2-MOVERS
         foliage: Default::default(), // Lane V2-FOLIAGE
+        cull: Default::default(), // Lane V2-CULL
     };
     (plan, affine)
 }
@@ -467,6 +469,7 @@ fn centre_sorted_from(
         emissive: Default::default(), // lane V1-EMISSIVE
         movers: Default::default(), // Lane V2-MOVERS
         foliage: Default::default(), // Lane V2-FOLIAGE
+        cull: Default::default(), // Lane V2-CULL
     };
     let colours = colours.to_vec();
     let mut source = |path: &str| -> Result<TextureAsset, String> {

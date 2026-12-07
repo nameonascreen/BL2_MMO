@@ -247,6 +247,7 @@ fn drawn(format: wgpu::TextureFormat, diffuse: TextureAsset, vertex_red: Option<
             index_count: 3,
         }],
         lightmap_uvs: true,
+        lod: 0, // Lane V2-CULL hook
     };
     let affine = crate::frame::Placement::new([200.0, 0.0, 0.0], Rotator::default(), 1.0, [1.0; 3])
         .affine()
@@ -292,6 +293,7 @@ fn drawn(format: wgpu::TextureFormat, diffuse: TextureAsset, vertex_red: Option<
         emissive: Default::default(), // lane V1-EMISSIVE
         movers: Default::default(), // Lane V2-MOVERS
         foliage: Default::default(), // Lane V2-FOLIAGE
+        cull: Default::default(), // Lane V2-CULL
         batches: vec![Batch {
             key: BatchKey {
                 mesh: 0,

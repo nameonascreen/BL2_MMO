@@ -228,7 +228,8 @@ impl PlanColours {
             .iter()
             .map(|m| match scene.meshes.get(m.path.as_str()).map(|s| &s.status) {
                 Some(MeshStatus::Decoded(a)) => {
-                    a.lods.first().and_then(mesh_colours).filter(|c| c.len() == m.vertices.len())
+                    // Lane V2-CULL hook: the LOD the mesh was read from.
+                    a.lods.get(m.lod).and_then(mesh_colours).filter(|c| c.len() == m.vertices.len())
                 }
                 _ => None,
             })

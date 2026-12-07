@@ -29,7 +29,7 @@
 //! the cached value in BL2; lane V2-CULL's to settle).
 //! For each drawn foliage instance with a distance, the renderer hides it while the eye is farther than that distance
 //! from the centre of its world bounds (the mesh's LOD 0 vertex box through the placement's transform), and shows it
-//! again inside it ([`FoliageGpu::cull`]); the comparison is UE3's public rule (distance from the bounds origin to the
+//! again inside it (lane V2-CULL's `crate::draw::cull::CullGpu` now does it for every placement); the comparison is UE3's public rule (distance from the bounds origin to the
 //! view origin against the cached distance), UNVERIFIED for BL2 (no `LODDistanceFactor` or field-of-view scale is
 //! applied). A mover is never culled here (its instance is the world's to write); a non-foliage component's distance
 //! is counted and left to lane V2-CULL.
@@ -708,90 +708,9 @@ pub fn set_wind(params: &mut [u8], wind: Option<&Wind>) {
     }
 }
 
-/// The renderer's cull list ([`PlanFoliage::entries`] at their instance-buffer offsets) and its last counts.
-#[derive(Debug, Default)]
-pub struct FoliageGpu {
-    entries: Vec<GpuEntry>,
-    /// Entries whose batch was not uploaded (a skipped slot).
-    pub not_uploaded: usize,
-    /// Entries culled by the last frame, of [`FoliageGpu::len`].
-    pub culled: usize,
-    /// Lane V2-STREAMING hook: each entry's place by its offset.
-    by_offset: ow_core::DetMap<u64, usize>,
-}
-
-#[derive(Debug)]
-struct GpuEntry {
-    offset: u64,
-    center: [f32; 3],
-    distance_squared: f64,
-    world: [u8; 64],
-    culled: bool,
-}
-
-impl FoliageGpu {
-    /// `offset_of` gives a batch instance's byte offset in the instance buffer, `None` for one not uploaded.
-    pub fn new(plan: &PlanFoliage, offset_of: &dyn Fn(&BatchKey, u32) -> Option<u64>) -> FoliageGpu {
-        let mut gpu = FoliageGpu::default();
-        for e in &plan.entries {
-            let Some(offset) = offset_of(&e.batch, e.index) else {
-                gpu.not_uploaded += 1;
-                continue;
-            };
-            let mut world = [0u8; 64];
-            for (chunk, v) in world.chunks_exact_mut(4).zip(e.world.cols.iter().flatten()) {
-                chunk.copy_from_slice(&v.to_le_bytes());
-            }
-            gpu.by_offset.insert(offset, gpu.entries.len()); // Lane V2-STREAMING hook
-            gpu.entries.push(GpuEntry {
-                offset,
-                center: e.center,
-                distance_squared: f64::from(e.distance) * f64::from(e.distance),
-                world,
-                culled: false,
-            });
-        }
-        gpu
-    }
-
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    /// Lane V2-STREAMING hook: the instance at `offset` is rewritten with `world` (a level shown or hidden,
-    /// `crate::streaming`): the entry keeps it for its next cull change, and the bytes to write now are returned (zeros
-    /// while the entry is culled). `world` itself for an offset that is no entry.
-    pub fn rewritten(&mut self, offset: u64, world: [u8; 64]) -> [u8; 64] {
-        match self.by_offset.get(&offset).and_then(|&i| self.entries.get_mut(i)) {
-            Some(e) => {
-                e.world = world;
-                if e.culled { [0; 64] } else { world }
-            }
-            None => world,
-        }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    /// Hides each entry farther from `eye` than its distance and shows each within it, writing only what changed
-    /// through `write` (byte offset, the 64 bytes of the world matrix); sets [`FoliageGpu::culled`].
-    pub fn cull(&mut self, eye: [f32; 3], write: &mut dyn FnMut(u64, &[u8])) {
-        const ZERO: [u8; 64] = [0; 64];
-        let mut culled = 0;
-        for e in &mut self.entries {
-            let d: f64 = (0..3).map(|k| (f64::from(e.center[k]) - f64::from(eye[k])).powi(2)).sum();
-            let far = d > e.distance_squared;
-            if far != e.culled {
-                write(e.offset, if far { &ZERO } else { &e.world });
-                e.culled = far;
-            }
-            culled += usize::from(far);
-        }
-        self.culled = culled;
-    }
-}
+// Lane V2-CULL hook: the renderer's foliage cull list (`FoliageGpu`) moved into `crate::draw::cull::CullGpu`, which
+// culls every placement by its draw distance and picks its LOD; [`PlanFoliage::entries`] stay this lane's record and
+// count, and a foliage placement's distance reaches the cull groups as one of their sources.
 
 /// The scene shader's wind (appended to `render.rs`'s shader; module documentation). `low` and `high` are the mesh's
 /// local Z range (the instance's normal columns' padding), 0 and 0 for an instance that does not move.

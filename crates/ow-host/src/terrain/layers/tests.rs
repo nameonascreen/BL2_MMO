@@ -256,6 +256,7 @@ fn two_layers_blend_by_their_weights_when_drawn() {
         emissive: Default::default(), // lane V1-EMISSIVE
         movers: Default::default(), // Lane V2-MOVERS
         foliage: Default::default(), // Lane V2-FOLIAGE
+        cull: Default::default(), // Lane V2-CULL
     };
     let mut none = |_: &str| -> Result<TextureAsset, String> { Err("no texture".into()) };
     let mut r = SceneRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, &plan, Lighting::viewer(), &mut none)

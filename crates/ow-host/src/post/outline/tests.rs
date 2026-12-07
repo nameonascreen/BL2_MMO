@@ -134,6 +134,7 @@ fn square(half: f32) -> MeshData {
             index_count: 12,
         }],
         lightmap_uvs: false,
+        lod: 0, // Lane V2-CULL hook
     }
 }
 
@@ -194,6 +195,7 @@ fn scene(opt_out: bool) -> DrawPlan {
         emissive: Default::default(), // lane V1-EMISSIVE
         movers: Default::default(), // Lane V2-MOVERS
         foliage: Default::default(), // Lane V2-FOLIAGE
+        cull: Default::default(), // Lane V2-CULL
     }
 }
 

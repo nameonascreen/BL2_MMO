@@ -562,7 +562,7 @@ pub fn mesh(
         return None;
     }
     let lightmap_uvs = light.is_some() && model.polygons.iter().all(|p| p.lightmap_uvs.len() == p.points.len());
-    Some((MeshData { path: path.to_string(), vertices, indices, sections, lightmap_uvs }, keys))
+    Some((MeshData { path: path.to_string(), vertices, indices, sections, lightmap_uvs, lod: 0 }, keys)) // lod: lane V2-CULL hook
 }
 
 /// An element's instance lighting and lighting slot, as the static mesh path builds them (`crate::draw`): `None`
