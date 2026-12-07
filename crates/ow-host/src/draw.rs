@@ -572,6 +572,10 @@ impl MaterialSlot {
             slot.sky = info.sky.clone();
             // Lane V1-PARAMS hook.
             slot.tint = library.map_or(crate::material::params::NO_TINT, |l| l.params.tint(path));
+            // Lane V2-SKY hook: a sky layer's enable scalar weighs its colour (crate::sky::layer_weight).
+            if let Some(w) = crate::sky::layer_weight(info) {
+                slot.tint = slot.tint.map(|c| c * w);
+            }
             // Lane V1-SPEC hook.
             slot.specular = crate::material::specular::SlotSpecular::of(path, library);
             if slot.diffuse.is_empty() {

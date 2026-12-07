@@ -550,6 +550,10 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
         println!("capture {line}");
     }
     lighting.fog = fog.uniform().0;
+    // Lane V2-SKY hook: the sky census (crate::sky).
+    for line in crate::sky::census(&mut defs, &mut space, &scene, &library, &plan, Some(&visibility)) {
+        println!("capture sky: {line}");
+    }
     println!("capture fog: scene exposure {} (the fog's inscattered colour is drawn without it)", lighting.exposure);
     println!(
         "capture {map}: {} placements, {} drawn, {} batches; {} views at {}x{}, {} frames each",

@@ -173,6 +173,8 @@ pub struct SkyInputs {
     pub sky_brightness: f32,
     pub cloud_brightness: f32,
     pub cloud_cap_opacity: f32,
+    /// Lane V2-SKY hook: what the dome draws beyond these inputs (`crate::sky::SkyLook`).
+    pub look: crate::sky::SkyLook,
 }
 
 impl SkyInputs {
@@ -306,6 +308,8 @@ impl MaterialLibrary {
         library.specular = specular::SpecularInputs::read(defs, space, scene, &library);
         // Lane V1-TRANSLUCENT hook: the blended bases' DiffuseColor, EmissiveColor, Opacity and OpacityMask inputs.
         library.translucent = crate::render::translucent::TranslucentInputs::read(defs, space, scene, &library);
+        // Lane V2-SKY hook: each sky dome's look from its base's flags (crate::sky).
+        crate::sky::apply(defs, space, &mut library);
         library
     }
 
@@ -843,6 +847,7 @@ fn sky_inputs(material: &SceneMaterial, info: &MaterialInfo) -> Option<SkyInputs
         sky_brightness: finite(info.scalar("sky_brightness"))?,
         cloud_brightness: finite(info.scalar("p_CouldBrightness"))?,
         cloud_cap_opacity: finite(info.scalar("cloud_cap_opacity"))?,
+        look: Default::default(), // Lane V2-SKY hook: filled by crate::sky::apply
     })
 }
 
