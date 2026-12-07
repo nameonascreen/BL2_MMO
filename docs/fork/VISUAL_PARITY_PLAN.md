@@ -58,6 +58,7 @@ Read `AGENTS.md`, `docs/LANE_BRIEF.md` and `docs/verification/GATES.md` first.
 
 | ID | Task | Owns |
 |---|---|---|
+| V1-MASTERS | (replaces V1-GRAPH and V1-CODEGEN, 2026-12-07: the cooked graphs are stripped below their StaticSwitchParameter nodes, so there is little graph to translate) Per-master-material shader rules: for the master materials most of a map's slots use, a shader path driven by each instance's static switches and parameters | `crates/ow-host/src/material/masters.rs` |
 | V1-GRAPH | Material expression graph reader: expressions, inputs and links of each base material, from the packages | `crates/ow-host/src/material/graph.rs` |
 | V1-CODEGEN | Graph to WGSL: generate a fragment function per base material for the common node set (texture samples, multiply/add/lerp, constants, parameters, texcoord, vertex colour, fresnel, panner, time); unknown nodes counted | `crates/ow-host/src/material/codegen.rs` |
 | V1-NORMAL | Normal maps: tangent basis from the mesh's packed tangents, normal texture decode, applied in lighting | `crates/ow-host/src/material/normal.rs` |
