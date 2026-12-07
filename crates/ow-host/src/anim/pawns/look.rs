@@ -142,7 +142,8 @@ pub fn choose(
                 match cache.fetch(&pick, decode) {
                     Some(i) => {
                         c.texture = Some(i);
-                        c.tint = [1.0; 3];
+                        // Lane V1-PARAMS hook: the material's parameter tint (crate::material::params).
+                        c.tint = slot.tint;
                         c.outcome = Outcome::Textured;
                         return c;
                     }

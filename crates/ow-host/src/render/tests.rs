@@ -118,6 +118,7 @@ fn slot(diffuse: Vec<DiffuseCandidate>) -> MaterialSlot {
         unlit: false,
         clip: crate::material::DEFAULT_CLIP,
         sky: None,
+        tint: [1.0; 3],
     }
 }
 

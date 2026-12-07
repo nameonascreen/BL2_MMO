@@ -52,6 +52,8 @@ use ow_package::PackageId;
 
 // Lane V1-NORMAL hook: normal maps (crate::material::normal).
 pub mod normal;
+// Lane V1-PARAMS hook: instance scalar and vector parameters and the diffuse tint (crate::material::params).
+pub mod params;
 
 use crate::draw::{Channel, channel_for_parameter, diffuse_candidates};
 use crate::scene::{
@@ -245,6 +247,8 @@ pub struct MaterialLibrary {
     pub outline: crate::post::outline::OutlineInputs,
     /// Lane V2-FOLIAGE hook: foliage flags, wind and cull distances (`crate::foliage`).
     pub foliage: crate::foliage::FoliageInputs,
+    /// Lane V1-PARAMS hook: each chain's vector parameters and diffuse tint (`crate::material::params`).
+    pub params: params::ParamInputs,
 }
 
 impl MaterialLibrary {
@@ -281,6 +285,8 @@ impl MaterialLibrary {
         library.outline = crate::post::outline::OutlineInputs::read(defs, space, scene);
         // Lane V2-FOLIAGE hook, last: it reads the chains read above.
         library.foliage = crate::foliage::FoliageInputs::read(defs, space, scene, &library);
+        // Lane V1-PARAMS hook: it reads the chains read above.
+        library.params = params::ParamInputs::read(defs, space, scene, &library);
         library
     }
 

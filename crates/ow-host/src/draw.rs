@@ -526,6 +526,8 @@ pub struct MaterialSlot {
     pub clip: f32,
     /// The sky dome's inputs: drawn first, unlit, behind everything.
     pub sky: Option<SkyInputs>,
+    /// Lane V1-PARAMS hook: the diffuse colour multiplier its parameters give (`crate::material::params`).
+    pub tint: [f32; 3],
 }
 
 impl MaterialSlot {
@@ -551,12 +553,15 @@ impl MaterialSlot {
             unlit: false,
             clip: DEFAULT_CLIP,
             sky: None,
+            tint: crate::material::params::NO_TINT,
         };
         if let Some(info) = info {
             slot.blend = info.blend;
             slot.unlit = info.unlit();
             slot.clip = info.opacity_mask_clip;
             slot.sky = info.sky.clone();
+            // Lane V1-PARAMS hook.
+            slot.tint = library.map_or(crate::material::params::NO_TINT, |l| l.params.tint(path));
             if slot.diffuse.is_empty() {
                 if let Some(t) = info.diffuse.texture() {
                     slot.diffuse.push(DiffuseCandidate {
