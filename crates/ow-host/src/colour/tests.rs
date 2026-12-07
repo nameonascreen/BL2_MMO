@@ -285,6 +285,7 @@ fn drawn(format: wgpu::TextureFormat, diffuse: TextureAsset, vertex_red: Option<
         slots: vec![slot],
         lightings,
         outline: Default::default(),
+        post: Default::default(), // Lane V5-CHAIN hook
         terrain_layers: Default::default(),
         normals: Default::default(),
         vertex_colour: Default::default(), // Lane V1-VCOLOR

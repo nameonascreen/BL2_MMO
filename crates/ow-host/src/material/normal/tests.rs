@@ -223,6 +223,7 @@ fn lit_red(device: &wgpu::Device, queue: &wgpu::Queue, normal_x: Option<f32>) ->
         }],
         stats: Default::default(),
         outline: Default::default(),
+        post: Default::default(), // Lane V5-CHAIN hook
         terrain_layers: Default::default(),
         normals,
         vertex_colour: Default::default(), // Lane V1-VCOLOR

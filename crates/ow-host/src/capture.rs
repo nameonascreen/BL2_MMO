@@ -601,6 +601,10 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
         "capture outline: {}; drawn {inked}, {masked} batches masked",
         library.outline.summary()
     );
+    // Lane V5-CHAIN hook: the post-process chain, the world defaults and the volumes, and the host's slots.
+    for line in plan.post.census().iter().chain(&renderer.post.slot_lines()) {
+        println!("capture post {line}");
+    }
     println!("capture terrain upload: {}", renderer.terrain_layers.upload);
     println!("capture terrain light upload: {}", renderer.terrain_layers.light); // Lane V2-TERRAINLIGHT hook
     // Lane V1-PARAMS hook: the parameter census, and the plan's slots drawn tinted.
@@ -667,7 +671,7 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
             }
         }
     }
-    pawns.attach(&device, &queue, FORMAT)?; // lane V2-PAWNS
+    pawns.attach(&device, &queue, renderer.scene_format())?; // lane V2-PAWNS; lane V5-CHAIN: the HDR scene pass
     if let Some(e) = take_errors(&errors).first() {
         return Err(format!("the device reported an error during upload: {e}"));
     }
@@ -721,6 +725,8 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
         if let Some(e) = take_errors(&errors).first() {
             return Err(format!("view {}: the device reported an error: {e}", view.name));
         }
+        // Lane V5-CHAIN hook: the post-process settings in effect at this view.
+        println!("capture post view {}: {}", view.name, renderer.post.settings_line());
         // Lane V2-FOLIAGE hook: what the cull distances removed at this view.
         println!(
             "capture foliage view {}: {} of {} foliage section instances culled by distance",

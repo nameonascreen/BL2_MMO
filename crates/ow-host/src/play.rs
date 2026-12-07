@@ -1093,7 +1093,8 @@ impl Drawer for PlayDrawer {
             arms.attach(device, format)?;
         }
         if let Some(pawns) = &mut self.pawns {
-            pawns.attach(device, queue, format)?; // lane V2-PAWNS: textures upload through the queue
+            // lane V2-PAWNS: textures upload through the queue; lane V5-CHAIN: drawn in the HDR scene pass.
+            pawns.attach(device, queue, renderer.scene_format())?;
         }
         self.format = Some(format);
         let mut report = self.report.borrow_mut();

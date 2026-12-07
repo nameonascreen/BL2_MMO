@@ -249,6 +249,7 @@ fn two_layers_blend_by_their_weights_when_drawn() {
         }],
         stats: Default::default(),
         outline: Default::default(),
+        post: Default::default(), // Lane V5-CHAIN hook
         terrain_layers: PlanLayers { blends: vec![blend], stats, light: Default::default() }, // light: lane V2-TERRAINLIGHT
         normals: Default::default(),
         vertex_colour: Default::default(), // Lane V1-VCOLOR

@@ -163,6 +163,7 @@ fn wall() -> DrawPlan {
         }],
         stats: Default::default(),
         outline: Default::default(),
+        post: Default::default(), // Lane V5-CHAIN hook
         terrain_layers: Default::default(),
         normals: Default::default(),
         vertex_colour: Default::default(), // Lane V1-VCOLOR
@@ -188,7 +189,7 @@ fn pawns_are_depth_tested_inside_the_scene_pass() {
         SceneRenderer::new(&device, &queue, format, &wall(), lighting, &mut none).unwrap();
     let mesh = quad();
     let skeleton = Skeleton::new(&mesh).unwrap();
-    let mut gpu = SkinnedMesh::new(&device, format, &mesh, &bind_normals(&mesh)).unwrap();
+    let mut gpu = SkinnedMesh::new(&device, crate::post::chain::SCENE_FORMAT, &mesh, &bind_normals(&mesh)).unwrap(); // Lane V5-CHAIN: drawn in the HDR scene pass
     gpu.set_color([0.9, 0.1, 0.1]);
     let palette: Vec<Mat4> = skin_matrices(&skeleton, &skeleton.bind_pose())
         .iter()
@@ -499,7 +500,7 @@ fn a_section_draws_its_texture_and_tint() {
     let vp = camera.view_projection(32, 32).unwrap();
     let place = Placement::new([100.0, 0.0, 0.0], Rotator::default(), 1.0, [1.0; 3]).affine().unwrap().to_engine();
     let mut centre = |clip: f32| {
-        let mut gpu = SkinnedMesh::new(&device, format, &mesh, &bind_normals(&mesh)).unwrap();
+        let mut gpu = SkinnedMesh::new(&device, crate::post::chain::SCENE_FORMAT, &mesh, &bind_normals(&mesh)).unwrap(); // Lane V5-CHAIN: drawn in the HDR scene pass
         gpu.set_color([1.0; 3]);
         gpu.set_sections(
             &device,
