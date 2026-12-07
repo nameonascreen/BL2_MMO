@@ -257,6 +257,8 @@ pub struct MaterialLibrary {
     pub emissive: emissive::EmissiveInputs,
     /// Lane V1-SPEC hook: each chain's specular texture, colour and power (`crate::material::specular`).
     pub specular: specular::SpecularInputs,
+    /// Lane V1-TRANSLUCENT hook: each blended material's base inputs (`crate::render::translucent`).
+    pub translucent: crate::render::translucent::TranslucentInputs,
 }
 
 impl MaterialLibrary {
@@ -299,6 +301,8 @@ impl MaterialLibrary {
         library.emissive = emissive::EmissiveInputs::read(defs, space, &library);
         // Lane V1-SPEC hook: after the parameters, which it reads.
         library.specular = specular::SpecularInputs::read(defs, space, scene, &library);
+        // Lane V1-TRANSLUCENT hook: the blended bases' DiffuseColor, EmissiveColor, Opacity and OpacityMask inputs.
+        library.translucent = crate::render::translucent::TranslucentInputs::read(defs, space, scene, &library);
         library
     }
 

@@ -260,6 +260,7 @@ fn centre(device: &wgpu::Device, queue: &wgpu::Queue, source: EmissiveSource, te
         sky: None,
         tint: [1.0; 3],
         specular: Default::default(), // Lane V1-SPEC
+        translucent: Default::default(),
     };
     let plan = DrawPlan {
         meshes: vec![mesh],

@@ -530,6 +530,8 @@ pub struct MaterialSlot {
     pub tint: [f32; 3],
     /// Lane V1-SPEC hook: the specular texture, colour and power (`crate::material::specular`).
     pub specular: crate::material::specular::SlotSpecular,
+    /// Lane V1-TRANSLUCENT hook: what a blended slot shows and its opacity (`crate::render::translucent`).
+    pub translucent: crate::render::translucent::SlotTranslucent,
 }
 
 impl MaterialSlot {
@@ -557,6 +559,7 @@ impl MaterialSlot {
             sky: None,
             tint: crate::material::params::NO_TINT,
             specular: Default::default(), // Lane V1-SPEC hook
+            translucent: Default::default(),
         };
         if let Some(info) = info {
             slot.blend = info.blend;
@@ -578,6 +581,10 @@ impl MaterialSlot {
                     slot.constant = Some(c);
                 }
             }
+            // Lane V1-TRANSLUCENT hook: a blended slot with no diffuse takes its source's texture.
+            let translucent = crate::render::translucent::SlotTranslucent::of(path, library);
+            translucent.apply(&mut slot);
+            slot.translucent = translucent;
         }
         slot
     }
@@ -1018,6 +1025,10 @@ impl DrawPlan {
                         && m.diffuse.is_empty()
                 }) {
                     stats.blended_skipped += 1;
+                    // Lane V1-TRANSLUCENT hook: counted by slot for the census.
+                    if let Some(s) = index.and_then(|i| slots.get_mut(i as usize)) {
+                        s.translucent.skipped_instances += 1;
+                    }
                     foliage.skipped_section(&placed); // Lane V2-FOLIAGE hook
                     continue;
                 }

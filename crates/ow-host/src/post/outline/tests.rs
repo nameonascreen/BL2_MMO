@@ -148,6 +148,7 @@ fn slot(path: &str) -> MaterialSlot {
         sky: None,
         tint: [1.0; 3],
         specular: Default::default(), // Lane V1-SPEC
+        translucent: Default::default(),
     }
 }
 

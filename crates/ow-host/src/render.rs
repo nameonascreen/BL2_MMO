@@ -43,7 +43,10 @@
 //! ([`UploadStats::translucent_without_alpha`]), and so is any blended one none of whose candidates decodes
 //! ([`UploadStats::blended_undecoded`]). Drawn, the first two covered the scene opaquely (Sanctuary's water decals
 //! in white, a cloud layer's DXT1 dust as a yellow and black band); their opacity is the stripped graph's.
-//! UNVERIFIED: the game draws them, and their look waits for a graph reading. The sky strip is sampled through its
+//! UNVERIFIED: the game draws them, and their look waits for a graph reading. Lane V1-TRANSLUCENT
+//! (`translucent`) now gives a blended material with no diffuse a source where the packages show one (a mask with a
+//! colour, or the cooked list's sole texture), an opacity scalar, and sorts by each section's bounds centre; what it
+//! cannot read stays out, counted with its reason. The sky strip is sampled through its
 //! own clamped sampler; the other textures repeat.
 //!
 //! **Baked lighting** (lane H9-LIGHTMAPS). Group 2 binds a batch's light map atlases (coefficients 0 and 1) and its
@@ -157,6 +160,8 @@ struct Material {
     // specular texture (crate::material::specular).
     spec: vec4<f32>,
     spec_flags: vec4<f32>,
+    // Lane V1-TRANSLUCENT hook: (mode, opacity, opacity set, 0) (crate::render::translucent).
+    translucent: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -276,7 +281,8 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         return colour_output(vec4<f32>(mix(sky, cloud_colour, coverage), 1.0));
     }
     // Lane V1-PARAMS hook: the parameters' diffuse tint.
-    let base = texel * material.color * vec4<f32>(material.tint.rgb, 1.0);
+    // Lane V1-TRANSLUCENT hook: a mask source's colour and alpha, and the opacity scalar.
+    let base = translucent_base(texel * material.color * vec4<f32>(material.tint.rgb, 1.0), texel, material.translucent);
     if (material.params.z > 0.5 && base.a < material.params.x) {
         discard;
     }
@@ -589,7 +595,8 @@ const MATERIAL_BYTES: u64 = 64
     + crate::foliage::WIND_BYTES as u64
     + crate::material::params::TINT_BYTES as u64
     + crate::material::emissive::EMISSIVE_BYTES as u64
-    + crate::material::specular::SPEC_BYTES as u64;
+    + crate::material::specular::SPEC_BYTES as u64
+    + translucent::TRANSLUCENT_BYTES as u64; // Lane V1-TRANSLUCENT hook
 
 /// A slot's uniform (the shader's `Material`).
 fn material_bytes(slot: Option<&MaterialSlot>, pass: Pass) -> Vec<u8> {
@@ -614,6 +621,10 @@ fn material_bytes(slot: Option<&MaterialSlot>, pass: Pass) -> Vec<u8> {
     let mut bytes: Vec<u8> = v.iter().flat_map(|f| f.to_le_bytes()).collect();
     // Lane V1-PARAMS hook: the slot's tint (none: white).
     crate::material::params::set_tint(&mut bytes, slot.map_or(crate::material::params::NO_TINT, |s| s.tint));
+    // Lane V1-TRANSLUCENT hook: the slot's mode and opacity (none: as before).
+    if let Some(s) = slot {
+        translucent::set_uniform(&mut bytes, &s.translucent);
+    }
     bytes
 }
 
@@ -640,6 +651,8 @@ struct GpuBatch {
     instances: u32,
     /// Each instance's origin, for the back-to-front order of blended batches.
     origins: Vec<[f32; 3]>,
+    /// Lane V1-TRANSLUCENT hook: the section's bounds centre in mesh space; `origins` hold it through each world.
+    centre: [f32; 3],
 }
 
 /// The uploaded scene and the pipelines that draw it.
@@ -661,6 +674,8 @@ pub struct SceneRenderer {
     batches: Vec<GpuBatch>,
     depth: Option<(wgpu::TextureView, u32, u32)>,
     pub upload: UploadStats,
+    /// Lane V1-TRANSLUCENT hook: by plan slot, why the upload left a blended slot out (`None`: kept).
+    pub translucent_skipped: Vec<Option<&'static str>>,
     // Lane V5-OUTLINE hook: BL2's ink outlines (crate::post::outline), the mask pipelines of opted-out batches by
     // (two-sided, mirrored), and whether each material slot opts out.
     outline: OutlinePass,
@@ -717,12 +732,13 @@ impl SceneRenderer {
         // Lane V0-COLOUR hook: the colour prelude for this target format.
         // Lane V1-NORMAL hook: the normal perturbation function after the scene shader.
         let scene_source = format!(
-            "{}{SHADER}{}{}{}{}",
+            "{}{SHADER}{}{}{}{}{}",
             crate::colour::shader_prelude(format),
             crate::material::normal::SHADER,
             crate::foliage::SHADER, // Lane V2-FOLIAGE hook
             crate::material::emissive::SHADER, // Lane V1-EMISSIVE hook
-            crate::material::specular::SHADER // Lane V1-SPEC hook
+            crate::material::specular::SHADER, // Lane V1-SPEC hook
+            translucent::SHADER // Lane V1-TRANSLUCENT hook
         );
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("scene shader"),
@@ -1102,6 +1118,8 @@ impl SceneRenderer {
         let mut specular = crate::material::specular::SpecularUpload::default(); // Lane V1-SPEC hook
         let mut sky_complete = Vec::with_capacity(plan.slots.len());
         let mut skipped = vec![false; plan.slots.len()];
+        // Lane V1-TRANSLUCENT hook: why each slot left out here was, for the census.
+        let mut skipped_why: Vec<Option<&'static str>> = vec![None; plan.slots.len()];
         for (index, slot) in plan.slots.iter().enumerate() {
             let pass = Pass::of(Some(slot));
             let mut params = material_bytes(Some(slot), pass);
@@ -1161,10 +1179,14 @@ impl SceneRenderer {
                     if best.as_deref() != Some(path.as_str()) {
                         upload.fallbacks += 1;
                     }
-                    if opaque && pass == Pass::Translucent {
+                    // Lane V1-TRANSLUCENT hook: a mask source's opacity is the texture's R, not its alpha.
+                    if opaque && pass == Pass::Translucent && !slot.translucent.masked() {
                         upload.translucent_without_alpha += 1;
                         if let Some(s) = skipped.get_mut(index) {
                             *s = true;
+                        }
+                        if let Some(w) = skipped_why.get_mut(index) {
+                            *w = Some("translucent texture with no alpha, opacity stripped");
                         }
                     }
                     material_groups.push(group(&view, &grey, normal, emissive_view, spec, &params));
@@ -1175,6 +1197,9 @@ impl SceneRenderer {
                         upload.blended_undecoded += 1;
                         if let Some(s) = skipped.get_mut(index) {
                             *s = true;
+                        }
+                        if let Some(w) = skipped_why.get_mut(index) {
+                            *w = Some("no candidate decoded");
                         }
                     }
                     material_groups.push(group(&grey, &grey, normal, emissive_view, spec, &params));
@@ -1359,6 +1384,9 @@ impl SceneRenderer {
                     .or_insert_with(|| pipeline(Pass::Opaque, b.key.two_sided, b.key.mirrored, true));
             }
             let instance_offset = instance_data.len() as u64;
+            let centre = plan.meshes.get(b.key.mesh as usize).filter(|_| pass.blended()).map_or([0.0; 3], |m| {
+                translucent::section_centre(m, range.first_index, range.index_count)
+            });
             let (light_ok, shadow_ok) = b
                 .key
                 .lighting
@@ -1376,11 +1404,9 @@ impl SceneRenderer {
                 instance_offset,
                 instances: u32::try_from(b.instances.len())
                     .map_err(|_| format!("a batch of {} instances", b.instances.len()))?,
-                origins: b
-                    .instances
-                    .iter()
-                    .map(|i| [i.world.cols[3][0], i.world.cols[3][1], i.world.cols[3][2]])
-                    .collect(),
+                // Lane V1-TRANSLUCENT hook: each instance's section bounds centre, the sort point.
+                origins: b.instances.iter().map(|i| translucent::world_point(&i.world, centre)).collect(),
+                centre,
             });
         }
         // Frame order: sky, opaque (and masked), then the blended passes.
@@ -1421,6 +1447,7 @@ impl SceneRenderer {
             batches,
             depth: None,
             upload,
+            translucent_skipped: skipped_why, // Lane V1-TRANSLUCENT hook
             outline: OutlinePass::new(device, format, &plan.outline),
             mask_pipelines,
             edge_disabled: plan.slots.iter().map(|s| plan.outline.is_disabled(&s.path)).collect(),
@@ -1451,9 +1478,9 @@ impl SceneRenderer {
             let col: Vec<u8> = col.iter().flat_map(|v| v.to_le_bytes()).collect();
             queue.write_buffer(buffer, at + 64 + 16 * k as u64, &col);
         }
-        let w = &instance.world.cols[3];
+        let centre = b.centre;
         if let Some(o) = b.origins.get_mut(index as usize) {
-            *o = [w[0], w[1], w[2]];
+            *o = translucent::world_point(&instance.world, centre); // Lane V1-TRANSLUCENT hook
         }
         true
     }
@@ -2188,6 +2215,9 @@ impl Drawer for SceneDrawer {
         Ok(())
     }
 }
+
+// Lane V1-TRANSLUCENT hook: what blended materials show, and their census (crate::render::translucent).
+pub mod translucent;
 
 #[cfg(test)]
 mod tests;
