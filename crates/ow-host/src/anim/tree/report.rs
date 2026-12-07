@@ -90,9 +90,9 @@ pub(crate) fn locate(roots: &[PathBuf], rel: &str) -> Result<PathBuf, ReportErro
 }
 
 /// Per sequence of an AnimSet: `RateScale` and notifies (time, notify class), read through the store.
-struct SetTags {
+pub(crate) struct SetTags {
     rate_scale: DetMap<String, f32>,
-    notifies: DetMap<String, Vec<Notify>>,
+    pub(crate) notifies: DetMap<String, Vec<Notify>>, // pub(crate): lane V2-ANIMSEQ
 }
 
 fn read(space: &ObjectSpace, o: ObjRef, name: &str) -> Option<Value> {
@@ -118,7 +118,8 @@ fn class_name(space: &ObjectSpace, o: ObjRef) -> String {
         .unwrap_or_default()
 }
 
-fn set_tags(
+/// Lane V2-ANIMSEQ: crate-visible so `anim::package_clips` takes the notifies the same way.
+pub(crate) fn set_tags(
     defs: &mut DefStore,
     space: &mut ObjectSpace,
     path: &str,

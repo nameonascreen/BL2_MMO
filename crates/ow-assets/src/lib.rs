@@ -6,6 +6,7 @@
 
 pub mod actorx;
 pub mod aim_profiles;
+pub mod anim_sequence; // lane V2-ANIMSEQ
 pub mod animation;
 pub mod bsp;
 pub mod collision;

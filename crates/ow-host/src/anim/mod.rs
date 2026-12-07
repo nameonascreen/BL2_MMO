@@ -11,6 +11,7 @@
 //! - [`arms`]: Maya's first-person arms in the play window, posed by the hands AnimTree and attached to the eye.
 //! - [`pawns`]: third-person skinned pawns (a bullymong, Maya's body, the world's placed pawns) as world objects in
 //!   the scene pass (H-PAWNS), their meshes and diffuse materials read from the packages (V2-PAWNS).
+//! - [`package_clips`]: a pawn's clips read from the packages' `AnimSet`s (lane V2-ANIMSEQ), a `.psa` export winning.
 //! - [`report`]: the installed-game check (counts, bind pose, clips) over UModel exports under `local/`.
 //!
 //! **Frames.** The data is already in the game's frame when it arrives (`ow_assets::actorx` undoes the export's
@@ -25,6 +26,7 @@
 pub mod arms;
 pub mod gpu;
 pub mod math;
+pub mod package_clips; // lane V2-ANIMSEQ
 pub mod pawns;
 pub mod pose;
 pub mod report;
