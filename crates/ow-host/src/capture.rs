@@ -689,6 +689,7 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
         view_formats: &[],
     });
     let scratch_view = scratch.create_view(&Default::default());
+    renderer.bloom.request_census(); // Lane V5-BLOOM hook: per-view bloom census
     let mut written = 0usize;
     for view in set.views.iter().filter(|v| args.only.is_empty() || args.only.contains(&v.name)) {
         let camera = FlyCamera::at(view.position, view.rotation);
@@ -727,6 +728,11 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
         }
         // Lane V5-CHAIN hook: the post-process settings in effect at this view.
         println!("capture post view {}: {}", view.name, renderer.post.settings_line());
+        // Lane V5-BLOOM hook: the bloom in effect at this view, its threshold and the pixels above it.
+        match renderer.bloom.read(&device)? {
+            Some(c) => println!("capture bloom view {}: {}", view.name, c.line(width)),
+            None => println!("capture bloom view {}: no bloom pass ran", view.name),
+        }
         // Lane V2-FOLIAGE hook: what the cull distances removed at this view.
         println!(
             "capture foliage view {}: {} of {} foliage section instances culled by distance",

@@ -6,5 +6,6 @@
 //!
 //! AI-assisted (Claude Code). Decisions: `docs/decisions/2026-12/2026-12-06-10-ink-outlines-*` and the V5-CHAIN one.
 
+pub mod bloom; // Lane V5-BLOOM: the Uber entry's bloom
 pub mod chain;
 pub mod outline;
