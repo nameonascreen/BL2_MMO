@@ -709,6 +709,9 @@ pub struct SceneRenderer {
     /// Lane V5-CHAIN hook: the post-process chain (crate::post::chain): the HDR scene target, the resolved
     /// settings, and its passes, the first ported one BL2's ink outlines (lane V5-OUTLINE).
     pub post: PostChain,
+    /// Lane V5-BLOOM hook: the handle on the bloom pass installed in the chain's Uber slot (crate::post::bloom), for
+    /// the capture's census.
+    pub bloom: crate::post::bloom::BloomHandle,
     // Lane V5-OUTLINE hook: the mask pipelines of opted-out batches by (two-sided, mirrored), and whether each
     // material slot opts out.
     mask_pipelines: DetMap<(bool, bool), wgpu::RenderPipeline>,
@@ -1490,7 +1493,14 @@ impl SceneRenderer {
             (index < b.instances).then(|| b.instance_offset + u64::from(index) * INSTANCE_BYTES)
         });
 
+        // Lane V5-CHAIN hook: the chain; lane V5-BLOOM hook: bloom installed in its Uber slot, first, so colour
+        // grading (lane V5-GRADE), installed after it, runs on the bloomed image.
+        let mut post = PostChain::new(device, output_format, plan.post.clone(), &plan.outline);
+        let (bloom_pass, bloom) = crate::post::bloom::BloomPass::new(device, post.effect(crate::post::chain::EntryKind::Uber).cloned());
+        post.install(crate::post::chain::EntryKind::Uber, Box::new(bloom_pass));
+
         Ok(SceneRenderer {
+            bloom, // Lane V5-BLOOM hook
             foliage,
             time: 0.0,
             format: output_format, // Lane V5-CHAIN hook
@@ -1510,7 +1520,7 @@ impl SceneRenderer {
             depth: None,
             upload,
             translucent_skipped: skipped_why, // Lane V1-TRANSLUCENT hook
-            post: PostChain::new(device, output_format, plan.post.clone(), &plan.outline), // Lane V5-CHAIN hook
+            post, // Lane V5-CHAIN hook
             mask_pipelines,
             edge_disabled: plan.slots.iter().map(|s| plan.outline.is_disabled(&s.path)).collect(),
             terrain_layers,

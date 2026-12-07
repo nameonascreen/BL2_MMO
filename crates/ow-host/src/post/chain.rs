@@ -1046,7 +1046,9 @@ pub enum SlotPass {
     NotPorted,
     /// The edge detection: lane V5-OUTLINE's pass, drawn by the scene renderer before translucency.
     Outline,
-    Pass(Box<dyn PostPass>),
+    /// Lane V5-BLOOM hook: the ported passes of the slot, run in install order (the Uber slot holds bloom, then lane
+    /// V5-GRADE's colour grading; the coordinator orders the two installs at merge).
+    Pass(Vec<Box<dyn PostPass>>),
 }
 
 /// One entry of the host's chain.
@@ -1191,11 +1193,15 @@ impl PostChain {
         }
     }
 
-    /// Puts `pass` in the first slot of `kind` (a post lane's port). `false` when the chain has no such slot.
+    /// Puts `pass` in the first slot of `kind` (a post lane's port), after any pass already installed there (lane
+    /// V5-BLOOM hook: several post lanes share the Uber slot). `false` when the chain has no such slot.
     pub fn install(&mut self, kind: EntryKind, pass: Box<dyn PostPass>) -> bool {
         match self.slots.iter_mut().find(|s| s.effect.kind == kind) {
             Some(slot) => {
-                slot.pass = SlotPass::Pass(pass);
+                match &mut slot.pass {
+                    SlotPass::Pass(passes) => passes.push(pass),
+                    other => *other = SlotPass::Pass(vec![pass]),
+                }
                 true
             }
             None => false,
@@ -1255,14 +1261,17 @@ impl PostChain {
             if slot.effect.stage != Stage::AfterScene {
                 continue;
             }
-            let SlotPass::Pass(pass) = &mut slot.pass else { continue };
-            if targets.views.len() < 2 {
-                targets.views.push(hdr_target(device, size, &self.layout));
+            let SlotPass::Pass(passes) = &mut slot.pass else { continue };
+            // Lane V5-BLOOM hook: each pass of the slot in turn, alternating the two targets.
+            for pass in passes {
+                if targets.views.len() < 2 {
+                    targets.views.push(hdr_target(device, size, &self.layout));
+                }
+                let (input, output) = (self.current, 1 - self.current);
+                let frame = PostFrame { device, queue, size, depth, view_proj, eye, settings: &settings };
+                pass.encode(&frame, encoder, &targets.views[input].0, &targets.views[output].0);
+                self.current = output;
             }
-            let (input, output) = (self.current, 1 - self.current);
-            let frame = PostFrame { device, queue, size, depth, view_proj, eye, settings: &settings };
-            pass.encode(&frame, encoder, &targets.views[input].0, &targets.views[output].0);
-            self.current = output;
         }
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("post output"),
