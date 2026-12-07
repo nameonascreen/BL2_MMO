@@ -537,6 +537,12 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
     for line in plan.movers.lines.iter().chain([&plan.movers.summary()]) {
         println!("capture {line}");
     }
+    // Lane V2-BSPLIGHT hook: the BSP lighting census and what the plan drew with it.
+    println!("capture bsp lighting: {}", baked.bsp.census);
+    for e in baked.bsp.errors.iter().take(5) {
+        println!("capture bsp lighting refused: {e}");
+    }
+    println!("capture bsp lighting: {}", plan.stats.bsp_light);
     let lighting = Lighting::from_scene(&lights);
     println!(
         "capture {map}: {} placements, {} drawn, {} batches; {} views at {}x{}, {} frames each",
