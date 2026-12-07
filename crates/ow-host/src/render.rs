@@ -116,8 +116,9 @@ pub const GREY: [u8; 4] = [180, 180, 180, 255];
 /// floats), then the baked lighting (lane H9): the light map rectangle, the shadow map rectangle, coefficient 0's
 /// scale with the light mode, coefficient 1's scale with the shadow mode.
 const INSTANCE_BYTES: u64 = 176;
-/// Bytes of one per-vertex light map sample in its vertex buffer: two `FColor`s.
-const VERTEX_LIGHT_BYTES: u64 = 8;
+/// Bytes of one per-vertex light map sample in its vertex buffer: two `FColor`s. Lane V1-VCOLOR hook: then the
+/// override colour and its flag (`crate::draw::vertex_colour::LIGHT_WORDS_BYTES`).
+const VERTEX_LIGHT_BYTES: u64 = crate::draw::vertex_colour::LIGHT_WORDS_BYTES;
 /// Half the width of the band around one half over which a distance-field shadow map goes from shadowed to lit
 /// (a host choice: the game's penumbra scale is not read; UNVERIFIED).
 pub const DISTANCE_FIELD_HALF_WIDTH: f32 = 0.05;
@@ -157,6 +158,9 @@ struct Material {
     // specular texture (crate::material::specular).
     spec: vec4<f32>,
     spec_flags: vec4<f32>,
+    // Lane V1-VCOLOR hook (after the specular): rgb the vertex paint colour multiplier, w 1 where binding 8 holds the
+    // paint texture (crate::draw::vertex_colour).
+    paint: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -172,6 +176,8 @@ struct Material {
 @group(1) @binding(6) var emissive_map: texture_2d<f32>;
 // Lane V1-SPEC hook: the slot's specular texture (crate::material::specular); binding 6 is lane V1-EMISSIVE's.
 @group(1) @binding(7) var spec_map: texture_2d<f32>;
+// Lane V1-VCOLOR hook: the slot's vertex paint texture (crate::draw::vertex_colour).
+@group(1) @binding(8) var paint_map: texture_2d<f32>;
 @group(2) @binding(0) var light_map_0: texture_2d<f32>;
 @group(2) @binding(1) var light_map_1: texture_2d<f32>;
 @group(2) @binding(2) var shadow_map: texture_2d<f32>;
@@ -192,15 +198,17 @@ struct VertexIn {
     @location(7) n0: vec4<f32>,
     @location(8) n1: vec4<f32>,
     @location(9) n2: vec4<f32>,
-    // Lane V1-NORMAL hook: TangentX's bytes and the binormal sign byte, unorm (crate::material::normal).
-    @location(10) tangent: vec4<f32>,
+    // Lane V1-NORMAL hook: TangentX's bytes and the binormal sign byte, unorm (crate::material::normal). Lane
+    // V1-VCOLOR hook: read as two words, the tangent's then the mesh's vertex colour (crate::draw::vertex_colour).
+    @location(10) tangent: vec2<u32>,
     // Light map rectangle, shadow map rectangle, (scale 0, light mode), (scale 1, shadow mode).
     @location(11) l0: vec4<f32>,
     @location(12) l1: vec4<f32>,
     @location(13) l2: vec4<f32>,
     @location(14) l3: vec4<f32>,
-    // A per-vertex light map's two samples, B G R A bytes each (one attribute: the default limit is 16).
-    @location(15) samples: vec2<u32>,
+    // A per-vertex light map's two samples, B G R A bytes each (one attribute: the default limit is 16). Lane
+    // V1-VCOLOR hook: then the component's override colour and 1 where it has one (crate::draw::vertex_colour).
+    @location(15) samples: vec4<u32>,
 };
 
 struct VertexOut {
@@ -219,6 +227,8 @@ struct VertexOut {
     @location(10) binormal: vec3<f32>,
     // Lane V1-SPEC hook: the world position, for the view direction.
     @location(11) world: vec3<f32>,
+    // Lane V1-VCOLOR hook: the vertex colour, R G B A.
+    @location(12) vcolour: vec4<f32>,
 };
 
 @vertex
@@ -236,7 +246,7 @@ fn vs_main(v: VertexIn) -> VertexOut {
     out.light_uv = v.uvs.zw;
     // Lane V1-NORMAL hook: TangentY = cross(TangentZ, TangentX) * sign in the mesh's space, then both tangent-plane
     // vectors through the model matrix's 3x3 (crate::material::normal).
-    let packed = v.tangent * 2.0 - 1.0;
+    let packed = unpack4x8unorm(v.tangent.x) * 2.0 - 1.0; // Lane V1-VCOLOR: the same bytes, one word
     let model3 = mat3x3<f32>(v.m0.xyz, v.m1.xyz, v.m2.xyz);
     let has_tangent = abs(packed.w) > 0.5 && length(packed.xyz) > 0.5;
     out.tangent = vec4<f32>(model3 * packed.xyz, select(0.0, 1.0, has_tangent));
@@ -248,6 +258,8 @@ fn vs_main(v: VertexIn) -> VertexOut {
     // Lane V0-COLOUR hook: the samples decoded in the texture light maps' space (crate::colour).
     out.s0 = colour_vertex_light(unpack4x8unorm(v.samples.x).zyx);
     out.s1 = colour_vertex_light(unpack4x8unorm(v.samples.y).zyx);
+    // Lane V1-VCOLOR hook: the component's override colour where it has one, else the mesh's (B G R A bytes).
+    out.vcolour = select(unpack4x8unorm(v.tangent.y), unpack4x8unorm(v.samples.z), v.samples.w != 0u).zyxw;
     return out;
 }
 
@@ -267,6 +279,8 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let emissive_texel = textureSample(emissive_map, colour_sampler, in.uv);
     // Lane V1-SPEC hook.
     let spec_texel = textureSample(spec_map, colour_sampler, in.uv);
+    // Lane V1-VCOLOR hook.
+    let paint_texel = textureSample(paint_map, colour_sampler, in.uv);
     if (material.flags.x > 0.5) {
         // The sky record's formula (NATIVE_SKY_APPROXIMATION.md): the strip at the time-of-day column and the dome's
         // V, the clouds' colour from the strip's horizon row, mixed by the cloud texture's R times the cap opacity.
@@ -276,7 +290,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         return colour_output(vec4<f32>(mix(sky, cloud_colour, coverage), 1.0));
     }
     // Lane V1-PARAMS hook: the parameters' diffuse tint.
-    let base = texel * material.color * vec4<f32>(material.tint.rgb, 1.0);
+    let tinted = texel * material.color * vec4<f32>(material.tint.rgb, 1.0);
+    // Lane V1-VCOLOR hook: the vertex paint layer over the diffuse (by name, UNVERIFIED).
+    let base = vec4<f32>(vertex_paint(tinted.rgb, paint_texel, in.vcolour, material.paint), tinted.a);
     if (material.params.z > 0.5 && base.a < material.params.x) {
         discard;
     }
@@ -589,7 +605,8 @@ const MATERIAL_BYTES: u64 = 64
     + crate::foliage::WIND_BYTES as u64
     + crate::material::params::TINT_BYTES as u64
     + crate::material::emissive::EMISSIVE_BYTES as u64
-    + crate::material::specular::SPEC_BYTES as u64;
+    + crate::material::specular::SPEC_BYTES as u64
+    + crate::draw::vertex_colour::PAINT_BYTES as u64; // Lane V1-VCOLOR hook
 
 /// A slot's uniform (the shader's `Material`).
 fn material_bytes(slot: Option<&MaterialSlot>, pass: Pass) -> Vec<u8> {
@@ -677,6 +694,8 @@ pub struct SceneRenderer {
     time: f64,
     /// Lane V1-SPEC hook: what the specular upload drew (crate::material::specular).
     pub specular: crate::material::specular::SpecularUpload,
+    /// Lane V1-VCOLOR hook: what the vertex colours uploaded (`crate::draw::vertex_colour`).
+    pub vertex_colour: crate::draw::vertex_colour::ColourUpload,
 }
 
 /// Texture views by object path, each decoded once in its own colour space (`crate::colour`, lane V0-COLOUR), with
@@ -717,12 +736,13 @@ impl SceneRenderer {
         // Lane V0-COLOUR hook: the colour prelude for this target format.
         // Lane V1-NORMAL hook: the normal perturbation function after the scene shader.
         let scene_source = format!(
-            "{}{SHADER}{}{}{}{}",
+            "{}{SHADER}{}{}{}{}{}",
             crate::colour::shader_prelude(format),
             crate::material::normal::SHADER,
             crate::foliage::SHADER, // Lane V2-FOLIAGE hook
             crate::material::emissive::SHADER, // Lane V1-EMISSIVE hook
-            crate::material::specular::SHADER // Lane V1-SPEC hook
+            crate::material::specular::SHADER, // Lane V1-SPEC hook
+            crate::draw::vertex_colour::SHADER // Lane V1-VCOLOR hook
         );
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("scene shader"),
@@ -777,6 +797,8 @@ impl SceneRenderer {
                 texture_entry(6),
                 // Lane V1-SPEC hook.
                 texture_entry(7),
+                // Lane V1-VCOLOR hook.
+                texture_entry(8),
             ],
         });
         let lighting_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -807,13 +829,15 @@ impl SceneRenderer {
         let vertex_attributes = wgpu::vertex_attr_array![
             0 => Float32x3, 1 => Float32x3, 2 => Float32x4
         ];
-        let tangent_attributes = wgpu::vertex_attr_array![10 => Unorm8x4];
+        // Lane V1-VCOLOR hook: the tangent word and the vertex colour word (crate::draw::vertex_colour).
+        let tangent_attributes = wgpu::vertex_attr_array![10 => Uint32x2];
         let instance_attributes = wgpu::vertex_attr_array![
             3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4,
             7 => Float32x4, 8 => Float32x4, 9 => Float32x4,
             11 => Float32x4, 12 => Float32x4, 13 => Float32x4, 14 => Float32x4
         ];
-        let light_attributes = wgpu::vertex_attr_array![15 => Uint32x2];
+        // Lane V1-VCOLOR hook: two samples, the override colour and its flag.
+        let light_attributes = wgpu::vertex_attr_array![15 => Uint32x4];
         let vertex_buffers = [
             Some(wgpu::VertexBufferLayout {
                 array_stride: VERTEX_BYTES as u64,
@@ -831,7 +855,7 @@ impl SceneRenderer {
                 attributes: &light_attributes,
             }),
             Some(wgpu::VertexBufferLayout {
-                array_stride: crate::material::normal::TANGENT_BYTES,
+                array_stride: crate::draw::vertex_colour::TANGENT_COLOUR_BYTES, // Lane V1-VCOLOR hook
                 step_mode: wgpu::VertexStepMode::Vertex,
                 attributes: &tangent_attributes,
             }),
@@ -950,6 +974,7 @@ impl SceneRenderer {
                      normal: &wgpu::TextureView,
                      emissive: &wgpu::TextureView,
                      spec: &wgpu::TextureView, // Lane V1-SPEC hook
+                     paint: &wgpu::TextureView, // Lane V1-VCOLOR hook
                      params: &[u8]| {
             let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("material"),
@@ -992,6 +1017,11 @@ impl SceneRenderer {
                     wgpu::BindGroupEntry {
                         binding: 7,
                         resource: wgpu::BindingResource::TextureView(spec),
+                    },
+                    // Lane V1-VCOLOR hook.
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: wgpu::BindingResource::TextureView(paint),
                     },
                 ],
             })
@@ -1048,6 +1078,7 @@ impl SceneRenderer {
             &normals.flat,
             &emissive.black,
             &white, // Lane V1-SPEC hook
+            &white, // Lane V1-VCOLOR hook
             &material_bytes(None, Pass::Opaque),
         );
         let mut uploaded: Uploaded = DetMap::new();
@@ -1100,6 +1131,8 @@ impl SceneRenderer {
         };
         let mut material_groups = Vec::with_capacity(plan.slots.len());
         let mut specular = crate::material::specular::SpecularUpload::default(); // Lane V1-SPEC hook
+        let mut colour_upload = crate::draw::vertex_colour::ColourUpload::default(); // Lane V1-VCOLOR hook
+        colour_upload.coloured_meshes = (0..plan.meshes.len()).filter(|&i| plan.vertex_colour.mesh(i).is_some()).count();
         let mut sky_complete = Vec::with_capacity(plan.slots.len());
         let mut skipped = vec![false; plan.slots.len()];
         for (index, slot) in plan.slots.iter().enumerate() {
@@ -1124,6 +1157,14 @@ impl SceneRenderer {
             crate::material::specular::set_specular(&mut params, &slot.specular, spec_view.is_some());
             let spec = spec_view.unwrap_or_else(|| white.clone());
             let spec = &spec;
+            // Lane V1-VCOLOR hook: the slot's vertex paint texture (in its own colour space) and colour multiplier.
+            let paint = plan.vertex_colour.paint(index);
+            let paint_view = paint.and_then(|p| fetch(&p.texture, &mut upload).map(|v| v.0));
+            colour_upload.painted += usize::from(paint_view.is_some());
+            colour_upload.paint_failed += usize::from(paint.is_some() && paint_view.is_none());
+            crate::draw::vertex_colour::set_paint(&mut params, paint, paint_view.is_some());
+            let paint_view = paint_view.unwrap_or_else(|| white.clone());
+            let paint_view = &paint_view;
             if let Some(sky) = &slot.sky {
                 // Each in the space its package gives it (crate::colour): on Sanctuary both sRGB (no SRGB tag).
                 let strip = fetch(&sky.strip, &mut upload);
@@ -1131,16 +1172,16 @@ impl SceneRenderer {
                 sky_complete.push(strip.is_some() && clouds.is_some());
                 let strip = strip.map_or_else(|| grey.clone(), |s| s.0);
                 let clouds = clouds.map_or_else(|| grey.clone(), |c| c.0);
-                material_groups.push(group(&strip, &clouds, normal, emissive_view, spec, &params));
+                material_groups.push(group(&strip, &clouds, normal, emissive_view, spec, paint_view, &params));
                 continue;
             }
             sky_complete.push(false);
             if slot.constant.is_some() {
-                material_groups.push(group(&white, &grey, normal, emissive_view, spec, &params));
+                material_groups.push(group(&white, &grey, normal, emissive_view, spec, paint_view, &params));
                 continue;
             }
             if slot.diffuse.is_empty() {
-                material_groups.push(group(&grey, &grey, normal, emissive_view, spec, &params));
+                material_groups.push(group(&grey, &grey, normal, emissive_view, spec, paint_view, &params));
                 continue;
             }
             let best = pick_from(&slot.diffuse, &|_| true).map(|c| c.path.clone());
@@ -1167,7 +1208,7 @@ impl SceneRenderer {
                             *s = true;
                         }
                     }
-                    material_groups.push(group(&view, &grey, normal, emissive_view, spec, &params));
+                    material_groups.push(group(&view, &grey, normal, emissive_view, spec, paint_view, &params));
                 }
                 None => {
                     upload.grey_materials += 1;
@@ -1177,7 +1218,7 @@ impl SceneRenderer {
                             *s = true;
                         }
                     }
-                    material_groups.push(group(&grey, &grey, normal, emissive_view, spec, &params));
+                    material_groups.push(group(&grey, &grey, normal, emissive_view, spec, paint_view, &params));
                 }
             }
         }
@@ -1250,8 +1291,9 @@ impl SceneRenderer {
             let shadow = shadow.ok().flatten().unwrap_or_else(|| lit.clone());
             lighting_groups.push(lighting_group(&c0, &c1, &shadow));
             lighting_ok.push((light_ok, shadow_ok));
-            vertex_lights.push(l.samples.as_ref().map(|samples| {
-                let bytes: Vec<u8> = samples.iter().flatten().copied().collect();
+            // Lane V1-VCOLOR hook: the samples and the override colours (crate::draw::vertex_colour::light_words).
+            colour_upload.override_slots += usize::from(l.colours.is_some());
+            vertex_lights.push(crate::draw::vertex_colour::light_words(l.samples.as_deref(), l.colours.as_deref()).map(|bytes| {
                 upload.vertex_light_bytes += bytes.len() as u64;
                 device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("vertex light"),
@@ -1428,6 +1470,7 @@ impl SceneRenderer {
             normals,
             emissive, // Lane V1-EMISSIVE hook
             specular, // Lane V1-SPEC hook
+            vertex_colour: colour_upload, // Lane V1-VCOLOR hook
         })
     }
 

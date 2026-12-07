@@ -102,6 +102,7 @@ fn plan(mesh: MeshData, scale3d: [f32; 3], two_sided: bool) -> (DrawPlan, Affine
         outline: Default::default(),
         terrain_layers: Default::default(),
         normals: Default::default(),
+        vertex_colour: Default::default(), // Lane V1-VCOLOR
         emissive: Default::default(), // lane V1-EMISSIVE
         movers: Default::default(), // Lane V2-MOVERS
         foliage: Default::default(), // Lane V2-FOLIAGE
@@ -459,6 +460,7 @@ fn centre_sorted_from(
         outline: Default::default(),
         terrain_layers: Default::default(),
         normals: Default::default(),
+        vertex_colour: Default::default(), // Lane V1-VCOLOR
         emissive: Default::default(), // lane V1-EMISSIVE
         movers: Default::default(), // Lane V2-MOVERS
         foliage: Default::default(), // Lane V2-FOLIAGE
@@ -783,6 +785,7 @@ fn light_maps_and_shadow_maps_light_the_surface_as_the_fit_says() {
         textures: [Some("Tex.2".into()), Some("Tex.2".into())],
         shadow: Some(format!("Tex.{texel}")),
         samples: None,
+        colours: None, // Lane V1-VCOLOR
     };
     let light = InstanceLight {
         mode: LightMode::Texture,
@@ -802,6 +805,7 @@ fn light_maps_and_shadow_maps_light_the_surface_as_the_fit_says() {
         textures: [Some("Tex.9".into()), Some("Tex.2".into())],
         shadow: Some("Tex.3".into()),
         samples: None,
+        colours: None, // Lane V1-VCOLOR
     };
     let sky = Lighting {
         sky_upper: [0.502; 3],

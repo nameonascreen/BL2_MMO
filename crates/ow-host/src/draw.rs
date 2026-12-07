@@ -424,6 +424,8 @@ pub struct LightingSlot {
     pub shadow: Option<String>,
     /// One sample per LOD 0 vertex of the batch's mesh.
     pub samples: Option<Vec<[u8; SAMPLE_BYTES]>>,
+    /// Lane V1-VCOLOR hook: the component's override colours, one per LOD 0 vertex ([`vertex_colour`]).
+    pub colours: Option<Vec<[u8; 4]>>,
 }
 
 /// One instanced draw: a mesh section and its placements, in placement order.
@@ -621,6 +623,8 @@ pub struct DrawPlan {
     pub movers: movers::PlanMovers,
     /// Lane V2-FOLIAGE hook: foliage cull entries, wind by slot and counts (`crate::foliage`).
     pub foliage: crate::foliage::PlanFoliage,
+    /// Lane V1-VCOLOR hook: each mesh's colours and each slot's vertex paint ([`vertex_colour`]).
+    pub vertex_colour: vertex_colour::PlanColours,
 }
 
 /// A terrain's height field as one mesh in its actor's local space (BL2_MMO fork): one vertex per sample at
@@ -827,6 +831,7 @@ impl DrawPlan {
         // Lane V2-FOLIAGE hook: the library's foliage inputs, and what the plan counts of them.
         let foliage_inputs = library.map(|l| &l.foliage);
         let mut foliage = crate::foliage::PlanFoliage::default();
+        let mut colour_stats = vertex_colour::ColourStats::default(); // Lane V1-VCOLOR hook
         for (key, p) in scene.placements.iter() {
             stats.placements += 1;
             let is_foliage = foliage.read(foliage_inputs, scene, p); // Lane V2-FOLIAGE hook
@@ -955,10 +960,19 @@ impl DrawPlan {
                     } else if light.shadow.is_some() {
                         stats.shadow_no_uvs += 1;
                     }
+                    // Lane V1-VCOLOR hook: override colours, used where they match the mesh's vertex count.
+                    match &light.override_colours {
+                        Some(c) if c.len() == mesh.vertices.len() => {
+                            slot.colours = Some(c.clone());
+                            colour_stats.overrides_used += 1;
+                        }
+                        Some(_) => colour_stats.overrides_mismatched += 1,
+                        None => {}
+                    }
                     if slot == LightingSlot::default() {
                         None
-                    } else if slot.samples.is_some() {
-                        // Per-vertex samples belong to this component alone.
+                    } else if slot.samples.is_some() || slot.colours.is_some() {
+                        // Per-vertex samples (lane V1-VCOLOR: and override colours) belong to this component alone.
                         lightings.push(slot);
                         Some(u32::try_from(lightings.len() - 1).unwrap_or(u32::MAX))
                     } else {
@@ -1125,7 +1139,10 @@ impl DrawPlan {
         // Lane V1-EMISSIVE hook: emissive sources by slot.
         let emissive = crate::material::emissive::PlanEmissive::build(scene, library, &slots);
         foliage.finish(foliage_inputs, &slots); // Lane V2-FOLIAGE hook
+        // Lane V1-VCOLOR hook: mesh colours and vertex paint by slot.
+        let vertex_colour = vertex_colour::PlanColours::build(scene, library, &slots, &meshes, colour_stats);
         DrawPlan {
+            vertex_colour,
             foliage,
             normals,
             emissive,
@@ -1146,6 +1163,8 @@ impl DrawPlan {
 
 /// Lane V2-MOVERS: start visibility and animated movers.
 pub mod movers;
+/// Lane V1-VCOLOR hook: static mesh vertex colours.
+pub mod vertex_colour;
 
 #[cfg(test)]
 mod tests;

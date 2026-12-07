@@ -526,6 +526,10 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
     }
     let lights = SceneLights::read(&mut defs, &mut space, &scene);
     let baked = SceneLighting::read(&defs, &scene, lights.sun.as_ref().and_then(|s| s.light_guid));
+    // Lane V1-VCOLOR hook: the vertex colour evidence census.
+    for line in crate::draw::vertex_colour::survey(&mut defs, &mut space, &scene, &library, &baked) {
+        println!("capture {line}");
+    }
     // Lane V2-MOVERS hook: the start visibility (level visibility, Toggle Hidden at load); captures are static.
     let start = crate::draw::movers::read_start_visibility(&install.cooked, &scene);
     let visibility = crate::draw::movers::Visibility::new(start, false);
@@ -616,6 +620,9 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
         println!("capture specular material {line}");
     }
     println!("capture specular upload: {}", renderer.specular);
+    // Lane V1-VCOLOR hook: what the vertex colours draw and upload.
+    println!("capture vertex colour plan: {}", plan.vertex_colour.summary());
+    println!("capture vertex colour upload: {}", renderer.vertex_colour);
     let layers: Vec<_> = plan.terrain_layers.blends.iter().flat_map(|b| b.layers.iter()).collect();
     let lit = layers.iter().filter(|l| l.slot.and_then(|s| plan.slots.get(s as usize)).is_some_and(|s| s.specular.lit()));
     println!("capture specular terrain: {} of {} terrain layers name a material with specular", lit.count(), layers.len());

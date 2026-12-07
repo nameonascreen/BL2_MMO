@@ -273,6 +273,7 @@ fn centre(device: &wgpu::Device, queue: &wgpu::Queue, source: EmissiveSource, te
         outline: Default::default(),
         terrain_layers: Default::default(),
         normals: Default::default(),
+        vertex_colour: Default::default(), // Lane V1-VCOLOR
         emissive: PlanEmissive { slots: vec![SlotEmissive { source }], sources: Default::default() },
         movers: Default::default(),
         foliage: Default::default(),

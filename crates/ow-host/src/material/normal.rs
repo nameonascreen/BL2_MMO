@@ -472,9 +472,10 @@ pub struct NormalMaps {
     pub views: Vec<Option<(wgpu::TextureView, NormalForm)>>,
     /// The texture a slot with no normal map binds (flat, never read: its form is 0).
     pub flat: wgpu::TextureView,
-    /// By mesh: its tangent buffer, `None` to bind [`NormalMaps::none`].
+    /// By mesh: its tangent buffer, `None` to bind [`NormalMaps::none`]. Lane V1-VCOLOR hook: each vertex's tangent
+    /// word is followed by its colour word (`crate::draw::vertex_colour::TANGENT_COLOUR_BYTES` per vertex).
     pub tangents: Vec<Option<wgpu::Buffer>>,
-    /// [`NO_TANGENT`] for as many vertices as the longest mesh has.
+    /// [`NO_TANGENT`] (and lane V1-VCOLOR's white colour) for as many vertices as the longest mesh has.
     pub none: wgpu::Buffer,
     pub upload: NormalUpload,
 }
@@ -535,15 +536,18 @@ impl NormalMaps {
             }
         }
         let mut tangents = Vec::with_capacity(plan.meshes.len());
+        // Lane V1-VCOLOR hook: each vertex's colour word follows its tangent word (crate::draw::vertex_colour).
+        use crate::draw::vertex_colour::tangent_colour_bytes;
         for (i, mesh) in plan.meshes.iter().enumerate() {
             let t = plan.normals.tangents.get(i).and_then(Option::as_ref);
+            let colours = plan.vertex_colour.mesh(i);
             match t {
                 Some(t) if t.bytes().len() == mesh.vertices.len() => {
                     match t {
                         MeshTangents::Packed(_) => upload.packed_buffers += 1,
                         MeshTangents::Derived(_) => upload.derived_buffers += 1,
                     }
-                    let bytes: Vec<u8> = t.bytes().iter().flatten().copied().collect();
+                    let bytes = tangent_colour_bytes(mesh.vertices.len(), Some(t.bytes()), colours, NO_TANGENT);
                     tangents.push(Some(device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                         label: Some("tangents"),
                         contents: &bytes,
@@ -552,12 +556,19 @@ impl NormalMaps {
                 }
                 _ => {
                     upload.no_tangent_meshes += 1;
-                    tangents.push(None);
+                    // Lane V1-VCOLOR hook: a mesh with colours and no tangents still gets its own buffer.
+                    tangents.push(colours.map(|c| {
+                        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("colours"),
+                            contents: &tangent_colour_bytes(mesh.vertices.len(), None, Some(c), NO_TANGENT),
+                            usage: wgpu::BufferUsages::VERTEX,
+                        })
+                    }));
                 }
             }
         }
         let longest = plan.meshes.iter().map(|m| m.vertices.len()).max().unwrap_or(1).max(1);
-        let none_bytes: Vec<u8> = NO_TANGENT.iter().copied().cycle().take(longest * NO_TANGENT.len()).collect();
+        let none_bytes = tangent_colour_bytes(longest, None, None, NO_TANGENT); // Lane V1-VCOLOR hook
         let none = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("no tangents"),
             contents: &none_bytes,
