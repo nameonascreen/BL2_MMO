@@ -220,6 +220,7 @@ fn constant(path: &str, colour: [f32; 3]) -> MaterialSlot {
         unlit: false,
         clip: crate::material::DEFAULT_CLIP,
         sky: None,
+        tint: [1.0; 3],
     }
 }
 

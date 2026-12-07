@@ -145,6 +145,8 @@ struct Material {
     // Lane V2-FOLIAGE hook: (amplitude, frequency, wavelength, kind) and (direction, secondary) (crate::foliage).
     wind: vec4<f32>,
     wind_dir: vec4<f32>,
+    // Lane V1-PARAMS hook: rgb, the diffuse tint its parameters give (crate::material::params); w 1.
+    tint: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -250,7 +252,8 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         let coverage = clamp(cloud * material.sky.w, 0.0, 1.0);
         return colour_output(vec4<f32>(mix(sky, cloud_colour, coverage), 1.0));
     }
-    let base = texel * material.color;
+    // Lane V1-PARAMS hook: the parameters' diffuse tint.
+    let base = texel * material.color * vec4<f32>(material.tint.rgb, 1.0);
     if (material.params.z > 0.5 && base.a < material.params.x) {
         discard;
     }
@@ -545,7 +548,8 @@ impl Pass {
 }
 
 /// Bytes of one material uniform: colour, parameters, sky inputs, flags, and (lane V2-FOLIAGE) the wind's two vec4s.
-const MATERIAL_BYTES: u64 = 64 + crate::foliage::WIND_BYTES as u64;
+/// Lane V1-PARAMS hook: and the parameters' tint `vec4` (`crate::material::params`).
+const MATERIAL_BYTES: u64 = 64 + crate::foliage::WIND_BYTES as u64 + crate::material::params::TINT_BYTES as u64;
 
 /// A slot's uniform (the shader's `Material`).
 fn material_bytes(slot: Option<&MaterialSlot>, pass: Pass) -> Vec<u8> {
@@ -567,7 +571,10 @@ fn material_bytes(slot: Option<&MaterialSlot>, pass: Pass) -> Vec<u8> {
             v[13] = SKY_HORIZON_ROW;
         }
     }
-    v.iter().flat_map(|f| f.to_le_bytes()).collect()
+    let mut bytes: Vec<u8> = v.iter().flat_map(|f| f.to_le_bytes()).collect();
+    // Lane V1-PARAMS hook: the slot's tint (none: white).
+    crate::material::params::set_tint(&mut bytes, slot.map_or(crate::material::params::NO_TINT, |s| s.tint));
+    bytes
 }
 
 /// What a frame's render pass has bound so far: a draw sets only what differs.

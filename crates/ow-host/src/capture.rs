@@ -576,6 +576,15 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
         library.outline.summary()
     );
     println!("capture terrain upload: {}", renderer.terrain_layers.upload);
+    // Lane V1-PARAMS hook: the parameter census, and the plan's slots drawn tinted.
+    for line in library.params.census(&library).lines() {
+        println!("capture {line}");
+    }
+    for line in library.params.details() {
+        println!("capture params tinted {line}");
+    }
+    let tinted = plan.slots.iter().filter(|s| s.tint != crate::material::params::NO_TINT).count();
+    println!("capture params drawn: {tinted} of {} plan slots tinted", plan.slots.len());
     // Lane V2-FOLIAGE hook: the placement kinds, what the foliage reads, draws and skips.
     println!("capture foliage {}", library.foliage.kinds.summary());
     println!("capture foliage {}", library.foliage.summary());

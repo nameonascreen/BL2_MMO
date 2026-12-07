@@ -146,6 +146,7 @@ fn slot(path: &str) -> MaterialSlot {
         unlit: true,
         clip: crate::material::DEFAULT_CLIP,
         sky: None,
+        tint: [1.0; 3],
     }
 }
 

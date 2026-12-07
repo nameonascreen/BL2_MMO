@@ -632,7 +632,8 @@ impl TerrainLayersGpu {
                     colours.push(c);
                     continue;
                 }
-                colours.push([1.0; 3]);
+                // Lane V1-PARAMS hook: the layer material's parameter tint (crate::material::params).
+                colours.push(slot.map_or(crate::material::params::NO_TINT, |s| s.tint));
                 let mut failed: Vec<String> = Vec::new();
                 let decoded = slot.and_then(|s| loop {
                     let pick = pick_from(&s.diffuse, &|p| !failed.iter().any(|f| f == p))?;
