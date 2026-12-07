@@ -6,7 +6,8 @@
 //!
 //! **Why an export.** Our own decoders do not read `AnimSequence`'s compressed tracks from the packages (no public
 //! spec, none recovered: AGENTS.md rule 4), so this reads UModel's ActorX export (chunk format in
-//! [`crate::actorx`]). Native decoding is an open item. The sequence's tagged properties (`NumFrames`,
+//! [`crate::actorx`]). Native decoding is an open item. (Lane V2-ANIMSEQ, BL2_MMO fork: a fitted, UNVERIFIED
+//! native decoder now exists, [`crate::anim_sequence`], and fills this module's [`AnimSet`] from the packages.) The sequence's tagged properties (`NumFrames`,
 //! `SequenceLength`, `RateScale`) are readable with our own reader and are the oracle the frame counts and rates
 //! here are compared with (`ow-host` `anim::report`).
 //!

@@ -33,6 +33,11 @@
 //! static meshes' picking applies. Attachments: the archetype's other mesh components are listed
 //! ([`PawnDef::attachments`]); a `SkeletalMeshComponent` among them is drawn as a second mesh on the pawn's
 //! placement in its own bind pose (its `ParentAnimComponent` bone mapping, UE3's shared pose, is not ported).
+//!
+//! **Lane V2-ANIMSEQ (BL2_MMO fork).** The AnimSets' clips now come from the packages too
+//! ([`super::package_clips`], over `ow_assets::anim_sequence`'s fitted and UNVERIFIED decoder); a set's `.psa` export
+//! under the export roots still wins, so the paragraph above's export roots are an override, no longer a requirement.
+//! [`Pawn::clip_census`] keeps what each pawn's library read, and [`PawnLayer::report`] sums it.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -50,7 +55,6 @@ use super::gpu::{SkinnedMesh, bind_normals};
 use super::pose::{Pose, Skeleton};
 use super::skin::skin_matrices;
 use super::tree::eval::DriverState;
-use super::tree::report::library;
 use super::tree::{ClipLibrary, Driver, Inputs, Kind, TreeDef, Unsupported, load_tree};
 use crate::frame::{Affine, Mat4, Placement, ToEngine};
 use crate::render::Lighting;
@@ -396,6 +400,8 @@ pub struct Pawn {
     pub passed_through: u64,
     /// Lane V2-PAWNS: what poses it ("AnimTree ..." or "bind pose: <why>").
     pub posed_by: String,
+    /// Lane V2-ANIMSEQ: what its clip library read (sets, sequences decoded and refused).
+    pub clip_census: super::package_clips::ClipCensus,
     /// Lane V2-PAWNS: each material slot's scene path (`None`: empty or unresolved), and each section's choice.
     pub materials: Vec<Option<String>>,
     pub sections: Vec<look::SectionChoice>,
@@ -491,18 +497,16 @@ fn load_def(
     };
     let census = tree.as_ref().map(census).unwrap_or_default();
     let mut clips = ClipLibrary::new();
+    // Lane V2-ANIMSEQ: the clips from the packages' AnimSets, each set's `.psa` export under `roots` winning.
+    let mut clip_census = super::package_clips::ClipCensus::default();
     let tree = match tree {
-        Some(t) if roots.is_empty() => {
-            posed_by = "bind pose: no AnimSet export folder given (no package AnimSequence reader yet)".into();
-            drop(t);
-            None
-        }
         Some(t) => {
             let sets: Vec<&str> = def.anim_sets.iter().map(String::as_str).collect();
-            match library(defs, space, &mesh, &sets, roots) {
-                Ok(lib) => {
+            match super::package_clips::package_library(defs, space, &mesh, &sets, roots) {
+                Ok((lib, c)) => {
                     clips = lib;
-                    posed_by = format!("AnimTree {}", def.tree);
+                    posed_by = format!("AnimTree {} (clips: {})", def.tree, c.line());
+                    clip_census = c;
                     Some(t)
                 }
                 Err(e) => {
@@ -557,6 +561,7 @@ fn load_def(
         state: None,
         passed_through: 0,
         posed_by,
+        clip_census,
         materials,
         sections: Vec::new(),
         extras,
@@ -923,6 +928,12 @@ impl PawnLayer {
         for why in &self.not_drawn {
             lines.push(format!("pawn not drawn {why}"));
         }
+        // Lane V2-ANIMSEQ: the clip libraries, summed over the pawns.
+        let mut clips = super::package_clips::ClipCensus::default();
+        for slot in &self.pawns {
+            clips.add(&slot.pawn.clip_census);
+        }
+        lines.push(format!("pawn clips (summed over the pawns' libraries): {}", clips.line()));
         let outcomes: Vec<String> = outcomes.iter().map(|(k, n)| format!("{n} {k}")).collect();
         lines.push(format!(
             "pawns: {} drawn, {} not drawn; {} animated by their AnimTree, {} in the bind pose; sections: {}; \

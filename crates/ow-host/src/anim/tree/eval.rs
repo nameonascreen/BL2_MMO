@@ -108,6 +108,11 @@ impl ClipLibrary {
         self.sets.push((name.into(), map));
     }
 
+    /// Lane V2-ANIMSEQ: moves `other`'s sets after this library's, in their order.
+    pub fn append(&mut self, other: ClipLibrary) {
+        self.sets.extend(other.sets);
+    }
+
     /// The clip called `name`, searched from the last set added (stand-in order, UNVERIFIED), with its set's name.
     pub fn find(&self, name: &str) -> Option<(&str, &ClipInfo)> {
         self.sets
