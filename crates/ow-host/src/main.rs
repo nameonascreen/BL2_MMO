@@ -101,6 +101,11 @@ fn main() -> ExitCode {
             Ok(()) => ow_host::texture_census::run(&census),
             Err(code) => code,
         },
+        // Hook (lane V4-PSYSREAD): the particle census and dump.
+        Command::Particles(p) => match check(&p.game) {
+            Ok(()) => ow_host::particle_census::run(&p),
+            Err(code) => code,
+        },
         _ => ExitCode::from(2),
     }
 }

@@ -13,6 +13,7 @@ pub mod collision;
 pub mod mesh;
 pub mod movement;
 pub mod navmesh;
+pub mod particles; // lane V4-PSYSREAD
 pub mod obj;
 pub mod placement;
 pub mod png;
