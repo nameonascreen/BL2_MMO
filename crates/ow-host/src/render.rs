@@ -710,6 +710,8 @@ pub struct SceneRenderer {
     outline: OutlinePass,
     mask_pipelines: DetMap<(bool, bool), wgpu::RenderPipeline>,
     edge_disabled: Vec<bool>,
+    // Lane V5-GRADE hook: the colour grade pass (crate::post::grade), run after the scene, its ink and translucency.
+    grade: crate::post::grade::GradePass,
     /// Lane V2-TERRAINLAYERS hook: the blended terrains (crate::terrain::layers).
     pub terrain_layers: crate::terrain::layers::TerrainLayersGpu,
     /// Lane V1-NORMAL hook: normal maps by slot and tangent buffers by mesh (crate::material::normal).
@@ -1507,6 +1509,7 @@ impl SceneRenderer {
             outline: OutlinePass::new(device, format, &plan.outline),
             mask_pipelines,
             edge_disabled: plan.slots.iter().map(|s| plan.outline.is_disabled(&s.path)).collect(),
+            grade: crate::post::grade::GradePass::new(device, queue, format), // Lane V5-GRADE hook
             terrain_layers,
             normals,
             emissive, // Lane V1-EMISSIVE hook
@@ -1558,6 +1561,22 @@ impl SceneRenderer {
     /// one instance at a time ([`SceneRenderer::blended_instances`]).
     pub fn draw_calls(&self) -> usize {
         self.batches.iter().filter(|b| !b.pass.blended()).count()
+    }
+
+    /// Lane V5-GRADE hook: sets what the colour grade draws with (`None`: no grade, the scene draws straight into the
+    /// caller's target, as before the grade existed) ([`crate::post::grade`]).
+    pub fn set_grade(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        settings: Option<&crate::post::grade::GradeSettings>,
+    ) {
+        self.grade.set(device, queue, settings);
+    }
+
+    /// Lane V5-GRADE hook: what the colour grade draws with, `None` when it is off.
+    pub fn grade_settings(&self) -> Option<&crate::post::grade::GradeSettings> {
+        self.grade.settings()
     }
 
     /// Lane V5-OUTLINE hook: whether the outline pass draws, and the opaque or masked batches drawn into its opt-out
@@ -1636,6 +1655,29 @@ impl SceneRenderer {
     /// (this format, [`DEPTH_FORMAT`], one sample); the scene's own bindings are set again after it.
     #[allow(clippy::too_many_arguments)]
     pub fn encode_with(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        size: (u32, u32),
+        view_proj: &Mat4,
+        eye: [f32; 3],
+        world: &mut dyn FnMut(&mut wgpu::RenderPass<'_>),
+    ) {
+        // Lane V5-GRADE hook: with a grade set, the scene, its ink and its translucency are drawn into the grade's own
+        // target, then graded into `target` (crate::post::grade), before nothing else: the output encode is the
+        // grade's own write.
+        let graded = self.grade.scene_target(device, size);
+        self.encode_scene(device, queue, encoder, graded.as_ref().unwrap_or(target), size, view_proj, eye, world);
+        if graded.is_some() {
+            self.grade.encode(encoder, target);
+        }
+    }
+
+    /// The body of [`SceneRenderer::encode_with`] (lane V5-GRADE hook: split out so the grade can run after it).
+    #[allow(clippy::too_many_arguments)]
+    fn encode_scene(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,

@@ -551,6 +551,16 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
     }
     lighting.fog = fog.uniform().0;
     println!("capture fog: scene exposure {} (the fog's inscattered colour is drawn without it)", lighting.exposure);
+    // Lane V5-GRADE hook: the grading inputs (crate::post::grade), any lookup table decoded, and their census.
+    let mut grade = crate::post::grade::SceneGrade::read(&mut defs, &mut space, &scene);
+    for path in grade.lut_paths() {
+        let lut = crate::material::decode_texture(&defs, &scene, &library, &path)
+            .and_then(|t| crate::post::grade::Lut::from_texture(&t));
+        grade.luts.push((path, lut));
+    }
+    for line in grade.census() {
+        println!("capture {line}");
+    }
     println!(
         "capture {map}: {} placements, {} drawn, {} batches; {} views at {}x{}, {} frames each",
         plan.stats.placements,
@@ -692,6 +702,9 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
             .view_projection(width, height)
             .ok_or_else(|| format!("view {}: the boundary refused its position", view.name))?;
         let eye = camera.position;
+        // Lane V5-GRADE hook: the grade at this viewpoint (the volume holding the eye, else the world settings).
+        renderer.set_grade(&device, &queue, grade.settings_at(eye).as_ref());
+        println!("capture {}", grade.view_line(&view.name, eye));
         // Lane V2-PAWNS hook: the pawns skinned before and drawn inside the scene pass, their clock at
         // `FRAME_SECONDS` per frame from 0 at each view's first frame (module documentation, "Frames").
         pawns.reset_clock();
