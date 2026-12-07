@@ -1145,6 +1145,30 @@ impl ParticleWorld {
         }
     }
 
+    /// Lane V4-MAPFX hook: stops system `index`'s emitters spawning (stock UE3's `DeactivateSystem` as understood,
+    /// UNVERIFIED): its live particles finish their lives.
+    pub fn deactivate(&mut self, index: usize) {
+        if let Some(s) = self.systems.get_mut(index) {
+            for e in &mut s.emitters {
+                e.completed = true;
+            }
+        }
+    }
+
+    /// Lane V4-MAPFX hook: restarts system `index`'s emitters from their spawn state (same seeds), keeping the
+    /// particles alive (stock UE3's `ActivateSystem` as understood, UNVERIFIED).
+    pub fn activate(&mut self, index: usize) {
+        let seed = self.seed;
+        if let Some(s) = self.systems.get_mut(index) {
+            for (k, e) in s.emitters.iter_mut().enumerate() {
+                let seed = seed ^ (index as u32).wrapping_mul(0x9E37_79B9) ^ (k as u32).wrapping_mul(0x85EB_CA6B);
+                let particles = std::mem::take(&mut e.particles);
+                *e = EmitterInstance::new(Arc::clone(&e.program), seed);
+                e.particles = particles;
+            }
+        }
+    }
+
     pub fn alive(&self) -> usize {
         self.systems.iter().flat_map(|s| &s.emitters).map(|e| e.particles.len()).sum()
     }

@@ -107,6 +107,9 @@ pub struct WorldFrame {
     pub movers_changed: usize,
     /// Lane V2-STREAMING hook: every level request the world's Kismet made so far, in order (`crate::streaming`).
     pub level_requests: Vec<crate::streaming::KismetAction>,
+    /// Lane V4-MAPFX hook: each `Engine.Emitter` actor's path and `bCurrentlyActive` after the tick
+    /// (`crate::particles::placed`).
+    pub emitters: Vec<(String, bool)>,
 }
 
 /// BL2_MMO fork: a player pawn's pose in the game's units (uu, Z-up; rotator units).
@@ -385,6 +388,7 @@ fn serve(
         return;
     }
     let mut mover_reader = crate::draw::movers::MoverReader::default(); // Lane V2-MOVERS hook
+    let mut emitter_reader = crate::particles::placed::EmitterReader::default(); // Lane V4-MAPFX hook
     while let Ok(Request::Tick(dt, pose)) = requests.recv() {
         if let Some(pose) = pose {
             apply_player_pose(&mut world.vm, pose);
@@ -392,6 +396,7 @@ fn serve(
         step(&mut world, &mut frame, dt);
         frame.movers = mover_reader.read(&world.vm); // Lane V2-MOVERS hook
         frame.movers_changed = mover_reader.changed(&frame.movers);
+        frame.emitters = emitter_reader.read(&world.vm); // Lane V4-MAPFX hook
         // BL2_MMO fork: the player's pawn's touches (world/touch.rs, a host stand-in).
         let touch_pawn = player_pawn(&world.vm).map(|(_, p)| p);
         if let Err(e) = touch::step(&mut world.vm, touch_pawn) {
