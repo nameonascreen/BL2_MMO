@@ -133,6 +133,8 @@ impl std::fmt::Display for LayerStats {
 pub struct PlanLayers {
     pub blends: Vec<TerrainBlend>,
     pub stats: LayerStats,
+    /// Lane V2-TERRAINLIGHT hook: the blended terrains' baked lighting tables (crate::terrain::light).
+    pub light: crate::terrain::light::PlanLight,
 }
 
 /// `u` and `v` rows of a `LocalToMapping` (rows `XPlane` .. `WPlane`): `u = x M[0][0] + y M[1][0] + z M[2][0] + M[3][0]`.
@@ -383,6 +385,12 @@ fn fs_terrain(in: TerrainOut, @builtin(front_facing) front: bool) -> @location(0
     let coefficient_0 = textureSample(light_map_0, light_sampler, in.light_uv * in.l0.xy + in.l0.zw).rgb;
     let coefficient_1 = textureSample(light_map_1, light_sampler, in.light_uv * in.l0.xy + in.l0.zw).rgb;
     let shadow_texel = textureSample(shadow_map, light_sampler, in.light_uv * in.l1.xy + in.l1.zw).r;
+    // Lane V2-TERRAINLIGHT hook: the fragment's component's light map and shadow map (crate::terrain::light), at the
+    // top mip, as a component seam may lie inside a pixel quad.
+    let tl = terrain_light_at(in.local.xy);
+    let terrain_c0 = textureSampleLevel(light_map_0, light_sampler, tl.light_uv, 0.0).rgb;
+    let terrain_c1 = textureSampleLevel(light_map_1, light_sampler, tl.light_uv, 0.0).rgb;
+    let terrain_shadow = textureSampleLevel(shadow_map, light_sampler, tl.shadow_uv, 0.0).r;
     let p = vec4<f32>(in.local, 1.0);
     let wuv = (in.local.xy * terrain.grid.x + vec2<f32>(0.5, 0.5)) / terrain.grid.yz;
     let count = u32(terrain.grid.w);
@@ -425,11 +433,21 @@ fn fs_terrain(in: TerrainOut, @builtin(front_facing) front: bool) -> @location(0
     } else if (in.l2.w > 0.5) {
         indirect = in.s0 * in.l2.xyz + in.s1 * in.l3.xyz;
     }
+    // Lane V2-TERRAINLIGHT hook: fs_main's texture light map rule, with the component's scales.
+    if (tl.modes.x > 1.5) {
+        indirect = terrain_c0 * tl.scale0 + terrain_c1 * tl.scale1;
+    }
     var visible = 1.0;
     if (in.l3.w > 1.5) {
         visible = smoothstep(0.5 - DISTANCE_FIELD_HALF_WIDTH, 0.5 + DISTANCE_FIELD_HALF_WIDTH, shadow_texel);
     } else if (in.l3.w > 0.5) {
         visible = shadow_texel;
+    }
+    // Lane V2-TERRAINLIGHT hook: fs_main's shadow map rule.
+    if (tl.modes.y > 1.5) {
+        visible = smoothstep(0.5 - DISTANCE_FIELD_HALF_WIDTH, 0.5 + DISTANCE_FIELD_HALF_WIDTH, terrain_shadow);
+    } else if (tl.modes.y > 0.5) {
+        visible = terrain_shadow;
     }
     let light = (indirect + sun * visible) * globals.params.x;
     return colour_output(vec4<f32>(base * light, 1.0));
@@ -487,6 +505,8 @@ pub struct TerrainLayersGpu {
     /// By plan mesh.
     groups: DetMap<u32, wgpu::BindGroup>,
     pub upload: LayerUpload,
+    /// Lane V2-TERRAINLIGHT hook: what the light tables drew (crate::terrain::light).
+    pub light: crate::terrain::light::LightUpload,
 }
 
 /// The scene renderer's parts the terrain pass shares.
@@ -500,6 +520,8 @@ pub struct Shared<'a> {
     pub buffers: &'a [Option<wgpu::VertexBufferLayout<'a>>],
     pub front_face: (wgpu::FrontFace, wgpu::FrontFace),
     pub depth_format: wgpu::TextureFormat,
+    /// Lane V2-TERRAINLIGHT hook: per plan lighting slot, whether its light map and shadow map atlases decoded.
+    pub lighting_ok: &'a [(bool, bool)],
 }
 
 impl TerrainLayersGpu {
@@ -512,7 +534,12 @@ impl TerrainLayersGpu {
         plan: &DrawPlan,
         textures: &mut dyn FnMut(&str) -> Result<TextureAsset, String>,
     ) -> TerrainLayersGpu {
-        let mut out = TerrainLayersGpu { pipelines: DetMap::new(), groups: DetMap::new(), upload: LayerUpload::default() };
+        let mut out = TerrainLayersGpu {
+            pipelines: DetMap::new(),
+            groups: DetMap::new(),
+            upload: LayerUpload::default(),
+            light: Default::default(),
+        };
         if plan.terrain_layers.blends.is_empty() {
             return out;
         }
@@ -543,6 +570,15 @@ impl TerrainLayersGpu {
                         min_binding_size: None,
                     },
                 ),
+                // Lane V2-TERRAINLIGHT hook: the light table (crate::terrain::light).
+                entry(
+                    5,
+                    wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                ),
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -557,7 +593,10 @@ impl TerrainLayersGpu {
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("terrain layers"),
-            source: wgpu::ShaderSource::Wgsl(format!("{}{TERRAIN_SHADER}", shared.scene_source).into()),
+            // Lane V2-TERRAINLIGHT hook: the light table's WGSL before the pass's.
+            source: wgpu::ShaderSource::Wgsl(
+                format!("{}{}{TERRAIN_SHADER}", shared.scene_source, crate::terrain::light::SHADER).into(),
+            ),
         });
         for two_sided in [false, true] {
             for mirrored in [false, true] {
@@ -764,6 +803,18 @@ impl TerrainLayersGpu {
                 })
             };
             let (colour_view, weight_view) = (array_view(&colour), array_view(&weights));
+            // Lane V2-TERRAINLIGHT hook: the terrain's light table, its maps dropped where its atlases did not decode.
+            let light_plan = plan.terrain_layers.light.get(blend.mesh);
+            let (light_ok, shadow_ok) = light_plan
+                .and_then(|t| t.lighting)
+                .and_then(|l| shared.lighting_ok.get(l as usize))
+                .copied()
+                .unwrap_or((false, false));
+            let light_table = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("terrain light"),
+                contents: &crate::terrain::light::table_bytes(light_plan, light_ok, shadow_ok, &mut out.light),
+                usage: wgpu::BufferUsages::UNIFORM,
+            });
             let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("terrain layers"),
                 layout: &layout,
@@ -773,6 +824,7 @@ impl TerrainLayersGpu {
                     wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&colour_sampler) },
                     wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&weight_sampler) },
                     wgpu::BindGroupEntry { binding: 4, resource: uniform.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 5, resource: light_table.as_entire_binding() },
                 ],
             });
             out.groups.insert(blend.mesh, group);

@@ -1297,6 +1297,7 @@ impl SceneRenderer {
                 buffers: &vertex_buffers,
                 front_face: (FRONT_FACE, MIRRORED_FRONT_FACE),
                 depth_format: DEPTH_FORMAT,
+                lighting_ok: &lighting_ok, // Lane V2-TERRAINLIGHT hook
             },
             plan,
             textures,
