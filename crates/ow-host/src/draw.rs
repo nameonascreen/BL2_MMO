@@ -798,6 +798,11 @@ impl DrawPlan {
         let mut plan_movers = movers::PlanMovers::default();
         if let Some(v) = visibility {
             plan_movers.lines = v.start.lines.clone();
+            // Lane V2-STREAMING hook: the dynamic levels hidden at start, for the mover animator.
+            plan_movers.levels.streaming = v.start.streaming.clone();
+            for level in v.start.streaming.levels.iter().filter(|l| v.streams(l.scene) && !l.start.shown()) {
+                plan_movers.levels.hidden_at_start.insert(level.name.to_ascii_lowercase());
+            }
         }
         let mut stats = PlanStats::default();
         let mut lightings: Vec<LightingSlot> = Vec::new();
@@ -876,6 +881,9 @@ impl DrawPlan {
             let mut instance = Instance::new(&affine);
             // Lane V2-MOVERS hook: the mover entry this placement's instances are recorded under.
             let mover = plan_movers.begin(visibility, scene, key, p, start_hidden, mirrored);
+            // Lane V2-STREAMING hook: a dynamic level's non-mover placement is recorded with its drawn matrix.
+            let streamed = mover.is_none() && visibility.is_some_and(|v| v.streams(key.level));
+            let drawn_world = instance.world;
             if start_hidden {
                 instance.world = movers::zero_instance().world;
             }
@@ -1016,6 +1024,10 @@ impl DrawPlan {
                 };
                 let list = batches.entry(batch).or_default();
                 plan_movers.slot(mover, batch, list.len()); // Lane V2-MOVERS hook
+                if streamed {
+                    // Lane V2-STREAMING hook.
+                    plan_movers.levels.record(key.level, batch, list.len(), &Instance { world: drawn_world, ..instance });
+                }
                 // Lane V2-FOLIAGE hook: counted, and registered for culling at its index in the batch.
                 let drawn_as = made.map_or((Blend::Opaque, DEFAULT_CLIP), |m| (m.blend, m.clip));
                 foliage.section(&placed, batch, list.len(), &instance, drawn_as);

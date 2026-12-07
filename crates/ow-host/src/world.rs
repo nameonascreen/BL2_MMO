@@ -105,6 +105,8 @@ pub struct WorldFrame {
     pub movers: Vec<crate::draw::movers::MoverActor>,
     /// Lane V2-MOVERS hook: mover actors whose pose or hidden flag differs from their first read-back.
     pub movers_changed: usize,
+    /// Lane V2-STREAMING hook: every level request the world's Kismet made so far, in order (`crate::streaming`).
+    pub level_requests: Vec<crate::streaming::KismetAction>,
 }
 
 /// BL2_MMO fork: a player pawn's pose in the game's units (uu, Z-up; rotator units).
@@ -491,6 +493,7 @@ fn step(world: &mut World, frame: &mut WorldFrame, dt: f32) {
         if let Some(mut k) = taken {
             k.run(&mut world.vm, dt_dilated);
             frame.kismet = k.report.lines();
+            frame.level_requests.clone_from(&k.level_requests); // Lane V2-STREAMING hook
             // The fork's pending class switch (`controller::apply_pending_class_switch`).
             let switched = controller::apply_pending_class_switch(&mut world.vm);
             if !matches!(switched, Ok(0)) {

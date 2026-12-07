@@ -544,6 +544,8 @@ pub struct Kismet {
     /// Actors a Matinee op of this map binds (physics leaves their pose to this runtime).
     pub bound: DetSet<ObjRef>,
     pub report: KismetReport,
+    /// Lane V2-STREAMING hook: every level request the level ops made, in order (`crate::streaming`).
+    pub level_requests: Vec<crate::streaming::KismetAction>,
 }
 
 impl Kismet {
@@ -585,6 +587,7 @@ impl Kismet {
             interps: DetMap::new(),
             bound,
             report: KismetReport::default(),
+            level_requests: Vec::new(),
         }
     }
 
@@ -1182,6 +1185,20 @@ impl Kismet {
                     write(&mut vm.space, actor, "bHidden", Value::Bool(new));
                 }
                 self.report.note(format!("{class}: bHidden written; components not refreshed"));
+                self.fire_output(vm, op, 0);
+                Some(true)
+            }
+            // Lane V2-STREAMING hook: the level ops record a request for the drawer (`crate::streaming`); every level
+            // is resident, so "Finished" (output 0) fires at once. UNVERIFIED: the game fires it when the load ends.
+            "Engine.SeqAct_LevelStreaming" | "Engine.SeqAct_MultiLevelStreaming" | "Engine.SeqAct_LevelVisibility" => {
+                let make_visible = read_bool(&vm.space, op, "bMakeVisibleAfterLoad").unwrap_or(false);
+                if let Some(action) = crate::streaming::Action::from_input(&input_desc(), make_visible) {
+                    for level in crate::streaming::op_levels(&vm.space, op) {
+                        self.level_requests.push(crate::streaming::KismetAction { level, op: class.clone(), action });
+                    }
+                } else {
+                    self.report.note(format!("{class}: an input that is not Load, Unload, Make Visible or Hide"));
+                }
                 self.fire_output(vm, op, 0);
                 Some(true)
             }

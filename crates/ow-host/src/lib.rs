@@ -30,6 +30,8 @@ pub mod post;
 pub mod terrain;
 // Lane V2-FOLIAGE: foliage cull distances and wind sway.
 pub mod foliage;
+// Lane V2-STREAMING: level streaming (which streamed levels are visible, at start and in play).
+pub mod streaming;
 
 /// The code packages every Borderlands 2 install holds in its cooked folder. Only their presence is checked; nothing
 /// is read from them here.

@@ -1331,7 +1331,9 @@ impl SceneRenderer {
         let mut bytes = Vec::with_capacity(64);
         matrix_bytes(&instance.world, &mut bytes);
         let at = b.instance_offset + u64::from(index) * INSTANCE_BYTES;
-        queue.write_buffer(buffer, at, &bytes);
+        // Lane V2-STREAMING hook: a foliage instance keeps its cull state (`FoliageGpu::rewritten`).
+        let world: [u8; 64] = bytes.as_slice().try_into().unwrap_or([0; 64]);
+        queue.write_buffer(buffer, at, &self.foliage.rewritten(at, world));
         // Lane V2-FOLIAGE hook: the normal columns without their padding, which keeps the uploaded wind range.
         for (k, col) in instance.normal.iter().enumerate() {
             let col: Vec<u8> = col.iter().flat_map(|v| v.to_le_bytes()).collect();
