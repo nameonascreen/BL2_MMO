@@ -766,6 +766,9 @@ pub struct SceneRenderer {
     /// Lane V4-PSYSSIM hook: the live particles and their sprites (`crate::particles`), drawn after the blended
     /// meshes; the caller installs and steps them.
     pub particles: Option<crate::particles::ParticleLayer>,
+    /// Lane V4-DECALS hook: the placed and spawned decals (`crate::decals`), projected over the opaque pass's depth
+    /// before the caller's world objects; the caller installs them.
+    pub decals: Option<crate::decals::DecalLayer>,
     /// Lane V1-ANIM hook: the animated material parameters and the slots' uniform buffers they write each frame
     /// (`crate::material::animated`).
     pub animated: crate::material::animated::AnimatedGpu,
@@ -1609,6 +1612,7 @@ impl SceneRenderer {
             specular, // Lane V1-SPEC hook
             vertex_colour: colour_upload, // Lane V1-VCOLOR hook
             particles: None, // Lane V4-PSYSSIM hook
+            decals: None, // Lane V4-DECALS hook
             animated: crate::material::animated::AnimatedGpu::new(plan.animated.clone(), anim_buffers), // Lane V1-ANIM hook
         })
     }
@@ -1865,7 +1869,30 @@ impl SceneRenderer {
                     }
                 }
             }
-            // The world objects drawn by the caller (encode_with).
+            // The world objects drawn by the caller (encode_with). Lane V4-DECALS hook: with decals, after them.
+            if self.decals.as_ref().is_none_or(|d| d.is_empty()) {
+                world(&mut pass);
+            }
+        }
+        // Lane V4-DECALS hook: the decals read the opaque depth (so the scene pass ends first), then the caller's world
+        // objects draw in a pass of their own over them, so a pawn hides a decal (crate::decals).
+        if let Some(decals) = self.decals.as_mut().filter(|d| !d.is_empty()) {
+            decals.encode(device, queue, encoder, target, &depth, size, view_proj, eye, &self.lighting);
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("scene world objects"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &depth,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
             world(&mut pass);
         }
         // Lane V5-OUTLINE hook: the opted-out materials' mask, then the ink, before translucency (the effect's

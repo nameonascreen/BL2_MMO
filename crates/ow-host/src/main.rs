@@ -106,6 +106,11 @@ fn main() -> ExitCode {
             Ok(()) => ow_host::particle_census::run(&p),
             Err(code) => code,
         },
+        // Hook (lane V4-DECALS): the placed decal census.
+        Command::DecalCensus(d) => match check(&d.game) {
+            Ok(()) => ow_host::decals::run(&d),
+            Err(code) => code,
+        },
         // Hook (lane V1-MASTERS): the master material census.
         Command::MastersCensus(m) => match check(&m.game) {
             Ok(()) => ow_host::material::masters::run(&m),
@@ -639,6 +644,8 @@ fn play(
     };
     // Drawn with the materials and lights as `scene_window` draws them (lane H8); drawing never feeds the simulation.
     let read_started = Instant::now();
+    // Lane V4-DECALS hook: the placed decals, read before the library so their materials are read with the scene's.
+    let decals_read = ow_host::decals::SceneDecals::read(&mut defs, &mut space, &mut scene);
     let library = MaterialLibrary::read(&mut defs, &mut space, &scene);
     // Lane V4-PSYSSIM hook: the emitters' material looks, read through a scene and library of their own.
     if let Some(p) = &mut particles {
@@ -703,6 +710,13 @@ fn play(
         }
         layer
     });
+    // Lane V4-DECALS hook: the decals drawn at the start visibility, their looks, and the census.
+    let decals = ow_host::decals::DecalLayer::new(&decals_read, Some(&visibility.start), &scene, &library, &mut |p| {
+        ow_host::material::decode_texture(&defs, &scene, &library, p)
+    });
+    for line in &decals.census {
+        println!("{line}");
+    }
     println!(
         "draw plan: {} drawn, {} batches, {} section instances; eye {} uu above the pawn's centre, vertical FOV {} \
          degrees, step {} s, at most {} steps a frame",
@@ -733,7 +747,8 @@ fn play(
     .with_arms(arms)
     .with_pawns(pawns)
     .with_movers(Rc::clone(&stats)) // Lane V2-MOVERS hook
-    .with_particles(particles); // Lane V4-PSYSSIM hook
+    .with_particles(particles) // Lane V4-PSYSSIM hook
+    .with_decals(Some(decals)); // Lane V4-DECALS hook
     let mut sim = PlayWorld::new(collision.world, mover, script, Rc::clone(&stats)).with_gun(gun, labels, !scripted);
     if let Some((link, pawns)) = world {
         sim = sim.with_world(link, pawns);

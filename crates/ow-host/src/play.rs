@@ -962,6 +962,8 @@ pub struct PlayDrawer {
     level_requests: Vec<crate::streaming::KismetAction>,
     /// Lane V4-PSYSSIM hook: the placed particle systems, until `attach` hands them to the renderer.
     particles: Option<crate::particles::ParticleLayer>,
+    /// Lane V4-DECALS hook: the placed decals, until `attach` hands them to the renderer (`crate::decals`).
+    decals: Option<crate::decals::DecalLayer>,
 }
 
 impl PlayDrawer {
@@ -1001,7 +1003,14 @@ impl PlayDrawer {
             levels: Default::default(),
             level_requests: Vec::new(),
             particles: None, // Lane V4-PSYSSIM hook
+            decals: None, // Lane V4-DECALS hook
         }
+    }
+
+    /// Lane V4-DECALS hook: draws the placed decals too (`crate::decals`).
+    pub fn with_decals(mut self, decals: Option<crate::decals::DecalLayer>) -> PlayDrawer {
+        self.decals = decals;
+        self
     }
 
     /// Lane V4-PSYSSIM hook: draws the placed particle systems too (`crate::particles`), stepped by the frame time.
@@ -1105,6 +1114,11 @@ impl Drawer for PlayDrawer {
         if let Some(mut particles) = self.particles.take() {
             particles.attach(device, queue);
             renderer.particles = Some(particles);
+        }
+        // Lane V4-DECALS hook: the decals' textures and pipelines, handed to the renderer.
+        if let Some(mut decals) = self.decals.take() {
+            decals.attach(device, queue);
+            renderer.decals = Some(decals);
         }
         if let Some(arms) = &mut self.arms {
             arms.attach(device, format)?;

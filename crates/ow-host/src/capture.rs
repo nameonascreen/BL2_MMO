@@ -521,6 +521,8 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
         .map_err(|e| format!("loading {map}: {e}"))?;
     // Lane V2-PAWNS hook: the placed pawns, loaded before the library so their materials are read with the scene's.
     let mut pawns = capture_pawns(&mut defs, &mut space, &mut scene);
+    // Lane V4-DECALS hook: the placed decals, read before the library so their materials are read with the scene's.
+    let decals_read = crate::decals::SceneDecals::read(&mut defs, &mut space, &mut scene);
     let library = MaterialLibrary::read(&mut defs, &mut space, &scene);
     particles.choose_looks(&mut defs, &mut space, &scene); // Lane V4-PSYSSIM hook: the emitters' material looks
     pawns.choose_looks(&scene, &library, &mut |p| decode_texture(&defs, &scene, &library, p));
@@ -588,6 +590,13 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
         println!("capture terrain light refused: {e}");
     }
     println!("capture terrain light plan: {}", plan.terrain_layers.light.stats);
+    // Lane V4-DECALS hook: the decals drawn at the start visibility, their looks, and the census (crate::decals).
+    let mut decals = crate::decals::DecalLayer::new(&decals_read, Some(&visibility.start), &scene, &library, &mut |p| {
+        decode_texture(&defs, &scene, &library, p)
+    });
+    for line in &decals.census {
+        println!("capture {line}");
+    }
     let (device, queue, adapter, errors) = headless_device()?;
     println!("capture adapter: {adapter}");
     let mut source = |path: &str| {
@@ -711,6 +720,15 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
     pawns.attach(&device, &queue, renderer.scene_format())?; // lane V2-PAWNS; lane V5-CHAIN: the HDR scene pass
     particles.attach(&device, &queue); // Lane V4-PSYSSIM hook
     renderer.particles = Some(particles);
+    decals.attach(&device, &queue); // Lane V4-DECALS hook
+    renderer.decals = Some(decals);
+    // Lane V4-DECALS hook: nothing reads the store, the scene or the library after the upload; dropped to lower the
+    // frames' footprint (captures run near the machine's 6 GiB limit; the saving is not measured).
+    drop(library);
+    drop(baked);
+    drop(scene);
+    drop(space);
+    drop(defs);
     if let Some(e) = take_errors(&errors).first() {
         return Err(format!("the device reported an error during upload: {e}"));
     }
@@ -794,6 +812,10 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
         // Lane V4-PSYSSIM hook: the particles at this view.
         if let Some(p) = &renderer.particles {
             println!("capture particles view {}: {}", view.name, p.frame_line());
+        }
+        // Lane V4-DECALS hook: the decals at this view.
+        if let Some(d) = &renderer.decals {
+            println!("capture decals view {}: {}", view.name, d.frame_line());
         }
         // Lane V2-FOLIAGE hook: what the cull distances removed at this view (lane V2-CULL: from the cull groups).
         println!(
