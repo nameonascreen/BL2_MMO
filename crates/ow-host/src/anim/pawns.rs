@@ -769,6 +769,9 @@ impl PawnLayer {
                         _ => c.tint,
                     },
                     clip: c.clip,
+                    // Lane V1-SPEC hook.
+                    specular: c.specular,
+                    specular_texture: c.specular_texture.and_then(|i| views.get(i)).and_then(Option::as_ref),
                 })
                 .collect();
             gpu.set_sections(device, &looks)?;

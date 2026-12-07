@@ -528,6 +528,8 @@ pub struct MaterialSlot {
     pub sky: Option<SkyInputs>,
     /// Lane V1-PARAMS hook: the diffuse colour multiplier its parameters give (`crate::material::params`).
     pub tint: [f32; 3],
+    /// Lane V1-SPEC hook: the specular texture, colour and power (`crate::material::specular`).
+    pub specular: crate::material::specular::SlotSpecular,
 }
 
 impl MaterialSlot {
@@ -554,6 +556,7 @@ impl MaterialSlot {
             clip: DEFAULT_CLIP,
             sky: None,
             tint: crate::material::params::NO_TINT,
+            specular: Default::default(), // Lane V1-SPEC hook
         };
         if let Some(info) = info {
             slot.blend = info.blend;
@@ -562,6 +565,8 @@ impl MaterialSlot {
             slot.sky = info.sky.clone();
             // Lane V1-PARAMS hook.
             slot.tint = library.map_or(crate::material::params::NO_TINT, |l| l.params.tint(path));
+            // Lane V1-SPEC hook.
+            slot.specular = crate::material::specular::SlotSpecular::of(path, library);
             if slot.diffuse.is_empty() {
                 if let Some(t) = info.diffuse.texture() {
                     slot.diffuse.push(DiffuseCandidate {

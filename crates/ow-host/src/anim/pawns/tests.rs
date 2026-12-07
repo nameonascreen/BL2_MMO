@@ -502,7 +502,7 @@ fn a_section_draws_its_texture_and_tint() {
         gpu.set_color([1.0; 3]);
         gpu.set_sections(
             &device,
-            &[crate::anim::gpu::SectionLook { first_index: 0, index_count: 6, texture: Some(&texture), tint: [1.0; 3], clip }],
+            &[crate::anim::gpu::SectionLook { first_index: 0, index_count: 6, texture: Some(&texture), tint: [1.0; 3], clip, specular: [0.0; 4], specular_texture: None }],
         )
         .unwrap();
         let rgba = crate::anim::arms::capture_with(&device, &queue, format, (32, 32), &mut |encoder, target| {
@@ -522,7 +522,7 @@ fn a_section_draws_its_texture_and_tint() {
     // A range past the indices is refused.
     let mut gpu = SkinnedMesh::new(&device, format, &mesh, &bind_normals(&mesh)).unwrap();
     assert!(gpu
-        .set_sections(&device, &[crate::anim::gpu::SectionLook { first_index: 3, index_count: 6, texture: None, tint: [1.0; 3], clip: 0.0 }])
+        .set_sections(&device, &[crate::anim::gpu::SectionLook { first_index: 3, index_count: 6, texture: None, tint: [1.0; 3], clip: 0.0, specular: [0.0; 4], specular_texture: None }])
         .is_err());
     assert_eq!(errors.lock().unwrap().as_slice(), &[] as &[String]);
 }

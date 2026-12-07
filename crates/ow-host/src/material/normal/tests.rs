@@ -202,6 +202,7 @@ fn lit_red(device: &wgpu::Device, queue: &wgpu::Queue, normal_x: Option<f32>) ->
         clip: crate::material::DEFAULT_CLIP,
         sky: None,
         tint: [1.0; 3],
+        specular: Default::default(), // Lane V1-SPEC
     };
     let mut normals = PlanNormals {
         tangents: vec![Some(MeshTangents::Packed(vec![[128, 255, 128, 255]; 3]))],

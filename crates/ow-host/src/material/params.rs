@@ -639,7 +639,8 @@ fn diffuse_graph(defs: &mut DefStore, space: &mut ObjectSpace, base: ObjRef) -> 
     }
 }
 
-fn walk(defs: &mut DefStore, space: &mut ObjectSpace, e: ObjRef, depth: usize) -> Result<GraphNode, String> {
+/// Lane V1-SPEC hook: `pub(crate)`, so `crate::material::specular` walks `SpecularColor` and `SpecularPower` alike.
+pub(crate) fn walk(defs: &mut DefStore, space: &mut ObjectSpace, e: ObjRef, depth: usize) -> Result<GraphNode, String> {
     if depth > MAX_DEPTH {
         return Err(format!("a diffuse graph deeper than {MAX_DEPTH}"));
     }

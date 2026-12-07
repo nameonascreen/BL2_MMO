@@ -608,6 +608,17 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
         "capture emissive: slots by source {:?}; upload: {}",
         plan.emissive.sources, renderer.emissive.upload
     );
+    // Lane V1-SPEC hook: the specular census, each chain drawn with specular, and what the upload drew.
+    for line in library.specular.census() {
+        println!("capture {line}");
+    }
+    for line in library.specular.details() {
+        println!("capture specular material {line}");
+    }
+    println!("capture specular upload: {}", renderer.specular);
+    let layers: Vec<_> = plan.terrain_layers.blends.iter().flat_map(|b| b.layers.iter()).collect();
+    let lit = layers.iter().filter(|l| l.slot.and_then(|s| plan.slots.get(s as usize)).is_some_and(|s| s.specular.lit()));
+    println!("capture specular terrain: {} of {} terrain layers name a material with specular", lit.count(), layers.len());
     pawns.attach(&device, &queue, FORMAT)?; // lane V2-PAWNS
     if let Some(e) = take_errors(&errors).first() {
         return Err(format!("the device reported an error during upload: {e}"));

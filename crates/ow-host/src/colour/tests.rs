@@ -277,6 +277,7 @@ fn drawn(format: wgpu::TextureFormat, diffuse: TextureAsset, vertex_red: Option<
         clip: crate::material::DEFAULT_CLIP,
         sky: None,
         tint: [1.0; 3],
+        specular: Default::default(), // Lane V1-SPEC
     };
     let plan = DrawPlan {
         meshes: vec![mesh],

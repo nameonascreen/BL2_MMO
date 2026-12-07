@@ -120,6 +120,7 @@ fn slot(diffuse: Vec<DiffuseCandidate>) -> MaterialSlot {
         clip: crate::material::DEFAULT_CLIP,
         sky: None,
         tint: [1.0; 3],
+        specular: Default::default(), // Lane V1-SPEC
     }
 }
 

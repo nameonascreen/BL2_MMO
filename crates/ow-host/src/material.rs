@@ -56,6 +56,8 @@ pub mod normal;
 pub mod params;
 // Lane V1-EMISSIVE hook: emissive sources (crate::material::emissive).
 pub mod emissive;
+// Lane V1-SPEC hook: specular highlights (crate::material::specular).
+pub mod specular;
 
 use crate::draw::{Channel, channel_for_parameter, diffuse_candidates};
 use crate::scene::{
@@ -253,6 +255,8 @@ pub struct MaterialLibrary {
     pub params: params::ParamInputs,
     /// Lane V1-EMISSIVE hook: each material's emissive evidence (`crate::material::emissive`).
     pub emissive: emissive::EmissiveInputs,
+    /// Lane V1-SPEC hook: each chain's specular texture, colour and power (`crate::material::specular`).
+    pub specular: specular::SpecularInputs,
 }
 
 impl MaterialLibrary {
@@ -293,6 +297,8 @@ impl MaterialLibrary {
         library.params = params::ParamInputs::read(defs, space, scene, &library);
         // Lane V1-EMISSIVE hook, after the chains: the base's EmissiveColor input and the chain's vectors.
         library.emissive = emissive::EmissiveInputs::read(defs, space, &library);
+        // Lane V1-SPEC hook: after the parameters, which it reads.
+        library.specular = specular::SpecularInputs::read(defs, space, scene, &library);
         library
     }
 
