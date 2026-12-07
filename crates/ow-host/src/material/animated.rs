@@ -604,6 +604,27 @@ pub struct MatineeRead {
     pub drivers: Vec<(String, Driver)>,
     pub lines: Vec<String>,
     pub refused: Vec<String>,
+    /// Lane V3-DYNLIGHTS hook: every Matinee op of every level with its clock, how it plays and its variable links,
+    /// so the light and fog property tracks (`crate::lighting::dynamic`) follow the same clocks and gates.
+    pub ops: Vec<OpClock>,
+}
+
+/// Lane V3-DYNLIGHTS hook: one Matinee op as [`read_matinee`] resolved it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpClock {
+    pub level: String,
+    /// The level's package id (`crate::scene::SceneLevel::package`), the op's export and its `InterpData` export.
+    pub package: u32,
+    pub index: i32,
+    pub path: String,
+    pub data: Option<i32>,
+    /// The clock a started op plays at; a gated op's clock starts at 0 (as its material drivers').
+    pub clock: Clock,
+    /// Started at load by a level-load event.
+    pub started: bool,
+    pub gate: Option<Gate>,
+    /// `VariableLinks`: each link's `LinkDesc` and the variable exports it names.
+    pub links: Vec<(String, Vec<i32>)>,
 }
 
 /// One Matinee op of a level.
@@ -618,6 +639,8 @@ struct Op {
     outputs: Vec<(String, Vec<(i32, i32)>)>,
     /// How start and rate were read, for the census.
     notes: Vec<String>,
+    /// Lane V3-DYNLIGHTS hook: `VariableLinks` as (`LinkDesc`, variables).
+    links: Vec<(String, Vec<i32>)>,
 }
 
 impl Default for Clock {
@@ -721,6 +744,7 @@ pub fn read_matinee(defs: &mut DefStore, space: &mut ObjectSpace, scene: &Scene)
                         Some(PropValue::Array(v)) => v.iter().filter_map(|x| if let PropValue::Object(r) = x { Some(*r) } else { None }).filter(|r| *r != 0).collect(),
                         _ => Vec::new(),
                     };
+                    op.links.push((desc.to_string(), vars.clone())); // Lane V3-DYNLIGHTS hook
                     for var in vars {
                         let var_class = class_of(&pkg, var).unwrap_or_default();
                         match (desc, var_class.as_str()) {
@@ -850,6 +874,21 @@ pub fn read_matinee(defs: &mut DefStore, space: &mut ObjectSpace, scene: &Scene)
                 }
             }
         }
+        // Lane V3-DYNLIGHTS hook: every op's clock, start and gate, for the light and fog property tracks.
+        for op in &ops {
+            let gate = gates.get(&op.index).cloned();
+            out.ops.push(OpClock {
+                level: level.name.clone(),
+                package: level.package,
+                index: op.index,
+                path: op.path.clone(),
+                data: op.data,
+                clock: if gate.is_some() && op.started.is_empty() { Clock { start: 0.0, ..op.clock } } else { op.clock },
+                started: !op.started.is_empty(),
+                gate: if op.started.is_empty() { gate } else { None },
+                links: op.links.clone(),
+            });
+        }
         // Only the ops whose InterpData holds a material track are listed; the rest are counted.
         let track_data: Vec<i32> = classes
             .iter()
@@ -967,8 +1006,9 @@ pub fn read_matinee(defs: &mut DefStore, space: &mut ObjectSpace, scene: &Scene)
     out
 }
 
-/// `(LinkDesc, [(LinkedOp, InputLinkIdx)])` of each `OutputLinks` entry.
-fn output_links(links: &[PropValue]) -> Vec<(String, Vec<(i32, i32)>)> {
+/// `(LinkDesc, [(LinkedOp, InputLinkIdx)])` of each `OutputLinks` entry. Lane V3-DYNLIGHTS hook: public, for the
+/// Kismet light toggles (`crate::lighting::dynamic`).
+pub fn output_links(links: &[PropValue]) -> Vec<(String, Vec<(i32, i32)>)> {
     let mut out = Vec::new();
     for link in links {
         let PropValue::Struct { fields, .. } = link else { continue };

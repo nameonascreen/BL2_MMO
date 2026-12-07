@@ -752,6 +752,7 @@ fn light_maps_and_shadow_maps_light_the_surface_as_the_fit_says() {
         sky_lower: [0.0; 3],
         exposure: 1.0,
         fog: Default::default(), // Lane V3-FOG
+        dynamic: Default::default(), // Lane V3-DYNLIGHTS
     };
     let near =
         |px: [u8; 4], want: [u8; 3]| px[..3].iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 3);
