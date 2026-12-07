@@ -249,7 +249,7 @@ fn two_layers_blend_by_their_weights_when_drawn() {
         }],
         stats: Default::default(),
         outline: Default::default(),
-        terrain_layers: PlanLayers { blends: vec![blend], stats },
+        terrain_layers: PlanLayers { blends: vec![blend], stats, light: Default::default() }, // light: lane V2-TERRAINLIGHT
         normals: Default::default(),
         vertex_colour: Default::default(), // Lane V1-VCOLOR
         emissive: Default::default(), // lane V1-EMISSIVE

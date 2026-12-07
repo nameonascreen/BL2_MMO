@@ -554,6 +554,15 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
         println!("capture terrain: {line}");
     }
     println!("capture terrain layers: {}", plan.terrain_layers.stats);
+    // Lane V2-TERRAINLIGHT hook: the terrain components' baked lighting, read and planned.
+    for line in crate::terrain::light::survey(&scene, &baked.terrains) {
+        println!("capture terrain light: {line}");
+    }
+    println!("capture terrain light read: {}", baked.terrains.census);
+    for e in &baked.terrains.errors {
+        println!("capture terrain light refused: {e}");
+    }
+    println!("capture terrain light plan: {}", plan.terrain_layers.light.stats);
     let (device, queue, adapter, errors) = headless_device()?;
     println!("capture adapter: {adapter}");
     let mut source = |path: &str| {
@@ -580,6 +589,7 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
         library.outline.summary()
     );
     println!("capture terrain upload: {}", renderer.terrain_layers.upload);
+    println!("capture terrain light upload: {}", renderer.terrain_layers.light); // Lane V2-TERRAINLIGHT hook
     // Lane V1-PARAMS hook: the parameter census, and the plan's slots drawn tinted.
     for line in library.params.census(&library).lines() {
         println!("capture {line}");

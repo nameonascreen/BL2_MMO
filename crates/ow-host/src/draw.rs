@@ -1073,11 +1073,12 @@ impl DrawPlan {
             }
         }
         // Terrain (BL2_MMO fork, decision 2026-12-05-11): each actor whose height field reads is one mesh under its
-        // actor's pose, drawn opaque and lit, two-sided. A stand-in visual: light maps are not read. UNVERIFIED.
+        // actor's pose, drawn opaque and lit, two-sided. A stand-in visual. UNVERIFIED.
         // Lane V2-TERRAINLAYERS: a terrain whose weights read is drawn by the terrain pass with every layer blended
         // (crate::terrain::layers); the first layer's slot below stays its fallback.
+        // Lane V2-TERRAINLIGHT: a blended terrain also carries its components' light maps (crate::terrain::light).
         let mut terrain_layers = crate::terrain::layers::PlanLayers::default();
-        for (_, t) in scene.terrains.iter() {
+        for (key, t) in scene.terrains.iter() {
             let Ok(field) = &t.field else { continue };
             let pose = frame::Placement::new(t.pose.location, t.pose.rotation, t.pose.draw_scale, t.pose.draw_scale3d);
             let Some(affine) = pose.affine() else {
@@ -1110,8 +1111,23 @@ impl DrawPlan {
                 },
                 &mut terrain_layers.stats,
             );
+            // Lane V2-TERRAINLIGHT hook: a blended terrain's light table, its atlases its batch's lighting slot
+            // (crate::terrain::light).
+            let mut terrain_lighting = None;
+            if let Some(components) = lighting.and_then(|l| l.terrains.terrains.get(key)) {
+                if let Some(table) = terrain_layers.light.plan(components, mesh_id, blend.is_some()) {
+                    let id: LightingKey = (table.textures[0].clone(), table.textures[1].clone(), table.shadow_texture.clone());
+                    let slot = LightingSlot { textures: table.textures.clone(), shadow: table.shadow_texture.clone(), samples: None, colours: None };
+                    let index = *lighting_ids.entry(id).or_insert_with(|| {
+                        lightings.push(slot);
+                        u32::try_from(lightings.len() - 1).unwrap_or(u32::MAX)
+                    });
+                    table.lighting = Some(index);
+                    terrain_lighting = Some(index);
+                }
+            }
             terrain_layers.blends.extend(blend);
-            let batch = BatchKey { mesh: mesh_id, section: 0, material, lighting: None, two_sided: true, mirrored: affine.mirrors() };
+            let batch = BatchKey { mesh: mesh_id, section: 0, material, lighting: terrain_lighting, two_sided: true, mirrored: affine.mirrors() };
             batches.entry(batch).or_default().push(Instance::new(&affine));
             stats.terrain_meshes += 1;
             stats.instances += 1;

@@ -176,58 +176,7 @@ pub fn parse_lods(tail: &[u8], tail_at: usize) -> Result<Vec<RawLod>, String> {
     for _ in 0..lods {
         let shadow_maps = c.refs()?;
         let shadow_vertex_buffers = c.refs()?;
-        let kind = c.word()?;
-        let guids = match kind {
-            1 | 2 => {
-                let n = c.count(16)?;
-                c.take(n * 16)?;
-                n
-            }
-            _ => 0,
-        };
-        let light_map = match kind {
-            0 => RawLightMap::None,
-            1 => {
-                let owner = c.word()?;
-                let data = c.bulk(tail_at, SAMPLE_BYTES)?;
-                let samples = data
-                    .chunks_exact(SAMPLE_BYTES)
-                    .map(|s| {
-                        let mut a = [0u8; SAMPLE_BYTES];
-                        a.copy_from_slice(s);
-                        a
-                    })
-                    .collect();
-                let scales = [c.vector()?, c.vector()?, c.vector()?];
-                if !c.bulk(tail_at, SAMPLE_BYTES)?.is_empty() {
-                    return Err("a second per-vertex sample array that is not empty".into());
-                }
-                RawLightMap::Vertex {
-                    owner,
-                    guids,
-                    samples,
-                    scales,
-                }
-            }
-            2 => {
-                let mut textures = [0i32; COEFFICIENTS];
-                let mut scales = [[0f32; 3]; COEFFICIENTS];
-                for (t, s) in textures.iter_mut().zip(scales.iter_mut()) {
-                    *t = c.word()?;
-                    *s = c.vector()?;
-                }
-                let uv_scale = [c.float()?, c.float()?];
-                let uv_bias = [c.float()?, c.float()?];
-                RawLightMap::Texture {
-                    guids,
-                    textures,
-                    scales,
-                    uv_scale,
-                    uv_bias,
-                }
-            }
-            k => return Err(format!("light map type {k}")),
-        };
+        let light_map = light_map_at(&mut c, tail_at)?;
         let mut override_data = Vec::new(); // Lane V1-VCOLOR hook
         let override_colors = match c.take(1)?[0] {
             0 => None,
@@ -262,6 +211,72 @@ pub fn parse_lods(tail: &[u8], tail_at: usize) -> Result<Vec<RawLod>, String> {
         return Err(format!("{} bytes left after the LODs", tail.len() - c.at));
     }
     Ok(out)
+}
+
+/// Lane V2-TERRAINLIGHT hook: one light map (its type word, GUIDs and body, as [`parse_lods`] reads a LOD's) read from
+/// `bytes` at `at`, `tail_at` being `bytes`' absolute position in the file; returns it and where it ends. A
+/// `TerrainComponent` serializes the same structure after its bounds tree (`crate::terrain::light`).
+pub fn parse_light_map(bytes: &[u8], at: usize, tail_at: usize) -> Result<(RawLightMap, usize), String> {
+    let mut c = Cursor { bytes, at };
+    let light_map = light_map_at(&mut c, tail_at)?;
+    Ok((light_map, c.at))
+}
+
+/// One light map at the cursor (module documentation).
+fn light_map_at(c: &mut Cursor<'_>, tail_at: usize) -> Result<RawLightMap, String> {
+    let kind = c.word()?;
+    let guids = match kind {
+        1 | 2 => {
+            let n = c.count(16)?;
+            c.take(n * 16)?;
+            n
+        }
+        _ => 0,
+    };
+    let light_map = match kind {
+        0 => RawLightMap::None,
+        1 => {
+            let owner = c.word()?;
+            let data = c.bulk(tail_at, SAMPLE_BYTES)?;
+            let samples = data
+                .chunks_exact(SAMPLE_BYTES)
+                .map(|s| {
+                    let mut a = [0u8; SAMPLE_BYTES];
+                    a.copy_from_slice(s);
+                    a
+                })
+                .collect();
+            let scales = [c.vector()?, c.vector()?, c.vector()?];
+            if !c.bulk(tail_at, SAMPLE_BYTES)?.is_empty() {
+                return Err("a second per-vertex sample array that is not empty".into());
+            }
+            RawLightMap::Vertex {
+                owner,
+                guids,
+                samples,
+                scales,
+            }
+        }
+        2 => {
+            let mut textures = [0i32; COEFFICIENTS];
+            let mut scales = [[0f32; 3]; COEFFICIENTS];
+            for (t, s) in textures.iter_mut().zip(scales.iter_mut()) {
+                *t = c.word()?;
+                *s = c.vector()?;
+            }
+            let uv_scale = [c.float()?, c.float()?];
+            let uv_bias = [c.float()?, c.float()?];
+            RawLightMap::Texture {
+                guids,
+                textures,
+                scales,
+                uv_scale,
+                uv_bias,
+            }
+        }
+        k => return Err(format!("light map type {k}")),
+    };
+    Ok(light_map)
 }
 
 /// A component's light map, ready for the renderer.
@@ -350,6 +365,8 @@ pub struct SceneLighting {
     pub census: LightingCensus,
     /// The first refusal reasons.
     pub errors: Vec<String>,
+    /// Lane V2-TERRAINLIGHT hook: the terrain components' light maps and shadow maps (`crate::terrain::light`).
+    pub terrains: crate::terrain::light::TerrainLighting,
 }
 
 /// How many refusal reasons [`SceneLighting::errors`] keeps.
@@ -415,6 +432,9 @@ impl SceneLighting {
                 }
             }
         }
+        // Lane V2-TERRAINLIGHT hook: the terrains' components, their atlases recorded with the rest.
+        let terrains = crate::terrain::light::TerrainLighting::read(defs, scene, sun_guid, &mut out);
+        out.terrains = terrains;
         out
     }
 
@@ -494,52 +514,66 @@ impl SceneLighting {
         };
         let mut shadow = None;
         for &r in &lod.shadow_maps {
-            let class = class_of(pkg, r)?;
-            if class != "ShadowMap2D" {
-                return Err(format!("a shadow map reference to a {class}"));
-            }
-            let entries =
-                props::read_tagged(pkg, r, PropertyPrefix::Ordinary.bytes(), &NoArrayTypes)
-                    .map_err(|e| e.to_string())?
-                    .entries;
-            if sun_guid.is_none() || guid_of(&entries, "LightGuid") != sun_guid {
-                self.census.other_shadow_maps += 1;
-                continue;
-            }
+            let Some(found) = self.sun_shadow_map(pkg, package, r, sun_guid)? else { continue };
             if shadow.is_some() {
                 self.census.second_sun_shadow_maps += 1;
                 continue;
             }
-            let texture = match entries
-                .iter()
-                .find(|e| e.name == "Texture")
-                .map(|e| &e.value)
-            {
-                Some(PropValue::Object(t)) if *t > 0 => {
-                    self.texture(pkg, package, *t, "ShadowMapTexture2D")?
-                }
-                _ => return Err("a shadow map with no texture".into()),
-            };
-            shadow = Some(ShadowMap {
-                texture,
-                uv_scale: vector2_of(&entries, "CoordinateScale").ok_or("no CoordinateScale")?,
-                uv_bias: vector2_of(&entries, "CoordinateBias").ok_or("no CoordinateBias")?,
-                shadow_factor: entries
-                    .iter()
-                    .find_map(|e| match (e.name.as_str(), &e.value) {
-                        ("bIsShadowFactorTexture", PropValue::Bool(b)) => Some(*b),
-                        _ => None,
-                    })
-                    .unwrap_or(true),
-            });
+            shadow = Some(found);
         }
         // Lane V1-VCOLOR hook.
         let override_colours = lod.override_colors.map(|_| lod.override_data.clone());
         Ok(ComponentLight { light_map, shadow, override_colours })
     }
 
-    /// The key of export `index` of `pkg`, which must be of class `class`; recorded with its holder.
-    fn texture(
+    /// Lane V2-TERRAINLIGHT hook (moved out of `component`, unchanged): shadow map export `r` of `pkg` when its
+    /// `LightGuid` is `sun_guid`, `None` (counted in `other_shadow_maps`) when it is another light's.
+    pub(crate) fn sun_shadow_map(
+        &mut self,
+        pkg: &Package,
+        package: ow_package::PackageId,
+        r: i32,
+        sun_guid: Option<[i32; 4]>,
+    ) -> Result<Option<ShadowMap>, String> {
+        let class = class_of(pkg, r)?;
+        if class != "ShadowMap2D" {
+            return Err(format!("a shadow map reference to a {class}"));
+        }
+        let entries =
+            props::read_tagged(pkg, r, PropertyPrefix::Ordinary.bytes(), &NoArrayTypes)
+                .map_err(|e| e.to_string())?
+                .entries;
+        if sun_guid.is_none() || guid_of(&entries, "LightGuid") != sun_guid {
+            self.census.other_shadow_maps += 1;
+            return Ok(None);
+        }
+        let texture = match entries
+            .iter()
+            .find(|e| e.name == "Texture")
+            .map(|e| &e.value)
+        {
+            Some(PropValue::Object(t)) if *t > 0 => {
+                self.texture(pkg, package, *t, "ShadowMapTexture2D")?
+            }
+            _ => return Err("a shadow map with no texture".into()),
+        };
+        Ok(Some(ShadowMap {
+            texture,
+            uv_scale: vector2_of(&entries, "CoordinateScale").ok_or("no CoordinateScale")?,
+            uv_bias: vector2_of(&entries, "CoordinateBias").ok_or("no CoordinateBias")?,
+            shadow_factor: entries
+                .iter()
+                .find_map(|e| match (e.name.as_str(), &e.value) {
+                    ("bIsShadowFactorTexture", PropValue::Bool(b)) => Some(*b),
+                    _ => None,
+                })
+                .unwrap_or(true),
+        }))
+    }
+
+    /// The key of export `index` of `pkg`, which must be of class `class`; recorded with its holder. Lane
+    /// V2-TERRAINLIGHT hook: `pub(crate)` for the terrain components' atlases.
+    pub(crate) fn texture(
         &mut self,
         pkg: &Package,
         package: ow_package::PackageId,
