@@ -240,6 +240,9 @@ pub struct ShotHit {
     /// The brush's index in the collision world.
     pub brush: u32,
     pub distance: f64,
+    /// Lane V4-COMBATFX hook: the brush's `source` (the scene placement's ordinal; `u32::MAX` for terrain and
+    /// volumes), so the combat effects can find the hit surface (`crate::particles::combat`).
+    pub source: u32,
 }
 
 /// One shot.
@@ -327,6 +330,7 @@ impl Gun {
             normal: trace.normal,
             brush,
             distance: trace.fraction * range,
+            source: world.brushes().get(brush as usize).map_or(u32::MAX, |b| b.source), // Lane V4-COMBATFX hook
         });
         Some(Shot {
             step,

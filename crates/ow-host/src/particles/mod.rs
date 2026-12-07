@@ -31,6 +31,7 @@
 //! [`ParticleLayer::world`] for the live systems, and [`render::LookSet::choose`] for the looks of new materials.
 //! Mesh, beam and trail type data are compiled, simulated and drawn by lane V4-PSYSTYPES ([`types`]).
 
+pub mod combat; // Lane V4-COMBATFX: combat effects from the definitions
 pub mod placed; // Lane V4-MAPFX: what turns the placed emitters on and off
 pub mod render;
 pub mod sim;

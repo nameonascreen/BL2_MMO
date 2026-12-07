@@ -519,6 +519,13 @@ fn play(
     };
     print!("{spawn_text}");
     // The held weapon (lane H4-WEAPON): the file's, evaluated through ow-items, or the equipped one (NotYet).
+    // Lane V4-COMBATFX hook: what the combat effects read (the weapon file's definition and parts, or
+    // `OW_COMBAT_WEAPON`; a shield from `OW_COMBAT_SHIELD`).
+    let mut combat_sources = ow_host::particles::combat::Sources {
+        weapon: std::env::var("OW_COMBAT_WEAPON").ok(),
+        parts: Vec::new(),
+        shield: std::env::var("OW_COMBAT_SHIELD").ok(),
+    };
     let stats = match weapon {
         Some(path) => {
             let spec = match std::fs::read_to_string(path).map_err(|e| e.to_string()).and_then(|t| ow_host::weapon::parse_spec(&t)) {
@@ -529,6 +536,10 @@ fn play(
                 }
             };
             let started = Instant::now();
+            if combat_sources.weapon.is_none() {
+                combat_sources.weapon = Some(spec.definition.clone()); // Lane V4-COMBATFX hook
+                combat_sources.parts = spec.parts.clone();
+            }
             match ow_host::weapon::evaluate(&install.cooked, &spec) {
                 Ok(stats) => {
                     println!(
@@ -661,11 +672,37 @@ fn play(
     let read_started = Instant::now();
     // Lane V4-DECALS hook: the placed decals, read before the library so their materials are read with the scene's.
     let decals_read = ow_host::decals::SceneDecals::read(&mut defs, &mut space, &mut scene);
+    // Lane V4-COMBATFX hook: the combat effects' table, read when a weapon is named; its decal materials read into
+    // the scene before the library.
+    let combat_read = combat_sources.weapon.is_some().then(|| {
+        let table = ow_host::particles::combat::CombatDefs::read(
+            &mut defs,
+            &mut space,
+            &ow_host::particles::combat::placement_materials(&scene),
+            &combat_sources,
+        );
+        let decal_materials = ow_host::particles::combat::read_decal_materials(&table, &mut defs, &mut space, &mut scene);
+        (table, decal_materials)
+    });
+    if combat_read.is_none() {
+        println!("combat fx: not read (no weapon: --weapon or OW_COMBAT_WEAPON)");
+    }
     let library = MaterialLibrary::read(&mut defs, &mut space, &scene);
     // Lane V4-PSYSSIM hook: the emitters' material looks, read through a scene and library of their own.
     if let Some(p) = &mut particles {
         p.choose_looks(&mut defs, &mut space, &scene);
     }
+    // Lane V4-COMBATFX hook: the systems the table names, read by a store of their own, and their looks.
+    let (combat, combat_decals) = match combat_read {
+        Some((table, decal_materials)) => {
+            let (templates, refused) = ow_host::particles::combat::read_templates(&install.cooked, &table.templates());
+            if let Some(p) = &mut particles {
+                ow_host::particles::combat::choose_looks(&templates, &mut p.looks, &mut defs, &mut space, &scene);
+            }
+            (Some(ow_host::particles::combat::CombatFx::new(table, templates, refused)), decal_materials)
+        }
+        None => (None, Vec::new()),
+    };
     let lights = SceneLights::read(&mut defs, &mut space, &scene);
     let mut lighting = Lighting::from_scene(&lights);
     // Lane V3-FOG hook: the levels' fog (ow_host::fog), its census printed.
@@ -731,9 +768,14 @@ fn play(
         layer
     });
     // Lane V4-DECALS hook: the decals drawn at the start visibility, their looks, and the census.
-    let decals = ow_host::decals::DecalLayer::new(&decals_read, Some(&visibility.start), &scene, &library, &mut |p| {
+    let mut decals = ow_host::decals::DecalLayer::new(&decals_read, Some(&visibility.start), &scene, &library, &mut |p| {
         ow_host::material::decode_texture(&defs, &scene, &library, p)
     });
+    // Lane V4-COMBATFX hook: looks for the combat decals, and the combat census.
+    decals.prepare(&combat_decals, &scene, &library, &mut |p| ow_host::material::decode_texture(&defs, &scene, &library, p));
+    if let Some(fx) = &combat {
+        fx.census_lines().iter().for_each(|l| println!("{l}"));
+    }
     for line in &decals.census {
         println!("{line}");
     }
@@ -779,7 +821,8 @@ fn play(
     .with_particles(particles) // Lane V4-PSYSSIM hook
     .with_dynamic_lights(dynamic_lights) // Lane V3-DYNLIGHTS hook
     .with_shadows(scene_shadows) // Lane V3-SHADOWS hook
-    .with_decals(Some(decals)); // Lane V4-DECALS hook
+    .with_decals(Some(decals)) // Lane V4-DECALS hook
+    .with_combat(combat, Rc::clone(&stats)); // Lane V4-COMBATFX hook
     let mut sim = PlayWorld::new(collision.world, mover, script, Rc::clone(&stats)).with_gun(gun, labels, !scripted);
     if let Some((link, pawns)) = world {
         sim = sim.with_world(link, pawns);
