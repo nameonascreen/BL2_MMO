@@ -640,6 +640,11 @@ fn play(
         for line in layer.summary() {
             println!("{line}");
         }
+        // Lane V3-LIGHTENV hook: the pawns' light environment settings; visibility rays against the collision.
+        for line in layer.environment_settings() {
+            println!("{line}");
+        }
+        layer.env.world = Some(std::sync::Arc::new(collision.world.clone()));
         Some(layer)
     };
     // Drawn with the materials and lights as `scene_window` draws them (lane H8); drawing never feeds the simulation.

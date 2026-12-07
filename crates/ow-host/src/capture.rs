@@ -564,6 +564,13 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
     for line in dynamic_lights.census() {
         println!("capture {line}");
     }
+    // Lane V3-LIGHTENV hook: the light environments' visibility, traced once against the collision brushes (the
+    // capture's pawns do not move) and the collision dropped before the upload.
+    if !pawns.is_empty() {
+        let c = crate::movement::level::build(&scene, &mut defs, &mut space);
+        let rays = pawns.precompute_environment(&dynamic_lights, 0.0, &c.world);
+        println!("capture light environment visibility: {} collision brushes, {rays} rays traced ahead", c.world.brushes().len());
+    }
     // Lane V2-SKY hook: the sky census (crate::sky).
     for line in crate::sky::census(&mut defs, &mut space, &scene, &library, &plan, Some(&visibility)) {
         println!("capture sky: {line}");
@@ -716,6 +723,11 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
         }
     }
     pawns.attach(&device, &queue, renderer.scene_format())?; // lane V2-PAWNS; lane V5-CHAIN: the HDR scene pass
+    // Lane V3-LIGHTENV hook: the pawns' light environment settings; rebuilt every frame, rays against the collision.
+    for line in pawns.environment_settings() {
+        println!("capture {line}");
+    }
+    pawns.env.every_frame = true;
     particles.attach(&device, &queue); // Lane V4-PSYSSIM hook
     renderer.particles = Some(particles);
     if let Some(e) = take_errors(&errors).first() {
@@ -765,7 +777,8 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
             }
             // Lane V3-DYNLIGHTS hook: the pawns take the frame's lighting (tracks and run-time lights applied).
             let (frame_lighting, _) = renderer.frame_lighting(&view_proj, eye);
-            pawns.prepare(&queue, encoder, &view_proj, &frame_lighting)?;
+            // Lane V3-LIGHTENV hook: each pawn lit by its own light environment (rebuilt every frame in captures).
+            pawns.prepare_lit(&queue, encoder, &view_proj, &frame_lighting, Some((&renderer.dynamic_lights, renderer.clock())))?;
             renderer.encode_with(&device, &queue, encoder, target, set.size, &view_proj, eye, &mut |pass| {
                 pawns.draw(pass)
             });
@@ -807,6 +820,10 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
             view.name,
             renderer.dynamic_lights.view_line(&frame_lighting, &renderer.dynamic_frame)
         );
+        // Lane V3-LIGHTENV hook: the pawns' light environments at this view's last frame.
+        for line in pawns.environment_lines() {
+            println!("capture light environment view {}: {line}", view.name);
+        }
         // Lane V4-PSYSSIM hook: the particles at this view.
         if let Some(p) = &renderer.particles {
             println!("capture particles view {}: {}", view.name, p.frame_line());

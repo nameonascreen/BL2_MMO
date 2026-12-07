@@ -118,6 +118,9 @@ pub struct PawnDef {
     pub attachments: Vec<Attachment>,
     /// Lane V2-PAWNS: the class of every entry of the archetype's `Components` array (what was looked through).
     pub component_classes: Vec<String>,
+    /// Lane V3-LIGHTENV hook: the archetype's light environment settings, or why it has none
+    /// (`crate::lighting::environment::read_settings`).
+    pub light_environment: Result<crate::lighting::environment::EnvSettings, String>,
 }
 
 /// Lane V2-PAWNS: one other mesh component of a pawn archetype.
@@ -329,6 +332,7 @@ pub fn read_pawn(
     let material_overrides = material_overrides(space, component);
     let mut component_classes = Vec::new();
     let attachments = attachments(defs, space, pawn, component, &mut component_classes);
+    let light_environment = crate::lighting::environment::read_settings(defs, space, pawn, component); // Lane V3-LIGHTENV hook
     let name = |o| path_of(defs, space, o).unwrap_or_default();
     Ok(PawnDef {
         archetype: archetype.to_string(),
@@ -342,6 +346,7 @@ pub fn read_pawn(
         material_overrides,
         attachments,
         component_classes,
+        light_environment,
     })
 }
 
@@ -665,6 +670,19 @@ pub fn actor_placement(location: [f32; 3], yaw_degrees: f64) -> Option<Placement
     ))
 }
 
+/// Lane V3-LIGHTENV hook: the bind-pose box of `mesh`'s vertices (model space); `None` for no finite vertex.
+fn bind_box(mesh: &SkeletalMesh) -> Option<([f32; 3], [f32; 3])> {
+    let mut lo = [f32::INFINITY; 3];
+    let mut hi = [f32::NEG_INFINITY; 3];
+    for v in mesh.vertices.iter().filter(|v| v.position.iter().all(|c| c.is_finite())) {
+        for i in 0..3 {
+            lo[i] = lo[i].min(v.position[i]);
+            hi[i] = hi[i].max(v.position[i]);
+        }
+    }
+    (lo[0] <= hi[0]).then_some((lo, hi))
+}
+
 /// One pawn of the layer and its GPU meshes (the body, then each drawn attachment).
 struct Slot {
     pawn: Pawn,
@@ -683,6 +701,10 @@ pub struct PawnLayer {
     textures: look::TextureCache,
     /// Lane V2-PAWNS: pawns that were not loaded, with the reason (for the report).
     pub not_drawn: Vec<String>,
+    /// Lane V3-LIGHTENV hook: the pawns' light environments (`crate::lighting::environment`), and each body mesh's
+    /// bind-pose box (model space), read once.
+    pub env: crate::lighting::environment::EnvLayer,
+    env_boxes: Vec<Option<([f32; 3], [f32; 3])>>,
 }
 
 impl PawnLayer {
@@ -695,6 +717,8 @@ impl PawnLayer {
             carry: 0.0,
             textures: look::TextureCache::default(),
             not_drawn: Vec::new(),
+            env: Default::default(),     // Lane V3-LIGHTENV hook
+            env_boxes: Vec::new(),       // Lane V3-LIGHTENV hook
         }
     }
 
@@ -798,6 +822,7 @@ impl PawnLayer {
         for slot in &mut self.pawns {
             slot.pawn.state = None;
         }
+        self.env.reset(); // Lane V3-LIGHTENV hook
     }
 
     pub fn snapshot(&mut self, sim_time: Duration) {
@@ -829,18 +854,41 @@ impl PawnLayer {
         view_proj: &Mat4,
         lighting: &Lighting,
     ) -> Result<(), String> {
+        self.prepare_lit(queue, encoder, view_proj, lighting, None)
+    }
+
+    /// Lane V3-LIGHTENV hook: [`PawnLayer::prepare`], each pawn lit by its own light environment built from
+    /// `lights` at clock `t` (`crate::lighting::environment`); `None` draws the camera list as before.
+    pub fn prepare_lit(
+        &mut self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        view_proj: &Mat4,
+        lighting: &Lighting,
+        lights: Option<(&crate::lighting::dynamic::DynamicLights, f64)>,
+    ) -> Result<(), String> {
+        let candidates = lights.map(|(l, t)| l.pawn_candidates(t)).unwrap_or_default();
+        if self.env_boxes.len() != self.pawns.len() {
+            self.env_boxes = self.pawns.iter().map(|s| bind_box(&s.pawn.mesh)).collect();
+        }
         let delta = self.sim_time.saturating_sub(self.drawn_at).as_secs_f64();
         self.drawn_at = self.sim_time;
         let step = crate::play::step_seconds();
         let steps = whole_steps(&mut self.carry, delta, step);
-        for slot in &mut self.pawns {
+        for (index, slot) in self.pawns.iter_mut().enumerate() {
             let pawn = &mut slot.pawn;
             let pose = pawn.advance_steps(steps, step)?;
             let placement = pawn.placement().ok_or("a pawn's placement is not finite")?;
             pawn.palette_into(&pose, &mut self.palette);
             let gpu = slot.body.as_ref().ok_or("the pawns are not attached")?;
             gpu.skin(queue, encoder, &self.palette, &placement.to_engine())?;
-            gpu.set_view(queue, view_proj, lighting);
+            // Lane V3-LIGHTENV hook: the pawn's environment at its bounds (the attachments share it).
+            let env = match (lights, self.env_boxes.get(index).copied().flatten()) {
+                (Some((l, t)), Some((lo, hi))) => crate::lighting::environment::Bounds::of_box(lo, hi, &placement.to_engine())
+                    .map(|b| *self.env.update(index, l, &candidates, pawn.def.light_environment.as_ref().ok(), b, t)),
+                _ => None,
+            };
+            gpu.set_view_env(queue, view_proj, lighting, env.as_ref());
             for (extra, gpu) in pawn.extras.iter().zip(&slot.extras) {
                 let Some(at) = crate::frame::component_to_world(&extra.component_placement, &pawn.actor) else {
                     continue;
@@ -849,10 +897,59 @@ impl PawnLayer {
                 self.palette
                     .extend(skin_matrices(&extra.skeleton, &extra.skeleton.bind_pose()).iter().map(Affine::to_engine));
                 gpu.skin(queue, encoder, &self.palette, &at.to_engine())?;
-                gpu.set_view(queue, view_proj, lighting);
+                gpu.set_view_env(queue, view_proj, lighting, env.as_ref()); // Lane V3-LIGHTENV hook
             }
         }
         Ok(())
+    }
+
+    /// Lane V3-LIGHTENV hook: traces each pawn's visibility to its composited lights against `world` ahead, at the
+    /// pawns' current placements and the lights at clock `t` (`crate::lighting::environment::EnvLayer::precompute`);
+    /// returns the rays traced.
+    pub fn precompute_environment(
+        &mut self,
+        lights: &crate::lighting::dynamic::DynamicLights,
+        t: f64,
+        world: &crate::movement::CollisionWorld,
+    ) -> usize {
+        let candidates = lights.pawn_candidates(t);
+        let mut rays = 0;
+        for (index, slot) in self.pawns.iter().enumerate() {
+            let p = &slot.pawn;
+            let (Some((lo, hi)), Some(at)) = (bind_box(&p.mesh), p.placement()) else { continue };
+            let Some(b) = crate::lighting::environment::Bounds::of_box(lo, hi, &at.to_engine()) else { continue };
+            rays += self.env.precompute(index, lights, &candidates, p.def.light_environment.as_ref().ok(), b, world);
+        }
+        rays
+    }
+
+    /// Lane V3-LIGHTENV hook: one line per pawn's light environment settings (or why it has none), prefix-free.
+    pub fn environment_settings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let (mut with, mut without) = (0usize, 0usize);
+        for slot in &self.pawns {
+            let p = &slot.pawn;
+            let name = p.world_path.as_deref().unwrap_or(p.kind.name);
+            match &p.def.light_environment {
+                Ok(s) => {
+                    with += 1;
+                    out.push(format!("light environment {name} ({}): {}", p.def.archetype, s.line()));
+                }
+                Err(e) => {
+                    without += 1;
+                    out.push(format!("light environment {name} ({}): none: {e}", p.def.archetype));
+                }
+            }
+        }
+        out.push(format!("light environments: {with} pawns with one, {without} without"));
+        out
+    }
+
+    /// Lane V3-LIGHTENV hook: the last builds of the pawns' environments, one line per pawn, prefix-free.
+    pub fn environment_lines(&self) -> Vec<String> {
+        let names: Vec<String> =
+            self.pawns.iter().map(|s| s.pawn.world_path.clone().unwrap_or_else(|| s.pawn.kind.name.to_string())).collect();
+        self.env.lines(&names)
     }
 
     /// Draws every pawn into the scene pass.
