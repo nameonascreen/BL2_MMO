@@ -834,6 +834,106 @@ pub struct ObjectSpace {
     pub heap: Heap,
     pub classes: ClassTable,
     pub names: NameTable,
+    /// BL2_MMO fork: [`ObjectSpace::prop`]'s found answers ([`PropCache`]).
+    prop_cache: PropCache,
+}
+
+/// BL2_MMO fork (AI-assisted, Claude Code): the properties [`ObjectSpace::prop`] has found, by class and the exact
+/// name text asked. Only found answers are kept: a defined class's properties never change (`ClassTable::define`
+/// refuses a second definition and a subclass needs a defined super), so a found answer stays right, while a miss
+/// could turn into a hit once a name is interned or a class defined. Hashed with a small multiplicative hash, not
+/// SipHash: the cache is never iterated, so its order cannot reach any output.
+///
+/// In front of it sits a smaller map keyed by the class and the asked text's address and length (most callers pass
+/// string literals, whose address is cheap to hash). A hit there counts only when its stored text equals the text
+/// asked, so a reused address never answers wrongly; it is emptied when it reaches [`PropCache::BY_ADDRESS_CAP`]
+/// entries, as texts built at run time would otherwise grow it without bound.
+#[derive(Debug, Clone, Default)]
+struct PropCache {
+    by_text: std::cell::RefCell<
+        std::collections::HashMap<
+            ClassId,
+            std::collections::HashMap<Box<str>, PropId, FastHash>,
+            FastHash,
+        >,
+    >,
+    by_address: std::cell::RefCell<std::collections::HashMap<(ClassId, usize, usize), (Box<str>, PropId), FastHash>>,
+}
+
+impl PropCache {
+    const BY_ADDRESS_CAP: usize = 1 << 16;
+
+    fn get(&self, c: ClassId, name: &str) -> Option<PropId> {
+        let key = (c, name.as_ptr() as usize, name.len());
+        if let Ok(m) = self.by_address.try_borrow()
+            && let Some((text, p)) = m.get(&key)
+            && **text == *name
+        {
+            return Some(*p);
+        }
+        let found = self.by_text.try_borrow().ok()?.get(&c).and_then(|m| m.get(name)).copied()?;
+        self.remember_address(key, name, found);
+        Some(found)
+    }
+
+    fn put(&self, c: ClassId, name: &str, p: PropId) {
+        if let Ok(mut m) = self.by_text.try_borrow_mut() {
+            m.entry(c).or_default().insert(name.into(), p);
+        }
+        self.remember_address((c, name.as_ptr() as usize, name.len()), name, p);
+    }
+
+    fn remember_address(&self, key: (ClassId, usize, usize), name: &str, p: PropId) {
+        if let Ok(mut m) = self.by_address.try_borrow_mut() {
+            if m.len() >= Self::BY_ADDRESS_CAP {
+                m.clear();
+            }
+            m.insert(key, (name.into(), p));
+        }
+    }
+}
+
+/// The cache's hasher: eight bytes at a time, each word mixed in by multiplication (a plain hash, deterministic).
+#[derive(Debug, Clone, Copy, Default)]
+struct FastHash;
+
+impl std::hash::BuildHasher for FastHash {
+    type Hasher = FastHasher;
+    fn build_hasher(&self) -> FastHasher {
+        FastHasher(0xcbf2_9ce4_8422_2325)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct FastHasher(u64);
+
+impl std::hash::Hasher for FastHasher {
+    fn write(&mut self, bytes: &[u8]) {
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            let mut w = [0u8; 8];
+            w.copy_from_slice(c);
+            self.write_u64(u64::from_le_bytes(w));
+        }
+        let rest = chunks.remainder();
+        if !rest.is_empty() {
+            let mut w = [0u8; 8];
+            w[..rest.len()].copy_from_slice(rest);
+            self.write_u64(u64::from_le_bytes(w) ^ ((rest.len() as u64) << 56));
+        }
+    }
+    fn write_u32(&mut self, n: u32) {
+        self.0 = (self.0 ^ u64::from(n)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    fn write_u64(&mut self, n: u64) {
+        self.0 = (self.0 ^ n).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    fn write_usize(&mut self, n: usize) {
+        self.write_u64(n as u64);
+    }
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 29)
+    }
 }
 
 impl ObjectSpace {
@@ -893,7 +993,13 @@ impl ObjectSpace {
 
     /// The property `name` (any case) of class `c`, without interning the name.
     pub fn prop(&self, c: ClassId, name: &str) -> Option<PropId> {
-        self.classes.prop(c, self.names.find(name)?)
+        // BL2_MMO fork: a found answer is cached ([`PropCache`]); the cache is skipped while it is borrowed.
+        if let Some(p) = self.prop_cache.get(c, name) {
+            return Some(p);
+        }
+        let found = self.classes.prop(c, self.names.find(name)?)?;
+        self.prop_cache.put(c, name, found);
+        Some(found)
     }
 
     /// [`Heap::live`] through this space's classes.

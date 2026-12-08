@@ -5820,3 +5820,30 @@ mod controller_list_join_tests {
         });
     }
 }
+
+/// BL2_MMO fork (host profiling, AI-assisted, Claude Code): how long one world tick of 2000 plain actors with no
+/// script `Tick` takes (invented fixture actors). Not a check: run with `--ignored --nocapture` to read the number.
+#[test]
+#[ignore]
+fn fork_tick_cost_of_many_plain_actors() {
+    run(|| {
+        let mut x = fx();
+        x.w.skip_bare_ticks(); // as the fork's play mode runs its world
+        for _ in 0..2000 {
+            x.spawn("ListedOwner");
+        }
+        x.tick(1.0 / 60.0);
+        let started = std::time::Instant::now();
+        let ticks = 300;
+        for _ in 0..ticks {
+            x.tick(1.0 / 60.0);
+        }
+        let took = started.elapsed();
+        let per_actor = took.as_secs_f64() * 1e6 / (ticks as f64 * 2000.0);
+        println!(
+            "fork tick cost: {:.3} ms per tick, {:.3} us per actor tick",
+            took.as_secs_f64() * 1000.0 / ticks as f64,
+            per_actor
+        );
+    });
+}

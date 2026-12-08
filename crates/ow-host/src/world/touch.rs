@@ -284,7 +284,16 @@ fn make_vector(vm: &Vm, at: [f32; 3]) -> Value {
 /// The actor's cylinder: centre, radius, half height and the component, when its collision component is exactly a
 /// cylinder with `CollideActors` set (`pawn`: the pawn's `CylinderComponent` field is asked first).
 fn cylinder(vm: &Vm, o: ObjRef, pawn: bool) -> Option<([f32; 3], f32, f32, ObjRef)> {
-    let cylinder_class = vm.space.classes.by_path("Engine.CylinderComponent");
+    cylinder_of(vm, o, pawn, vm.space.classes.by_path("Engine.CylinderComponent"))
+}
+
+/// [`cylinder`] with `Engine.CylinderComponent` already looked up (BL2_MMO fork: once per step, not per actor).
+fn cylinder_of(
+    vm: &Vm,
+    o: ObjRef,
+    pawn: bool,
+    cylinder_class: Option<ow_object::ids::ClassId>,
+) -> Option<([f32; 3], f32, f32, ObjRef)> {
     let usable = |c: ObjRef| {
         vm.space.heap.get(c).ok().map(|x| x.class) == cylinder_class
             && flag(vm, c, "CollideActors")
@@ -443,6 +452,7 @@ pub fn step(vm: &mut Vm, pawn: Option<ObjRef>) -> Result<(), VmError> {
         None => return Ok(()),
     };
     let mut now = DetSet::new();
+    let cylinder_class = vm.space.classes.by_path("Engine.CylinderComponent");
     for a in actors {
         if a == pawn || ow_world::actors::is_destroyed(&vm.space, a).unwrap_or(true) {
             continue;
@@ -450,7 +460,7 @@ pub fn step(vm: &mut Vm, pawn: Option<ObjRef>) -> Result<(), VmError> {
         if !flag(vm, a, "bCollideActors") {
             continue;
         }
-        if let Some(c) = cylinder(vm, a, false)
+        if let Some(c) = cylinder_of(vm, a, false, cylinder_class)
             && overlap(me, c)
         {
             now.insert(a);
@@ -467,7 +477,11 @@ pub fn step(vm: &mut Vm, pawn: Option<ObjRef>) -> Result<(), VmError> {
     {
         let mut t = cell.borrow_mut();
         t.steps += 1;
-        if std::env::var("OW_USE_AFTER_TICKS").ok().and_then(|v| v.parse::<u64>().ok()) == Some(t.steps) {
+        // BL2_MMO fork: the variable is read once per run, not once per step.
+        static USE_AFTER: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+        let use_after =
+            *USE_AFTER.get_or_init(|| std::env::var("OW_USE_AFTER_TICKS").ok().and_then(|v| v.parse::<u64>().ok()));
+        if use_after == Some(t.steps) {
             request_use();
         }
     }
