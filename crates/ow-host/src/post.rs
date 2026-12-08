@@ -9,6 +9,7 @@
 //! the V5-GRADE ones.
 
 pub mod bloom; // Lane V5-BLOOM: the Uber entry's bloom
+pub mod aa; // Lane V5-AA: the chain's FXAA entry (crate::post::aa)
 pub mod chain;
 pub mod grade; // Lane V5-GRADE: the colour grade (crate::post::grade)
 pub mod outline;

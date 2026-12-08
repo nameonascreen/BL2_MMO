@@ -828,6 +828,8 @@ pub struct SceneRenderer {
     /// Lane V4-FLARES hook: the handle on the light shaft pass in the chain's Uber slot (crate::flares): the scene's
     /// source, the clock, and the last frame's values.
     pub shafts: crate::flares::ShaftHandle,
+    /// Lane V5-AA hook: the handle on the FXAA pass in the chain's FXAA slot (crate::post::aa): the option.
+    pub aa: crate::post::aa::AaHandle,
     // Lane V5-OUTLINE hook: the mask pipelines of opted-out batches by (two-sided, mirrored), and whether each
     // material slot opts out.
     mask_pipelines: DetMap<(bool, bool), wgpu::RenderPipeline>,
@@ -1699,6 +1701,10 @@ impl SceneRenderer {
         // Lane V4-FLARES hook: the light shafts, before bloom (crate::flares::UBER_ORDER_SHAFTS).
         let (shaft_pass, shafts) = crate::flares::LightShaftPass::new(device);
         post.install_ordered(crate::post::chain::EntryKind::Uber, crate::flares::UBER_ORDER_SHAFTS, Box::new(shaft_pass));
+        // Lane V5-AA hook: FXAA in the chain's own FXAA slot (crate::post::aa), the option from OW_FXAA and the entry.
+        let aa_option = crate::post::aa::AaOption::from_env(post.effect(crate::post::chain::EntryKind::Fxaa));
+        let (aa_pass, aa) = crate::post::aa::FxaaPass::new(device, &aa_option);
+        post.install(crate::post::chain::EntryKind::Fxaa, Box::new(aa_pass));
         let grade = crate::post::grade::GradeInputs::of(&plan.post).map(|mut g| {
             g.decode_luts(&plan.post, textures);
             let pass = crate::post::grade::GradePass::new(device, queue, g.clone());
@@ -1713,6 +1719,7 @@ impl SceneRenderer {
         Ok(SceneRenderer {
             bloom, // Lane V5-BLOOM hook
             shafts, // Lane V4-FLARES hook
+            aa, // Lane V5-AA hook
             cull, // Lane V2-CULL hook
             opaque_bundle: None,
             bundle_refused: false,

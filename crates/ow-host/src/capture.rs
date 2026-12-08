@@ -787,6 +787,8 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
     for line in plan.post.census().iter().chain(&renderer.post.slot_lines()) {
         println!("capture post {line}");
     }
+    // Lane V5-AA hook: the chain's FXAA entry as read.
+    println!("capture fxaa entry: {}", crate::post::aa::entry_line(renderer.post.effect(crate::post::chain::EntryKind::Fxaa)));
     // Lane V5-GRADE hook (joined with V5-CHAIN): what the colour grade draws, from the chain's settings.
     match &renderer.grade {
         Ok(g) => g.census(&plan.post).iter().for_each(|line| println!("capture {line}")),
@@ -1099,6 +1101,8 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
             view.name,
             renderer.dynamic_lights.view_line(&frame_lighting, &renderer.dynamic_frame)
         );
+        // Lane V5-AA hook: the FXAA option at this view and the frames it filtered.
+        println!("capture fxaa view {}: {}", view.name, renderer.aa.view_line());
         // Lane V4-FLARES hook: the light shaft source and settings at this view's last frame.
         println!("capture shafts view {}: {}", view.name, renderer.shafts.view_line());
         // Lane V3-LIGHTENV hook: the pawns' light environments at this view's last frame.
