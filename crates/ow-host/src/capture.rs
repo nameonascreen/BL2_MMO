@@ -703,6 +703,11 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
     for line in dynamic_lights.census() {
         println!("capture {line}");
     }
+    // Lane V4-FLARES hook: the levels' lens flares and light shafts, their census, and the shaft drawn (crate::flares).
+    let flares = crate::flares::SceneFlares::read(&mut defs, &mut space, &scene, &lights, &dynamic_lights);
+    for line in flares.census() {
+        println!("capture {line}");
+    }
     // Lane V3-LIGHTENV hook: the light environments' visibility, traced once against the collision brushes (the
     // capture's pawns do not move) and the collision dropped before the upload.
     if !pawns.is_empty() {
@@ -762,6 +767,7 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
     };
     let mut renderer = SceneRenderer::new(&device, &queue, FORMAT, &plan, lighting, &mut source)?;
     renderer.dynamic_lights = dynamic_lights; // Lane V3-DYNLIGHTS hook
+    renderer.shafts.set_source(flares.source.clone()); // Lane V4-FLARES hook
     let u = renderer.upload;
     println!(
         "capture upload: {} meshes, {} textures ({} failed, {} from a lower mip), {} materials grey, {} lighting slots",
@@ -1093,6 +1099,8 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
             view.name,
             renderer.dynamic_lights.view_line(&frame_lighting, &renderer.dynamic_frame)
         );
+        // Lane V4-FLARES hook: the light shaft source and settings at this view's last frame.
+        println!("capture shafts view {}: {}", view.name, renderer.shafts.view_line());
         // Lane V3-LIGHTENV hook: the pawns' light environments at this view's last frame.
         for line in pawns.environment_lines() {
             println!("capture light environment view {}: {line}", view.name);

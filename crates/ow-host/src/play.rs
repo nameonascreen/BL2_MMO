@@ -995,6 +995,7 @@ pub struct PlayDrawer {
     particles: Option<crate::particles::ParticleLayer>,
     /// Lane V3-DYNLIGHTS hook: the scene's lights and tracks, until `attach` hands them to the renderer.
     dynamic_lights: Option<crate::lighting::dynamic::DynamicLights>,
+    shafts: Option<crate::flares::ShaftSource>, // Lane V4-FLARES hook
     /// Lane V3-SHADOWS hook: the dynamic shadow settings and casters, until `attach` hands them to the renderer.
     shadows: Option<crate::lighting::shadows::SceneShadows>,
     /// Lane V4-DECALS hook: the placed decals, until `attach` hands them to the renderer (`crate::decals`).
@@ -1024,6 +1025,12 @@ impl PlayDrawer {
     /// Lane V3-DYNLIGHTS hook: the scene's lights, tracks and toggles (`crate::lighting::dynamic`).
     pub fn with_dynamic_lights(mut self, lights: crate::lighting::dynamic::DynamicLights) -> PlayDrawer {
         self.dynamic_lights = Some(lights);
+        self
+    }
+
+    /// Lane V4-FLARES hook: the light shaft drawn (`crate::flares`).
+    pub fn with_shafts(mut self, source: Option<crate::flares::ShaftSource>) -> PlayDrawer {
+        self.shafts = source;
         self
     }
 
@@ -1070,6 +1077,7 @@ impl PlayDrawer {
             level_requests: Vec::new(),
             particles: None, // Lane V4-PSYSSIM hook
             dynamic_lights: None, // Lane V3-DYNLIGHTS hook
+            shafts: None, // Lane V4-FLARES hook
             shadows: None, // Lane V3-SHADOWS hook
             decals: None, // Lane V4-DECALS hook
             combat: None, // Lane V4-COMBATFX hook
@@ -1224,6 +1232,7 @@ impl Drawer for PlayDrawer {
         if let Some(d) = self.dynamic_lights.take() {
             renderer.dynamic_lights = d;
         }
+        renderer.shafts.set_source(self.shafts.take()); // Lane V4-FLARES hook
         // Lane V4-PSYSSIM hook: the particles' textures and pipelines, handed to the renderer.
         if let Some(mut particles) = self.particles.take() {
             particles.attach(device, queue);

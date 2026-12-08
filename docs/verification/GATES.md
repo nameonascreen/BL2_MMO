@@ -60,6 +60,14 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**V4-FLARES (2026-12-08, BL2_MMO fork Linux runner, llvmpipe, on visual/v4-flares from kismet-runtime 4d66db2d):**
+AI-assisted (Claude Code). `cargo test --workspace --release --no-fail-fast`: 5,220 passed / 4 failed / 76 ignored (the
+4 known Linux numeric-oracle failures: `ow-core` `num::tests` x3 and `ow-attr` `pow_forms`); the 11 new
+`flares::tests` pass. `ow-host --capture`: Sanctuary_P census 0 lens flare exports, 0 lens flare imports, 1
+`LightShafts` + 1 `LightShaftComponent` read, 1 shaft drawn with 2 Matinee tracks applied; the `skyline` view
+(source off screen) is byte-identical to before. Headless `--play` Sanctuary_P: world bring-up `failures 0`, 0 "world
+bring-up failure" lines (the run was then killed for memory, exit 137, the known limit here). Decision `2026-12-08-01`.
+
 **V0-VIEWS (2026-12-06, BL2_MMO fork Linux runner, llvmpipe, on visual/v0-views from kismet-runtime 488aeec2):**
 AI-assisted (Claude Code). `cargo test --workspace --release --no-fail-fast`: 4,911 passed / 4 failed / 61 ignored
 (the 4 known Linux numeric-oracle failures: `ow-core` `num::tests` x3 and `ow-attr` `pow_forms`); the new ignored
