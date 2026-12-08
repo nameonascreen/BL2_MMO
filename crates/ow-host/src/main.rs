@@ -726,6 +726,11 @@ fn play(
     for line in dynamic_lights.census().iter().take(8) {
         println!("{line}");
     }
+    // Lane V4-FLARES hook: the lens flares and light shafts (ow_host::flares); the census's first lines.
+    let flares = ow_host::flares::SceneFlares::read(&mut defs, &mut space, &scene, &lights, &dynamic_lights);
+    for line in flares.census().iter().take(6) {
+        println!("{line}");
+    }
     let baked = SceneLighting::read(&defs, &scene, lights.sun.as_ref().and_then(|s| s.light_guid));
     println!(
         "materials and lights read in {} ms: {} materials; exposure {}; {} components with baked lighting",
@@ -850,6 +855,7 @@ fn play(
     .with_movers(Rc::clone(&stats)) // Lane V2-MOVERS hook
     .with_particles(particles) // Lane V4-PSYSSIM hook
     .with_dynamic_lights(dynamic_lights) // Lane V3-DYNLIGHTS hook
+    .with_shafts(flares.source.clone()) // Lane V4-FLARES hook
     .with_shadows(scene_shadows) // Lane V3-SHADOWS hook
     .with_decals(Some(decals)) // Lane V4-DECALS hook
     .with_combat(combat, Rc::clone(&stats)) // Lane V4-COMBATFX hook
