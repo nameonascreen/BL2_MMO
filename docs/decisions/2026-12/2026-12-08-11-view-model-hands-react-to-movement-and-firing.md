@@ -22,13 +22,15 @@ What changed:
 - **Additive clips keep no bind translations.** `package_clips` filled the tracks an additive sequence lacks with the
   bind pose's translations, which added the bind offset a second time and threw the arms off screen. Additive
   sequences now skip that fill. This is a fix to our own clip assembly, not to package parsing.
-- **Framed placement.** When the arms mesh has a `Camera` bone, the arms are placed so that bone sits on the eye
-  (the inverse of its pose). The bone is only about 4° off, so the visible change is small.
+- **Framed placement, tried and removed.** Turning the arms by the `Camera` bone's rotation as well as placing its
+  position moved the gun about 5 uu left of the maintainer's real-game frames and is not what the live read measured,
+  so the host keeps the recorded position-only rule.
 - **Captures and timed shots (fork tools).** `OW_CAPTURE_HANDS="view:speed:dir_deg:shot_s:t_s;..."` forces the hands
   inputs, a shot time and a clock offset per capture view; `OW_PLAY_SHOTS` (seconds, comma-separated) writes timed
   screenshots in play. Both are stand-ins for checking poses without a live session.
 
-Still wrong, by the host's own captures: the recoil pose lifts the off hand in front of the gun at 0.03 s and
+Still wrong, against the maintainer's real-game screenshots (2026-12-08, a different gun) and the host's own captures: the
+idle gun is drawn larger and further left than the real one and the bare left hand is in view (none is in the real frames); the recoil pose lifts the off hand in front of the gun at 0.03 s and
 displaces the gun at 0.12 s, and the grip sits a few units left of the right hand's finger curl. Suspects: the
 additive delta's composition against the base pose, the decoded `R_Weapon_Bone` track, and the unimplemented
 `WeaponRecoil`, `AddCameraBone` and `AimState` nodes. A real-game reference of the idle hold and one shot is needed

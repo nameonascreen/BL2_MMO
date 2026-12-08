@@ -528,20 +528,6 @@ pub fn arms_placement(eye: [f32; 3], rotation: Rotator, offset: [f32; 3], camera
     Placement::new(origin, rotation, 1.0, [1.0; 3]).affine()
 }
 
-/// BL2_MMO fork: the arms mesh's world placement with the posed `Camera` bone's whole frame on the view: the bone
-/// lands at the eye plus `offset + IDLE_CAMERA_OFFSET` along the view's axes (as [`arms_placement`]) and its axes
-/// are the view's, so the pose's own camera rotation is undone (the H6 arms layer's rule, `crate::anim::arms`).
-/// [`arms_placement`] kept the view's rotation for the mesh, which left the arms and the gun turned by the idle
-/// clip's camera rotation (the maintainer's report of 2026-12-08: the gun held at an angle). That the game's
-/// `WillowAnimNode_AddCameraBone` aligns the bone this way is UNVERIFIED.
-pub fn arms_placement_framed(eye: [f32; 3], rotation: Rotator, offset: [f32; 3], camera: &Affine) -> Option<Affine> {
-    let axes = rotator_axes(rotation);
-    let o: [f64; 3] = [0, 1, 2].map(|k| f64::from(offset[k]) + f64::from(IDLE_CAMERA_OFFSET[k]));
-    let at: [f32; 3] = [0, 1, 2].map(|i| (f64::from(eye[i]) + (0..3).map(|k| axes[k][i] * o[k]).sum::<f64>()) as f32);
-    let view = Placement::new(at, rotation, 1.0, [1.0; 3]).affine()?;
-    let a = crate::anim::math::rigid_inverse(camera).then(&view);
-    a.is_finite().then_some(a)
-}
 
 /// A socket's world transform: its relative transform, then its bone's model pose, then the mesh's placement.
 pub fn socket_world(socket: &SocketDef, bone_model: &Affine, placement: &Affine) -> Option<Affine> {
@@ -1047,12 +1033,11 @@ impl ViewModel {
             (Some(p), 0) => p.clone(),
             _ => self.arms.advance_steps_with(steps, crate::play::step_seconds(), inputs, recoil)?,
         };
-        // BL2_MMO fork: the Camera bone's whole frame on the view ([`arms_placement_framed`]); without the bone, the
-        // older position-only rule.
-        let arms_place = match pose.model.get(self.arms.camera_bone) {
-            Some(c) => arms_placement_framed(view.eye, view.rotation, self.defs.view_offset, c),
-            None => arms_placement(view.eye, view.rotation, self.defs.view_offset, IDLE_CAMERA_OFFSET),
-        }
+        // The recorded live rule (module notes): the Camera bone's position only. The BL2_MMO fork tried turning the
+        // arms by the bone's rotation too (`arms_placement_framed`); that is not what the live read measured and it
+        // moved the gun left of the real frames, so it is not used.
+        let camera = pose.model.get(self.arms.camera_bone).map_or(IDLE_CAMERA_OFFSET, |c| c.translation.map(|v| v as f32));
+        let arms_place = arms_placement(view.eye, view.rotation, self.defs.view_offset, camera)
         .ok_or("the arms' placement is not finite")?;
         if size.0 == 0 || size.1 == 0 {
             return Err("a zero frame size".into());
