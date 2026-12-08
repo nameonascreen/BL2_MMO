@@ -324,6 +324,9 @@ pub struct SkinnedMesh {
     sampler: wgpu::Sampler,
     white: wgpu::TextureView,
     sections: Vec<GpuSection>,
+    /// BL2_MMO fork: the palette and placement the last [`SkinnedMesh::skin`] wrote (the skinned buffer holds their
+    /// result until the next write).
+    last_skin: std::cell::RefCell<Option<(Vec<Mat4>, Mat4)>>,
 }
 
 impl SkinnedMesh {
@@ -650,6 +653,7 @@ impl SkinnedMesh {
             cache: None,
         });
         let mut mesh = SkinnedMesh {
+            last_skin: std::cell::RefCell::new(None),
             vertex_count,
             index_count,
             bone_count,
@@ -754,6 +758,16 @@ impl SkinnedMesh {
         }
         if !place.is_finite() {
             return Err("the placement is not finite".into());
+        }
+        // BL2_MMO fork: the same palette and placement as the last write: the skinned buffer already holds this result
+        // (nothing else writes it), so neither the upload nor the pass is repeated.
+        if let Ok(last) = self.last_skin.try_borrow()
+            && last.as_ref().is_some_and(|(p, at)| p.as_slice() == palette && at == place)
+        {
+            return Ok(());
+        }
+        if let Ok(mut last) = self.last_skin.try_borrow_mut() {
+            *last = Some((palette.to_vec(), *place));
         }
         queue.write_buffer(&self.palette, 0, &palette_bytes(palette));
         let mut params = palette_bytes(std::slice::from_ref(place));

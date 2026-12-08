@@ -505,8 +505,12 @@ impl ParticleLayer {
         eye: [f32; 3],
     ) {
         let Some(gpu) = &mut self.gpu else { return };
-        let (vertices, ranges, counts) = render::build(&self.world, &self.looks, view_proj, eye);
+        let (vertices, ranges, counts) = {
+            let _p = crate::profile::scope("particles draw: build vertices"); // BL2_MMO fork: profiler
+            render::build(&self.world, &self.looks, view_proj, eye)
+        };
         self.last = counts;
+        let _p = crate::profile::scope("particles draw: upload and encode"); // BL2_MMO fork: profiler
         gpu.encode(device, queue, encoder, target, depth, view_proj, &vertices, &ranges);
     }
 

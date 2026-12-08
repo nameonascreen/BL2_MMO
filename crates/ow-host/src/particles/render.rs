@@ -725,6 +725,8 @@ pub struct ParticleGpu {
     groups: BTreeMap<String, (Mode, wgpu::BindGroup, bool)>,
     vertices: Option<(wgpu::Buffer, u64)>,
     indices: Option<(wgpu::Buffer, u32)>,
+    /// BL2_MMO fork: the vertex bytes' buffer, kept between frames so it is not reallocated each frame.
+    scratch: Vec<u8>,
     /// Textures that did not upload (no mip fits the device).
     pub textures_not_uploaded: usize,
 }
@@ -934,7 +936,7 @@ impl ParticleGpu {
             });
             groups.insert(path.clone(), (look.mode, group, typed));
         }
-        ParticleGpu { pipelines, tested_depth, globals, globals_group, groups, vertices: None, indices: None, textures_not_uploaded: not_uploaded }
+        ParticleGpu { pipelines, tested_depth, globals, globals_group, groups, vertices: None, indices: None, scratch: Vec::new(), textures_not_uploaded: not_uploaded }
     }
 
     /// Draws `vertices` by `ranges` into `target` (the scene's HDR colour) against `depth` (read only).
@@ -960,7 +962,9 @@ impl ParticleGpu {
             }
         }
         queue.write_buffer(&self.globals, 0, &m);
-        let mut bytes = Vec::with_capacity(vertices.len() * VERTEX_BYTES);
+        let mut bytes = std::mem::take(&mut self.scratch);
+        bytes.clear();
+        bytes.reserve(vertices.len() * VERTEX_BYTES);
         for v in vertices {
             v.bytes(&mut bytes);
         }
@@ -994,8 +998,12 @@ impl ParticleGpu {
             queue.write_buffer(&buffer, 0, &idx);
             self.indices = Some((buffer, cap));
         }
-        let (Some((vbuf, _)), Some((ibuf, _))) = (&self.vertices, &self.indices) else { return };
+        let (Some((vbuf, _)), Some((ibuf, _))) = (&self.vertices, &self.indices) else {
+            self.scratch = bytes;
+            return;
+        };
         queue.write_buffer(vbuf, 0, &bytes);
+        self.scratch = bytes;
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("particle sprites"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {

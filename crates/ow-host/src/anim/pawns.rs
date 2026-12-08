@@ -877,11 +877,18 @@ impl PawnLayer {
         let steps = whole_steps(&mut self.carry, delta, step);
         for (index, slot) in self.pawns.iter_mut().enumerate() {
             let pawn = &mut slot.pawn;
-            let pose = pawn.advance_steps(steps, step)?;
+            let pose = {
+                let _p = crate::profile::scope("pawns: advance pose"); // BL2_MMO fork: profiler
+                pawn.advance_steps(steps, step)?
+            };
             let placement = pawn.placement().ok_or("a pawn's placement is not finite")?;
-            pawn.palette_into(&pose, &mut self.palette);
+            {
+                let _p = crate::profile::scope("pawns: palette"); // BL2_MMO fork: profiler
+                pawn.palette_into(&pose, &mut self.palette);
+            }
             let gpu = slot.body.as_ref().ok_or("the pawns are not attached")?;
             gpu.skin(queue, encoder, &self.palette, &placement.to_engine())?;
+            let _p = crate::profile::scope("pawns: light environment and extras"); // BL2_MMO fork: profiler
             // Lane V3-LIGHTENV hook: the pawn's environment at its bounds (the attachments share it).
             let env = match (lights, self.env_boxes.get(index).copied().flatten()) {
                 (Some((l, t)), Some((lo, hi))) => crate::lighting::environment::Bounds::of_box(lo, hi, &placement.to_engine())
