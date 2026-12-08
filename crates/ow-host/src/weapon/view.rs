@@ -158,6 +158,8 @@ pub struct PartDef {
     pub path: String,
     pub fragments: Vec<String>,
     pub material: Option<String>,
+    /// Lane V1-WEAPMAT hook: the part's `MaterialVectorParameterValues` (name, linear RGBA).
+    pub vectors: Vec<(String, [f32; 4])>,
 }
 
 /// The arms component.
@@ -342,6 +344,16 @@ impl Reader<'_> {
         let mut part = PartDef { slot: slot.into(), path: path.into(), ..PartDef::default() };
         let Some(o) = self.find(path) else { return part };
         part.material = self.object(o, "Material").map(|m| self.path(m));
+        // Lane V1-WEAPMAT hook: the part's vector parameters, for the weapon material (`crate::weapon::material`).
+        for v in self.array(o, "MaterialVectorParameterValues") {
+            let name = self.field(&v, "ParameterName").and_then(|n| self.name_text(&n));
+            let value = self.field(&v, "ParameterValue").map(|c| {
+                ["R", "G", "B", "A"].map(|k| Self::f32_of(self.field(&c, k)).unwrap_or(0.0))
+            });
+            if let (Some(n), Some(c)) = (name, value) {
+                part.vectors.push((n, c));
+            }
+        }
         part.fragments.extend(self.name(o, "GestaltModeSkeletalMeshName"));
         // A fixed array: every element (WEAPON_VISUALS.md section 2: the old helper kept only the last).
         for v in self.static_array(o, "AdditionalGestaltModeSkeletalMeshNames") {
@@ -618,6 +630,9 @@ pub struct ViewModel {
     pub view_points: [Option<[f32; 3]>; 3],
     /// [`FOV_OVERRIDE`]'s value when set and valid.
     pub fov_override: Option<f32>,
+    /// Lane V1-WEAPMAT hook: the gun's weapon material (`crate::weapon::material`) and its GPU look.
+    pub gun_paint: Option<crate::weapon::material::GunPaint>,
+    gun_look: Option<crate::weapon::material::GunLook>,
 }
 
 /// The section list of `mesh`'s own sections with `materials` (paths).
@@ -669,6 +684,8 @@ impl ViewModel {
         let mut gun = None;
         let (mut drawn, mut missing, mut muzzle_mapped, mut gun_skeleton, mut gun_hidden) =
             (Vec::new(), Vec::new(), (None, 0), None, Vec::new());
+        // Lane V1-WEAPMAT hook: the drawn fragments' material slots and the weapon material's parent.
+        let (mut fragment_slots, mut paint_parent): (Vec<usize>, Option<String>) = (Vec::new(), None);
         if let Some(mesh_ref) = defs.gestalt_mesh {
             let material_part = defs.parts.iter().find_map(|p| p.material.clone());
             let material_override = material_part
@@ -685,6 +702,8 @@ impl ViewModel {
                     }
                     let materials: Vec<Option<String>> =
                         read.materials.iter().map(|m| m.and_then(|o| scene.add_material(defs_store, space, o).ok())).collect();
+                    fragment_slots = frags.iter().map(|f| f.material).collect(); // Lane V1-WEAPMAT hook
+                    paint_parent = materials.first().cloned().flatten(); // Lane V1-WEAPMAT hook: slot 0's
                     let sections: Vec<(Option<String>, u32, u32)> = frags
                         .iter()
                         .map(|f| (materials.get(f.material).cloned().flatten(), f.first_index, f.triangles.saturating_mul(3)))
@@ -707,6 +726,12 @@ impl ViewModel {
             }
         }
         let library = crate::material::MaterialLibrary::read(defs_store, space, scene);
+        // Lane V1-WEAPMAT hook: the weapon material's chain, parameters and part parameters.
+        let paint_def = paint_parent.as_deref().map(|m| {
+            let parts: Vec<(String, String, Vec<(String, [f32; 4])>)> =
+                defs.parts.iter().map(|p| (p.slot.clone(), p.path.clone(), p.vectors.clone())).collect();
+            crate::weapon::material::PaintDef::read(defs_store, space, scene, &library, m, &parts)
+        });
         let mut textures = TextureCache::default();
         let flat = crate::anim::gpu::SKIN_COLOR;
         let defs_ref: &DefStore = defs_store;
@@ -718,6 +743,21 @@ impl ViewModel {
             piece.sections = look::choose(&list, scene, &library, [0.5; 3], &mut textures, &mut decode);
             piece
         });
+        // Lane V1-WEAPMAT hook: the paint's textures and uniform.
+        let gun_paint = match (paint_def, &gun) {
+            (Some(def), Some(piece)) => Some(crate::weapon::material::GunPaint::build(
+                def,
+                &fragment_slots,
+                &drawn,
+                scene,
+                &library,
+                defs.weapon_type.as_deref().unwrap_or(""),
+                piece.mesh.uv1.clone(),
+                &mut textures,
+                &mut decode,
+            )),
+            _ => None,
+        };
         let mut defs = defs;
         defs.notes.extend(notes);
         let arms_piece = Piece {
@@ -752,6 +792,8 @@ impl ViewModel {
             last: None,
             view_points: [None; 3],
             fov_override: std::env::var(FOV_OVERRIDE).ok().and_then(|v| v.parse::<f32>().ok()).filter(|f| *f > 0.0 && *f < 179.0),
+            gun_paint, // Lane V1-WEAPMAT hook
+            gun_look: None,
         })
     }
 
@@ -773,12 +815,17 @@ impl ViewModel {
                 Some(crate::render::upload_rgba(device, queue, &levels, srgb).create_view(&Default::default()))
             })
             .collect();
-        let upload = |piece: &Piece, flat: [f32; 3]| -> Result<SkinnedMesh, String> {
+        // Lane V1-WEAPMAT hook: sections the gun's paint draws are left out of the generic look.
+        let painted: Vec<usize> = self.gun_paint.as_ref().filter(|p| p.drawn()).map(|p| p.sections.clone()).unwrap_or_default();
+        let upload = |piece: &Piece, flat: [f32; 3], skip: &[usize]| -> Result<SkinnedMesh, String> {
             let mut gpu = SkinnedMesh::new(device, format, &piece.mesh, &piece.normals)?;
             gpu.set_color([1.0; 3]);
             let looks: Vec<SectionLook<'_>> = piece
                 .sections
                 .iter()
+                .enumerate()
+                .filter(|(i, _)| !skip.contains(i))
+                .map(|(_, c)| c)
                 .filter(|c| c.outcome != Outcome::Blended && c.index_count > 0)
                 .map(|c| SectionLook {
                     first_index: c.first_index,
@@ -793,18 +840,43 @@ impl ViewModel {
                     specular_texture: c.specular_texture.and_then(|i| views.get(i)).and_then(Option::as_ref),
                 })
                 .collect();
-            if looks.is_empty() {
+            if looks.is_empty() && !skip.is_empty() {
+                gpu.set_sections(device, &[])?; // Lane V1-WEAPMAT hook: every section painted
+            } else if looks.is_empty() {
                 gpu.set_color(flat);
             } else {
                 gpu.set_sections(device, &looks)?;
             }
             Ok(gpu)
         };
-        let arms = upload(&self.arms_piece, crate::anim::gpu::SKIN_COLOR)?;
+        let arms = upload(&self.arms_piece, crate::anim::gpu::SKIN_COLOR, &[])?;
         let gun = match &self.gun {
-            Some(g) => Some(upload(g, [0.5; 3])?),
+            Some(g) => Some(upload(g, [0.5; 3], &painted)?),
             None => None,
         };
+        // Lane V1-WEAPMAT hook: the gun's paint pipeline over the painted sections.
+        if let (Some(paint), Some(g), Some(gpu)) = (&self.gun_paint, &self.gun, &gun)
+            && paint.drawn()
+        {
+            let tex = |i: usize| paint.textures[i].and_then(|k| views.get(k)).and_then(Option::as_ref);
+            let ranges = paint
+                .sections
+                .iter()
+                .filter_map(|&i| g.sections.get(i))
+                .filter(|c| c.index_count > 0)
+                .map(|c| (c.first_index, c.index_count))
+                .collect();
+            self.gun_look = Some(crate::weapon::material::GunLook::new(
+                device,
+                queue,
+                format,
+                gpu,
+                g.mesh.vertices.len(),
+                paint,
+                [tex(0), tex(1), tex(2), tex(3), tex(4), tex(5)],
+                ranges,
+            )?);
+        }
         self.gpu = Some((arms, gun));
         self.textures.decoded.clear();
         Ok(())
@@ -969,6 +1041,10 @@ impl ViewModel {
         arms.draw_in(&mut pass);
         if let Some(g) = gun {
             g.draw_in(&mut pass);
+            // Lane V1-WEAPMAT hook: the painted sections.
+            if let Some(look) = &self.gun_look {
+                look.draw_in(&mut pass, g);
+            }
         }
         Ok(())
     }
@@ -1092,6 +1168,10 @@ impl ViewModel {
              into the HDR scene before the SDPG_PostProcess entries (bloom, grade), after the world's ink"
                 .into(),
         );
+        // Lane V1-WEAPMAT hook: the weapon material's census.
+        if let Some(p) = &self.gun_paint {
+            lines.extend(p.census_lines().into_iter().map(|l| format!("view model {l}")));
+        }
         for n in d.notes.iter().take(12) {
             lines.push(format!("view model note: {n}"));
         }

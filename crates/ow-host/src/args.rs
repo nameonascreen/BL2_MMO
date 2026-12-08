@@ -119,6 +119,8 @@ pub enum Command {
     Particles(crate::particle_census::ParticleArgs),
     /// BL2_MMO fork, lane V1-MASTERS: the master material census (`crate::material::masters`).
     MastersCensus(crate::material::masters::CensusArgs),
+    /// BL2_MMO fork, lane V1-WEAPMAT: the weapon material census (`crate::weapon::material`).
+    WeaponMaterialCensus(crate::weapon::material::CensusArgs),
     /// BL2_MMO fork, lane V3-DYNLIGHTS: the light census of each map (`crate::lighting::dynamic`).
     LightsCensus(crate::lighting::dynamic::CensusArgs),
     /// BL2_MMO fork, lane V3-SHADOWS: the dynamic shadow census of each map (`crate::lighting::shadows`).
@@ -163,6 +165,10 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
     // Hook (lane V4-DECALS): `--decal-census` has its own flags, parsed in `crate::decals`.
     if args.iter().any(|a| a == "--decal-census") {
         return crate::decals::parse_args(args).map(Command::DecalCensus);
+    }
+    // Hook (lane V1-WEAPMAT): `--weapon-material-census` has its own flags, parsed in `crate::weapon::material`.
+    if args.iter().any(|a| a == "--weapon-material-census") {
+        return crate::weapon::material::parse_args(args).map(Command::WeaponMaterialCensus);
     }
     // Hook (lane V1-MASTERS): `--masters-census` has its own flags, parsed in `crate::material::masters`.
     if args.iter().any(|a| a == "--masters-census") {

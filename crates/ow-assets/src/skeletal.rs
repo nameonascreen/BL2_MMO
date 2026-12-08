@@ -157,6 +157,9 @@ pub struct SkeletalMesh {
     pub point_count: usize,
     /// Chunks the reader does not read: (name, record count).
     pub ignored_chunks: Vec<(String, usize)>,
+    /// Lane V1-WEAPMAT hook: UV set 1 per vertex, where the source has one (a package mesh's LOD 0 with two or more
+    /// UV sets); empty otherwise. A `.psk` read leaves it empty.
+    pub uv1: Vec<[f32; 2]>,
 }
 
 impl SkinSection {
@@ -189,6 +192,7 @@ impl SkeletalMesh {
             materials,
             point_count,
             ignored_chunks: Vec::new(),
+            uv1: Vec::new(), // Lane V1-WEAPMAT hook
         }
     }
 
@@ -294,6 +298,7 @@ pub fn read_psk(data: &[u8]) -> Result<SkeletalMesh, ActorXError> {
         materials,
         point_count: points.len(),
         ignored_chunks,
+        uv1: Vec::new(), // Lane V1-WEAPMAT hook
     })
 }
 

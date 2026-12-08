@@ -67,6 +67,10 @@ pub fn mesh_from_lod(skeleton: &[RefBone], geometry: &LodGeometry, materials: us
         .collect();
     let mut mesh = SkeletalMesh::new(bones, vertices, geometry.indices.clone(), sections, vec![String::new(); materials]);
     mesh.point_count = points.len();
+    // Lane V1-WEAPMAT hook: UV set 1, kept only when it covers every vertex.
+    if geometry.uv1.len() == mesh.vertices.len() {
+        mesh.uv1 = geometry.uv1.clone();
+    }
     Ok(mesh)
 }
 

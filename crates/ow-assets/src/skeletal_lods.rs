@@ -474,6 +474,10 @@ pub struct LodGeometry {
     /// Three vertex indices per triangle, every one checked to name a vertex of its section's chunk.
     pub indices: Vec<u32>,
     pub vertices: Vec<LodVertex>,
+    /// Lane V1-WEAPMAT hook: UV set 1 of each vertex (bytes 32-35, two halves [`check_vertex`] found finite), when
+    /// the vertex buffer has two or more UV sets; empty otherwise. Which coordinate a material reads from it is the
+    /// material's business (the weapon paint reading names UV set 1 for its pattern and decal, UNVERIFIED).
+    pub uv1: Vec<[f32; 2]>,
 }
 
 /// A half-precision float (IEEE 754 binary16) as `f32`, by the public format: sign, 5 exponent bits (bias 15), 10
@@ -872,6 +876,11 @@ fn read_model(
             check_vertex(vertex, lod, map, uv_sets, prefix)?;
             if let Some(g) = keep.as_deref_mut() {
                 g.vertices.push(keep_vertex(vertex, bone_map));
+                // Lane V1-WEAPMAT hook: UV set 1, read exactly as set 0 (checked finite by `check_vertex`).
+                if uv_sets >= 2 {
+                    let h = |at: usize| half_to_f32(u16::from_le_bytes([vertex[at], vertex[at + 1]]));
+                    g.uv1.push([h(VERTEX_BASE_BYTES + 4), h(VERTEX_BASE_BYTES + 6)]);
+                }
             }
         }
     }

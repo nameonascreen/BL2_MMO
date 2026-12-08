@@ -202,6 +202,16 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
 }
 "#;
 
+/// Lane V1-WEAPMAT hook: the skin shader's whole source for `format` targets (the colour prelude, [`SHADER`] and the
+/// lighting modules it calls), so `crate::weapon::material` can add its gun entry points to the same module.
+pub(crate) fn skin_shader_source(format: wgpu::TextureFormat) -> String {
+    format!("{}\n{SHADER}{}", crate::colour::shader_prelude(format), crate::material::specular::SHADER)
+        + crate::fog::SHADER // Lane V3-FOG hook
+        + crate::lighting::dynamic::SHADER // Lane V3-DYNLIGHTS hook
+        + crate::lighting::environment::SHADER // Lane V3-LIGHTENV hook
+        + crate::lighting::shadows::SHADER // Lane V3-SHADOWS hook
+}
+
 /// Lane V3-SHADOWS hook: the skin's globals group: the uniform, the shadow map and its sampler.
 fn skin_globals_group(
     device: &wgpu::Device,
@@ -420,11 +430,7 @@ impl SkinnedMesh {
         });
         // Lane V2-PAWNS: the colour prelude, so the output is encoded as the scene shader encodes it.
         // Lane V1-SPEC hook: the specular term after the shader.
-        let source = format!("{}\n{SHADER}{}", crate::colour::shader_prelude(format), crate::material::specular::SHADER)
-            + crate::fog::SHADER // Lane V3-FOG hook
-            + crate::lighting::dynamic::SHADER // Lane V3-DYNLIGHTS hook
-            + crate::lighting::environment::SHADER // Lane V3-LIGHTENV hook
-            + crate::lighting::shadows::SHADER; // Lane V3-SHADOWS hook
+        let source = skin_shader_source(format); // Lane V1-WEAPMAT hook: the composition moved to a function
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("skin shader"),
             source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -891,6 +897,13 @@ impl SkinnedMesh {
     /// Lane V3-SHADOWS hook: the skinned vertex buffer, the index buffer and the index count, for the shadow casters.
     pub fn shadow_buffers(&self) -> (&wgpu::Buffer, &wgpu::Buffer, u32) {
         (&self.out, &self.indices, self.index_count)
+    }
+
+    /// Lane V1-WEAPMAT hook: what another pipeline needs to draw this mesh's skinned vertices with the same globals
+    /// (`crate::weapon::material`): the globals layout and group, the skinned vertex buffer, the UV buffer and the
+    /// index buffer with its count.
+    pub(crate) fn draw_parts(&self) -> (&wgpu::BindGroupLayout, &wgpu::BindGroup, &wgpu::Buffer, &wgpu::Buffer, &wgpu::Buffer, u32) {
+        (&self.globals_layout, &self.globals_group, &self.out, &self.uvs, &self.indices, self.index_count)
     }
 
     /// Draws the skinned vertices into a pass the caller owns, which must have this mesh's target format and a

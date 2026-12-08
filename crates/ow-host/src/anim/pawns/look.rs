@@ -70,7 +70,8 @@ impl TextureCache {
         self.by_path.values().filter(|v| v.is_some()).count()
     }
 
-    fn fetch(
+    /// Lane V1-WEAPMAT hook: `pub(crate)`, so the gun's paint textures share the view model's cache.
+    pub(crate) fn fetch(
         &mut self,
         path: &str,
         decode: &mut dyn FnMut(&str) -> Result<ow_assets::texture::TextureAsset, String>,
