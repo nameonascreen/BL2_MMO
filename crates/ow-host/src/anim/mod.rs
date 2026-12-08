@@ -12,6 +12,7 @@
 //! - [`pawns`]: third-person skinned pawns (a bullymong, Maya's body, the world's placed pawns) as world objects in
 //!   the scene pass (H-PAWNS), their meshes and diffuse materials read from the packages (V2-PAWNS).
 //! - [`package_clips`]: a pawn's clips read from the packages' `AnimSet`s (lane V2-ANIMSEQ), a `.psa` export winning.
+//! - [`materials`]: character materials on pawns and the arms: normal maps, colour zones, status overrides (V1-CHARMAT).
 //! - [`report`]: the installed-game check (counts, bind pose, clips) over UModel exports under `local/`.
 //!
 //! **Frames.** The data is already in the game's frame when it arrives (`ow_assets::actorx` undoes the export's
@@ -25,6 +26,7 @@
 
 pub mod arms;
 pub mod gpu;
+pub mod materials; // lane V1-CHARMAT
 pub mod math;
 pub mod package_clips; // lane V2-ANIMSEQ
 pub mod pawns;

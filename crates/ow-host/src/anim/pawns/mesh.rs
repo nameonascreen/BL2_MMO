@@ -36,6 +36,8 @@ pub struct PackageMesh {
     pub mesh: SkeletalMesh,
     pub materials: Vec<Option<ObjRef>>,
     pub unresolved: Vec<String>,
+    /// Lane V1-CHARMAT hook: each vertex's packed bytes 0-7 (the fitted tangent basis), in the mesh's vertex order.
+    pub packed: Vec<[u8; 8]>,
 }
 
 /// Builds the host's mesh from a read's skeleton and LOD 0 geometry (module documentation). Material names are left
@@ -103,5 +105,6 @@ pub fn read_package_mesh(
         };
         materials.push(overrides.get(slot).copied().flatten().or(own));
     }
-    Ok(PackageMesh { mesh: built, materials, unresolved })
+    let packed = geometry.vertices.iter().map(|v| v.packed).collect(); // Lane V1-CHARMAT hook
+    Ok(PackageMesh { mesh: built, materials, unresolved, packed })
 }

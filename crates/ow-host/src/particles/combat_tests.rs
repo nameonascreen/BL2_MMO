@@ -60,7 +60,7 @@ fn table() -> CombatDefs {
     let mut status = BTreeMap::new();
     status.insert(
         Element::Fire,
-        StatusRead { definition: "Test.Status_Fire".into(), coordinated: vec!["Test.Coord".into()], particles: vec![], material_parameters: 2 },
+        StatusRead { definition: "Test.Status_Fire".into(), coordinated: vec!["Test.Coord".into()], particles: vec![], material_parameters: 2, ..Default::default() },
     );
     CombatDefs {
         weapon: Some("Test.WeaponType".into()),

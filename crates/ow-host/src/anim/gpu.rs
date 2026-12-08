@@ -45,8 +45,9 @@ pub const MAX_BONES: usize = 256;
 pub const WORKGROUP: u32 = 64;
 /// The arms' flat colour, linear RGB (a host choice: a neutral skin tone).
 pub const SKIN_COLOR: [f32; 3] = [0.55, 0.42, 0.36];
-/// Bytes of one skinned vertex in the output buffer: position (vec4) and normal (vec4).
-pub const OUT_VERTEX_BYTES: u64 = 32;
+/// Bytes of one skinned vertex in the output buffer: position (vec4) and normal (vec4). Lane V1-CHARMAT hook: then
+/// the skinned tangent (vec4: TangentX, w its sign; `crate::anim::materials`).
+pub const OUT_VERTEX_BYTES: u64 = 48;
 /// Bytes of the compute uniform: the placement (mat4) and the vertex count (vec4<u32>).
 const PARAMS_BYTES: u64 = 80;
 /// Bytes of the draw uniform: view-projection, sun direction, sun, sky upper, sky lower, exposure, colour.
@@ -54,12 +55,16 @@ const PARAMS_BYTES: u64 = 80;
 /// Lane V3-FOG hook: then the fog (`crate::fog::FOG_BYTES`), last.
 /// Lane V3-DYNLIGHTS hook: then the run-time lights (`crate::lighting::dynamic::DYNAMIC_BYTES`), after the fog.
 /// Lane V3-LIGHTENV hook: then the pawn's light environment (`crate::lighting::environment::ENV_BYTES`); Lane
-/// V3-SHADOWS hook: then the dynamic shadow (`crate::lighting::shadows::SHADOW_BYTES`), last.
+/// V3-SHADOWS hook: then the dynamic shadow (`crate::lighting::shadows::SHADOW_BYTES`). Lane V1-CHARMAT hook: then
+/// the status-effect override (`crate::anim::materials::STATUS_BYTES`), last.
 const GLOBALS_BYTES: u64 = 176
     + crate::fog::FOG_BYTES as u64
     + crate::lighting::dynamic::DYNAMIC_BYTES as u64
     + crate::lighting::environment::ENV_BYTES as u64
-    + crate::lighting::shadows::SHADOW_BYTES as u64;
+    + crate::lighting::shadows::SHADOW_BYTES as u64
+    + crate::anim::materials::STATUS_BYTES as u64;
+/// Lane V1-CHARMAT hook: bytes of the section uniform: tint, flags, specular, then the character block.
+const SECTION_BYTES: usize = 48 + 4 * crate::anim::materials::CHAR_FLOATS;
 
 const SHADER: &str = r#"
 struct Params {
@@ -72,6 +77,8 @@ struct Params {
 @group(0) @binding(2) var<storage, read> palette: array<mat4x4<f32>>;
 @group(0) @binding(3) var<storage, read_write> dst: array<vec4<f32>>;
 @group(0) @binding(4) var<uniform> params: Params;
+// Lane V1-CHARMAT hook: each vertex's packed tangent (xyz TangentX, w its sign; zero where none).
+@group(0) @binding(5) var<storage, read> tangents: array<vec4<f32>>;
 
 // Each source vertex is three vec4s: (position, 1), (normal, 0), (weights). Its four bone indices are one vec4<u32>.
 @compute @workgroup_size(64)
@@ -86,16 +93,21 @@ fn cs_main(@builtin(global_invocation_id) id: vec3<u32>) {
     let b = bones[i];
     var sp = vec4<f32>(0.0);
     var sn = vec4<f32>(0.0);
+    let t = tangents[i]; // Lane V1-CHARMAT hook
+    var st = vec4<f32>(0.0);
     for (var k = 0u; k < 4u; k = k + 1u) {
         if (w[k] != 0.0) {
             let m = palette[b[k]];
             sp = sp + w[k] * (m * p);
             sn = sn + w[k] * (m * n);
+            st = st + w[k] * (m * vec4<f32>(t.xyz, 0.0)); // Lane V1-CHARMAT hook
         }
     }
     // Skinned in model space; then placed (module notes).
-    dst[2u * i] = params.place * vec4<f32>(sp.xyz, 1.0);
-    dst[2u * i + 1u] = params.place * vec4<f32>(sn.xyz, 0.0);
+    dst[3u * i] = params.place * vec4<f32>(sp.xyz, 1.0);
+    dst[3u * i + 1u] = params.place * vec4<f32>(sn.xyz, 0.0);
+    // Lane V1-CHARMAT hook: the tangent, skinned as the normal is; w keeps the binormal's sign.
+    dst[3u * i + 2u] = vec4<f32>((params.place * vec4<f32>(st.xyz, 0.0)).xyz, t.w);
 }
 
 struct Globals {
@@ -120,6 +132,9 @@ struct Globals {
     shadow_params: vec4<f32>,
     shadow_mod: vec4<f32>,
     shadow_extra: vec4<f32>,
+    // Lane V1-CHARMAT hook (last): the status-effect override (crate::anim::materials::StatusLook).
+    status_tint: vec4<f32>,
+    status_glow: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -130,6 +145,9 @@ struct Globals {
 @group(1) @binding(2) var<uniform> section: Section;
 // Lane V1-SPEC hook: the section's specular texture (white without one).
 @group(1) @binding(3) var section_spec: texture_2d<f32>;
+// Lane V1-CHARMAT hook: the section's normal map and colour-zone mask (white placeholders without).
+@group(1) @binding(4) var section_normal: texture_2d<f32>;
+@group(1) @binding(5) var section_mask: texture_2d<f32>;
 
 struct Section {
     tint: vec4<f32>,
@@ -137,6 +155,14 @@ struct Section {
     flags: vec4<f32>,
     // Lane V1-SPEC hook: rgb the specular colour, w the power (crate::material::specular).
     spec: vec4<f32>,
+    // Lane V1-CHARMAT hook (crate::anim::materials::CharSection::floats): x the normal map's form; zone mode,
+    // highlight and shadow scales, emissive scale; x the mask layout (MaskLayout); p_ColorD; zones A, B, C x shadow,
+    // midtone, hilight.
+    char_normal: vec4<f32>,
+    char_zone: vec4<f32>,
+    char_mask: vec4<f32>,
+    char_colour_d: vec4<f32>,
+    char_zones: array<vec4<f32>, 9>,
 };
 
 struct VertexOut {
@@ -145,22 +171,59 @@ struct VertexOut {
     @location(1) uv: vec2<f32>,
     // Lane V1-SPEC hook: the world position.
     @location(2) world: vec3<f32>,
+    // Lane V1-CHARMAT hook: the skinned tangent.
+    @location(3) tangent: vec4<f32>,
 };
 
 @vertex
-fn vs_main(@location(0) position: vec4<f32>, @location(1) normal: vec4<f32>, @location(2) uv: vec2<f32>) -> VertexOut {
+fn vs_main(@location(0) position: vec4<f32>, @location(1) normal: vec4<f32>, @location(2) uv: vec2<f32>,
+    @location(3) tangent: vec4<f32>) -> VertexOut {
     var out: VertexOut;
     out.clip = globals.view_proj * vec4<f32>(position.xyz, 1.0);
     out.normal = normal.xyz;
     out.uv = uv;
     out.world = position.xyz; // Lane V1-SPEC hook
+    out.tangent = tangent; // Lane V1-CHARMAT hook
     return out;
+}
+
+// Lane V1-CHARMAT: the colour-zone multiplier (rgb) and emissive amount (a) at `uv` (crate::anim::materials,
+// rule 2; the earlier host's model, UNVERIFIED).
+fn char_zone_colour(uv: vec2<f32>) -> vec4<f32> {
+    // char_mask.x: 0 the whole mask is the zone mask; 1 split (light/dark left half, zones right half); 2 the zones
+    // from the right half alone.
+    let split = section.char_mask.x > 0.5 && section.char_mask.x < 1.5;
+    var zuv = uv;
+    if (section.char_mask.x > 0.5) {
+        zuv = vec2<f32>(uv.x * 0.5 + 0.5, uv.y);
+    }
+    let ld_raw = textureSample(section_mask, section_sampler, vec2<f32>(uv.x * 0.5, uv.y));
+    let zm = textureSample(section_mask, section_sampler, zuv);
+    if (section.char_zone.x < 0.5) {
+        return vec4<f32>(1.0, 1.0, 1.0, 0.0);
+    }
+    var ld = vec4<f32>(0.0);
+    if (split) {
+        ld = ld_raw;
+    }
+    let hl = clamp(ld.r * section.char_zone.y, 0.0, 1.0);
+    let sh = clamp(ld.g * section.char_zone.z, 0.0, 1.0);
+    var c = section.char_colour_d.rgb;
+    var mask = array<f32, 3>(zm.r, zm.g, zm.b);
+    for (var z = 0u; z < 3u; z = z + 1u) {
+        let zone = mix(mix(section.char_zones[3u * z + 1u].rgb, section.char_zones[3u * z + 2u].rgb, hl),
+            section.char_zones[3u * z].rgb, sh);
+        c = mix(c, zone, mask[z]);
+    }
+    return vec4<f32>(c, ld.b * section.char_zone.w);
 }
 
 @fragment
 fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
     var texel = textureSample(section_texture, section_sampler, in.uv);
     let spec_texel = textureSample(section_spec, section_sampler, in.uv); // Lane V1-SPEC hook
+    let normal_texel = textureSample(section_normal, section_sampler, in.uv); // Lane V1-CHARMAT hook
+    let zone = char_zone_colour(in.uv); // Lane V1-CHARMAT hook
     if (section.flags.x == 0.0) {
         texel = vec4<f32>(1.0);
     }
@@ -177,6 +240,10 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     var sun = vec3<f32>(0.0, 0.0, 0.0);
     if (len > 0.0) {
         unit = n / len;
+        // Lane V1-CHARMAT hook: the normal map, through the skinned packed tangent (binormal N x T x sign).
+        let t = in.tangent.xyz;
+        let has_t = select(0.0, 1.0, length(t) > 0.5);
+        unit = perturb_normal(unit, vec4<f32>(t, has_t), cross(unit, t) * in.tangent.w, normal_texel, section.char_normal.x);
         sun = globals.sun.rgb * max(dot(unit, normalize(globals.sun_dir.xyz)), 0.0);
     }
     let sky = mix(globals.sky_lower.rgb, globals.sky_upper.rgb, unit.z * 0.5 + 0.5);
@@ -197,7 +264,12 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     }
     specular = specular + rt_light.specular * globals.params.x; // Lane V3-DYNLIGHTS hook
     // Lane V3-FOG hook: the scene's fog term, opaque (crate::fog).
-    let lit = (globals.color.rgb * section.tint.rgb * texel.rgb * light + specular) * shadow_factor; // Lane V3-SHADOWS hook
+    // Lane V1-CHARMAT hook: the zone colour and the status tint multiply the diffuse; the zone's emissive amount and
+    // the status glow are added (times the exposure, as the lit terms).
+    let base = globals.color.rgb * section.tint.rgb * texel.rgb * zone.rgb
+        * mix(vec3<f32>(1.0), globals.status_tint.rgb, globals.status_tint.w);
+    let glow = (base * zone.a + globals.status_glow.rgb) * globals.params.x;
+    let lit = (base * light + specular) * shadow_factor + glow; // Lane V3-SHADOWS hook
     return colour_output(vec4<f32>(fog_apply(lit, in.world, 0.0), 1.0));
 }
 "#;
@@ -233,6 +305,30 @@ pub struct SectionLook<'a> {
     /// white) (`crate::material::specular`).
     pub specular: [f32; 4],
     pub specular_texture: Option<&'a wgpu::TextureView>,
+    /// Lane V1-CHARMAT hook: the character block (normal map, colour zones) and its textures (`None`: none).
+    pub character: Option<CharLook<'a>>,
+}
+
+/// Lane V1-CHARMAT hook: a section's character look (`crate::anim::materials::CharSection::floats` and the uploaded
+/// normal map and mask).
+pub struct CharLook<'a> {
+    pub floats: [f32; crate::anim::materials::CHAR_FLOATS],
+    pub normal: Option<&'a wgpu::TextureView>,
+    pub mask: Option<&'a wgpu::TextureView>,
+}
+
+/// Lane V1-CHARMAT hook: a fragment texture entry of the section layout.
+fn char_texture_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
 }
 
 /// One section's draw: its index range and its bind group (texture, sampler, tint).
@@ -307,6 +403,9 @@ pub struct SkinnedMesh {
     indices: wgpu::Buffer,
     /// Kept with the mesh; the compute bind group reads it.
     params: wgpu::Buffer,
+    /// Lane V1-CHARMAT hook: the packed tangents the compute pass skins, and the status-effect override drawn.
+    tangents: wgpu::Buffer,
+    status: crate::anim::materials::StatusLook,
     compute: wgpu::ComputePipeline,
     compute_group: wgpu::BindGroup,
     draw: wgpu::RenderPipeline,
@@ -412,6 +511,13 @@ impl SkinnedMesh {
                 .collect::<Vec<u8>>(),
             usage: wgpu::BufferUsages::INDEX,
         });
+        // Lane V1-CHARMAT hook: the packed tangents (zero, no normal mapping, until `SkinnedMesh::set_tangents`).
+        let tangents = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("skin tangents"),
+            size: u64::from(vertex_count) * 16,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let params = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("skin params"),
             size: PARAMS_BYTES,
@@ -424,7 +530,8 @@ impl SkinnedMesh {
             + crate::fog::SHADER // Lane V3-FOG hook
             + crate::lighting::dynamic::SHADER // Lane V3-DYNLIGHTS hook
             + crate::lighting::environment::SHADER // Lane V3-LIGHTENV hook
-            + crate::lighting::shadows::SHADER; // Lane V3-SHADOWS hook
+            + crate::lighting::shadows::SHADER // Lane V3-SHADOWS hook
+            + crate::material::normal::SHADER; // Lane V1-CHARMAT hook: perturb_normal
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("skin shader"),
             source: wgpu::ShaderSource::Wgsl(source.into()),
@@ -446,6 +553,7 @@ impl SkinnedMesh {
                 storage(1, true),
                 storage(2, true),
                 storage(3, false),
+                storage(5, true), // Lane V1-CHARMAT hook: the tangents
                 wgpu::BindGroupLayoutEntry {
                     binding: 4,
                     visibility: wgpu::ShaderStages::COMPUTE,
@@ -482,6 +590,8 @@ impl SkinnedMesh {
                     binding: 4,
                     resource: params.as_entire_binding(),
                 },
+                // Lane V1-CHARMAT hook.
+                wgpu::BindGroupEntry { binding: 5, resource: tangents.as_entire_binding() },
             ],
         });
         let compute_pipeline_layout =
@@ -567,6 +677,9 @@ impl SkinnedMesh {
                     },
                     count: None,
                 },
+                // Lane V1-CHARMAT hook: the normal map and the colour-zone mask.
+                char_texture_entry(4),
+                char_texture_entry(5),
             ],
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -613,7 +726,8 @@ impl SkinnedMesh {
                     Some(wgpu::VertexBufferLayout {
                         array_stride: OUT_VERTEX_BYTES,
                         step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4],
+                        // Lane V1-CHARMAT hook: the skinned tangent at location 3.
+                        attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 3 => Float32x4],
                     }),
                     Some(wgpu::VertexBufferLayout {
                         array_stride: 8,
@@ -657,6 +771,8 @@ impl SkinnedMesh {
             out,
             indices,
             params,
+            tangents, // Lane V1-CHARMAT hook
+            status: crate::anim::materials::StatusLook::default(), // Lane V1-CHARMAT hook
             compute,
             compute_group,
             draw,
@@ -674,7 +790,7 @@ impl SkinnedMesh {
         };
         mesh.set_sections(
             device,
-            &[SectionLook { first_index: 0, index_count, texture: None, tint: [1.0; 3], clip: 0.0, specular: [0.0; 4], specular_texture: None }],
+            &[SectionLook { first_index: 0, index_count, texture: None, tint: [1.0; 3], clip: 0.0, specular: [0.0; 4], specular_texture: None, character: None }],
         )?;
         Ok(mesh)
     }
@@ -687,9 +803,10 @@ impl SkinnedMesh {
             if end.is_none_or(|e| e > self.index_count) {
                 return Err(format!("a section of {} indices from {} is past the mesh", look.index_count, look.first_index));
             }
-            let tint = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("skin section tint"),
-                contents: &floats(&[
+            // Lane V1-CHARMAT hook: the character block after the specular (generic where none).
+            let generic = crate::anim::materials::CharSection::default().floats();
+            let char_floats = look.character.as_ref().map_or(generic, |c| c.floats);
+            let mut values: Vec<f32> = vec![
                     look.tint[0],
                     look.tint[1],
                     look.tint[2],
@@ -703,7 +820,12 @@ impl SkinnedMesh {
                     look.specular[1],
                     look.specular[2],
                     look.specular[3],
-                ]),
+                ];
+            values.extend_from_slice(&char_floats);
+            debug_assert_eq!(values.len() * 4, SECTION_BYTES);
+            let tint = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("skin section tint"),
+                contents: &floats(&values),
                 usage: wgpu::BufferUsages::UNIFORM,
             });
             let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -720,6 +842,19 @@ impl SkinnedMesh {
                     wgpu::BindGroupEntry {
                         binding: 3,
                         resource: wgpu::BindingResource::TextureView(look.specular_texture.unwrap_or(&self.white)),
+                    },
+                    // Lane V1-CHARMAT hook.
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(
+                            look.character.as_ref().and_then(|c| c.normal).unwrap_or(&self.white),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::TextureView(
+                            look.character.as_ref().and_then(|c| c.mask).unwrap_or(&self.white),
+                        ),
                     },
                 ],
             });
@@ -878,7 +1013,24 @@ impl SkinnedMesh {
         // Lane V3-SHADOWS hook: the frame's shadow only where a scene's map is bound (the placeholder draws none).
         let none = crate::lighting::shadows::ShadowFrame::default();
         globals.extend(if self.shadow_map { &lighting.shadow } else { &none }.bytes());
+        globals.extend(self.status.bytes()); // Lane V1-CHARMAT hook
         queue.write_buffer(&self.globals, 0, &globals);
+    }
+
+    /// Lane V1-CHARMAT hook: each vertex's packed tangent (`crate::anim::materials::tangents_of`). Refuses a list of
+    /// another length.
+    pub fn set_tangents(&self, queue: &wgpu::Queue, tangents: &[[f32; 4]]) -> Result<(), String> {
+        if tangents.len() != self.vertex_count as usize {
+            return Err(format!("{} tangents for {} vertices", tangents.len(), self.vertex_count));
+        }
+        let flat: Vec<f32> = tangents.iter().flatten().copied().collect();
+        queue.write_buffer(&self.tangents, 0, &floats(&flat));
+        Ok(())
+    }
+
+    /// Lane V1-CHARMAT hook: the status-effect override drawn from the next [`SkinnedMesh::set_view_env`].
+    pub fn set_status(&mut self, status: crate::anim::materials::StatusLook) {
+        self.status = status;
     }
 
     /// Lane V3-SHADOWS hook: binds the scene's dynamic shadow map (`crate::lighting::shadows::Shadows`) for the
@@ -954,7 +1106,7 @@ impl SkinnedMesh {
         }
         let data = slice.get_mapped_range().map_err(|e| e.to_string())?;
         let out = data
-            .chunks_exact(32)
+            .chunks_exact(OUT_VERTEX_BYTES as usize) // Lane V1-CHARMAT hook: the vertex grew a tangent
             .map(|v| {
                 let f = |k: usize| f32::from_le_bytes([v[k], v[k + 1], v[k + 2], v[k + 3]]);
                 [f(0), f(4), f(8)]

@@ -565,6 +565,12 @@ pub struct Piece {
     pub normals: Vec<[f32; 3]>,
     pub sections: Vec<SectionChoice>,
     pub sockets: Vec<SocketDef>,
+    /// Lane V1-CHARMAT hook: each vertex's packed tangent (`crate::anim::materials::tangents_of`; empty: none) and
+    /// the fit's check.
+    pub tangents: Vec<[f32; 4]>,
+    pub tangent_check: crate::anim::materials::TangentCheck,
+    /// Lane V1-CHARMAT hook: each section's material path (for the census).
+    pub section_materials: Vec<Option<String>>,
 }
 
 /// The muzzle's pose for the combat effects: the screen-matched point and the socket's own X axis there (world),
@@ -617,6 +623,8 @@ pub struct ViewModel {
     pub view_points: [Option<[f32; 3]>; 3],
     /// [`FOV_OVERRIDE`]'s value when set and valid.
     pub fov_override: Option<f32>,
+    /// Lane V1-CHARMAT hook: the character material census of the arms and the gun (`crate::anim::materials`).
+    pub charmat: Vec<String>,
 }
 
 /// The section list of `mesh`'s own sections with `materials` (paths).
@@ -661,6 +669,7 @@ impl ViewModel {
             notes.extend(r.notes);
             s
         };
+        let arms_packed = arms_read.packed.clone(); // Lane V1-CHARMAT hook
         let arms_materials: Vec<Option<String>> =
             arms_read.materials.iter().map(|m| m.and_then(|o| scene.add_material(defs_store, space, o).ok())).collect();
         let arms = crate::anim::arms::from_parts(defs_store, space, arms_read.mesh.clone(), clips)?;
@@ -697,9 +706,10 @@ impl ViewModel {
                     let skeleton = Skeleton::new(&read.mesh).map_err(|e| e.to_string())?;
                     gun_hidden = defs.hidden_bones.iter().filter_map(|b| read.mesh.bone_index(b)).collect();
                     let normals = bind_normals(&read.mesh);
+                    let (tangents, tangent_check) = crate::anim::materials::tangents_of(&read.packed, &normals); // Lane V1-CHARMAT hook
                     gun_skeleton = Some(skeleton);
                     // Sections are chosen below with the arms', once the library is read.
-                    gun = Some((Piece { label: "gun", mesh: read.mesh, normals, sections: Vec::new(), sockets }, sections));
+                    gun = Some((Piece { label: "gun", mesh: read.mesh, normals, sections: Vec::new(), sockets, tangents, tangent_check, section_materials: Vec::new() }, sections));
                     notes.extend(read.unresolved.into_iter().map(|u| format!("gun {u}")));
                 }
                 Err(e) => notes.push(format!("the gun mesh {}: {e}", defs.gestalt_mesh_path)),
@@ -715,11 +725,36 @@ impl ViewModel {
         let arms_sections = look::choose(&arms_list, scene, &library, flat, &mut textures, &mut decode);
         let gun = gun.map(|(mut piece, list)| {
             piece.sections = look::choose(&list, scene, &library, [0.5; 3], &mut textures, &mut decode);
+            piece.section_materials = list.iter().map(|(m, _, _)| m.clone()).collect(); // Lane V1-CHARMAT hook
             piece
         });
         let mut defs = defs;
         defs.notes.extend(notes);
+        // Lane V1-CHARMAT hook: the character material census of the arms and the gun.
+        let charmat = {
+            let mut entries: Vec<crate::anim::materials::CensusSection<'_>> = Vec::new();
+            let arms_paths: Vec<Option<String>> = arms_list.iter().map(|(m, _, _)| m.clone()).collect();
+            for (m, c) in arms_paths.iter().zip(&arms_sections) {
+                entries.push(crate::anim::materials::CensusSection { owner: "arms", material: m.as_deref(), look: c });
+            }
+            if let Some(g) = &gun {
+                for (m, c) in g.section_materials.iter().zip(&g.sections) {
+                    entries.push(crate::anim::materials::CensusSection { owner: "gun", material: m.as_deref(), look: c });
+                }
+            }
+            crate::anim::materials::census_lines(&entries, &library)
+        };
+        // Lane V1-CHARMAT hook: the arms' packed tangents, when the arms keep the package mesh's vertex order (counts
+        // equal); else none.
+        let (arms_tangents, arms_check) = if arms_packed.len() == arms.mesh.vertices.len() {
+            crate::anim::materials::tangents_of(&arms_packed, &arms.normals)
+        } else {
+            (Vec::new(), Default::default())
+        };
         let arms_piece = Piece {
+            tangents: arms_tangents,
+            tangent_check: arms_check,
+            section_materials: arms_list.iter().map(|(m, _, _)| m.clone()).collect(), // Lane V1-CHARMAT hook
             label: "arms",
             mesh: arms.mesh.clone(),
             normals: arms.normals.clone(),
@@ -750,6 +785,7 @@ impl ViewModel {
             muzzle_frames: 0,
             last: None,
             view_points: [None; 3],
+            charmat, // Lane V1-CHARMAT hook
             fov_override: std::env::var(FOV_OVERRIDE).ok().and_then(|v| v.parse::<f32>().ok()).filter(|f| *f > 0.0 && *f < 179.0),
         })
     }
@@ -761,19 +797,24 @@ impl ViewModel {
             .textures
             .decoded
             .iter()
-            .map(|t| {
+            .enumerate()
+            .map(|(index, t)| {
                 let chain = crate::render::mip_chain(t, max);
                 if chain.is_empty() {
                     return None;
                 }
                 let levels: Vec<(u32, u32, &[u8])> =
                     chain.iter().map(|&i| (t.mips[i].width, t.mips[i].height, t.mips[i].rgba.as_slice())).collect();
-                let srgb = crate::colour::space_of(t).is_srgb();
+                // Lane V1-CHARMAT hook: normal maps upload linear.
+                let srgb = crate::colour::space_of(t).is_srgb() && !self.textures.force_linear.contains(&index);
                 Some(crate::render::upload_rgba(device, queue, &levels, srgb).create_view(&Default::default()))
             })
             .collect();
         let upload = |piece: &Piece, flat: [f32; 3]| -> Result<SkinnedMesh, String> {
             let mut gpu = SkinnedMesh::new(device, format, &piece.mesh, &piece.normals)?;
+            if !piece.tangents.is_empty() {
+                gpu.set_tangents(queue, &piece.tangents)?; // Lane V1-CHARMAT hook
+            }
             gpu.set_color([1.0; 3]);
             let looks: Vec<SectionLook<'_>> = piece
                 .sections
@@ -790,6 +831,7 @@ impl ViewModel {
                     clip: c.clip,
                     specular: c.specular,
                     specular_texture: c.specular_texture.and_then(|i| views.get(i)).and_then(Option::as_ref),
+                    character: Some(crate::anim::materials::char_look(&c.character, &views)), // Lane V1-CHARMAT hook
                 })
                 .collect();
             if looks.is_empty() {
@@ -1081,6 +1123,12 @@ impl ViewModel {
         );
         for n in d.notes.iter().take(12) {
             lines.push(format!("view model note: {n}"));
+        }
+        // Lane V1-CHARMAT hook: the character materials and the packed tangents' check.
+        lines.extend(self.charmat.iter().cloned());
+        lines.push(format!("charmat tangents arms: {}", self.arms_piece.tangent_check.line()));
+        if let Some(g) = &self.gun {
+            lines.push(format!("charmat tangents gun: {}", g.tangent_check.line()));
         }
         lines
     }

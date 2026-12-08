@@ -10,7 +10,7 @@
 //! a tint when the library gives one; else the pawn's flat colour (counted as untextured, with the reason). A masked
 //! material keeps its opacity-mask clip. A blended material (translucent, additive, modulate) is not drawn: the pawn
 //! pass is opaque, and drawing it opaque would hide what is behind it (counted). Character colour parameters (skin and
-//! gear tints) are lane V1-CHARMAT's and are not applied here.
+//! gear tints) are lane V1-CHARMAT's: its hook below fills [`SectionChoice::character`] (`crate::anim::materials`).
 
 use ow_core::DetMap;
 
@@ -31,6 +31,8 @@ pub struct SectionChoice {
     /// Lane V1-SPEC hook: the specular colour and power, and its texture's index into the layer's decoded textures.
     pub specular: [f32; 4],
     pub specular_texture: Option<usize>,
+    /// Lane V1-CHARMAT hook: the normal map and colour zones (`crate::anim::materials::choose`).
+    pub character: crate::anim::materials::CharSection,
 }
 
 /// Why a section looks as it does (the report counts these).
@@ -62,6 +64,8 @@ pub struct TextureCache {
     pub decoded: Vec<ow_assets::texture::TextureAsset>,
     by_path: DetMap<String, Option<usize>>,
     pub failed: usize,
+    /// Lane V1-CHARMAT hook: decoded indices uploaded linear whatever their tags say (normal maps, V1-NORMAL's rule).
+    pub force_linear: std::collections::BTreeSet<usize>,
 }
 
 impl TextureCache {
@@ -70,7 +74,8 @@ impl TextureCache {
         self.by_path.values().filter(|v| v.is_some()).count()
     }
 
-    fn fetch(
+    /// The decoded index of `path` (decoded once; `None` when it does not decode). Lane V1-CHARMAT hook: crate-visible.
+    pub(crate) fn fetch(
         &mut self,
         path: &str,
         decode: &mut dyn FnMut(&str) -> Result<ow_assets::texture::TextureAsset, String>,
@@ -114,6 +119,7 @@ pub fn choose(
                 outcome: Outcome::Untextured(String::new()),
                 specular: [0.0; 4],
                 specular_texture: None,
+                character: Default::default(),
             };
             let Some(path) = material else {
                 c.outcome = Outcome::Untextured("no material".into());
@@ -138,6 +144,8 @@ pub fn choose(
                 c.specular = [s.colour[0], s.colour[1], s.colour[2], s.power];
                 c.specular_texture = crate::material::specular::pick(s, &mut |p| cache.fetch(p, decode));
             }
+            // Lane V1-CHARMAT hook: the normal map and colour zones (crate::anim::materials).
+            c.character = crate::anim::materials::choose(path, &slot, scene, library, cache, decode);
             if let Some(constant) = slot.constant {
                 c.tint = constant;
                 c.outcome = Outcome::Constant;
