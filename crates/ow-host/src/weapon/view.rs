@@ -1225,6 +1225,41 @@ impl ViewModel {
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
+            format!("view model hands tree structure (BL2_MMO fork diagnosis): {}", {
+                let t = &self.arms.tree;
+                fn walk(t: &crate::anim::tree::TreeDef, id: crate::anim::tree::NodeId, depth: usize, out: &mut String) {
+                    let Some(n) = t.nodes.get(&id) else { return };
+                    if depth > 14 {
+                        return;
+                    }
+                    let short = n.class.rsplit('.').next().unwrap_or("");
+                    let extra = match &n.kind {
+                        crate::anim::tree::Kind::Sequence(p) => format!(" clip={:?} add={:?}", p.clip, p.add_clip),
+                        k if k.is_not_yet() => " NOTYET".to_string(),
+                        _ => String::new(),
+                    };
+                    out.push_str(&format!(" | {}{} '{}'{}", ".".repeat(depth), short, n.name, extra));
+                    for c in &n.children {
+                        out.push_str(&format!(" | {}<{}{}>", ".".repeat(depth + 1), c.name, if c.additive { " additive" } else { "" }));
+                        if let Some(id) = c.node {
+                            walk(t, id, depth + 2, out);
+                        }
+                    }
+                }
+                let mut out = String::new();
+                walk(t, t.root, 0, &mut out);
+                out
+            }),
+            format!(
+                "view model hands tree skeletal controls (not applied; BL2_MMO fork diagnosis): {}",
+                self.arms
+                    .tree
+                    .skel_controls
+                    .iter()
+                    .map(|c| format!("{} on {} [{}]", c.class, c.bone, c.path.rsplit('.').next().unwrap_or("")))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
             format!(
                 "view model Camera bone axes in mesh space at the last frame (BL2_MMO fork diagnosis): {}",
                 self.pose.as_ref().and_then(|p| p.model.get(self.arms.camera_bone)).map_or_else(
