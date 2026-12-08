@@ -133,6 +133,8 @@ pub enum Command {
     TerrainCensus(crate::terrain::holes::CensusArgs),
     /// BL2_MMO fork, lane V5-SCREENFX: the screen overlay census (`crate::post::screen`).
     ScreenCensus(crate::post::screen::CensusArgs),
+    /// Lane V6-AUDIT hook: the walkable audit (`crate::nav::audit`).
+    WalkAudit(crate::nav::audit::AuditArgs),
 }
 
 /// `WxH` with both parts positive whole numbers.
@@ -187,6 +189,10 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
     // Hook (lane V5-SCREENFX): `--screen-census` has its own flags, parsed in `crate::post::screen`.
     if args.iter().any(|a| a == "--screen-census") {
         return crate::post::screen::parse_args(args).map(Command::ScreenCensus);
+    }
+    // Lane V6-AUDIT hook: `--walk-audit` has its own flags, parsed in `crate::nav::audit`.
+    if args.iter().any(|a| a == "--walk-audit") {
+        return crate::nav::audit::parse_args(args).map(Command::WalkAudit);
     }
     let mut game: Option<PathBuf> = None;
     let mut window = false;

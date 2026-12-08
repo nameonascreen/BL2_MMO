@@ -146,6 +146,11 @@ fn main() -> ExitCode {
             Ok(()) => ow_host::post::screen::run(&s),
             Err(code) => code,
         },
+        // Lane V6-AUDIT hook: the walkable audit.
+        Command::WalkAudit(a) => match check(&a.game) {
+            Ok(()) => ow_host::nav::audit::run(&a),
+            Err(code) => code,
+        },
         _ => ExitCode::from(2),
     }
 }

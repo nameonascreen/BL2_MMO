@@ -7,16 +7,17 @@ use ow_package::package::Package;
 use ow_package::testkit::PackageBuilder;
 
 /// A mesh to write: vertices, triangles (vertex indices), runs (radius, first triangle) and a lookup grid.
-struct Spec {
-    vertices: Vec<[f32; 3]>,
-    triangles: Vec<[u16; 3]>,
-    runs: Vec<(f32, i32)>,
-    grid: (i32, i32, [f32; 3], [f32; 3]),
+/// (Lane V6-AUDIT: `pub(super)` here and on `squares` and `map`, for the audit's island test.)
+pub(super) struct Spec {
+    pub(super) vertices: Vec<[f32; 3]>,
+    pub(super) triangles: Vec<[u16; 3]>,
+    pub(super) runs: Vec<(f32, i32)>,
+    pub(super) grid: (i32, i32, [f32; 3], [f32; 3]),
 }
 
 /// Unit squares of `size` uu at grid positions `cells` (x, y), at height `z`, each split into two triangles; vertices
 /// shared between squares so neighbours meet on shared edges.
-fn squares(
+pub(super) fn squares(
     cells: &[(i32, i32)],
     size: f32,
     z: f32,
@@ -144,7 +145,7 @@ fn package(spec: &Spec) -> Package {
     Package::from_decoded(Default::default(), "probe".into(), b.build()).unwrap()
 }
 
-fn map(spec: &Spec) -> NavMap {
+pub(super) fn map(spec: &Spec) -> NavMap {
     NavMap::new(vec![(
         "probe".into(),
         read_navmesh(&package(spec), 1).expect("the invented mesh reads"),

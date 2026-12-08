@@ -735,5 +735,8 @@ fn host_only(vm: &Vm) -> Result<(), VmError> {
     Ok(())
 }
 
+// Lane V6-AUDIT hook: the walkable audit (`ow-host --walk-audit`).
+pub mod audit;
+
 #[cfg(test)]
 mod tests;
