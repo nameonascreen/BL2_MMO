@@ -687,12 +687,25 @@ fn step(world: &mut World, frame: &mut WorldFrame, dt: f32) {
             if report_now {
                 frame.kismet.extend(world.isolation_lines());
             }
+            // Lane V7-HUD hook: play's values to the game's HUD movie (crate::hud), before the movies advance.
+            let t_hud = Instant::now();
+            let pc = world.vm.service::<ow_world::actors::Actors>().and_then(|a| a.try_borrow().ok()?.local_players().first().copied());
+            let pawn = player_pawn(&world.vm).map(|(_, p)| p);
+            let vitals = pawn.map(|p| crate::post::screen::read_vitals(&world.vm, p, None));
+            crate::hud::tick(&mut world.vm, pc, pawn, vitals.as_ref());
+            if report_now && let Some(h) = world.vm.service::<crate::hud::HudDriver>() && let Ok(h) = h.try_borrow() {
+                frame.kismet.extend(h.lines());
+            }
+            frame.timings.push(("world: hud (V7-HUD)", t_hud.elapsed()));
+            let t_movies = Instant::now();
             // The fork's UI movies: advanced on the real delta, then their report.
             if let Err(e) = movies::tick(&mut world.vm, if dt.is_finite() { f64::from(dt) } else { 0.0 }) {
                 if report_now {
                     frame.kismet.push(format!("movies tick stopped: {}", e.to_string().lines().next().unwrap_or_default()));
                 }
             }
+            frame.timings.push(("world: ui movies tick (V7-HUD timing)", t_movies.elapsed()));
+            frame.timings.push(("world: ui movies rasterise, in the tick (V7-HUD)", movies::take_raster_time()));
             if let Some(m) = world.vm.service::<movies::Movies>()
                 && let Ok(m) = m.try_borrow()
             {
@@ -1486,6 +1499,7 @@ pub fn build_installed(cooked: PathBuf, map: String, mode: ParityMode) -> Result
         let game = cooked.parent().and_then(std::path::Path::parent).map(std::path::Path::to_path_buf).unwrap_or_else(|| cooked.clone());
         movies::install(&mut world.vm, gpu, &game).map_err(|e| e.to_string())?;
         movies::register(&mut world.vm).map_err(|e| e.to_string())?;
+        crate::hud::register(&mut world.vm).map_err(|e| e.to_string())?; // Lane V7-HUD
         travel::register(&mut world.vm).map_err(|e| e.to_string())?;
         saves::register(&mut world.vm).map_err(|e| e.to_string())?;
         saves::set_game_dir(&mut world.vm, &game).map_err(|e| e.to_string())?;

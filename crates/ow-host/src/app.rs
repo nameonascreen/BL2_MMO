@@ -349,6 +349,7 @@ impl<S: Simulation> App<S> {
             Some(drawer) => gpu.render_with(&mut |device, queue, encoder, view, size| {
                 let r = drawer.encode(device, queue, encoder, view, size, dt);
                 if let Some(m) = movies {
+                    let _p = crate::profile::scope("ui movies overlay (HUD) draw"); // Lane V7-HUD
                     m.encode(encoder, view);
                 }
                 r

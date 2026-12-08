@@ -73,10 +73,9 @@ impl MovieOverlay {
             device.clone(),
             queue.clone(),
         );
-        crate::world::movies::set_window_gpu(MovieGpu {
-            descriptors: std::sync::Arc::new(descriptors),
-            output: Some(texture.clone()),
-        });
+        let gpu = MovieGpu { descriptors: std::sync::Arc::new(descriptors), output: Some(texture.clone()) };
+        crate::hud::set_window_gpu(gpu.clone()); // Lane V7-HUD: the play screenshots read the movies' texture
+        crate::world::movies::set_window_gpu(gpu);
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Linear,
