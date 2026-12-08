@@ -23,3 +23,13 @@ What changed (host tooling and one host rule, nothing of the game's):
 
 Verified: ow-host tests pass; the profiler's own tests. Not verified: anything on the user's machine yet; the next
 build carries it and the log will say where the time goes. The budget's value is a host choice.
+
+Edits: second build after the user's first profile (RX 9070 XT, Vulkan). It showed the GPU at about 2.4 ms a frame
+and the CPU's draw at about 5 ms, but every world simulation step at about 14 ms (so 2-3 steps a frame held the window
+near 19 fps), and the first world tick at about 26 s. So:
+- the world thread now times its own stages (Kismet, report text, the actors' tick, pawns, movers and emitters read
+  back, the host touch step, the frame copy) and sends them back with the frame for the profiler;
+- in the interactive window the world thread rebuilds its report text (`WorldFrame::kismet`) on the first tick and
+  every 30th, not every tick: it is only read for the run's summary, so at the end it can be up to half a second
+  behind the counts. The functional steps between the text lines (the class switch, the pause ticker, the VM log
+  tally, the UI movies tick) still run every tick. Headless runs rebuild it every tick, as before.

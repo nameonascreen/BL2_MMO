@@ -108,6 +108,17 @@ pub fn scope(name: &'static str) -> Scope {
     Scope { name, start }
 }
 
+/// Adds `took` to this frame's `name` stage (time measured elsewhere, such as the world thread's).
+pub fn add(name: &'static str, took: Duration) {
+    PROFILER.with(|p| {
+        let mut p = p.borrow_mut();
+        if p.enabled {
+            let i = stage_index(&mut p, name);
+            p.stages[i].frame += took;
+        }
+    });
+}
+
 /// Adds `n` to this frame's `name` count.
 pub fn count(name: &'static str, n: u64) {
     PROFILER.with(|p| {

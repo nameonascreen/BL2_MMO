@@ -627,6 +627,9 @@ impl Simulation for PlayWorld {
                     let _p = crate::profile::scope("sim: world tick (VM, actors)");
                     world.tick(DEFAULT_STEP_SECONDS)
                 };
+                for (name, took) in &frame.timings {
+                    crate::profile::add(name, *took); // BL2_MMO fork: the world thread's stages
+                }
                 // The fork's map travel (`crate::world::travel`): an interactive run starts itself again on the
                 // destination and exits; a headless run only reports it.
                 if self.echo
@@ -1203,6 +1206,7 @@ impl Drawer for PlayDrawer {
     fn attach(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Result<(), String> {
         let started = Instant::now();
         crate::profile::enable(); // BL2_MMO fork: the frame profiler runs in every play window
+        crate::world::set_report_every(30); // BL2_MMO fork: the world's report text twice a second, not every tick
         let mut plan = self.plan.take().ok_or("the scene is attached already")?;
         // Lane V2-MOVERS hook.
         if self.mover_source.is_some() {

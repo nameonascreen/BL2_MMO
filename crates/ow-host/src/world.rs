@@ -95,6 +95,8 @@ pub struct WorldFrame {
     pub halted: Option<Halt>,
     /// The fork's Kismet report after the tick (`kismet::KismetReport::lines`); empty without the runtime.
     pub kismet: Vec<String>,
+    /// BL2_MMO fork: the world thread's time per stage this tick, for the frame profiler (`crate::profile`).
+    pub timings: Vec<(&'static str, Duration)>,
     /// The fork: the local player's pawn after the tick (the game's own, spawned by `RestartPlayer`), when there is one.
     pub player: Option<PlayerPose>,
     /// The fork: the player controller's `PlayerClass` definition (which Vault Hunter the pawn is).
@@ -357,6 +359,21 @@ impl Drop for WorldLink {
     }
 }
 
+/// BL2_MMO fork: how often (in ticks) the world thread rebuilds its report text (`WorldFrame::kismet`). 1 (every
+/// tick) unless the interactive play window sets it higher ([`set_report_every`]): the text is only read for the run's
+/// summary, and rebuilding it every tick cost the window frames. Headless runs keep 1 and stay byte-identical.
+static REPORT_EVERY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// BL2_MMO fork: whether tick `tick` rebuilds the report text (the first tick and every [`REPORT_EVERY`]th).
+fn report_tick(tick: u64) -> bool {
+    tick == 1 || tick % REPORT_EVERY.load(std::sync::atomic::Ordering::Relaxed) == 0
+}
+
+/// BL2_MMO fork: sets [`REPORT_EVERY`] (0 is taken as 1).
+pub fn set_report_every(ticks: u64) {
+    REPORT_EVERY.store(ticks.max(1), std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The world thread: build, report the load, then one tick per request until the channel closes.
 fn serve(
     build: Builder,
@@ -390,18 +407,27 @@ fn serve(
     let mut mover_reader = crate::draw::movers::MoverReader::default(); // Lane V2-MOVERS hook
     let mut emitter_reader = crate::particles::placed::EmitterReader::default(); // Lane V4-MAPFX hook
     while let Ok(Request::Tick(dt, pose)) = requests.recv() {
+        frame.timings.clear();
         if let Some(pose) = pose {
             apply_player_pose(&mut world.vm, pose);
         }
         step(&mut world, &mut frame, dt);
+        let t = Instant::now();
         frame.movers = mover_reader.read(&world.vm); // Lane V2-MOVERS hook
         frame.movers_changed = mover_reader.changed(&frame.movers);
+        frame.timings.push(("world: movers read back", t.elapsed()));
+        let t = Instant::now();
         frame.emitters = emitter_reader.read(&world.vm); // Lane V4-MAPFX hook
+        frame.timings.push(("world: emitters read back", t.elapsed()));
         // BL2_MMO fork: the player's pawn's touches (world/touch.rs, a host stand-in).
+        let t = Instant::now();
         let touch_pawn = player_pawn(&world.vm).map(|(_, p)| p);
-        if let Err(e) = touch::step(&mut world.vm, touch_pawn) {
+        if let Err(e) = touch::step(&mut world.vm, touch_pawn)
+            && report_tick(frame.ticks)
+        {
             frame.kismet.push(format!("touch (host stand-in) step stopped: {e}"));
         }
+        frame.timings.push(("world: touch step (host)", t.elapsed()));
         if frame.travel.is_none() {
             frame.travel = travel::pending(&world.vm);
         }
@@ -415,7 +441,12 @@ fn serve(
                 _ => None,
             }
         });
-        if replies.send(frame.clone()).is_err() {
+        let t = Instant::now();
+        let reply = frame.clone();
+        let clone_time = t.elapsed();
+        let mut reply = reply;
+        reply.timings.push(("world: frame copy", clone_time));
+        if replies.send(reply).is_err() {
             return;
         }
     }
@@ -496,8 +527,15 @@ fn step(world: &mut World, frame: &mut WorldFrame, dt: f32) {
         let dt_dilated = if dt.is_finite() && dilation.is_finite() { dt * dilation } else { 0.0 };
         let taken = slot.try_borrow_mut().ok().and_then(|mut s| s.0.take());
         if let Some(mut k) = taken {
+            let t = Instant::now();
             k.run(&mut world.vm, dt_dilated);
-            frame.kismet = k.report.lines();
+            frame.timings.push(("world: kismet", t.elapsed()));
+            let t = Instant::now();
+            // BL2_MMO fork: the report text only every REPORT_EVERY ticks (the counts behind it keep accumulating).
+            let report_now = report_tick(tick);
+            if report_now {
+                frame.kismet = k.report.lines();
+            }
             frame.level_requests.clone_from(&k.level_requests); // Lane V2-STREAMING hook
             // The fork's pending class switch (`controller::apply_pending_class_switch`).
             let switched = controller::apply_pending_class_switch(&mut world.vm);
@@ -542,69 +580,99 @@ fn step(world: &mut World, frame: &mut WorldFrame, dt: f32) {
             }
             if let Some(n) = world.vm.service::<host_noops::HostNoops>() {
                 if let Ok(n) = n.try_borrow() {
-                    frame.kismet.extend(n.lines());
+                    if report_now {
+                        frame.kismet.extend(n.lines());
+                    }
                 }
             }
-            frame.kismet.extend(world.isolation_lines());
+            if report_now {
+                frame.kismet.extend(world.isolation_lines());
+            }
             // The fork's UI movies: advanced on the real delta, then their report.
             if let Err(e) = movies::tick(&mut world.vm, if dt.is_finite() { f64::from(dt) } else { 0.0 }) {
-                frame.kismet.push(format!("movies tick stopped: {}", e.to_string().lines().next().unwrap_or_default()));
+                if report_now {
+                    frame.kismet.push(format!("movies tick stopped: {}", e.to_string().lines().next().unwrap_or_default()));
+                }
             }
             if let Some(m) = world.vm.service::<movies::Movies>()
                 && let Ok(m) = m.try_borrow()
             {
-                frame.kismet.extend(m.lines());
+                if report_now {
+                    frame.kismet.extend(m.lines());
+                }
             }
             if let Some(sv) = world.vm.service::<saves::Saves>()
                 && let Ok(sv) = sv.try_borrow()
             {
-                frame.kismet.extend(sv.lines());
+                if report_now {
+                    frame.kismet.extend(sv.lines());
+                }
             }
             if let Some(line) = saves::local_player_line(&world.vm) {
-                frame.kismet.push(line);
+                if report_now {
+                    frame.kismet.push(line);
+                }
             }
             if let Some(ch) = world.vm.service::<challenges::Challenges>()
                 && let Ok(ch) = ch.try_borrow()
             {
-                frame.kismet.extend(ch.lines());
+                if report_now {
+                    frame.kismet.extend(ch.lines());
+                }
             }
             if let Some(st) = world.vm.service::<stand_in::StandIns>()
                 && let Ok(st) = st.try_borrow()
             {
-                frame.kismet.extend(st.lines());
+                if report_now {
+                    frame.kismet.extend(st.lines());
+                }
             }
             if let Some(f) = world.vm.service::<ow_world::fork_spawn::SpawnFallbacks>() {
                 if let Ok(f) = f.try_borrow() {
-                    frame.kismet.extend(f.lines());
+                    if report_now {
+                        frame.kismet.extend(f.lines());
+                    }
                 }
             }
             if let Some(f) = world.vm.service::<ow_world::world::anim_tree_copy::InheritedFixUps>()
                 && let Ok(f) = f.try_borrow()
             {
-                frame.kismet.extend(f.lines());
+                if report_now {
+                    frame.kismet.extend(f.lines());
+                }
             }
             if let Some(t) = world.vm.service::<touch::Touches>()
                 && let Ok(t) = t.try_borrow()
             {
-                frame.kismet.extend(t.lines());
+                if report_now {
+                    frame.kismet.extend(t.lines());
+                }
             }
             if let Some(t) = world.vm.service::<ow_behavior::kernel::natives::DefinitionEvents>()
                 && let Ok(t) = t.try_borrow()
             {
-                frame.kismet.extend(t.0.iter().map(|(k, n)| format!("definition event {k} x{n}")));
+                if report_now {
+                    frame.kismet.extend(t.0.iter().map(|(k, n)| format!("definition event {k} x{n}")));
+                }
             }
             if let Some(t) = world.vm.service::<ow_behavior::kernel::ScriptBehaviors>()
                 && let Ok(t) = t.try_borrow()
             {
-                frame.kismet.extend(t.0.iter().map(|(k, n)| format!("script behavior (fork) {k} x{n}")));
+                if report_now {
+                    frame.kismet.extend(t.0.iter().map(|(k, n)| format!("script behavior (fork) {k} x{n}")));
+                }
             }
+            frame.timings.push(("world: report text", t.elapsed()));
             if let Ok(mut s) = slot.try_borrow_mut() {
                 s.0 = Some(k);
             }
         }
     }
     let clock_before = world.vm.clock.tick();
-    match world.tick(dt) {
+    let t = Instant::now();
+    let ticked = world.tick(dt);
+    frame.timings.push(("world: actors tick (VM)", t.elapsed()));
+    match ticked {
         Ok(_) => frame.ticks = tick,
         Err(e) => {
             let not_yet = matches!(e, WorldError::Vm(VmError::NotYet(_)));
@@ -612,6 +680,7 @@ fn step(world: &mut World, frame: &mut WorldFrame, dt: f32) {
             frame.halted = Some(Halt { tick, message: e.to_string(), not_yet, partial_writes });
         }
     }
+    let t = Instant::now();
     type ReadBack = (Option<f32>, Option<f32>, (Vec<PawnActor>, Vec<String>));
     let mut read = || -> Result<ReadBack, VmError> {
         let wi = world.actors().try_borrow().map_err(|_| VmError::ServiceBorrowed("Actors"))?.world_info();
@@ -638,6 +707,7 @@ fn step(world: &mut World, frame: &mut WorldFrame, dt: f32) {
         }
         Err(_) => {}
     }
+    frame.timings.push(("world: pawns read back", t.elapsed()));
 }
 
 /// Property `name` of `o` when the class declares it.
