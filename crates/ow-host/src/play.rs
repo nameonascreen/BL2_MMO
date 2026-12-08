@@ -970,6 +970,10 @@ pub struct PlayDrawer {
     /// end one when the snapshot says finished.
     start_shot: Option<(u64, PathBuf)>,
     end_shot: Option<PathBuf>,
+    /// BL2_MMO fork: screenshots at simulated times (`OW_PLAY_SHOTS`, seconds), each beside the start shot as
+    /// `<stem>_t<seconds>.png`, soonest first; and the simulated time the last snapshot gave.
+    timed_shots: Vec<(Duration, PathBuf)>,
+    drawn_sim_time: Duration,
     presented: u64,
     last_present: Option<Instant>,
     report: Rc<RefCell<PlayDrawReport>>,
@@ -1020,6 +1024,22 @@ impl PlayDrawer {
 
     /// Lane V2-VIEWMODEL hook: draws the first-person view model (`crate::weapon::view`) and gives the combat effects its
     /// muzzle.
+    /// BL2_MMO fork: screenshots at the simulated times (seconds) listed in `OW_PLAY_SHOTS` (comma separated), each
+    /// beside `base` as `<stem>_t<seconds>.png`; nothing without `base` or the variable.
+    pub fn with_timed_shots(mut self, base: Option<&std::path::Path>) -> PlayDrawer {
+        let (Some(base), Ok(list)) = (base, std::env::var("OW_PLAY_SHOTS")) else { return self };
+        let stem = base.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let mut shots: Vec<(Duration, PathBuf)> = list
+            .split(',')
+            .filter_map(|t| t.trim().parse::<f64>().ok())
+            .filter(|t| t.is_finite() && *t >= 0.0)
+            .map(|t| (Duration::from_secs_f64(t), base.with_file_name(format!("{stem}_t{t}.png"))))
+            .collect();
+        shots.sort_by_key(|(t, _)| *t);
+        self.timed_shots = shots;
+        self
+    }
+
     pub fn with_view_model(mut self, vm: Option<crate::weapon::view::ViewModel>) -> PlayDrawer {
         self.view_model = vm;
         self
@@ -1070,6 +1090,8 @@ impl PlayDrawer {
             size: None,
             window,
             start_shot,
+            timed_shots: Vec::new(),
+            drawn_sim_time: Duration::ZERO,
             end_shot,
             presented: 0,
             last_present: None,
@@ -1289,11 +1311,13 @@ impl Drawer for PlayDrawer {
         if snapshot.view.is_some() {
             self.view = snapshot.view;
         }
+        self.drawn_sim_time = snapshot.sim_time; // BL2_MMO fork: for the timed screenshots
         if let Some(arms) = &mut self.arms {
             arms.snapshot(snapshot.view, snapshot.sim_time);
         }
         if let Some(vm) = &mut self.view_model {
             vm.snapshot(snapshot.view, snapshot.sim_time); // Lane V2-VIEWMODEL hook
+            vm.shot(snapshot.shot); // BL2_MMO fork: the recoil's start
         }
         if let Some(pawns) = &mut self.pawns {
             pawns.snapshot(snapshot.sim_time);
@@ -1450,6 +1474,14 @@ impl Drawer for PlayDrawer {
                 self.report.borrow_mut().start_shot = Some(shot);
             }
             other => self.start_shot = other,
+        }
+        // BL2_MMO fork: the timed screenshots that are due.
+        while self.timed_shots.first().is_some_and(|(t, _)| self.drawn_sim_time >= *t) {
+            let (_, path) = self.timed_shots.remove(0);
+            match self.shoot(device, queue, &path) {
+                Ok(p) => println!("play timed screenshot: {}", p.display()),
+                Err(e) => println!("play timed screenshot failed: {e}"),
+            }
         }
         if self.finished
             && let Some(path) = self.end_shot.take()

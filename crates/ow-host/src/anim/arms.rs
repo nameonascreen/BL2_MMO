@@ -123,22 +123,32 @@ impl Arms {
 
     /// Ticks the tree `steps` times by `step` seconds and returns the pose.
     pub fn advance_steps(&mut self, steps: u32, step: f64) -> Result<Pose, String> {
+        self.advance_steps_with(steps, step, Inputs::default(), None)
+    }
+
+    /// BL2_MMO fork: [`Arms::advance_steps`] with the tree's `inputs` (speed and direction) and an additive clip
+    /// laid over the result at its time (`additive`: clip name, seconds since it started).
+    pub fn advance_steps_with(
+        &mut self,
+        steps: u32,
+        step: f64,
+        inputs: Inputs,
+        additive: Option<(&str, f64)>,
+    ) -> Result<Pose, String> {
         let mut d = match self.state.take() {
-            Some(s) => Driver::resume(
-                &self.tree,
-                &self.clips,
-                &self.skeleton,
-                Inputs::default(),
-                s,
-            ),
-            None => Driver::new(&self.tree, &self.clips, &self.skeleton, Inputs::default()),
+            Some(s) => Driver::resume(&self.tree, &self.clips, &self.skeleton, inputs, s),
+            None => Driver::new(&self.tree, &self.clips, &self.skeleton, inputs),
         }
         .map_err(|e| e.to_string())?;
         d.unsupported = Unsupported::PassFirstChild;
         for _ in 0..steps {
             d.tick(step).map_err(|e| e.to_string())?;
         }
-        let locals = d.locals().map_err(|e| e.to_string())?;
+        let locals = match additive {
+            Some((clip, t)) => d.locals_with_additive(clip, t),
+            None => d.locals(),
+        }
+        .map_err(|e| e.to_string())?;
         // Notifies are reported, not applied (H7); a long session must not keep them.
         d.log.notifies.clear();
         self.state = Some(d.into_state());

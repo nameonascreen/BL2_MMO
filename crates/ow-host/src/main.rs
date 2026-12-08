@@ -878,7 +878,8 @@ fn play(
     .with_decals(Some(decals)) // Lane V4-DECALS hook
     .with_combat(combat, Rc::clone(&stats)) // Lane V4-COMBATFX hook
     .with_screen(Some(screen), Rc::clone(&stats)) // Lane V5-SCREENFX hook
-    .with_view_model(view_model); // Lane V2-VIEWMODEL hook
+    .with_view_model(view_model) // Lane V2-VIEWMODEL hook
+    .with_timed_shots(window.screenshot.as_deref()); // BL2_MMO fork: OW_PLAY_SHOTS
     let mut sim = PlayWorld::new(collision.world, mover, script, Rc::clone(&stats)).with_gun(gun, labels, !scripted);
     if let Some((mut link, pawns)) = world {
         // BL2_MMO fork: the window's world ticks pipelined (the world thread ticks while this thread draws; frames

@@ -508,6 +508,12 @@ pub fn mapped_socket(drawn: &[&FragmentDef], map: &[(String, String, String)], o
     (hits.first().map(|m| (*m).clone()), hits.len())
 }
 
+/// BL2_MMO fork: the additive clip laid over the hands after a shot (the pistol set's own; module notes, UNVERIFIED).
+pub const RECOIL_CLIP: &str = "ADD_Fire_Recoil";
+
+/// BL2_MMO fork: an eye speed above this (uu per second) is a teleport or travel, not walking, and moves nothing.
+pub const MAX_STAND_IN_SPEED: f64 = 3000.0;
+
 /// The arms' `Camera` bone position in the idle clip, mesh space, uu: read live in an earlier session
 /// (WEAPON_VISUALS.md section 10), the offset the retired host added to `PlayerViewOffset` (module notes).
 pub const IDLE_CAMERA_OFFSET: [f32; 3] = [9.42, -2.15, -0.36];
@@ -520,6 +526,21 @@ pub fn arms_placement(eye: [f32; 3], rotation: Rotator, offset: [f32; 3], camera
     let o: [f64; 3] = [0, 1, 2].map(|k| f64::from(offset[k]) + f64::from(IDLE_CAMERA_OFFSET[k]) - f64::from(camera[k]));
     let origin: [f32; 3] = [0, 1, 2].map(|i| (f64::from(eye[i]) + (0..3).map(|k| axes[k][i] * o[k]).sum::<f64>()) as f32);
     Placement::new(origin, rotation, 1.0, [1.0; 3]).affine()
+}
+
+/// BL2_MMO fork: the arms mesh's world placement with the posed `Camera` bone's whole frame on the view: the bone
+/// lands at the eye plus `offset + IDLE_CAMERA_OFFSET` along the view's axes (as [`arms_placement`]) and its axes
+/// are the view's, so the pose's own camera rotation is undone (the H6 arms layer's rule, `crate::anim::arms`).
+/// [`arms_placement`] kept the view's rotation for the mesh, which left the arms and the gun turned by the idle
+/// clip's camera rotation (the maintainer's report of 2026-12-08: the gun held at an angle). That the game's
+/// `WillowAnimNode_AddCameraBone` aligns the bone this way is UNVERIFIED.
+pub fn arms_placement_framed(eye: [f32; 3], rotation: Rotator, offset: [f32; 3], camera: &Affine) -> Option<Affine> {
+    let axes = rotator_axes(rotation);
+    let o: [f64; 3] = [0, 1, 2].map(|k| f64::from(offset[k]) + f64::from(IDLE_CAMERA_OFFSET[k]));
+    let at: [f32; 3] = [0, 1, 2].map(|i| (f64::from(eye[i]) + (0..3).map(|k| axes[k][i] * o[k]).sum::<f64>()) as f32);
+    let view = Placement::new(at, rotation, 1.0, [1.0; 3]).affine()?;
+    let a = crate::anim::math::rigid_inverse(camera).then(&view);
+    a.is_finite().then_some(a)
 }
 
 /// A socket's world transform: its relative transform, then its bone's model pose, then the mesh's placement.
@@ -615,6 +636,16 @@ pub struct ViewModel {
     gun_hidden: Vec<usize>,
     /// BL2_MMO fork (diagnosis): the right hand's bones at the last frame, for the census.
     diag_bones: Vec<String>,
+    /// BL2_MMO fork: the eye and the clock at the last posed frame (the hands tree's speed and direction come from
+    /// how far the eye moved: a host stand-in for the pawn's velocity), and when the last shot fired on the clock
+    /// (the recoil's start).
+    last_eye: Option<([f32; 3], Duration)>,
+    shot_at: Option<Duration>,
+    /// BL2_MMO fork: a capture's forced hands inputs (speed uu/s, direction radians) in place of the eye's motion.
+    pub forced_inputs: Option<(f32, f32)>,
+    /// BL2_MMO fork: shots that started a recoil, and frames posed with a speed above zero, for the census.
+    recoils: usize,
+    moving_frames: usize,
     /// The drawn fragments' names and the mangled muzzle socket, for the census.
     pub drawn: Vec<String>,
     pub missing_fragments: Vec<String>,
@@ -812,6 +843,11 @@ impl ViewModel {
             gun_skeleton,
             gun_hidden,
             diag_bones: Vec::new(),
+            last_eye: None,
+            shot_at: None,
+            forced_inputs: None,
+            recoils: 0,
+            moving_frames: 0,
             drawn,
             missing_fragments: missing,
             muzzle_mapped,
@@ -936,6 +972,23 @@ impl ViewModel {
         self.arms.reset();
     }
 
+    /// BL2_MMO fork: a capture's shot at `at` on the pose clock (the recoil starts there).
+    pub fn force_shot_at(&mut self, at: Duration) {
+        self.shot_at = Some(at);
+        self.recoils += 1;
+    }
+
+    /// BL2_MMO fork: a shot fired on this frame's steps starts the recoil (`age_steps` steps before `sim_time`).
+    pub fn shot(&mut self, shot: Option<crate::sim::ShotView>) {
+        if let Some(s) = shot
+            && s.this_frame
+        {
+            let back = Duration::from_secs_f64(s.age_steps as f64 * crate::play::step_seconds());
+            self.shot_at = Some(self.sim_time.saturating_sub(back));
+            self.recoils += 1;
+        }
+    }
+
     /// The view and the simulation's clock (a fly-camera view is followed too, as the arms layer does).
     pub fn snapshot(&mut self, view: Option<crate::sim::ViewPose>, sim_time: Duration) {
         if view.is_some() {
@@ -956,13 +1009,51 @@ impl ViewModel {
         let delta = self.sim_time.saturating_sub(self.drawn_at).as_secs_f64();
         self.drawn_at = self.sim_time;
         let steps = whole_steps(&mut self.carry, delta, crate::play::step_seconds());
+        // BL2_MMO fork: the hands tree's speed and direction from the eye's horizontal motion since the last posed
+        // frame (`MoveAnim` blends by speed, `RunSet` by direction; a host stand-in for the pawn's velocity, which
+        // UE3's speed blend reads), and the pistol set's additive recoil from the last shot (the tree's
+        // `WillowAnimNode_WeaponRecoil` rule is not read; RECOIL_CLIP stands in for it). Both UNVERIFIED.
+        let mut inputs = crate::anim::tree::Inputs::default();
+        if let Some((eye0, t0)) = self.last_eye
+            && !view.fly
+        {
+            let dt = self.sim_time.saturating_sub(t0).as_secs_f64();
+            if dt > 1e-4 {
+                let v = [0, 1].map(|i| (f64::from(view.eye[i]) - f64::from(eye0[i])) / dt);
+                let speed = (v[0] * v[0] + v[1] * v[1]).sqrt();
+                if speed.is_finite() && speed < MAX_STAND_IN_SPEED {
+                    let [f, r, _] = rotator_axes(view.rotation);
+                    let fwd = v[0] * f[0] + v[1] * f[1];
+                    let right = v[0] * r[0] + v[1] * r[1];
+                    inputs.speed = speed as f32;
+                    inputs.direction = ow_core::num::atan2_f64(right, fwd) as f32;
+                }
+            }
+        }
+        if let Some((speed, direction)) = self.forced_inputs {
+            inputs.speed = speed;
+            inputs.direction = direction;
+        }
+        if steps > 0 || self.last_eye.is_none() {
+            self.last_eye = Some((view.eye, self.sim_time));
+        }
+        self.moving_frames += usize::from(inputs.speed > 1.0);
+        let recoil = self.shot_at.and_then(|at| {
+            let t = self.sim_time.saturating_sub(at).as_secs_f64();
+            let len = self.arms.clips.clip_seconds(RECOIL_CLIP)?;
+            (t <= len).then_some((RECOIL_CLIP, t))
+        });
         let pose = match (&self.pose, steps) {
             (Some(p), 0) => p.clone(),
-            _ => self.arms.advance_steps(steps, crate::play::step_seconds())?,
+            _ => self.arms.advance_steps_with(steps, crate::play::step_seconds(), inputs, recoil)?,
         };
-        let camera = pose.model.get(self.arms.camera_bone).map_or(IDLE_CAMERA_OFFSET, |c| c.translation.map(|v| v as f32));
-        let arms_place = arms_placement(view.eye, view.rotation, self.defs.view_offset, camera)
-            .ok_or("the arms' placement is not finite")?;
+        // BL2_MMO fork: the Camera bone's whole frame on the view ([`arms_placement_framed`]); without the bone, the
+        // older position-only rule.
+        let arms_place = match pose.model.get(self.arms.camera_bone) {
+            Some(c) => arms_placement_framed(view.eye, view.rotation, self.defs.view_offset, c),
+            None => arms_placement(view.eye, view.rotation, self.defs.view_offset, IDLE_CAMERA_OFFSET),
+        }
+        .ok_or("the arms' placement is not finite")?;
         if size.0 == 0 || size.1 == 0 {
             return Err("a zero frame size".into());
         }
@@ -1015,7 +1106,7 @@ impl ViewModel {
             .names
             .iter()
             .enumerate()
-            .filter(|(_, n)| n.starts_with("R_") || n.contains("Weapon") || n.contains("Hand"))
+            .filter(|(_, n)| n.starts_with("R_") || n.starts_with("L_") || n.contains("Weapon") || n.contains("Hand") || n.contains("Spine") || n.contains("Clav"))
             .filter_map(|(i, n)| {
                 let p = in_view(arms_place.point(pose.model.get(i)?.translation));
                 Some(format!("{n} ({:.1}, {:.1}, {:.1})", p[0], p[1], p[2]))
@@ -1126,6 +1217,39 @@ impl ViewModel {
             format!(
                 "view model right hand bones at the last frame, view axes from the eye (BL2_MMO fork diagnosis): {}",
                 self.diag_bones.join(", ")
+            ),
+            format!(
+                "view model hands inputs (BL2_MMO fork stand-ins, UNVERIFIED): {} frames posed moving (speed from the eye's \
+                 motion), {} recoils started ({RECOIL_CLIP}, {})",
+                self.moving_frames,
+                self.recoils,
+                self.arms.clips.clip_seconds(RECOIL_CLIP).map_or_else(|| "not in any set".to_string(), |s| format!("{s:.2} s"))
+            ),
+            format!(
+                "view model arms sets and clips (BL2_MMO fork diagnosis): {}",
+                self.arms.clips.clip_names().iter().map(|(s, c)| format!("{s}: [{}]", c.join(" "))).collect::<Vec<_>>().join("; ")
+            ),
+            format!(
+                "view model hands tree slots, special moves and blends (BL2_MMO fork diagnosis): {}",
+                self.arms
+                    .tree
+                    .nodes
+                    .values()
+                    .filter(|n| !matches!(n.kind, crate::anim::tree::Kind::Sequence(_)))
+                    .map(|n| format!("{} {} [{}]", n.class, n.name, n.path.rsplit('.').next().unwrap_or("")))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            format!(
+                "view model Camera bone axes in mesh space at the last frame (BL2_MMO fork diagnosis): {}",
+                self.pose.as_ref().and_then(|p| p.model.get(self.arms.camera_bone)).map_or_else(
+                    || "none".to_string(),
+                    |c| {
+                        let f = c.direction([1.0, 0.0, 0.0]);
+                        let u = c.direction([0.0, 0.0, 1.0]);
+                        format!("X ({:.3}, {:.3}, {:.3}), Z ({:.3}, {:.3}, {:.3})", f[0], f[1], f[2], u[0], u[1], u[2])
+                    }
+                )
             ),
             format!(
                 "view model attach socket relative transform (BL2_MMO fork diagnosis): {}",

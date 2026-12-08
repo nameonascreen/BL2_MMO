@@ -1000,8 +1000,35 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
         for i in 0..pawns.len() {
             pawns.set_status(i, Default::default()); // Lane V1-CHARMAT hook: no status carried across views
         }
+        // BL2_MMO fork: `OW_CAPTURE_HANDS` = `view:speed:direction_deg:shot_s:t_s;...` forces this view's hands
+        // inputs, a shot at `shot_s` (negative for none) and starts the pose clock at `t_s` (a stand-in: the play
+        // window takes these from the eye's motion and the gun).
+        let hands = std::env::var("OW_CAPTURE_HANDS").ok().and_then(|spec| {
+            spec.split(';').find_map(|item| {
+                let f: Vec<&str> = item.split(':').map(str::trim).collect();
+                (f.len() == 5 && f[0] == view.name).then(|| {
+                    let n = |i: usize| f[i].parse::<f64>().ok().filter(|v| v.is_finite()).unwrap_or(0.0);
+                    (n(1) as f32, n(2).to_radians() as f32, n(3), n(4).max(0.0))
+                })
+            })
+        });
+        let hands_t0 = hands.map_or(0.0, |h| h.3);
         if let Some(vm) = &mut view_model {
             vm.reset_clock(); // Lane V2-VIEWMODEL hook
+            vm.forced_inputs = hands.map(|h| (h.0, h.1));
+            if let Some(h) = hands {
+                if h.2 >= 0.0 {
+                    vm.force_shot_at(std::time::Duration::from_secs_f64(h.2));
+                }
+                println!(
+                    "capture view {}: hands forced (BL2_MMO fork stand-in): speed {} uu/s, direction {:.0} deg, shot {}, pose clock from {} s",
+                    view.name,
+                    h.0,
+                    h.1.to_degrees(),
+                    if h.2 >= 0.0 { format!("at {} s", h.2) } else { "none".into() },
+                    h.3
+                );
+            }
         }
         // Lane V4-PSYSSIM hook: every system from its spawn state, warmed up, then one FRAME_SECONDS a frame.
         if let Some(p) = &mut renderer.particles {
@@ -1050,7 +1077,7 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
                 Some(vm) => {
                     vm.snapshot(
                         Some(crate::sim::ViewPose { eye, rotation: camera.rotation(), fly: true }),
-                        std::time::Duration::from_secs_f64(FRAME_SECONDS * f64::from(index)),
+                        std::time::Duration::from_secs_f64(hands_t0 + FRAME_SECONDS * f64::from(index)),
                     );
                     let f = vm.frame(set.size, crate::camera::FOV_DEG)?;
                     if let Some((fx, _)) = &mut fx {

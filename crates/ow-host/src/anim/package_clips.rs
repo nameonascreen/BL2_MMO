@@ -135,7 +135,11 @@ fn package_set(
     for i in 0..read.set.sequences.len() {
         let mut clip = read.set.bind(i, mesh).map_err(|e| format!("its tracks do not bind to the mesh ({e})"))?;
         // Lane V2-ANIMPERTRACK hook: per-track tracks that store no translation keep the bone's bind translation.
-        if let Some(bones) = read.bind_translation_bones.get(i) {
+        // BL2_MMO fork: not in an additive sequence (`bIsAdditive`): there a track's value is a change from the pose
+        // below, and no stored translation is no change (zero), not the bind translation, which threw the arms off
+        // the screen under the pistol set's `ADD_Fire_Recoil` (UE3's public additive rule; UNVERIFIED for BL2).
+        let additive = read.decoded.get(i).is_some_and(|d| d.additive);
+        if !additive && let Some(bones) = read.bind_translation_bones.get(i) {
             apply_bind_translations(&mut clip, mesh, bones);
         }
         apply_rotation_only(&mut clip, mesh, &read.tags);

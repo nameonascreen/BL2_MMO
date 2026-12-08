@@ -113,6 +113,19 @@ impl ClipLibrary {
         self.sets.extend(other.sets);
     }
 
+    /// BL2_MMO fork: how long the clip called `name` plays, in the tree's seconds (its frames over its frame rate,
+    /// times its `RateScale`); `None` when no set holds it.
+    pub fn clip_seconds(&self, name: &str) -> Option<f64> {
+        let (_, info) = self.find(name)?;
+        let c = &info.clip;
+        (c.frame_rate > 0.0).then(|| c.frame_count.saturating_sub(1) as f64 / f64::from(c.frame_rate) * f64::from(info.rate_scale))
+    }
+
+    /// BL2_MMO fork (diagnosis): each set's name and its clips' names, in the order added.
+    pub fn clip_names(&self) -> Vec<(String, Vec<String>)> {
+        self.sets.iter().map(|(s, c)| (s.clone(), c.keys().cloned().collect())).collect()
+    }
+
     /// The clip called `name`, searched from the last set added (stand-in order, UNVERIFIED), with its set's name.
     pub fn find(&self, name: &str) -> Option<(&str, &ClipInfo)> {
         self.sets
@@ -776,6 +789,14 @@ impl<'a> Driver<'a> {
     pub fn locals(&mut self) -> Result<Vec<Local>, EvalError> {
         let mut memo: Memo = DetMap::new();
         self.eval(self.tree.root, 0, false, &mut memo)
+    }
+
+    /// BL2_MMO fork: the tree's pose with the additive clip `clip` applied at `time` seconds (clamped at its end)
+    /// over it at full weight, as the tree's own additive sequences apply theirs. A missing clip adds nothing.
+    pub fn locals_with_additive(&mut self, clip: &str, time: f64) -> Result<Vec<Local>, EvalError> {
+        let base = self.locals()?;
+        let delta = self.sample_named(Some(clip), time, false, true)?;
+        Ok(self.apply_additive(&base, &delta, 1.0))
     }
 
     /// Node `id`'s pose. `additive` is set below an additive input: there a missing clip is the identity delta, not
