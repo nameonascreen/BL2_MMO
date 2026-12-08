@@ -404,6 +404,9 @@ pub struct Pawn {
     /// The world actor it stands for (its object path), when the loaded world placed it (lane H-WORLD).
     pub world_path: Option<String>,
     state: Option<DriverState>,
+    /// BL2_MMO fork: the pose the last [`Pawn::advance_steps`] returned (a call of zero steps returns it again: the
+    /// tree's state did not move).
+    last_pose: Option<Pose>,
     /// `NotYet` nodes passed through, summed over the evaluations so far.
     pub passed_through: u64,
     /// Lane V2-PAWNS: what poses it ("AnimTree ..." or "bind pose: <why>").
@@ -576,6 +579,7 @@ fn load_def(
         world_path: None,
         state: None,
         passed_through: 0,
+        last_pose: None,
         posed_by,
         clip_census,
         materials,
@@ -590,6 +594,7 @@ fn load_def(
     if let Err(e) = pawn.advance_steps(0, 0.0) {
         pawn.tree = None;
         pawn.state = None;
+        pawn.last_pose = None; // BL2_MMO fork: the cached pose goes with the state
         pawn.posed_by = format!("bind pose: the AnimTree did not evaluate ({e})");
     }
     Ok(pawn)
@@ -627,6 +632,12 @@ impl Pawn {
         let Some(tree) = &self.tree else {
             return Ok(self.skeleton.bind_pose());
         };
+        // BL2_MMO fork: no step since the last call: the same state gives the same pose, so it is not evaluated again.
+        if steps == 0
+            && let Some(pose) = &self.last_pose
+        {
+            return Ok(pose.clone());
+        }
         let mut d = match self.state.take() {
             Some(s) => Driver::resume(tree, &self.clips, &self.skeleton, inputs(), s),
             None => Driver::new(tree, &self.clips, &self.skeleton, inputs()),
@@ -641,9 +652,9 @@ impl Pawn {
         // Notifies are reported, not applied (H7); a long session must not keep them.
         d.log.notifies.clear();
         self.state = Some(d.into_state());
-        self.skeleton
-            .pose_from_locals(locals)
-            .map_err(|e| e.to_string())
+        let pose = self.skeleton.pose_from_locals(locals).map_err(|e| e.to_string())?;
+        self.last_pose = Some(pose.clone());
+        Ok(pose)
     }
 
     /// The mesh's world placement: the component's, then the actor's. `None` when it is not finite.
@@ -903,6 +914,7 @@ impl PawnLayer {
         self.carry = 0.0;
         for slot in &mut self.pawns {
             slot.pawn.state = None;
+            slot.pawn.last_pose = None; // BL2_MMO fork: the cached pose goes with the state
         }
         self.env.reset(); // Lane V3-LIGHTENV hook
     }

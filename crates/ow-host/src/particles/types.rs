@@ -1082,6 +1082,7 @@ pub fn build_emitter(e: &EmitterInstance, s: &SystemInstance, looks: &LookSet, e
                 }
                 drew_any = true;
                 let first = out.quads();
+                let mut placed: Vec<[f32; 3]> = Vec::with_capacity(mesh.positions.len());
                 for q in &e.particles {
                     if out.types.mesh_triangles + indices.len() / 3 > MAX_MESH_TRIANGLES {
                         out.types.mesh_over_cap += 1;
@@ -1097,9 +1098,12 @@ pub fn build_emitter(e: &EmitterInstance, s: &SystemInstance, looks: &LookSet, e
                         }
                         w
                     };
+                    // BL2_MMO fork: each mesh vertex placed once per particle, not once per triangle corner.
+                    placed.clear();
+                    placed.extend(mesh.positions.iter().map(|&v| place(v)));
                     for tri in indices.chunks_exact(3) {
                         let corner = |i: u32| Vertex {
-                            position: place(mesh.positions[i as usize]),
+                            position: placed[i as usize],
                             uv: mesh.uvs[i as usize],
                             uv_next: mesh.uvs[i as usize],
                             colour: q.colour,

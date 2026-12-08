@@ -278,6 +278,17 @@ impl Gpu {
             .get_default_config(&adapter, size.width.max(1), size.height.max(1))
             .ok_or_else(|| GpuError::Surface("the adapter cannot present to this window".into()))?;
         config.present_mode = if vsync { wgpu::PresentMode::AutoVsync } else { wgpu::PresentMode::AutoNoVsync };
+        // BL2_MMO fork: without vsync, the concrete mode the surface offers (Immediate, else Mailbox, else Fifo), so
+        // the run report names the mode in use and not only the request.
+        if !vsync {
+            let offered = surface.get_capabilities(&adapter).present_modes;
+            if let Some(mode) = [wgpu::PresentMode::Immediate, wgpu::PresentMode::Mailbox, wgpu::PresentMode::Fifo]
+                .into_iter()
+                .find(|m| offered.contains(m))
+            {
+                config.present_mode = mode;
+            }
+        }
         // An sRGB format when the adapter offers one (lane H2's renderer writes linear colour).
         if let Some(&srgb) = surface.get_capabilities(&adapter).formats.iter().find(|f| f.is_srgb()) {
             config.format = srgb;
@@ -300,7 +311,7 @@ impl Gpu {
         Ok(gpu)
     }
 
-    /// The present mode asked for (`AutoVsync` or `AutoNoVsync`); wgpu picks the concrete mode from it.
+    /// The present mode configured: `AutoVsync` with vsync, else the concrete mode picked from the surface's.
     pub fn present_mode(&self) -> wgpu::PresentMode {
         self.config.present_mode
     }

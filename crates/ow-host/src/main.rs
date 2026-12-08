@@ -941,7 +941,7 @@ fn print_run(report: &app::RunReport, options: RunOptions) -> ExitCode {
         );
     }
     if let Some(mode) = &report.present_mode {
-        println!("present mode asked for: {mode}");
+        println!("present mode: {mode}"); // BL2_MMO fork: concrete without vsync (`gpu.rs`)
     }
     for grab in &report.cursor {
         println!("cursor: {grab:?}");
