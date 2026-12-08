@@ -60,6 +60,16 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**V5-AA (2026-12-08, BL2_MMO fork Linux runner, llvmpipe, on visual/v5-aa from kismet-runtime bfca07b8):**
+AI-assisted (Claude Code). `cargo test --workspace --release --no-fail-fast`: 5,230 passed / 5 failed / 78 ignored: the
+4 known Linux numeric-oracle failures and `ow-cli` `off_url_and_config_have_no_readers_in_source`, which flagged an
+ini file name in `post/aa.rs`'s documentation; reworded, that test then passed on its own rerun (1 passed). The 5 new
+`post::aa` tests pass, and the drawn one passes with `--include-ignored`. `ow-host --capture` (`town_square`,
+`rooftops`): the chain's `FXAAEffect` entry read with 0 own properties, FXAA drawn in its slot, 3 frames filtered per
+view; with `OW_FXAA=off` the `town_square` PNG is byte-identical to before. Headless `--play` Sanctuary_P: world
+bring-up `failures 0`, 0 "world bring-up failure" lines (then killed for memory, exit 137, the known limit here).
+Decision `2026-12-08-03`.
+
 **V4-FLARES (2026-12-08, BL2_MMO fork Linux runner, llvmpipe, on visual/v4-flares from kismet-runtime 4d66db2d):**
 AI-assisted (Claude Code). `cargo test --workspace --release --no-fail-fast`: 5,220 passed / 4 failed / 76 ignored (the
 4 known Linux numeric-oracle failures: `ow-core` `num::tests` x3 and `ow-attr` `pow_forms`); the 11 new

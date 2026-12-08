@@ -611,6 +611,7 @@ impl PostInputs {
                             EntryKind::Uber => {
                                 "bloom (post::bloom) and scene colour (post::grade, when read) ported, the rest passes through"
                             }
+                            EntryKind::Fxaa => "ported (post::aa), drawn when the FXAA option is on", // Lane V5-AA
                             _ => "not ported, passes through",
                         },
                         values.join(" ")
@@ -1046,6 +1047,12 @@ pub trait PostPass {
         input: &wgpu::TextureView,
         output: &wgpu::TextureView,
     );
+
+    /// Lane V5-AA hook: whether the pass runs this frame. An inactive pass is skipped whole (no draw, no target
+    /// swap), so a switched-off option costs nothing.
+    fn active(&self) -> bool {
+        true
+    }
 }
 
 /// Where a pass goes among the passes of one slot: lower runs first, equal keeps install order (lane V5-GRADE join).
@@ -1285,6 +1292,9 @@ impl PostChain {
             }
             let SlotPass::Passes(passes) = &mut slot.pass else { continue };
             for (_, pass) in passes {
+                if !pass.active() {
+                    continue; // Lane V5-AA hook
+                }
                 if targets.views.len() < 2 {
                     targets.views.push(hdr_target(device, size, &self.layout));
                 }
