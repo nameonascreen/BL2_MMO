@@ -147,6 +147,28 @@ impl Arms {
             .map_err(|e| e.to_string())
     }
 
+    /// BL2_MMO fork (diagnosis): the sequence nodes with weight in the kept state, as "clip [set] weight" (the set
+    /// the clip resolved from, `ClipLibrary::find`), heaviest first; empty before the first advance.
+    pub fn weighted_clips(&self) -> Vec<String> {
+        let Some(state) = self.state.clone() else { return Vec::new() };
+        let Ok(d) = Driver::resume(&self.tree, &self.clips, &self.skeleton, Inputs::default(), state) else {
+            return vec!["(the kept state did not resume)".into()];
+        };
+        let mut rows: Vec<(f64, String)> = Vec::new();
+        for (id, w) in d.effective_weights().iter() {
+            if let Some(n) = self.tree.nodes.get(id)
+                && let super::tree::Kind::Sequence(p) = &n.kind
+                && *w > 1e-6
+            {
+                let clip = p.clip.as_deref().unwrap_or("None");
+                let set = self.clips.find(clip).map_or("not in any set", |(s, _)| s);
+                rows.push((*w, format!("{clip} [{set}] {w:.3} (node {id}, {})", n.class)));
+            }
+        }
+        rows.sort_by(|a, b| b.0.total_cmp(&a.0));
+        rows.into_iter().map(|(_, r)| r).collect()
+    }
+
     /// The mesh's placement in the world for `pose` seen from `view` (module notes). `None` when the eye's placement
     /// is not finite.
     pub fn placement(&self, pose: &Pose, view: &ViewPose) -> Option<Affine> {

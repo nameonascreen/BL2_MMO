@@ -613,6 +613,8 @@ pub struct ViewModel {
     pub gun: Option<Piece>,
     gun_skeleton: Option<Skeleton>,
     gun_hidden: Vec<usize>,
+    /// BL2_MMO fork (diagnosis): the right hand's bones at the last frame, for the census.
+    diag_bones: Vec<String>,
     /// The drawn fragments' names and the mangled muzzle socket, for the census.
     pub drawn: Vec<String>,
     pub missing_fragments: Vec<String>,
@@ -809,6 +811,7 @@ impl ViewModel {
             gun,
             gun_skeleton,
             gun_hidden,
+            diag_bones: Vec::new(),
             drawn,
             missing_fragments: missing,
             muzzle_mapped,
@@ -1005,6 +1008,19 @@ impl ViewModel {
             let d: [f64; 3] = [0, 1, 2].map(|i| w[i] - f64::from(view.eye[i]));
             [f, r, u].map(|a| (a[0] * d[0] + a[1] * d[1] + a[2] * d[2]) as f32)
         };
+        // BL2_MMO fork (diagnosis): the right hand's bones at this frame, view axes from the eye.
+        self.diag_bones = self
+            .arms
+            .skeleton
+            .names
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.starts_with("R_") || n.contains("Weapon") || n.contains("Hand"))
+            .filter_map(|(i, n)| {
+                let p = in_view(arms_place.point(pose.model.get(i)?.translation));
+                Some(format!("{n} ({:.1}, {:.1}, {:.1})", p[0], p[1], p[2]))
+            })
+            .collect();
         self.view_points = [
             pose.model.get(self.arms.camera_bone).map(|c| in_view(arms_place.point(c.translation))),
             gun_place.map(|g| in_view(g.translation)),
@@ -1101,6 +1117,29 @@ impl ViewModel {
 
     /// The census: what was read, drawn and skipped, one line each.
     pub fn census_lines(&self) -> Vec<String> {
+        let attach = self.defs.attach_socket.as_deref().and_then(|n| self.arms_piece.sockets.iter().find(|s| s.name == n));
+        let mut out_fork = vec![
+            format!(
+                "view model arms clips with weight at the last frame (BL2_MMO fork diagnosis): {}",
+                self.arms.weighted_clips().join("; ")
+            ),
+            format!(
+                "view model right hand bones at the last frame, view axes from the eye (BL2_MMO fork diagnosis): {}",
+                self.diag_bones.join(", ")
+            ),
+            format!(
+                "view model attach socket relative transform (BL2_MMO fork diagnosis): {}",
+                attach.map_or_else(
+                    || "none".to_string(),
+                    |s| format!("bone {} location {:?} rotation {:?} scale {:?}", s.bone, s.location, s.rotation, s.scale)
+                )
+            ),
+        ];
+        out_fork.extend(self.census_lines_inner());
+        out_fork
+    }
+
+    fn census_lines_inner(&self) -> Vec<String> {
         let d = &self.defs;
         let tri = |p: &Piece| p.sections.iter().map(|s| s.index_count as usize / 3).sum::<usize>();
         let looks = |p: &Piece| {
