@@ -108,6 +108,7 @@ pub mod profile;
 pub mod weapon;
 pub mod world;
 pub mod movie_overlay;
+pub mod hud; // Lane V7-HUD
 // BL2_MMO fork, lane V0-VIEWS: named viewpoints and the headless `--capture` mode.
 pub mod capture;
 // BL2_MMO fork, lane V0-TEXFMT: the `--texture-census` mode.

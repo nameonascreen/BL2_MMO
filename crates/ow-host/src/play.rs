@@ -1147,6 +1147,7 @@ impl PlayDrawer {
         let mut rects = crate::overlay::rects(size.0, size.1, self.shot.as_ref(), &vp);
         rects.extend(crate::overlay::use_prompt(size.0, size.1, crate::world::touch::usable_nearby()));
         crate::overlay::paint(&mut rgba, size.0, size.1, &rects);
+        crate::hud::composite_window_movie(&mut rgba, size.0, size.1); // Lane V7-HUD: the HUD movie, as the window shows it
         let png = ow_assets::png::encode(size.0, size.1, &rgba).map_err(|e| e.to_string())?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;

@@ -210,6 +210,8 @@ pub struct Movies {
     pending: Vec<(ObjRef, String, bool)>,
     /// What the bridge did, by kind, for the run report.
     pub counts: DetMap<String, usize>,
+    /// Lane V7-HUD: the pass that lays the playing movies one over the other (`crate::hud::Layers`).
+    layers: Option<crate::hud::Layers>,
 }
 
 impl Movies {
@@ -314,6 +316,7 @@ pub fn install(vm: &mut Vm, gpu: Option<MovieGpu>, game: &Path) -> Result<(), Vm
         shots,
         pending: Vec::new(),
         counts: DetMap::new(),
+        layers: None, // Lane V7-HUD
     })?;
     Ok(())
 }
@@ -378,7 +381,8 @@ pub fn headless_gpu() -> Result<MovieGpu, String> {
 }
 
 /// Reads `texture` (RGBA8, the movies' stage size) back to RGBA bytes.
-fn read_back(d: &Descriptors, texture: &ruffle_render_wgpu::wgpu::Texture) -> Option<Vec<u8>> {
+pub(crate) fn read_back(d: &Descriptors, // pub(crate): lane V7-HUD (crate::hud screenshots)
+    texture: &ruffle_render_wgpu::wgpu::Texture) -> Option<Vec<u8>> {
     use ruffle_render_wgpu::wgpu;
     let (w, h) = (STAGE.0, STAGE.1);
     let row = (w * 4).div_ceil(256) * 256;
@@ -693,6 +697,11 @@ fn ow(vm: &mut Vm, owner: ObjRef, args: Vec<Ext>) -> Result<Option<Ext>, VmError
     Ok(Some(r))
 }
 
+/// Lane V7-HUD: one wrapper call on the movie of `owner` (`crate::hud` writes the HUD movie's clips through it).
+pub(crate) fn call_movie(vm: &mut Vm, owner: ObjRef, args: Vec<Ext>) -> Result<Option<Ext>, VmError> {
+    ow(vm, owner, args)
+}
+
 /// Dispatches the queued `ext*` calls to script (module notes).
 fn dispatch(vm: &mut Vm) -> Result<(), VmError> {
     for _ in 0..64 {
@@ -939,6 +948,18 @@ fn local_pc(vm: &Vm) -> Option<ObjRef> {
 
 fn spawn_player_movie(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let def = this(c)?;
+    // Lane V7-HUD: a definition that is still an unloaded handle (the HUD's, reached through the globals definition's
+    // `HUDDefinition`) is loaded first, as the game holds it loaded (UNVERIFIED stand-in for its package's load).
+    if c.vm.defs.is_unloaded(&c.vm.space, def) {
+        let loaded = c.vm.defs.ensure_loaded(&mut c.vm.space, def);
+        let log = c.vm.defs.take_log();
+        c.vm.log.extend(log);
+        let what = match loaded {
+            Ok(()) => "loaded a movie definition at spawn".to_string(),
+            Err(e) => format!("a movie definition failed to load at spawn: {e}"),
+        };
+        service(c.vm)?.borrow_mut().count(what);
+    }
     let Some(Value::Class(Some(class))) = read(c.vm, def, "SwfMovieClass") else {
         return Ok(Value::Object(None));
     };
@@ -1019,7 +1040,7 @@ fn make_player(svc: &Rc<RefCell<Movies>>, gpu: &MovieGpu, owner: ObjRef, url: &s
     let wrapper = folder.join(format!("ow_wrapper_{id}.swf"));
     std::fs::write(&wrapper, ow_ui::harness::wrapper(&file)).map_err(|e| e.to_string())?;
     // Ruffle keeps its own target (its `resize` replaces the target's texture, so a texture handed in would not stay
-    // the one it draws into); after each render the frame is copied into the window's texture (`copy_out`).
+    // the one it draws into); after each render the frame is copied into the window's texture (`lay_out`, lane V7-HUD).
     let target = TextureTarget::new(&gpu.descriptors.device, STAGE).map_err(|e| e.to_string())?;
     let renderer = WgpuRenderBackend::new(gpu.descriptors.clone(), target).map_err(|e| e.to_string())?;
     let nav = NullNavigatorBackend::with_base_path(&folder, &s.executor).map_err(|e| e.to_string())?;
@@ -1035,7 +1056,9 @@ fn make_player(svc: &Rc<RefCell<Movies>>, gpu: &MovieGpu, owner: ObjRef, url: &s
         .build();
     {
         let mut p = player.lock().map_err(|_| "poisoned".to_string())?;
-        p.set_background_color(None);
+        // Lane V7-HUD: a transparent colour rather than none, so the loaded movie's own SetBackgroundColor (which
+        // Ruffle applies to the stage when none is set: the HUD's grey, the scope's blue) does not paint the frame.
+        p.set_background_color(Some(ruffle_core::swf::Color::from_rgba(0)));
         p.set_is_playing(true);
         p.preload(&mut ruffle_core::limits::ExecutionLimit::none());
     }
@@ -1964,33 +1987,63 @@ pub fn tick(vm: &mut Vm, dt: f64) -> Result<(), VmError> {
     }
     svc.borrow_mut().executor.run();
     dispatch(vm)?;
-    let top = svc.borrow().slots.last().map(|s| s.player.clone());
-    VISIBLE.store(top.is_some(), std::sync::atomic::Ordering::Relaxed);
-    if let Some(p) = top
+    // Lane V7-HUD: every playing movie is drawn, in start order (the HUD under the menus and the scope), not only the
+    // top one; each is rasterised only when Ruffle says it needs it (a frame ran, the viewport changed) or the set of
+    // movies changed, and the layers are laid into the window's texture only then (`crate::hud::Layers`).
+    let all: Vec<(usize, Arc<Mutex<Player>>)> = svc.borrow().slots.iter().map(|s| (s.id, s.player.clone())).collect();
+    VISIBLE.store(!all.is_empty(), std::sync::atomic::Ordering::Relaxed);
+    let key = all.iter().fold(all.len(), |k, (id, _)| k.wrapping_mul(31).wrapping_add(id + 1));
+    let changed_set = LAST_SET.swap(key, std::sync::atomic::Ordering::Relaxed) != key;
+    let mut textures = Vec::new();
+    let mut rendered = false;
+    let raster = std::time::Instant::now();
+    for (_, p) in &all {
+        let Ok(mut p) = p.lock() else { continue };
+        if changed_set || p.needs_render() {
+            p.render();
+            rendered = true;
+        }
+        if let Some(r) = <dyn std::any::Any>::downcast_mut::<WgpuRenderBackend<TextureTarget>>(p.renderer_mut()) {
+            textures.push(r.target().get_texture().clone());
+        }
+    }
+    if rendered && !textures.is_empty() {
+        lay_out(&svc, &textures);
+        svc.borrow_mut().count("frames rasterised");
+    }
+    RASTER_NANOS.fetch_add(raster.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+    if let Some((_, p)) = all.last()
         && let Ok(mut p) = p.lock()
     {
-        p.render();
-        copy_out(&svc, &mut p);
         shots(&svc, &mut p);
     }
     Ok(())
 }
 
-/// Copies the top movie's frame into the window's texture, when there is one.
-fn copy_out(svc: &Rc<RefCell<Movies>>, p: &mut Player) {
+/// Lane V7-HUD: time spent rasterising and laying out the movies since the last [`take_raster_time`].
+static RASTER_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Lane V7-HUD: the movies' rasterising time since the last call (the world loop's profile stage).
+pub fn take_raster_time() -> std::time::Duration {
+    std::time::Duration::from_nanos(RASTER_NANOS.swap(0, std::sync::atomic::Ordering::Relaxed))
+}
+
+/// Lane V7-HUD: a key of the set of playing movies last drawn (0: none yet).
+static LAST_SET: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Lane V7-HUD: lays the movies' frames, in order, into the window's texture (or, headless, the layers' own).
+fn lay_out(svc: &Rc<RefCell<Movies>>, textures: &[ruffle_render_wgpu::wgpu::Texture]) {
     let Some(gpu) = svc.borrow().gpu.clone() else { return };
-    let Some(out) = gpu.output else { return };
-    let Some(r) = <dyn std::any::Any>::downcast_mut::<WgpuRenderBackend<TextureTarget>>(p.renderer_mut()) else {
-        return;
-    };
-    let src = r.target().get_texture();
-    if src.size() != out.size() || src.format() != out.format() {
+    let d = &gpu.descriptors;
+    let mut s = svc.borrow_mut();
+    let layers = s.layers.get_or_insert_with(|| crate::hud::Layers::new(&d.device));
+    let out = layers.output(&d.device, gpu.output.as_ref(), STAGE);
+    if let Some(t) = textures.iter().find(|t| t.size() != out.size() || t.format() != out.format()) {
+        let what = format!("layers skipped: a movie texture is {:?} {:?}, the output {:?} {:?}", t.size(), t.format(), out.size(), out.format());
+        s.count(what);
         return;
     }
-    let d = &gpu.descriptors;
-    let mut enc = d.device.create_command_encoder(&ruffle_render_wgpu::wgpu::CommandEncoderDescriptor { label: Some("ui movie copy") });
-    enc.copy_texture_to_texture(src.as_image_copy(), out.as_image_copy(), src.size());
-    d.queue.submit([enc.finish()]);
+    layers.draw(&d.device, &d.queue, &out, textures);
 }
 
 fn shots(svc: &Rc<RefCell<Movies>>, p: &mut Player) {
@@ -2000,7 +2053,11 @@ fn shots(svc: &Rc<RefCell<Movies>>, p: &mut Player) {
     let Some(i) = times.iter().position(|x| *x <= t) else { return };
     let at = times.remove(i);
     let dir = dir.clone();
-    let shared = s.gpu.as_ref().and_then(|g| g.output.clone().map(|t| (g.descriptors.clone(), t)));
+    // Lane V7-HUD: the laid-out movies (the window's texture, or the layers' own headless).
+    let shared = s.gpu.as_ref().and_then(|g| {
+        let t = g.output.clone().or_else(|| s.layers.as_ref().and_then(|l| l.own_output()))?;
+        Some((g.descriptors.clone(), t))
+    });
     let pixels = match shared {
         Some((d, t)) => read_back(&d, &t).map(|px| (STAGE.0, STAGE.1, px)),
         None => <dyn std::any::Any>::downcast_mut::<WgpuRenderBackend<TextureTarget>>(p.renderer_mut())
