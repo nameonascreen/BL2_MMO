@@ -421,7 +421,7 @@ impl FxaaPass {
 }
 
 impl PostPass for FxaaPass {
-    fn active(&self) -> bool {
+    fn active(&mut self, _frame: &PostFrame<'_>) -> bool {
         self.handle.enabled()
     }
 

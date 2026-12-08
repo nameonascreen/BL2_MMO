@@ -1176,6 +1176,8 @@ fn draw_world(
     let lighting = &frame_lighting;
     // Lane V2-VIEWMODEL hook: the view model drawn on the HDR image before the after-scene post entries.
     let mut view_model = view_model;
+    // Lane V5-DOF hook: the view model's depth, for the depth of field.
+    renderer.post.foreground = view_model.as_mut().map(|(vm, _)| vm.post_depth(device, size));
     let mut fg_error = None;
     let mut foreground = |encoder: &mut wgpu::CommandEncoder, hdr: &wgpu::TextureView| {
         if let Some((vm, f)) = &mut view_model

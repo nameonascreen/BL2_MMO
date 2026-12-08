@@ -145,7 +145,7 @@ fn draw(device: &wgpu::Device, queue: &wgpu::Queue, white: &dyn Fn(u32, u32) -> 
         .create_view(&Default::default());
     let vp = crate::frame::Mat4 { cols: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 0.0]] };
     let resolved = Resolved { settings: Default::default(), volume: None, settled: true };
-    let frame = PostFrame { device, queue, size: (N, N), depth: &depth, view_proj: &vp, eye: [0.0; 3], settings: &resolved };
+    let frame = PostFrame { device, queue, size: (N, N), depth: &depth, view_proj: &vp, eye: [0.0; 3], settings: &resolved, foreground: None };
     let (mut pass, handle) = FxaaPass::new(device, &AaOption { enabled: true, reason: "test".into() });
     let readback = device.create_buffer(&wgpu::BufferDescriptor {
         label: None,

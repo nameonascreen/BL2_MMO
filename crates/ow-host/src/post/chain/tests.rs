@@ -136,7 +136,7 @@ fn settings_read_by_name_and_differ_by_field() {
 #[test]
 fn stages_and_kinds_follow_the_packages_names() {
     assert_eq!(Stage::of(Some("SDPG_WorldPreAlphaPostProcess")), Stage::BeforeTranslucency);
-    assert_eq!(Stage::of(Some("SDPG_World")), Stage::AfterScene);
+    assert_eq!(Stage::of(Some("SDPG_World")), Stage::AfterWorld); // Lane V5-DOF: the world group
     assert_eq!(Stage::of(None), Stage::AfterScene);
     assert_eq!(EntryKind::of("Engine.FXAAEffect"), EntryKind::Fxaa);
     assert_eq!(EntryKind::of("Engine.EdgeDetectionPostProcessEffect"), EntryKind::EdgeDetection);

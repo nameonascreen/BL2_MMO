@@ -830,6 +830,9 @@ pub struct SceneRenderer {
     pub shafts: crate::flares::ShaftHandle,
     /// Lane V5-AA hook: the handle on the FXAA pass in the chain's FXAA slot (crate::post::aa): the option.
     pub aa: crate::post::aa::AaHandle,
+    /// Lane V5-DOF hook: the handle on the depth of field and ambient occlusion passes (crate::post::dof), for the
+    /// capture's census.
+    pub dof: crate::post::dof::DofHandle,
     // Lane V5-OUTLINE hook: the mask pipelines of opted-out batches by (two-sided, mirrored), and whether each
     // material slot opts out.
     mask_pipelines: DetMap<(bool, bool), wgpu::RenderPipeline>,
@@ -1705,6 +1708,15 @@ impl SceneRenderer {
         let aa_option = crate::post::aa::AaOption::from_env(post.effect(crate::post::chain::EntryKind::Fxaa));
         let (aa_pass, aa) = crate::post::aa::FxaaPass::new(device, &aa_option);
         post.install(crate::post::chain::EntryKind::Fxaa, Box::new(aa_pass));
+        // Lane V5-DOF hook: depth of field in the Uber slot before bloom, ambient occlusion in its own slot; each is
+        // skipped (costs nothing) on a frame its settings leave it off.
+        let dof = crate::post::dof::DofHandle::default();
+        let uber = post.effect(crate::post::chain::EntryKind::Uber).cloned();
+        let dof_pass = crate::post::dof::DofPass::new(device, uber, plan.post.system.dof(), dof.clone());
+        post.install_ordered(crate::post::chain::EntryKind::Uber, crate::post::chain::UBER_ORDER_DOF, Box::new(dof_pass));
+        let ao_entry = post.effect(crate::post::chain::EntryKind::AmbientOcclusion).cloned();
+        let ao_pass = crate::post::dof::AoPass::new(device, ao_entry, plan.post.system.ao(), dof.clone());
+        post.install(crate::post::chain::EntryKind::AmbientOcclusion, Box::new(ao_pass));
         let grade = crate::post::grade::GradeInputs::of(&plan.post).map(|mut g| {
             g.decode_luts(&plan.post, textures);
             let pass = crate::post::grade::GradePass::new(device, queue, g.clone());
@@ -1720,6 +1732,7 @@ impl SceneRenderer {
             bloom, // Lane V5-BLOOM hook
             shafts, // Lane V4-FLARES hook
             aa, // Lane V5-AA hook
+            dof,   // Lane V5-DOF hook
             cull, // Lane V2-CULL hook
             opaque_bundle: None,
             bundle_refused: false,
@@ -2213,7 +2226,10 @@ impl SceneRenderer {
         self.water.finish_frame(); // Lane V2-WATER hook
         {
             let _p = crate::profile::scope("scene: view model");
-            foreground(encoder, target); // Lane V2-VIEWMODEL hook: the view model, on the HDR image
+            // Lane V5-DOF hook: the world group's post entries (ambient occlusion) first; the view model draws on
+            // the image they leave.
+            let world_image = self.post.finish_world(device, queue, encoder, &depth, view_proj, eye);
+            foreground(encoder, world_image.as_ref().unwrap_or(target)); // Lane V2-VIEWMODEL hook: the view model, on the HDR image
         }
         {
             let _p = crate::profile::scope("scene: post chain (bloom, grade, output)");

@@ -174,7 +174,7 @@ fn draw_square(device: &wgpu::Device, queue: &wgpu::Queue, bright: f32, s: Setti
         .create_view(&Default::default());
     let vp = crate::frame::Mat4 { cols: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 0.0]] };
     let resolved = Resolved { settings: s, volume: None, settled: true };
-    let frame = PostFrame { device, queue, size: (N, N), depth: &depth, view_proj: &vp, eye: [0.0; 3], settings: &resolved };
+    let frame = PostFrame { device, queue, size: (N, N), depth: &depth, view_proj: &vp, eye: [0.0; 3], settings: &resolved, foreground: None }; // Lane V5-DOF: foreground
     let (mut pass, handle) = BloomPass::new(device, None);
     handle.request_census();
     let readback = device.create_buffer(&wgpu::BufferDescriptor {

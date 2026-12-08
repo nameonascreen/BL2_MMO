@@ -1019,6 +1019,12 @@ impl ViewModel {
         Ok(f)
     }
 
+    /// Lane V5-DOF hook: the view model's depth for `size` and its near plane, which the post chain's depth of field
+    /// reads after [`ViewModel::encode`] has drawn this frame (`crate::post::chain::PostChain::foreground`).
+    pub fn post_depth(&mut self, device: &wgpu::Device, size: (u32, u32)) -> (wgpu::TextureView, f32) {
+        (self.depth_view(device, size), VIEW_NEAR)
+    }
+
     fn depth_view(&mut self, device: &wgpu::Device, size: (u32, u32)) -> wgpu::TextureView {
         if let Some((v, w, h)) = &self.depth
             && (*w, *h) == size
@@ -1032,7 +1038,8 @@ impl ViewModel {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: DEPTH_FORMAT,
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            // Lane V5-DOF hook: kept and readable, so the depth of field sees the gun at its own depth.
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
         let view = texture.create_view(&Default::default());
@@ -1075,7 +1082,8 @@ impl ViewModel {
             })],
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &depth,
-                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Discard }),
+                // Lane V5-DOF hook: stored for the depth of field (`ViewModel::post_depth`).
+                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }),
                 stencil_ops: None,
             }),
             ..Default::default()
