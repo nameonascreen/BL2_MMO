@@ -13,11 +13,13 @@
 //! - **What a placement collides with.** Its mesh's body (`ow_assets::collision::read_body_setup`), each hull's
 //!   vertices through the placement's world transform (`frame::component_to_world`, or a collection entry's
 //!   matrix and scale, `frame::Affine::from_ue3_matrix`), then made a [`Brush`]. An affine map keeps a hull convex.
-//! - **Not yet** (each a census line, none replaced by a guess): a mesh with no body (the game's per-polygon
-//!   collision of such a mesh is not read; `prepare_level.py`'s two named triangle stand-ins are not applied),
-//!   the BSP of volume-owned models (their collision is the volume's aggregate, below), and the live state of dynamic
-//!   blocking
-//!   volumes (`tools/collision_volumes.py` is not ported; their placement in the scene is not read either).
+//! - **Mesh collision as the mesh asks** (lane V6-MESHCOLL, `collision::static_mesh`): each blocking placement's
+//!   line and extent traces use the body's hulls or the mesh's kDOP triangles by the mesh's `UseSimple*Collision`,
+//!   the owner's `bCollideComplex` and the component's `BlockZeroExtent` / `BlockNonZeroExtent` (UNVERIFIED there);
+//!   a mesh with no body now collides per polygon. `prepare_level.py`'s two named triangle stand-ins are not applied.
+//! - **Not yet** (each a census line, none replaced by a guess): the BSP of volume-owned models (their collision is
+//!   the volume's aggregate, below), and the live state of dynamic blocking volumes
+//!   (`tools/collision_volumes.py` is not ported; their placement in the scene is not read either).
 //! - **Terrain** (BL2_MMO fork, decision 2026-12-05-10): each terrain actor's height field ([`crate::terrain`]); each
 //!   cell's two triangles become prisms [`TERRAIN_DEPTH`] deep. A terrain that does not read is a census line.
 //! - **BSP** (BL2_MMO fork, decision 2026-12-05-12): each level's root model ([`crate::bsp`]); each polygon's triangles
@@ -25,6 +27,7 @@
 //! - **Blocking volumes** (BL2_MMO fork, decision 2026-12-05-13): each static blocking volume's brush aggregate at its
 //!   location.
 
+use crate::collision::static_mesh::{MeshCensus, MeshColliders, PlacementBody};
 use crate::collision::{BodyCollision, read_body_setup};
 use ow_core::{DetMap, NotYet};
 use ow_defs::DefStore;
@@ -95,6 +98,8 @@ pub struct CollisionCensus {
     pub volumes_not_blocking: usize,
     pub volumes_dynamic: usize,
     pub volumes_refused: DetMap<String, usize>,
+    /// Lane V6-MESHCOLL: what each mesh placement's traces use (`collision::static_mesh`).
+    pub mesh: MeshCensus,
     /// The parts no collision is read for yet.
     pub not_yet: Vec<(String, u64, NotYet)>,
 }
@@ -121,6 +126,9 @@ pub fn build(scene: &Scene, defs: &mut DefStore, space: &mut ObjectSpace) -> Lev
     let mut census = CollisionCensus::default();
     let mut bodies: DetMap<String, BodyState> = DetMap::new();
     let mut brushes = Vec::new();
+    // Lane V6-MESHCOLL: the trace bits of the mesh placements' brushes, which come first; later brushes block all.
+    let mut masks = Vec::new();
+    let mut colliders = MeshColliders::new();
     for (key, placement) in scene.placements.iter() {
         census.placements = census.placements.saturating_add(1);
         let Some(level) = scene.levels.get(key.level as usize) else {
@@ -130,8 +138,8 @@ pub fn build(scene: &Scene, defs: &mut DefStore, space: &mut ObjectSpace) -> Lev
         let flags = defs
             .load_export(space, level.package, key.export, PropertyPrefix::Component)
             .map_err(|e| e.to_string())
-            .and_then(|o| Ok((read_bool(space, o, "CollideActors")?, read_bool(space, o, "BlockActors")?)));
-        let (collide, block) = match flags {
+            .and_then(|o| Ok((o, read_bool(space, o, "CollideActors")?, read_bool(space, o, "BlockActors")?)));
+        let (component, collide, block) = match flags {
             Ok(f) => f,
             Err(e) => {
                 bump(&mut census.flags_unreadable, e);
@@ -161,41 +169,45 @@ pub fn build(scene: &Scene, defs: &mut DefStore, space: &mut ObjectSpace) -> Lev
             }
             bodies.insert(placement.mesh.clone(), state);
         }
+        // Lane V6-MESHCOLL: the body counts stay as they were (what the mesh's body is); what each trace uses is
+        // `collision::static_mesh` (simple hulls or the kDOP triangles, by the mesh's and component's flags).
         let body = match bodies.get(placement.mesh.as_str()) {
-            Some(BodyState::Decoded(b)) => b,
+            Some(BodyState::Decoded(b)) if b.hulls.is_empty() => {
+                census.body_empty = census.body_empty.saturating_add(1);
+                PlacementBody::Hulls(&b.hulls)
+            }
+            Some(BodyState::Decoded(b)) => PlacementBody::Hulls(&b.hulls),
             Some(BodyState::NoBody) => {
                 census.mesh_without_body = census.mesh_without_body.saturating_add(1);
-                continue;
+                PlacementBody::None
             }
             Some(BodyState::Refused(_)) => {
                 census.body_refused = census.body_refused.saturating_add(1);
-                continue;
+                PlacementBody::Refused
             }
             Some(BodyState::NotDecoded) | None => {
                 census.mesh_not_decoded = census.mesh_not_decoded.saturating_add(1);
                 continue;
             }
         };
-        if body.hulls.is_empty() {
-            census.body_empty = census.body_empty.saturating_add(1);
-            continue;
-        }
         let Some(affine) = world_affine(&placement.pose) else {
             census.pose_refused = census.pose_refused.saturating_add(1);
             continue;
         };
-        census.placed_with_hulls = census.placed_with_hulls.saturating_add(1);
         let source = u32::try_from(census.placements - 1).unwrap_or(u32::MAX);
-        for hull in &body.hulls {
-            let points: Vec<V3> = hull.vertices.iter().map(|v| affine.point(*v)).collect();
-            match Brush::from_hull(&points, &hull.triangles, source) {
-                Ok(b) => {
-                    brushes.push(b);
-                    census.brushes = census.brushes.saturating_add(1);
-                    bump(&mut census.brushes_by_level, level.name.clone());
-                }
-                Err(e) => bump(&mut census.brushes_refused, e.to_string()),
-            }
+        let placed =
+            colliders.place(scene, defs, space, *key, component, &placement.mesh, body, &affine, source, &mut census.mesh);
+        if placed.simple_hulls {
+            census.placed_with_hulls = census.placed_with_hulls.saturating_add(1);
+        }
+        for (b, mask) in placed.brushes {
+            brushes.push(b);
+            masks.push(mask);
+            census.brushes = census.brushes.saturating_add(1);
+            bump(&mut census.brushes_by_level, level.name.clone());
+        }
+        for e in placed.refused {
+            bump(&mut census.brushes_refused, e);
         }
     }
     // Terrain (BL2_MMO fork, decision 2026-12-05-10): each cell's two triangles, each made a prism that reaches
@@ -315,12 +327,15 @@ pub fn build(scene: &Scene, defs: &mut DefStore, space: &mut ObjectSpace) -> Lev
         census.volumes_dynamic as u64,
         NotYet::needs_real_game("a DynamicBlockingVolume's state after Kismet", 1, RECORD),
     ));
+    // Lane V6-MESHCOLL: the kDOP triangles are read now; what stays out is a refused kDOP and unreadable flags.
+    let mesh_left_out = census.mesh.per_poly_refused.values().sum::<usize>()
+        + census.mesh.flags_unreadable.values().sum::<usize>();
     census.not_yet.push((
-        "per-polygon collision of meshes without a body (placements)".into(),
-        census.mesh_without_body as u64,
-        NotYet::not_read("per-polygon (kDOP) static mesh collision", RECORD),
+        "mesh placements whose kDOP data or collision flags did not read".into(),
+        mesh_left_out as u64,
+        NotYet::not_read("a refused kDOP tree or unreadable collision flags", RECORD),
     ));
-    LevelCollision { world: CollisionWorld::new(brushes), census }
+    LevelCollision { world: CollisionWorld::with_masks(brushes, &masks), census }
 }
 
 /// A blocking volume's placement and hulls (the block above): `Ok(None)` when its flags do not both block.

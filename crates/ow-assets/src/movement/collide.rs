@@ -271,10 +271,19 @@ impl Hit {
     }
 }
 
+/// Lane V6-MESHCOLL: which traces a brush blocks. A shape of no extent is a line trace (weapons, visibility); any
+/// other shape (the pawn's sweep) is an extent trace. Which shape a mesh gives each kind is
+/// `collision::static_mesh::choose` (UNVERIFIED there).
+pub const BLOCKS_LINE: u8 = 1;
+pub const BLOCKS_EXTENT: u8 = 2;
+pub const BLOCKS_ALL: u8 = BLOCKS_LINE | BLOCKS_EXTENT;
+
 /// The brushes and a uniform grid over them in X and Y.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CollisionWorld {
     brushes: Vec<Brush>,
+    /// Lane V6-MESHCOLL: each brush's [`BLOCKS_LINE`] and [`BLOCKS_EXTENT`] bits.
+    masks: Vec<u8>,
     origin: [f64; 2],
     cell: f64,
     columns: usize,
@@ -312,8 +321,10 @@ impl CollisionWorld {
             cell *= 2.0;
             (columns, rows) = span(cell);
         }
+        let masks = vec![BLOCKS_ALL; brushes.len()];
         let mut world = CollisionWorld {
             brushes,
+            masks,
             origin: lo,
             cell,
             columns,
@@ -342,6 +353,21 @@ impl CollisionWorld {
 
     pub fn brushes(&self) -> &[Brush] {
         &self.brushes
+    }
+
+    /// Lane V6-MESHCOLL: a world whose brush `i` blocks only the traces `masks[i]` names; a brush past the end of
+    /// `masks` blocks every trace.
+    pub fn with_masks(brushes: Vec<Brush>, masks: &[u8]) -> CollisionWorld {
+        let mut world = CollisionWorld::new(brushes);
+        for (slot, m) in world.masks.iter_mut().zip(masks) {
+            *slot = *m;
+        }
+        world
+    }
+
+    /// Lane V6-MESHCOLL: the traces brush `index` blocks.
+    pub fn mask(&self, index: usize) -> u8 {
+        self.masks.get(index).copied().unwrap_or(BLOCKS_ALL)
     }
 
     /// The grid cell holding X, Y of `p`, clamped into the grid.
@@ -374,7 +400,12 @@ impl CollisionWorld {
             hi[i] = start[i].max(end[i]) + e[i] + 1.0;
         }
         let mut best = Hit { fraction: 1.0, end, normal: [0.0; 3], brush: None, start_solid: false };
+        // Lane V6-MESHCOLL: a line trace or an extent trace (the masks).
+        let kind = if e == [0.0; 3] { BLOCKS_LINE } else { BLOCKS_EXTENT };
         for index in self.candidates(lo, hi) {
+            if self.masks[index as usize] & kind == 0 {
+                continue;
+            }
             let brush = &self.brushes[index as usize];
             if (0..3).any(|i| brush.hi[i] < lo[i] || brush.lo[i] > hi[i]) {
                 continue;
