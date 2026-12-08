@@ -445,7 +445,14 @@ pub struct LodVertex {
     pub uv: [f32; 2],
     pub bones: [u16; 4],
     pub weights: [u8; 4],
+    /// Lane V1-CHARMAT: bytes 0-7 as stored, the two packed vectors (by fit, the tangent basis' X then Z, byte 7 its
+    /// sign; [`LodVertex::tangent_basis`]). [`NO_PACKED`] where a caller built the vertex without them.
+    pub packed: [u8; 8],
 }
+
+/// Lane V1-CHARMAT: the packed bytes of a vertex built with no tangent basis (every byte 128, which unpacks to about
+/// 0.004: a zero vector by the reader's own bound).
+pub const NO_PACKED: [u8; 8] = [128; 8];
 
 impl RefBone {
     /// Lane V2-PAWNS: a bone from parts (for callers that build one, such as tests); the child count and colour 0.
@@ -462,7 +469,23 @@ impl LodSection {
 
 impl LodVertex {
     pub fn new(position: [f32; 3], uv: [f32; 2], bones: [u16; 4], weights: [u8; 4]) -> Self {
-        LodVertex { position, uv, bones, weights }
+        LodVertex { position, uv, bones, weights, packed: NO_PACKED }
+    }
+
+    /// Lane V1-CHARMAT: the vertex with its packed bytes (tests and callers that have them).
+    pub fn with_packed(mut self, packed: [u8; 8]) -> Self {
+        self.packed = packed;
+        self
+    }
+
+    /// Lane V1-CHARMAT: the packed tangent basis by the reader's fit (item 8: each byte `b / 127.5 - 1`): TangentX,
+    /// TangentZ, and the sign byte 7 as `+1` (255) or `-1` (0). The meanings are fitted, UNVERIFIED; the reader's
+    /// checks (unit or zero length, right angle, byte 7 only 0 or 255) are what holds in every census vertex.
+    pub fn tangent_basis(&self) -> ([f32; 3], [f32; 3], f32) {
+        let p = &self.packed;
+        let x = [unpack(p[0]), unpack(p[1]), unpack(p[2])];
+        let z = [unpack(p[4]), unpack(p[5]), unpack(p[6])];
+        (x, z, if p[7] >= 128 { 1.0 } else { -1.0 })
     }
 }
 
@@ -918,6 +941,8 @@ fn keep_vertex(v: &[u8], bone_map: &[u16]) -> LodVertex {
         uv: [h(VERTEX_BASE_BYTES), h(VERTEX_BASE_BYTES + 2)],
         bones,
         weights,
+        // Lane V1-CHARMAT: the packed tangent basis, as stored (checked by `check_vertex`).
+        packed: [v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]],
     }
 }
 

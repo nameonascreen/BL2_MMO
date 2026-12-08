@@ -510,6 +510,8 @@ pub fn run(args: &CaptureArgs) -> ExitCode {
 /// names of game objects only).
 const FX_WEAPON: &str = "GD_Weap_Pistol.A_Weapons.WeaponType_Maliwan_Pistol";
 const FX_SHIELD: &str = "GD_Shields.A_Item.Shield_Standard";
+/// Lane V1-CHARMAT hook: how far from a status event's point a pawn takes its look (uu; a host choice).
+const STATUS_RADIUS: f32 = 300.0;
 /// Lane V4-COMBATFX: how far a capture view traces for its combat hit, uu.
 const FX_RANGE: f64 = 20_000.0;
 
@@ -650,6 +652,19 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
     pawns.choose_looks(&scene, &library, &mut |p| decode_texture(&defs, &scene, &library, p));
     for line in pawns.report() {
         println!("capture {line}");
+    }
+    // Lane V1-CHARMAT hook: the character material census (crate::anim::materials), the packed tangents' check and
+    // the pawns' customisation data.
+    {
+        let (sections, check) = pawns.charmat_sections();
+        let entries: Vec<crate::anim::materials::CensusSection<'_>> = sections
+            .iter()
+            .map(|(o, m, c)| crate::anim::materials::CensusSection { owner: o, material: m.as_deref(), look: c })
+            .collect();
+        crate::anim::materials::census_lines(&entries, &library).iter().for_each(|l| println!("capture {l}"));
+        println!("capture charmat tangents pawns: {}", check.line());
+        let ids = pawns.identities();
+        crate::anim::materials::customisation_lines(&mut defs, &mut space, &ids).iter().for_each(|l| println!("capture {l}"));
     }
     let lights = SceneLights::read(&mut defs, &mut space, &scene);
     let baked = SceneLighting::read(&defs, &scene, lights.sun.as_ref().and_then(|s| s.light_guid));
@@ -940,6 +955,9 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
         // Lane V2-PAWNS hook: the pawns skinned before and drawn inside the scene pass, their clock at
         // `FRAME_SECONDS` per frame from 0 at each view's first frame (module documentation, "Frames").
         pawns.reset_clock();
+        for i in 0..pawns.len() {
+            pawns.set_status(i, Default::default()); // Lane V1-CHARMAT hook: no status carried across views
+        }
         if let Some(vm) = &mut view_model {
             vm.reset_clock(); // Lane V2-VIEWMODEL hook
         }
@@ -999,6 +1017,18 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
             {
                 for e in &fx_events {
                     fx.handle(e, &mut p.world, renderer.decals.as_mut().map(|d| &mut d.decals));
+                    // Lane V1-CHARMAT hook: a status effect's material look on the pawn nearest its point (within
+                    // STATUS_RADIUS uu), from the coordinated effects' parameters.
+                    if let crate::particles::combat::CombatEvent::StatusApplied { element, at, .. } = e {
+                        match (fx.defs.status_look(*element), pawns.nearest(*at, STATUS_RADIUS)) {
+                            (Some((look, _)), Some(i)) => {
+                                pawns.set_status(i, look);
+                                println!("capture charmat status {}: pawn {i} drawn with {look:?}", element.label());
+                            }
+                            (None, _) => println!("capture charmat status {}: no status effect read", element.label()),
+                            (_, None) => println!("capture charmat status {}: no pawn within {STATUS_RADIUS} uu", element.label()),
+                        }
+                    }
                 }
             }
             renderer.shadows.pawns = pawns.shadow_casters(); // Lane V3-SHADOWS hook: this frame's pawn casters

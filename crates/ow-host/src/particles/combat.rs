@@ -205,6 +205,10 @@ pub struct StatusRead {
     pub particles: Vec<String>,
     /// Material scalar and vector parameters the coordinated effects set (not drawn).
     pub material_parameters: usize,
+    /// Lane V1-CHARMAT hook: those parameters decoded (name and value; [`entry_parameter`]), and each entry's fields
+    /// as read (`field=value`, for the census).
+    pub parameters: Vec<(String, crate::anim::materials::StatusValue)>,
+    pub parameter_fields: Vec<String>,
 }
 
 /// Everything read from the packages for one weapon, shield and map. Built by [`CombatDefs::read`] or by hand in
@@ -892,6 +896,14 @@ impl Reader<'_> {
                 }
                 out.material_parameters +=
                     self.array(c, "MaterialScalarParameters").len() + self.array(c, "MaterialVectorParameters").len();
+                // Lane V1-CHARMAT hook: the entries decoded for the skin shader's status override.
+                for list in ["MaterialScalarParameters", "MaterialVectorParameters"] {
+                    for entry in self.array(c, list) {
+                        let (fields, decoded) = entry_parameter(self.space, &entry);
+                        out.parameter_fields.push(format!("{list}: {fields}"));
+                        out.parameters.extend(decoded);
+                    }
+                }
                 cursor = self.object(c, "NextEffect");
             }
         }
@@ -899,7 +911,97 @@ impl Reader<'_> {
     }
 }
 
+/// Lane V1-CHARMAT hook: a coordinated effect's material parameter entry, read field by field: its fields as text, and
+/// the parameter it sets when the entry has a name field (its first `Name` value), with its value (its first float, or
+/// its first struct with `R`, `G`, `B` floats as a colour; else a value over time, not decoded). The entry's struct layout is the packages' (read with the
+/// repo's readers); which field is the parameter is taken from the field kinds, UNVERIFIED.
+pub fn entry_parameter(space: &ObjectSpace, entry: &Value) -> (String, Option<(String, crate::anim::materials::StatusValue)>) {
+    use crate::anim::materials::StatusValue;
+    let Some(sv) = entry.as_struct() else { return (format!("not a struct ({})", entry.kind_name()), None) };
+    let Some(layout) = space.classes.struct_layout(sv.ty) else { return ("no struct layout".into(), None) };
+    let mut text = Vec::new();
+    let (mut name, mut value): (Option<String>, Option<StatusValue>) = (None, None);
+    for (at, decl) in layout.fields() {
+        let field = space.names.text(decl.name).into_owned();
+        let Some(v) = sv.fields.get(at as usize) else { continue };
+        let shown = match v {
+            Value::Name(n) => {
+                let t = space.names.text(*n).into_owned();
+                if name.is_none() && t != "None" {
+                    name = Some(t.clone());
+                }
+                t
+            }
+            Value::Float(f) => {
+                if value.is_none() {
+                    value = Some(StatusValue::Scalar(*f));
+                }
+                format!("{f}")
+            }
+            Value::Struct(_) => {
+                let c = |k: &str| match struct_field(space, v, k) {
+                    Some(Value::Float(f)) => Some(*f),
+                    _ => None,
+                };
+                match (c("R"), c("G"), c("B")) {
+                    (Some(r), Some(g), Some(b)) => {
+                        let a = c("A").unwrap_or(1.0);
+                        if !matches!(value, Some(StatusValue::Vector(_))) {
+                            value = Some(StatusValue::Vector([r, g, b, a]));
+                        }
+                        format!("({r}, {g}, {b}, {a})")
+                    }
+                    _ => struct_text(space, v, 0),
+                }
+            }
+            Value::Object(Some(_)) => "an object".into(),
+            other => other.kind_name().to_string(),
+        };
+        text.push(format!("{field}={shown}"));
+    }
+    // A named entry whose value is a struct with no colour (a distribution over time) is kept as such.
+    (text.join(" "), name.map(|n| (n, value.unwrap_or(StatusValue::OverTime))))
+}
+
+/// Lane V1-CHARMAT hook: a struct value as `{field=value ...}` (nested structs to depth 3, arrays as their length and
+/// first four elements), for the census.
+fn struct_text(space: &ObjectSpace, v: &Value, depth: usize) -> String {
+    let one = |x: &Value| -> String {
+        match x {
+            Value::Float(f) => format!("{f}"),
+            Value::Int(i) => i.to_string(),
+            Value::Byte(b) => b.to_string(),
+            Value::Bool(b) => b.to_string(),
+            Value::Name(n) => space.names.text(*n).into_owned(),
+            Value::Struct(_) if depth < 3 => struct_text(space, x, depth + 1),
+            other => other.kind_name().to_string(),
+        }
+    };
+    let Some(sv) = v.as_struct() else { return one(v) };
+    let Some(layout) = space.classes.struct_layout(sv.ty) else { return "a struct".into() };
+    let mut parts = Vec::new();
+    for (at, decl) in layout.fields() {
+        let Some(f) = sv.fields.get(at as usize) else { continue };
+        let shown = match f {
+            Value::Array(items) => {
+                let firsts: Vec<String> = items.iter().take(4).map(&one).collect();
+                format!("[{} items: {}]", items.len(), firsts.join(", "))
+            }
+            other => one(other),
+        };
+        parts.push(format!("{}={shown}", space.names.text(decl.name)));
+    }
+    format!("{{{}}}", parts.join(" "))
+}
+
 impl CombatDefs {
+    /// Lane V1-CHARMAT hook: the skin shader's status look for a status effect of `element`
+    /// (`crate::anim::materials::status_from_parameters`) and the parameter names it did not map; `None` when no
+    /// status effect of that element was read.
+    pub fn status_look(&self, element: Element) -> Option<(crate::anim::materials::StatusLook, Vec<String>)> {
+        self.status.get(&element).map(|s| crate::anim::materials::status_from_parameters(&s.parameters))
+    }
+
     /// Reads the table for `sources` through `defs` and `space`, with the surface of each placement whose material
     /// `placement_materials` names ([`placement_materials`]; module documentation). Loads definitions; reads no
     /// particle system.
@@ -1219,6 +1321,21 @@ impl CombatFx {
     /// The census of what was read, spawned and left unresolved, one line each.
     pub fn census_lines(&self) -> Vec<String> {
         let mut lines = self.defs.census();
+        // Lane V1-CHARMAT hook: each status effect's material parameters and the skin shader's look of them.
+        for (e, st) in &self.defs.status {
+            for f in &st.parameter_fields {
+                lines.push(format!("charmat status {} parameter entry {f}", e.label()));
+            }
+            let (look, unmapped) = crate::anim::materials::status_from_parameters(&st.parameters);
+            lines.push(format!(
+                "charmat status {}: {} parameters decoded; look tint {:?} glow {:?}; not mapped [{}]",
+                e.label(),
+                st.parameters.len(),
+                look.tint,
+                look.glow,
+                unmapped.join(", ")
+            ));
+        }
         lines.push(format!(
             "combat fx systems: {} of {} read, {} refused",
             self.templates.len(),

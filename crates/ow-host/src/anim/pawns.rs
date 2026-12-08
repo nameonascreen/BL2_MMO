@@ -383,6 +383,9 @@ pub struct ExtraMesh {
     pub materials: Vec<Option<String>>,
     pub component_placement: Placement,
     pub sections: Vec<look::SectionChoice>,
+    /// Lane V1-CHARMAT hook: each vertex's packed tangent and the fit's check (`crate::anim::materials::tangents_of`).
+    pub tangents: Vec<[f32; 4]>,
+    pub tangent_check: crate::anim::materials::TangentCheck,
 }
 
 /// One pawn, loaded: its look, its tree and clips, and its pose state.
@@ -413,6 +416,9 @@ pub struct Pawn {
     /// Lane V2-PAWNS: attachments drawn, and those not drawn with the reason.
     pub extras: Vec<ExtraMesh>,
     pub extras_skipped: Vec<String>,
+    /// Lane V1-CHARMAT hook: each vertex's packed tangent and the fit's check (`crate::anim::materials::tangents_of`).
+    pub tangents: Vec<[f32; 4]>,
+    pub tangent_check: crate::anim::materials::TangentCheck,
 }
 
 /// The driver's inputs for a pawn (module notes).
@@ -481,6 +487,7 @@ fn load_def(
     let skeleton = Skeleton::new(&mesh).map_err(|e| bad(&def.mesh, e))?;
     let materials = scene_materials(defs, space, scene, &read.materials);
     let normals = bind_normals(&mesh);
+    let (tangents, tangent_check) = crate::anim::materials::tangents_of(&read.packed, &normals); // Lane V1-CHARMAT hook
     // The pose: the tree and the clips when both load, else the bind pose with the reason.
     let mut posed_by = String::new();
     let tree = match (&def.tree_error, def.tree.is_empty()) {
@@ -539,9 +546,13 @@ fn load_def(
         match built {
             Ok((r, sk)) => {
                 let materials = scene_materials(defs, space, scene, &r.materials);
+                let normals = bind_normals(&r.mesh);
+                let (tangents, tangent_check) = crate::anim::materials::tangents_of(&r.packed, &normals); // Lane V1-CHARMAT hook
                 extras.push(ExtraMesh {
                     name: path.clone(),
-                    normals: bind_normals(&r.mesh),
+                    normals,
+                    tangents,
+                    tangent_check,
                     mesh: r.mesh,
                     skeleton: sk,
                     materials,
@@ -571,6 +582,8 @@ fn load_def(
         sections: Vec::new(),
         extras,
         extras_skipped,
+        tangents,      // Lane V1-CHARMAT hook
+        tangent_check, // Lane V1-CHARMAT hook
     };
     // Evaluate once at load, so a broken set-up shows here and not on the first frame; a tree that fails to evaluate
     // leaves the pawn in its bind pose (the reason kept).
@@ -761,19 +774,22 @@ impl PawnLayer {
             .textures
             .decoded
             .iter()
-            .map(|t| {
+            .enumerate()
+            .map(|(index, t)| {
                 let chain = crate::render::mip_chain(t, max);
                 if chain.is_empty() {
                     return None;
                 }
                 let levels: Vec<(u32, u32, &[u8])> =
                     chain.iter().map(|&i| (t.mips[i].width, t.mips[i].height, t.mips[i].rgba.as_slice())).collect();
-                let srgb = crate::colour::space_of(t).is_srgb();
+                // Lane V1-CHARMAT hook: normal maps upload linear.
+                let srgb = crate::colour::space_of(t).is_srgb() && !self.textures.force_linear.contains(&index);
                 Some(crate::render::upload_rgba(device, queue, &levels, srgb).create_view(&Default::default()))
             })
             .collect();
-        let gpu_mesh = |mesh: &SkeletalMesh, normals: &[[f32; 3]], sections: &[look::SectionChoice], flat: [f32; 3]| {
+        let gpu_mesh = |mesh: &SkeletalMesh, normals: &[[f32; 3]], tangents: &[[f32; 4]], sections: &[look::SectionChoice], flat: [f32; 3]| {
             let mut gpu = SkinnedMesh::new(device, format, mesh, normals)?;
+            gpu.set_tangents(queue, tangents)?; // Lane V1-CHARMAT hook
             if sections.is_empty() {
                 // No looks chosen (no scene to read them from): the flat colour, as before lane V2-PAWNS.
                 gpu.set_color(flat);
@@ -796,6 +812,8 @@ impl PawnLayer {
                     // Lane V1-SPEC hook.
                     specular: c.specular,
                     specular_texture: c.specular_texture.and_then(|i| views.get(i)).and_then(Option::as_ref),
+                    // Lane V1-CHARMAT hook.
+                    character: Some(crate::anim::materials::char_look(&c.character, &views)),
                 })
                 .collect();
             gpu.set_sections(device, &looks)?;
@@ -803,15 +821,79 @@ impl PawnLayer {
         };
         for slot in &mut self.pawns {
             let p = &slot.pawn;
-            slot.body = Some(gpu_mesh(&p.mesh, &p.normals, &p.sections, p.kind.color)?);
+            slot.body = Some(gpu_mesh(&p.mesh, &p.normals, &p.tangents, &p.sections, p.kind.color)?);
             slot.extras = p
                 .extras
                 .iter()
-                .map(|e| gpu_mesh(&e.mesh, &e.normals, &e.sections, p.kind.color))
+                .map(|e| gpu_mesh(&e.mesh, &e.normals, &e.tangents, &e.sections, p.kind.color))
                 .collect::<Result<_, _>>()?;
         }
         self.textures.decoded.clear();
         Ok(())
+    }
+
+    /// Lane V1-CHARMAT hook: every section of every pawn (body, then attachments), with its owner and material path,
+    /// for `crate::anim::materials::census_lines`; and the summed tangent check.
+    pub fn charmat_sections(&self) -> (Vec<(String, Option<String>, &look::SectionChoice)>, crate::anim::materials::TangentCheck) {
+        let mut out = Vec::new();
+        let mut check = crate::anim::materials::TangentCheck::default();
+        for slot in &self.pawns {
+            let p = &slot.pawn;
+            let owner = p.def.archetype.rsplit('.').next().unwrap_or(&p.def.archetype).to_string();
+            check.add(&p.tangent_check);
+            for (s, c) in p.mesh.sections.iter().zip(&p.sections) {
+                out.push((owner.clone(), p.materials.get(s.material).cloned().flatten(), c));
+            }
+            for e in &p.extras {
+                check.add(&e.tangent_check);
+                for (s, c) in e.mesh.sections.iter().zip(&e.sections) {
+                    out.push((format!("{owner}+{}", e.name.rsplit('.').next().unwrap_or(&e.name)), e.materials.get(s.material).cloned().flatten(), c));
+                }
+            }
+        }
+        (out, check)
+    }
+
+    /// Lane V1-CHARMAT hook: each pawn's archetype and placed actor path.
+    pub fn identities(&self) -> Vec<(String, Option<String>)> {
+        self.pawns.iter().map(|s| (s.pawn.def.archetype.clone(), s.pawn.world_path.clone())).collect()
+    }
+
+    /// Lane V1-CHARMAT hook: the pawns whose world path or archetype ends in `name` (any pawn for `*`), by index.
+    pub fn pawn_indices(&self, name: &str) -> Vec<usize> {
+        self.pawns
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| {
+                name == "*"
+                    || s.pawn.world_path.as_deref().is_some_and(|w| w.ends_with(name))
+                    || s.pawn.def.archetype.ends_with(name)
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// Lane V1-CHARMAT hook: the pawn whose actor location is nearest `at`, within `radius` uu.
+    pub fn nearest(&self, at: [f32; 3], radius: f32) -> Option<usize> {
+        let mut best: Option<(usize, f32)> = None;
+        for (i, s) in self.pawns.iter().enumerate() {
+            let l = s.pawn.actor.location;
+            let d = (l[0] - at[0]) * (l[0] - at[0]) + (l[1] - at[1]) * (l[1] - at[1]) + (l[2] - at[2]) * (l[2] - at[2]);
+            if d <= radius * radius && best.is_none_or(|(_, b)| d < b) {
+                best = Some((i, d));
+            }
+        }
+        best.map(|(i, _)| i)
+    }
+
+    /// Lane V1-CHARMAT hook: sets pawn `index`'s status-effect override on its body and attachments
+    /// (`crate::anim::materials::StatusLook`; the default clears it).
+    pub fn set_status(&mut self, index: usize, status: crate::anim::materials::StatusLook) {
+        if let Some(slot) = self.pawns.get_mut(index) {
+            for gpu in slot.body.iter_mut().chain(slot.extras.iter_mut()) {
+                gpu.set_status(status);
+            }
+        }
     }
 
     /// Lane V2-PAWNS: the clock and every pose back to the start (the capture starts each view at 0).
