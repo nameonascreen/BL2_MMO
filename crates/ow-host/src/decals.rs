@@ -759,6 +759,8 @@ pub enum SpawnOutcome {
     NoLook,
     /// Refused: the frame, size or lifetime cannot be drawn.
     BadShape,
+    /// Lane R2-OPTIONS hook: refused, the bullet decals option is Off (`DynamicDecals` FALSE).
+    Off,
 }
 
 /// Every decal the renderer draws: the placed ones (fixed at load) and the spawned ones.
@@ -770,6 +772,8 @@ pub struct Decals {
     pub drawable: BTreeSet<String>,
     pub spawns_refused: usize,
     pub spawns_replaced: usize,
+    /// Lane R2-OPTIONS hook: the options' pool clears seen (crate::settings::decal_pool_clears).
+    pub pool_clears_seen: u64,
 }
 
 impl Decals {
@@ -777,6 +781,13 @@ impl Decals {
     /// [`DecalLayer::prepare`]) from `transform` over `size` for `lifetime` seconds (0 or less: until replaced). A
     /// spawned decal projects on world surfaces, front faces only ([`Receivers::default`]).
     pub fn spawn(&mut self, material: &str, transform: DecalFrame, size: DecalSize, lifetime: f32) -> SpawnOutcome {
+        // Lane R2-OPTIONS hook: the bullet decals option (Off spawns none; the cap the options' close set).
+        if !crate::settings::dynamic_decals() {
+            self.spawns_refused += 1;
+            return SpawnOutcome::Off;
+        }
+        self.take_pool_clear();
+        let cap = crate::settings::decal_cap().unwrap_or(MAX_SPAWNED).max(1);
         let shape = DecalShape::new(transform, size);
         if shape.refusal().is_some() || !lifetime.is_finite() {
             self.spawns_refused += 1;
@@ -786,8 +797,8 @@ impl Decals {
             self.spawns_refused += 1;
             return SpawnOutcome::NoLook;
         }
-        let replaced = self.spawned.len() >= MAX_SPAWNED;
-        if replaced {
+        let replaced = self.spawned.len() >= cap; // Lane R2-OPTIONS hook: was MAX_SPAWNED
+        while self.spawned.len() >= cap {
             self.spawned.pop_front();
             self.spawns_replaced += 1;
         }
@@ -797,10 +808,21 @@ impl Decals {
 
     /// Ages the spawned decals by `seconds` and drops the ones whose lifetime ran out.
     pub fn step(&mut self, seconds: f32) {
+        self.take_pool_clear(); // Lane R2-OPTIONS hook
         for s in &mut self.spawned {
             s.age += seconds.max(0.0);
         }
         self.spawned.retain(|s| s.lifetime <= 0.0 || s.age < s.lifetime);
+    }
+
+    /// Lane R2-OPTIONS hook: drops the spawned decals when the options' close cleared the pool
+    /// (`DecalManager.ClearAllPoolComponents`, after lowering the cap to Normal).
+    fn take_pool_clear(&mut self) {
+        let clears = crate::settings::decal_pool_clears();
+        if clears != self.pool_clears_seen {
+            self.pool_clears_seen = clears;
+            self.spawned.clear();
+        }
     }
 
     /// Drops every spawned decal.

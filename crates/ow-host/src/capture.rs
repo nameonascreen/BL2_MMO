@@ -645,6 +645,14 @@ fn capture_view_model(cooked: &std::path::Path, map: &str, assets: SceneAssets) 
 }
 
 fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
+    // Lane R2-OPTIONS hook: with `OW_SETTINGS_DIR` set, the capture loads the host's settings file there (as a window
+    // run does; written with the seeds when missing), so the options' effects can be captured; without it, the host's
+    // defaults as before.
+    if std::env::var_os(crate::settings::DIR_ENV).is_some() {
+        for line in crate::settings::load_at_startup() {
+            println!("capture {line}");
+        }
+    }
     let install = crate::find_install(&args.game).map_err(|e| e.to_string())?;
     let (map, map_file) =
         crate::movement::sanctuary::resolve_map(&install.cooked, map).map_err(|e| e.to_string())?;

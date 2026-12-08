@@ -1145,6 +1145,9 @@ impl SceneRenderer {
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&shadows.sampler) },
             ],
         });
+        // Lane R2-OPTIONS hook: anisotropy and texture quality (mips dropped) from the options, when the renderer is
+        // built (crate::settings::sampler_quality; 8x and every mip unless the settings file was loaded).
+        let quality = crate::settings::sampler_quality();
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("material"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -1153,7 +1156,8 @@ impl SceneRenderer {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            anisotropy_clamp: 8,
+            anisotropy_clamp: quality.anisotropy, // Lane R2-OPTIONS hook
+            lod_min_clamp: quality.lod_min_clamp, // Lane R2-OPTIONS hook
             ..Default::default()
         });
         let strip_sampler = device.create_sampler(&wgpu::SamplerDescriptor {

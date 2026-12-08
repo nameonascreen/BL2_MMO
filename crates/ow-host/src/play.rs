@@ -237,6 +237,34 @@ impl InputCollector {
         {
             crate::world::movies::push_window_key(name, if down { 0 } else { 1 });
         }
+        // Lane R2-OPTIONS hook: with the game's bindings read (crate::settings::bindings), a key acts by the action
+        // names it is bound to now (the options' rebinding applied); the host's own Escape, F1 and fly keys stay.
+        if self.interactive
+            && !matches!(code, KeyCode::Escape | KeyCode::F1)
+            && crate::settings::bindings::have_bindings()
+        {
+            let actions = crate::settings::bindings::key_name(code)
+                .map(crate::settings::bindings::actions_for_key)
+                .unwrap_or_default();
+            for action in &actions {
+                match action.as_str() {
+                    "MoveForward" => self.held.forward = down,
+                    "MoveBackward" => self.held.back = down,
+                    "StrafeLeft" => self.held.left = down,
+                    "StrafeRight" => self.held.right = down,
+                    "Sprint" => self.held.fast = down,
+                    "Jump" if press => self.jump = true,
+                    "Use" if press => crate::world::touch::request_use(),
+                    _ => {}
+                }
+            }
+            match code {
+                KeyCode::KeyE => self.held.up = down,
+                KeyCode::KeyQ => self.held.down = down,
+                _ => {}
+            }
+            return;
+        }
         match code {
             KeyCode::Escape if press => self.want_grab = false,
             KeyCode::F1 if press => self.toggle_fly = true,

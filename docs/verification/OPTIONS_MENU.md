@@ -178,9 +178,25 @@ packages for every id the file does not hold.
   Off turns the effect off; On leaves it to the packages), vsync (present mode), resolution and window mode (window
   size, exclusive fullscreen at a matching display mode else borderless, borderless for fullscreen windowed), field of
   view (the play camera), mouse sensitivity (scaled from the host's own rate at the default 60) and invert mouse.
-- **Kept, not applied:** everything else (the tables above): no audio, no gamepad, no gamma, no frame cap, no
-  anisotropy, decal, foliage, texture-quality, detail, view-distance, PhysX or texture-fade switch in the host yet;
-  the gameplay flags are stored but the host's systems do not read them; key bindings are not hosted.
+- **Applied since lane R2-OPTIONS** (decision `2026-12-08-14`; `crates/ow-host/src/settings/apply.rs`): brightness
+  (the post chain's output gamma), view distance and foliage distance (the cull distances), anisotropy and texture
+  quality (the samplers, when the renderer is built), the frame cap (the window loop), bullet decals (combat spawns
+  off at Off, the pool cap and clear on close), HUD scale (the HUD movie's root), key bindings (play reads keys by the
+  game's action names, defaults from `GD_Input.Devices.DeviceCollection_Default`, the rebinding text of profile 149
+  applied). Mouse sensitivity and invert now take effect on close, as `SetSettingsFromProfile` applies them.
+- **Kept, with a reader for when the host has the system:** the volumes and mute on focus loss (no audio), the gamepad
+  values (no gamepad), UI sway (no sway motion in the host's HUD), game detail (no population). Not applied: PhysX,
+  texture fade, the gameplay flags. The decision file gives one line for each.
+
+### Applied, seen in host captures (lane R2-OPTIONS, 2026-12-08)
+
+Headless captures of the `rooftops` view with `OW_SETTINGS_DIR` (images under ignored `local/visual/r2-options/`);
+"the host drew this", not a comparison with the game: with the file at its seeds the PNG is
+byte-identical to the capture without a file (fnv1a64 `586f6197c105d99b` both); brightness 0 (gamma 1.5) drew a mean
+luma of 57.5 and brightness 15 (gamma 3.0) 102.0, against 80.3 at the default; view distance Low with foliage Near
+culled 2,849 of 3,679 distance groups (172 foliage section instances) against 1,930 (87) at High / Far; texture
+quality Low with anisotropy Off (2 mips dropped, 1x) changed 587,880 of 921,600 pixels (mean absolute difference
+3.0 of 255).
 
 ### Seen in the host (headless Menumap runs, 2026-12-08)
 
@@ -222,3 +238,8 @@ packages for every id the file does not hold.
 9. That the audio page on Steam shows push to talk and VOIP volume.
 10. Which item has focus when a page opens (the host focuses the first item; one early run opened the video page on
     VSync before the profile items existed).
+11. Lane R2-OPTIONS: how dark brightness 0 and how light 15 look against the default 7; how far view distance Low and
+    Ultra high draw against High; whether foliage distance Near hides Sanctuary's shrubs sooner (the host scales
+    its foliage-flagged static meshes); how texture quality Low and anisotropy Off look; that the frame cap holds each
+    rate; how HUD scale and bounds move the HUD; that a rebound key moves the action at once on leaving the keyboard
+    page; the decal caps of Normal and High.

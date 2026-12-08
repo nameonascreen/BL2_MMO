@@ -1122,6 +1122,8 @@ impl Slot {
 /// The output pass: the HDR image to the output target through lane V0-COLOUR's transform.
 pub const OUTPUT_SHADER: &str = r#"
 @group(0) @binding(0) var scene_tex: texture_2d<f32>;
+// Lane R2-OPTIONS hook: x is the brightness option's exponent on linear colour (crate::settings::gamma_exponent).
+@group(1) @binding(0) var<uniform> output_gamma: vec4<f32>;
 
 @vertex
 fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
@@ -1134,7 +1136,12 @@ fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
 fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
     let c = textureLoad(scene_tex, vec2<i32>(pos.xy), 0);
     // Negative values (none expected) are cut; above 1 is clamped by the encode or the 8-bit target.
-    return colour_output(vec4<f32>(max(c.rgb, vec3<f32>(0.0)), c.a));
+    var rgb = max(c.rgb, vec3<f32>(0.0));
+    // Lane R2-OPTIONS hook: the brightness option; exponent 1 (the default brightness) leaves the colour untouched.
+    if (output_gamma.x != 1.0) {
+        rgb = pow(rgb, vec3<f32>(output_gamma.x));
+    }
+    return colour_output(vec4<f32>(rgb, c.a));
 }
 "#;
 
@@ -1153,6 +1160,8 @@ pub struct PostChain {
     pub slots: Vec<Slot>,
     output_pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
+    /// Lane R2-OPTIONS hook: the output pass's gamma uniform (group 1) and its last value.
+    gamma: (wgpu::Buffer, wgpu::BindGroup, Option<f32>),
     targets: Option<Targets>,
     /// Which target holds the image after the passes run this frame.
     current: usize,
@@ -1206,9 +1215,34 @@ impl PostChain {
                 count: None,
             }],
         });
+        // Lane R2-OPTIONS hook: the brightness option's uniform, its own group so the targets' groups stay as they were.
+        let gamma_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("post output gamma"),
+            entries: &[wgpu::BindGroupLayoutEntry {
+                binding: 0,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Buffer {
+                    ty: wgpu::BufferBindingType::Uniform,
+                    has_dynamic_offset: false,
+                    min_binding_size: None,
+                },
+                count: None,
+            }],
+        });
+        let gamma_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("post output gamma"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let gamma_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("post output gamma"),
+            layout: &gamma_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: gamma_buffer.as_entire_binding() }],
+        });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("post output"),
-            bind_group_layouts: &[Some(&layout)],
+            bind_group_layouts: &[Some(&layout), Some(&gamma_layout)],
             immediate_size: 0,
         });
         let output_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -1247,6 +1281,7 @@ impl PostChain {
             slots,
             output_pipeline,
             layout,
+            gamma: (gamma_buffer, gamma_group, None), // Lane R2-OPTIONS hook
             targets: None,
             current: 0,
             foreground: None, // Lane V5-DOF hook
@@ -1381,6 +1416,12 @@ impl PostChain {
         eye: [f32; 3],
     ) {
         self.run_stage(Stage::AfterScene, device, queue, encoder, depth, view_proj, eye);
+        // Lane R2-OPTIONS hook: the brightness option's exponent, written when it changed (live, as `gamma` is).
+        let exponent = crate::settings::gamma_exponent();
+        if self.gamma.2 != Some(exponent) {
+            queue.write_buffer(&self.gamma.0, 0, bytemuck_vec4([exponent, 0.0, 0.0, 0.0]).as_slice());
+            self.gamma.2 = Some(exponent);
+        }
         let Some(targets) = &self.targets else { return };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("post output"),
@@ -1394,6 +1435,7 @@ impl PostChain {
         });
         pass.set_pipeline(&self.output_pipeline);
         pass.set_bind_group(0, &targets.views[self.current].1, &[]);
+        pass.set_bind_group(1, &self.gamma.1, &[]); // Lane R2-OPTIONS hook
         pass.draw(0..3, 0..1);
     }
 
@@ -1428,6 +1470,11 @@ impl PostChain {
             self.bloom()
         )
     }
+}
+
+/// Lane R2-OPTIONS hook: four floats as little-endian bytes (the uniform's layout).
+fn bytemuck_vec4(v: [f32; 4]) -> Vec<u8> {
+    v.iter().flat_map(|f| f.to_le_bytes()).collect()
 }
 
 #[cfg(test)]

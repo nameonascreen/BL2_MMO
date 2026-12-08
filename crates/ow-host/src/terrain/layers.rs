@@ -698,7 +698,9 @@ impl TerrainLayersGpu {
                 out.pipelines.insert((two_sided, mirrored), p);
             }
         }
+        let quality = crate::settings::sampler_quality(); // Lane R2-OPTIONS hook: anisotropy and texture quality
         let sampler = |label, mode| {
+            let repeat = mode == wgpu::AddressMode::Repeat;
             device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some(label),
                 address_mode_u: mode,
@@ -707,7 +709,8 @@ impl TerrainLayersGpu {
                 mag_filter: wgpu::FilterMode::Linear,
                 min_filter: wgpu::FilterMode::Linear,
                 mipmap_filter: wgpu::MipmapFilterMode::Linear,
-                anisotropy_clamp: if mode == wgpu::AddressMode::Repeat { 8 } else { 1 },
+                anisotropy_clamp: if repeat { quality.anisotropy } else { 1 }, // Lane R2-OPTIONS hook
+                lod_min_clamp: if repeat { quality.lod_min_clamp } else { 0.0 }, // Lane R2-OPTIONS hook: colour layers only
                 ..Default::default()
             })
         };

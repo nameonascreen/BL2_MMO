@@ -87,16 +87,17 @@ pub const SYSTEM_OPTIONS: &[SystemOption] = &[
     SystemOption {
         name: "MaxAnisotropy",
         count: 5,
-        seed: 4,
+        // Lane R2-OPTIONS: 8x, the anisotropy the host's samplers used before this option drove them (host choice).
+        seed: 3,
         found: NOT_SHIPPED,
-        applied: Applied::No("the host's samplers are not switched by this option yet"),
+        applied: Applied::Yes("the scene, terrain and water samplers' anisotropy, when the renderer is built (R2-OPTIONS)"),
     },
     SystemOption {
         name: "NumberOfDecals",
         count: 3,
         seed: 2,
         found: NOT_SHIPPED,
-        applied: Applied::No("the host's decals take no cap from this option yet"),
+        applied: Applied::Yes("combat decals off at Off (DynamicDecals); the pool cap on close (R2-OPTIONS)"),
     },
     SystemOption {
         name: "DepthOfField",
@@ -117,7 +118,7 @@ pub const SYSTEM_OPTIONS: &[SystemOption] = &[
         count: 2,
         seed: 1,
         found: NOT_SHIPPED,
-        applied: Applied::No("the host's foliage draw radius is not scaled by this option yet"),
+        applied: Applied::Yes("the foliage placements' cull distances times 0.5 or 1.0 (R2-OPTIONS)"),
     },
     SystemOption {
         name: "Fullscreen",
@@ -138,7 +139,7 @@ pub const SYSTEM_OPTIONS: &[SystemOption] = &[
         count: 3,
         seed: 2,
         found: NOT_SHIPPED,
-        applied: Applied::No("the host's texture mip choice is not switched by this option yet"),
+        applied: Applied::Yes("the samplers' lowest mip (2 - choice mips dropped), when the renderer is built (R2-OPTIONS)"),
     },
     SystemOption {
         name: "bNVIDIA3d",
@@ -152,21 +153,21 @@ pub const SYSTEM_OPTIONS: &[SystemOption] = &[
         count: 3,
         seed: 2,
         found: NOT_SHIPPED,
-        applied: Applied::No("population adjustment is not read by the host yet"),
+        applied: Applied::No("kept as PopulationAdjustment (crate::settings::population_adjustment): the host spawns no population"),
     },
     SystemOption {
         name: "ViewDistance",
         count: 4,
         seed: 2,
         found: NOT_SHIPPED,
-        applied: Applied::No("the host's draw distances are not scaled by this option yet"),
+        applied: Applied::Yes("every placement's cull distance times the view distance scale (R2-OPTIONS)"),
     },
     SystemOption {
         name: "FramerateLocking",
         count: 7,
         seed: 6,
         found: NOT_SHIPPED,
-        applied: Applied::No("the host does not cap its frame rate yet"),
+        applied: Applied::Yes("the window loop's frame cap (R2-OPTIONS)"),
     },
     SystemOption {
         name: "PhysXLevel",
@@ -181,7 +182,7 @@ pub const SYSTEM_OPTIONS: &[SystemOption] = &[
         count: 2,
         seed: 1,
         found: NOT_SHIPPED,
-        applied: Applied::No("the host has no audio"),
+        applied: Applied::No("kept for the host's audio (crate::settings::audio): the host has no audio"),
     },
     SystemOption {
         name: "FXAA",
@@ -211,9 +212,12 @@ pub struct ProfileOption {
     pub applied: Applied,
 }
 
-const NO_AUDIO: Applied = Applied::No("the host has no audio");
-const NO_PAD: Applied = Applied::No("the host reads no gamepad");
+// Lane R2-OPTIONS: the audio and gamepad values have typed readers (`crate::settings::audio`, `gamepad`) for the
+// systems that will play sound and read a pad; the host has neither yet.
+const NO_AUDIO: Applied = Applied::No("kept for the host's audio (crate::settings::audio): the host has no audio");
+const NO_PAD: Applied = Applied::No("kept for a gamepad (crate::settings::gamepad): the host reads no gamepad");
 const KEPT: Applied = Applied::No("kept; the host's systems do not read it yet");
+const HUD_SCALE: Applied = Applied::Yes("the HUD movie's scale about the stage centre, live (R2-OPTIONS)");
 
 /// The profile settings of the options pages (ids from the pages' `Populate` script), plus id 16, the colour blind
 /// mode the video page stores through `SetColorBlindModeProfileSetting`.
@@ -237,18 +241,27 @@ pub const PROFILE_OPTIONS: &[ProfileOption] = &[
     ProfileOption { id: 117, name: "DisableOptionalVO", page: "audio", seed: 0, applied: NO_AUDIO },
     ProfileOption { id: 125, name: "PushToTalk", page: "audio", seed: 1, applied: NO_AUDIO },
     ProfileOption { id: 124, name: "VoiceVolume", page: "audio", seed: 10, applied: NO_AUDIO },
+    // Lane R2-OPTIONS: the master volume has no menu item, but the audio step applies it (profile 101, class default
+    // 12); kept so the host's audio can read it.
+    ProfileOption { id: 101, name: "MasterVolume (no menu item)", page: "audio", seed: 12, applied: NO_AUDIO },
     ProfileOption {
         id: 112,
         name: "Brightness",
         page: "video",
         seed: 7,
-        applied: Applied::No("the host's output takes no gamma from this option yet"),
+        applied: Applied::Yes("the post chain's output gamma, 1.5 + 0.1 x value (R2-OPTIONS)"),
     },
     ProfileOption { id: 147, name: "SplitDirection", page: "video", seed: 0, applied: KEPT },
-    ProfileOption { id: 141, name: "HUDScaleX", page: "video", seed: 100, applied: KEPT },
-    ProfileOption { id: 142, name: "HUDScaleY", page: "video", seed: 100, applied: KEPT },
-    ProfileOption { id: 120, name: "HUDScaleE", page: "video", seed: 100, applied: KEPT },
-    ProfileOption { id: 163, name: "DisableUISway", page: "video", seed: 0, applied: KEPT },
+    ProfileOption { id: 141, name: "HUDScaleX", page: "video", seed: 100, applied: HUD_SCALE },
+    ProfileOption { id: 142, name: "HUDScaleY", page: "video", seed: 100, applied: HUD_SCALE },
+    ProfileOption { id: 120, name: "HUDScaleE", page: "video", seed: 100, applied: HUD_SCALE },
+    ProfileOption {
+        id: 163,
+        name: "DisableUISway",
+        page: "video",
+        seed: 0,
+        applied: Applied::No("read by the HUD on close (crate::settings::ui_sway); the host's HUD has no sway motion to turn off"),
+    },
     ProfileOption {
         id: 129,
         name: "PlayerFOV",
@@ -288,6 +301,26 @@ pub mod ids {
     pub const PLAYER_FOV: i32 = 129;
     pub const INVERT_MOUSE: i32 = 105;
     pub const MOUSE_SENSITIVITY: i32 = 121;
+    // Lane R2-OPTIONS: the ids the other applied options read (the pages' script).
+    pub const BRIGHTNESS: i32 = 112;
+    pub const MASTER_VOLUME: i32 = 101;
+    pub const MUSIC_VOLUME: i32 = 107;
+    pub const SFX_VOLUME: i32 = 108;
+    pub const VO_VOLUME: i32 = 127;
+    pub const VOICE_VOLUME: i32 = 124;
+    pub const HUD_SCALE_X: i32 = 141;
+    pub const HUD_SCALE_Y: i32 = 142;
+    pub const HUD_SCALE_E: i32 = 120;
+    pub const DISABLE_UI_SWAY: i32 = 163;
+    pub const INVERT_GAMEPAD_LOOK: i32 = 2;
+    pub const GAMEPAD_INVERT_TURN: i32 = 154;
+    pub const GAMEPAD_INVERT_MOVE: i32 = 155;
+    pub const GAMEPAD_INVERT_STRAFE: i32 = 156;
+    pub const CONTROLLER_SENSITIVITY_X: i32 = 102;
+    pub const CONTROLLER_SENSITIVITY_Y: i32 = 103;
+    pub const AUTO_AIM: i32 = 113;
+    pub const PER_SHOT_FORCE_FEEDBACK: i32 = 128;
+    pub const KEY_REBINDING: i32 = 149;
 }
 
 /// A stored profile value.
@@ -606,7 +639,8 @@ pub fn seed_of(id: i32) -> i32 {
 
 /// Whether the file keeps a profile id (the pages' options; other profile values stay in memory).
 pub fn kept_in_file(id: i32) -> bool {
-    PROFILE_OPTIONS.iter().any(|o| o.id == id)
+    // Lane R2-OPTIONS: the key rebinding text (profile 149) too, with no seed (the class default, empty).
+    PROFILE_OPTIONS.iter().any(|o| o.id == id) || id == ids::KEY_REBINDING
 }
 
 // ------------------------------------------------------------------------------------------ the engine commands
@@ -737,6 +771,15 @@ pub struct Live {
     pub vsync_now: bool,
     /// Whether [`load_at_startup`] ran (the play camera then takes the FOV from here).
     pub loaded: bool,
+    /// Lane R2-OPTIONS: the settings as of start-up or the options menu's last close (`OptionsGFxMovie.OnClose`), for
+    /// what the original applies on close (`SetSettingsFromProfile`, the decal cap): see `crate::settings::apply`.
+    pub closed: Settings,
+    /// Lane R2-OPTIONS: the gamma the last `gamma` console command set (`SetGammaFromProfile`), until then none.
+    pub gamma_now: Option<f32>,
+    /// Lane R2-OPTIONS: the decal pool's cap now (the class default until an options close sets another) and the
+    /// pool clears so far.
+    pub decal_cap_now: usize,
+    pub decal_pool_clears: u64,
     /// What the run did with the file (report lines).
     pub notes: Vec<String>,
 }
@@ -745,7 +788,9 @@ impl Live {
     fn new(saved: Settings) -> Live {
         let window_now = saved.window;
         let vsync_now = saved.vsync();
-        Live { saved, path: None, window_now, vsync_now, loaded: false, notes: Vec::new() }
+        let closed = saved.clone();
+        Live { saved, path: None, window_now, vsync_now, loaded: false, notes: Vec::new(), closed, gamma_now: None,
+               decal_cap_now: MAX_ACTIVE_DECALS, decal_pool_clears: 0 }
     }
 }
 
@@ -822,6 +867,7 @@ pub fn load_at_startup() -> Vec<String> {
             GENERATION.fetch_add(1, Ordering::AcqRel);
             apply_renderer(&s);
             lines.push(summary_line(&s));
+            lines.push(applied_line(&s)); // Lane R2-OPTIONS
         }
         Err(e) => lines.push(format!("settings: {e}; seeds used")),
     }
@@ -873,8 +919,10 @@ pub fn loaded_window_mode() -> Option<WindowSettings> {
 }
 
 /// The mouse factors the play mode applies: (turn scale, invert pitch).
+/// Lane R2-OPTIONS: read from the settings as of the options menu's last close: the original applies sensitivity and
+/// invert in `SetSettingsFromProfile`, which the menu runs on close, not while it is open.
 pub fn mouse() -> (f64, bool) {
-    with_live(|l| if l.loaded { (l.saved.mouse_scale(), l.saved.invert_mouse()) } else { (1.0, false) })
+    with_live(|l| if l.loaded { (l.closed.mouse_scale(), l.closed.invert_mouse()) } else { (1.0, false) })
 }
 
 // ------------------------------------------------------------------------------------------- the renderer
@@ -996,6 +1044,12 @@ pub fn resolutions(current: (u32, u32)) -> Vec<(u32, u32)> {
     }
     list
 }
+
+// Lane R2-OPTIONS: the typed values of the other options and the readers the host's systems call.
+mod apply;
+pub use apply::*;
+// Lane R2-OPTIONS: the keyboard bindings by the game's action names and the key rebinding text.
+pub mod bindings;
 
 #[cfg(test)]
 mod tests;
