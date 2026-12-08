@@ -10,5 +10,6 @@
 
 pub mod bloom; // Lane V5-BLOOM: the Uber entry's bloom
 pub mod chain;
+pub mod dof; // Lane V5-DOF: depth of field and ambient occlusion (crate::post::dof)
 pub mod grade; // Lane V5-GRADE: the colour grade (crate::post::grade)
 pub mod outline;

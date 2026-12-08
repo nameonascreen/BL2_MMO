@@ -945,6 +945,8 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
     });
     let scratch_view = scratch.create_view(&Default::default());
     renderer.bloom.request_census(); // Lane V5-BLOOM hook: per-view bloom census
+    renderer.dof.request_census(); // Lane V5-DOF hook: per-view depth of field and ambient occlusion census
+    println!("capture dof {}", plan.post.system.line()); // Lane V5-DOF hook
     let mut written = 0usize;
     for view in set.views.iter().filter(|v| args.only.is_empty() || args.only.contains(&v.name)) {
         let camera = FlyCamera::at(view.position, view.rotation);
@@ -1038,6 +1040,11 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
             pawns.prepare_lit(&queue, encoder, &view_proj, &frame_lighting, Some((&renderer.dynamic_lights, renderer.clock())))?;
             // Lane V2-VIEWMODEL hook: the view model drawn on the HDR image before the after-scene post entries.
             let mut fg_error = None;
+            // Lane V5-DOF hook: the view model's depth, for the depth of field, where it draws this frame.
+            renderer.post.foreground = match (&mut view_model, &view_frame) {
+                (Some(vm), Some(_)) => Some(vm.post_depth(&device, set.size)),
+                _ => None,
+            };
             renderer.encode_with_foreground(
                 &device,
                 &queue,
@@ -1079,6 +1086,14 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
         match renderer.bloom.read(&device)? {
             Some(c) => println!("capture bloom view {}: {}", view.name, c.line(width)),
             None => println!("capture bloom view {}: no bloom pass ran", view.name),
+        }
+        // Lane V5-DOF hook: the depth of field and ambient occlusion at this view, and the pixels each touched.
+        let [dof, ao] = renderer.dof.read(&device)?;
+        for (name, c) in [("dof", dof), ("ao", ao)] {
+            match c {
+                Some(c) => println!("capture {name} view {}: {}", view.name, c.summary()),
+                None => println!("capture {name} view {}: no pass ran", view.name),
+            }
         }
         // Lane V1-ANIM hook: the animated values at this view's last frame.
         println!(

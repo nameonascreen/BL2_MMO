@@ -351,6 +351,8 @@ impl Reader<'_> {
 pub enum Stage {
     /// After the opaque and masked scene, before translucency.
     BeforeTranslucency,
+    /// Lane V5-DOF: after the world group (translucency included), before the first-person view model.
+    AfterWorld,
     /// After the whole scene.
     AfterScene,
 }
@@ -363,6 +365,8 @@ impl Stage {
     pub fn of(dpg: Option<&str>) -> Stage {
         match dpg {
             Some(d) if d.to_ascii_lowercase().contains("prealpha") => Stage::BeforeTranslucency,
+            // Lane V5-DOF: the world group itself (the ambient occlusion entry's), before the view model's group.
+            Some(d) if d.eq_ignore_ascii_case("SDPG_World") => Stage::AfterWorld,
             _ => Stage::AfterScene,
         }
     }
@@ -370,6 +374,7 @@ impl Stage {
     fn label(self) -> &'static str {
         match self {
             Stage::BeforeTranslucency => "before translucency",
+            Stage::AfterWorld => "after the world group, before the view model", // Lane V5-DOF
             Stage::AfterScene => "after the scene",
         }
     }
@@ -490,6 +495,8 @@ pub struct PostInputs {
     /// Whether the volume class declares `bUnbound`, `BlendInTime`, `BlendOutTime`.
     pub declares: [bool; 3],
     pub errors: Vec<String>,
+    /// Lane V5-DOF hook: the game's `[SystemSettings]` switches for depth of field and ambient occlusion.
+    pub system: crate::post::dof::SystemSettings,
 }
 
 impl PostInputs {
@@ -607,9 +614,11 @@ impl PostInputs {
                         e.stage.label(),
                         match e.kind {
                             EntryKind::EdgeDetection => "ported (post::outline)",
+                            // Lane V5-DOF: ambient occlusion and the Uber entry's depth of field.
+                            EntryKind::AmbientOcclusion => "ported (post::dof, when the settings enable it)",
                             // Lanes V5-BLOOM and V5-GRADE: the parts ported; the slot lines say what is installed.
                             EntryKind::Uber => {
-                                "bloom (post::bloom) and scene colour (post::grade, when read) ported, the rest passes through"
+                                "depth of field (post::dof), bloom (post::bloom) and scene colour (post::grade, when read) ported, the rest passes through"
                             }
                             _ => "not ported, passes through",
                         },
@@ -1034,6 +1043,9 @@ pub struct PostFrame<'a> {
     pub view_proj: &'a Mat4,
     pub eye: [f32; 3],
     pub settings: &'a Resolved,
+    /// Lane V5-DOF hook: the first-person view model's own depth (reverse-Z, infinite) and its near plane, where the
+    /// caller drew one this frame ([`PostChain::foreground`]).
+    pub foreground: Option<(&'a wgpu::TextureView, f32)>,
 }
 
 /// A post lane's pass in an after-the-scene slot: reads `input` and writes every pixel of `output` (both
@@ -1046,6 +1058,12 @@ pub trait PostPass {
         input: &wgpu::TextureView,
         output: &wgpu::TextureView,
     );
+
+    /// Lane V5-DOF hook: whether the pass draws this frame. A pass that answers `false` is skipped (no draw, no
+    /// target swap), so an effect the settings leave off costs nothing.
+    fn active(&mut self, _frame: &PostFrame<'_>) -> bool {
+        true
+    }
 }
 
 /// Where a pass goes among the passes of one slot: lower runs first, equal keeps install order (lane V5-GRADE join).
@@ -1058,6 +1076,9 @@ pub const UBER_ORDER_BLOOM: PassOrder = 10;
 /// The Uber slot's colour grade (lane V5-GRADE, `crate::post::grade`): last in the slot, after bloom, since it tone
 /// maps the HDR image into display range (UDK's Uber effect: bloom is added before the tone curve; UNVERIFIED).
 pub const UBER_ORDER_GRADE: PassOrder = 100;
+/// Lane V5-DOF: the Uber slot's depth of field, before bloom (UE3's DOF-and-bloom gather adds bloom over the blurred
+/// scene; UNVERIFIED for BL2).
+pub const UBER_ORDER_DOF: PassOrder = 5;
 
 /// What fills a slot.
 pub enum SlotPass {
@@ -1122,6 +1143,9 @@ pub struct PostChain {
     targets: Option<Targets>,
     /// Which target holds the image after the passes run this frame.
     current: usize,
+    /// Lane V5-DOF hook: the view model's depth and near plane for this frame, set by the caller before encoding
+    /// (`None`: no view model drawn).
+    pub foreground: Option<(wgpu::TextureView, f32)>,
 }
 
 fn hdr_target(device: &wgpu::Device, size: (u32, u32), layout: &wgpu::BindGroupLayout) -> (wgpu::TextureView, wgpu::BindGroup) {
@@ -1208,6 +1232,7 @@ impl PostChain {
             layout,
             targets: None,
             current: 0,
+            foreground: None, // Lane V5-DOF hook
         }
     }
 
@@ -1264,6 +1289,59 @@ impl PostChain {
         }
     }
 
+    /// Lane V5-DOF hook: runs the world group's slots ([`Stage::AfterWorld`]: the ambient occlusion entry) over the
+    /// image, and returns the HDR target that holds it, which the view model then draws into.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_world(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        depth: &wgpu::TextureView,
+        view_proj: &Mat4,
+        eye: [f32; 3],
+    ) -> Option<wgpu::TextureView> {
+        self.run_stage(Stage::AfterWorld, device, queue, encoder, depth, view_proj, eye);
+        self.targets.as_ref().map(|t| t.views[self.current].0.clone())
+    }
+
+    /// Runs the ported passes of `stage`'s slots in order over the image (lane V5-DOF: shared by the world group and
+    /// the after-the-scene slots; a pass that is not [`PostPass::active`] is skipped).
+    #[allow(clippy::too_many_arguments)]
+    fn run_stage(
+        &mut self,
+        stage: Stage,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        depth: &wgpu::TextureView,
+        view_proj: &Mat4,
+        eye: [f32; 3],
+    ) {
+        let Some(targets) = &mut self.targets else { return };
+        let size = targets.size;
+        let settings = self.blend.resolved().cloned().unwrap_or_default();
+        let foreground = self.foreground.as_ref().map(|(v, near)| (v, *near));
+        for slot in &mut self.slots {
+            if slot.effect.stage != stage {
+                continue;
+            }
+            let SlotPass::Passes(passes) = &mut slot.pass else { continue };
+            for (_, pass) in passes {
+                let frame = PostFrame { device, queue, size, depth, view_proj, eye, settings: &settings, foreground };
+                if !pass.active(&frame) {
+                    continue;
+                }
+                if targets.views.len() < 2 {
+                    targets.views.push(hdr_target(device, size, &self.layout));
+                }
+                let (input, output) = (self.current, 1 - self.current);
+                pass.encode(&frame, encoder, &targets.views[input].0, &targets.views[output].0);
+                self.current = output;
+            }
+        }
+    }
+
     /// Runs the after-the-scene slots in order over the image, then writes `output` through the output transform.
     #[allow(clippy::too_many_arguments)]
     pub fn finish(
@@ -1276,24 +1354,8 @@ impl PostChain {
         view_proj: &Mat4,
         eye: [f32; 3],
     ) {
-        let Some(targets) = &mut self.targets else { return };
-        let size = targets.size;
-        let settings = self.blend.resolved().cloned().unwrap_or_default();
-        for slot in &mut self.slots {
-            if slot.effect.stage != Stage::AfterScene {
-                continue;
-            }
-            let SlotPass::Passes(passes) = &mut slot.pass else { continue };
-            for (_, pass) in passes {
-                if targets.views.len() < 2 {
-                    targets.views.push(hdr_target(device, size, &self.layout));
-                }
-                let (input, output) = (self.current, 1 - self.current);
-                let frame = PostFrame { device, queue, size, depth, view_proj, eye, settings: &settings };
-                pass.encode(&frame, encoder, &targets.views[input].0, &targets.views[output].0);
-                self.current = output;
-            }
-        }
+        self.run_stage(Stage::AfterScene, device, queue, encoder, depth, view_proj, eye);
+        let Some(targets) = &self.targets else { return };
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("post output"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
