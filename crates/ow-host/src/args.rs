@@ -135,6 +135,8 @@ pub enum Command {
     ScreenCensus(crate::post::screen::CensusArgs),
     /// Lane V6-AUDIT hook: the walkable audit (`crate::nav::audit`).
     WalkAudit(crate::nav::audit::AuditArgs),
+    /// Lane R2-UPSTREAM: the Wwise cue catalog census (`crate::audio::census`).
+    AudioCensus(crate::audio::census::CensusArgs),
 }
 
 /// `WxH` with both parts positive whole numbers.
@@ -189,6 +191,10 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
     // Hook (lane V5-SCREENFX): `--screen-census` has its own flags, parsed in `crate::post::screen`.
     if args.iter().any(|a| a == "--screen-census") {
         return crate::post::screen::parse_args(args).map(Command::ScreenCensus);
+    }
+    // Lane R2-UPSTREAM: `--audio-census` has its own flags, parsed in `crate::audio::census`.
+    if args.iter().any(|a| a == "--audio-census") {
+        return crate::audio::census::parse_args(args).map(Command::AudioCensus);
     }
     // Lane V6-AUDIT hook: `--walk-audit` has its own flags, parsed in `crate::nav::audit`.
     if args.iter().any(|a| a == "--walk-audit") {

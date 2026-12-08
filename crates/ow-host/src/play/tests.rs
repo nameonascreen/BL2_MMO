@@ -506,3 +506,76 @@ fn the_snapshot_carries_the_world_s_pawns() {
     let mut bare = PlayWorld::new(world(), pawn(), Some(script()), Rc::new(RefCell::new(PlayStats::default())));
     assert_eq!(bare.step(&[], FRAME_60).unwrap().pawns, None);
 }
+
+// Lane R2-UPSTREAM: upstream 82a2c6ab's input tests, without upstream's vendor-UI action bridge (the fork has none).
+#[test]
+fn arrow_keys_turn_the_view_while_looking() {
+    let mut c = InputCollector::new(true);
+    // Without look (cursor let go), the arrows do not turn the view.
+    c.key(KeyCode::ArrowRight, true, false, false);
+    assert_eq!(c.take().yaw, 0);
+    // With look, a held ArrowRight turns about 333 rotator units a 60 Hz step, the fraction carried (333, 333, 334).
+    c.set_look(true);
+    let step1 = c.take();
+    assert_eq!((step1.yaw, step1.pitch), (333, 0));
+    c.key(KeyCode::ArrowRight, true, true, false);
+    assert_eq!(c.take().yaw, 333);
+    assert_eq!(c.take().yaw, 334);
+    // Opposing arrows cancel.
+    c.key(KeyCode::ArrowLeft, true, false, false);
+    assert_eq!(c.take().yaw, 0);
+    c.key(KeyCode::ArrowRight, false, false, false);
+    assert_eq!(c.take().yaw, -333);
+    c.key(KeyCode::ArrowLeft, false, false, false);
+    assert_eq!(c.take().yaw, 0);
+    // Up and down pitch.
+    c.key(KeyCode::ArrowUp, true, false, false);
+    assert_eq!(c.take().pitch, 333);
+    c.key(KeyCode::ArrowUp, false, false, false);
+    c.key(KeyCode::ArrowDown, true, false, false);
+    assert_eq!(c.take().pitch, -333);
+    // A long frame is clamped at 0.1 s (2000 units).
+    assert_eq!(c.take_with_dt(Duration::from_secs(5)).pitch, -2000);
+    // Focus loss lets go of the arrows.
+    c.focus_lost();
+    assert_eq!((c.take().yaw, c.take().pitch), (0, 0));
+    // A scripted collector ignores them.
+    let mut scripted = InputCollector::new(false);
+    scripted.set_look(true);
+    scripted.key(KeyCode::ArrowRight, true, false, false);
+    assert_eq!(scripted.take().yaw, 0);
+}
+
+#[test]
+fn right_button_drag_looks_with_the_cursor_let_go() {
+    let mut c = InputCollector::new(true);
+    c.set_look(false);
+    assert!(!c.is_drag_looking());
+    c.mouse_motion(10.0, -5.0);
+    assert_eq!((c.take().yaw, c.take().pitch), (0, 0));
+    c.right_button(true);
+    assert!(c.is_drag_looking());
+    c.mouse_motion(2.0, -1.0);
+    // The host's per-frame set_look(false) keeps the drag's turn.
+    c.set_look(false);
+    let dragged = c.take();
+    assert_eq!((dragged.yaw, dragged.pitch), (40, 20));
+    assert!(!dragged.fire);
+    c.mouse_motion(0.25, 0.0);
+    c.right_button(false);
+    assert!(!c.is_drag_looking());
+    c.mouse_motion(5.0, 0.0);
+    assert_eq!(c.take().yaw, 0);
+    c.right_button(true);
+    c.mouse_motion(3.0, 0.0);
+    c.focus_lost();
+    assert!(!c.is_drag_looking());
+    assert_eq!(c.take().yaw, 0);
+    c.right_button(true);
+    c.set_look(true);
+    assert!(!c.is_drag_looking());
+    let mut scripted = InputCollector::new(false);
+    scripted.set_look(false);
+    scripted.right_button(true);
+    assert!(!scripted.is_drag_looking());
+}

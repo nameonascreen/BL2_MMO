@@ -25,6 +25,7 @@
 //! same brushes and the same trace give the same bits.
 
 use super::geom::{V3, add, cross, dot, floor_index, normalize, scale, sub};
+use ow_core::DetSet;
 use ow_core::num::sqrt_f64;
 
 /// How far short of a surface a trace stops, uu, along the surface normal (module documentation).
@@ -289,6 +290,9 @@ pub struct CollisionWorld {
     columns: usize,
     rows: usize,
     cells: Vec<Vec<u32>>,
+    /// Lane R2-UPSTREAM (port of upstream ec355c99's collision toggle): the [`Brush::source`] tags no trace hits (empty
+    /// by default, which leaves every trace as it was).
+    disabled: DetSet<u32>,
 }
 
 impl CollisionWorld {
@@ -330,6 +334,7 @@ impl CollisionWorld {
             columns,
             rows,
             cells: vec![Vec::new(); columns * rows],
+            disabled: DetSet::new(),
         };
         for index in 0..world.brushes.len() {
             if !gridded(&world.brushes[index]) {
@@ -363,6 +368,22 @@ impl CollisionWorld {
             *slot = *m;
         }
         world
+    }
+
+    /// Lane R2-UPSTREAM (upstream ec355c99): whether the brushes tagged `source` block traces; a disabled source is
+    /// skipped by [`CollisionWorld::trace`] whatever its masks. Returns whether the state changed.
+    pub fn set_source_enabled(&mut self, source: u32, enabled: bool) -> bool {
+        if enabled { self.disabled.remove(&source) } else { self.disabled.insert(source) }
+    }
+
+    /// Lane R2-UPSTREAM: whether the brushes tagged `source` block traces (default true).
+    pub fn is_source_enabled(&self, source: u32) -> bool {
+        !self.disabled.contains(&source)
+    }
+
+    /// Lane R2-UPSTREAM: how many sources are disabled now.
+    pub fn disabled_source_count(&self) -> usize {
+        self.disabled.len()
     }
 
     /// Lane V6-MESHCOLL: the traces brush `index` blocks.
@@ -407,6 +428,9 @@ impl CollisionWorld {
                 continue;
             }
             let brush = &self.brushes[index as usize];
+            if !self.disabled.is_empty() && self.disabled.contains(&brush.source) {
+                continue; // Lane R2-UPSTREAM: a disabled source
+            }
             if (0..3).any(|i| brush.hi[i] < lo[i] || brush.lo[i] > hi[i]) {
                 continue;
             }

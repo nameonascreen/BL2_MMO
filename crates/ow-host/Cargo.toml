@@ -28,6 +28,12 @@ winit = "=0.30.13"
 # "Ruffle crates"), pinned to one commit. Core without its default features (no audio decoders, no AVM2 extras).
 ruffle_core = { git = "https://github.com/ruffle-rs/ruffle", rev = "1e5c01030009e65c8a0f7e995794cb78393f25eb", default-features = false }
 ruffle_render_wgpu = { git = "https://github.com/ruffle-rs/ruffle", rev = "1e5c01030009e65c8a0f7e995794cb78393f25eb" }
+# BL2_MMO fork, lane R2-UPSTREAM: the audio crates upstream lane A1 added (upstream 17926883; THIRD_PARTY.md "Audio
+# playback and Wwise Vorbis decoding crates: cpal, lewton, ww2ogg"), pinned exactly, default features. Awaiting the
+# fork maintainer's approval.
+cpal = "=0.18.2"
+lewton = "=0.10.2"
+ww2ogg = "=0.1.0"
 ow-core = { path = "../ow-core" }
 ow-container = { path = "../ow-container" }
 ow-package = { path = "../ow-package" }

@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
-use winit::dpi::{LogicalSize, PhysicalSize};
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{DeviceEvent, DeviceId, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{CursorGrabMode, Window, WindowId};
@@ -35,6 +35,10 @@ use crate::play::InputCollector;
 use crate::render::Drawer;
 use crate::sim::{HostCommand, Simulation};
 use crate::stats::{FrameTimer, MAX_SAMPLES};
+
+/// Lane R2-UPSTREAM (upstream 82a2c6ab): the remote-desktop mouse-look fallback.
+mod cursor;
+use cursor::CursorFallback;
 
 pub const WINDOW_TITLE: &str = "BL2_ReBased";
 /// The window's first inner size, in logical pixels.
@@ -170,6 +174,8 @@ struct App<S> {
     /// The play mode's input ([`run_play`]), and the grab it has now.
     input: Option<InputCollector>,
     grab: Grab,
+    /// Lane R2-UPSTREAM: absolute `CursorMoved` turned into look for streams with no raw mouse motion.
+    cursor_fallback: CursorFallback,
     pending: Vec<HostCommand>,
     /// When a `--frames` run fails, set when the window opens.
     deadline: Option<Instant>,
@@ -199,6 +205,7 @@ impl<S: Simulation> App<S> {
             movies: None,
             input: None,
             grab: Grab::Released,
+            cursor_fallback: CursorFallback::default(), // Lane R2-UPSTREAM
             pending: Vec::new(),
             deadline: None,
             last_step: None,
@@ -319,6 +326,7 @@ impl<S: Simulation> App<S> {
             window.set_cursor_visible(!matches!(got, Grab::Locked | Grab::Confined));
             self.report.cursor.push(got.clone());
             self.grab = got;
+            self.cursor_fallback.reset(); // Lane R2-UPSTREAM
         }
         input.set_look(!matches!(self.grab, Grab::Released));
     }
@@ -337,7 +345,7 @@ impl<S: Simulation> App<S> {
         self.sync_grab();
         crate::settings::apply_window(self.window.as_deref(), self.gpu.as_mut()); // Lane V7-OPTIONS
         if let Some(input) = self.input.as_mut() {
-            self.pending.push(HostCommand::Play(input.take()));
+            self.pending.push(HostCommand::Play(input.take_with_dt(dt))); // Lane R2-UPSTREAM: arrow-key look by dt
         }
         let stepped = {
             let _p = crate::profile::scope("sim step");
@@ -425,8 +433,14 @@ impl<S: Simulation> ApplicationHandler for App<S> {
         if let Some(drawer) = self.drawer.as_mut() {
             drawer.window_event(&event);
         }
+        // Lane R2-UPSTREAM: a drag-look start or end restarts the cursor fallback.
+        let was_drag = self.input.as_ref().is_some_and(InputCollector::is_drag_looking);
         if let Some(input) = self.input.as_mut() {
             input.window_event(&event);
+        }
+        let is_drag = self.input.as_ref().is_some_and(InputCollector::is_drag_looking);
+        if was_drag != is_drag {
+            self.cursor_fallback.reset();
         }
         match event {
             WindowEvent::CloseRequested => {
@@ -439,7 +453,37 @@ impl<S: Simulation> ApplicationHandler for App<S> {
                 self.pending.clear();
                 self.stop(event_loop, Outcome::Closed);
             }
+            WindowEvent::Focused(false) => self.cursor_fallback.reset(), // Lane R2-UPSTREAM
+            // Lane R2-UPSTREAM (upstream 82a2c6ab): the cursor's moves as look when no raw motion comes.
+            WindowEvent::CursorMoved { position, .. } => {
+                let grabbed = !matches!(self.grab, Grab::Released);
+                let window_size = self.window.as_ref().map_or((0, 0), |w| {
+                    let s = w.inner_size();
+                    (s.width, s.height)
+                });
+                let (delta, recenter) = self.cursor_fallback.on_cursor_moved(
+                    Instant::now(),
+                    (position.x, position.y),
+                    window_size,
+                    grabbed || is_drag,
+                    grabbed,
+                );
+                if let Some((dx, dy)) = delta {
+                    if let Some(drawer) = self.drawer.as_mut() {
+                        drawer.mouse_motion(dx, dy);
+                    }
+                    if let Some(input) = self.input.as_mut() {
+                        input.mouse_motion(dx, dy);
+                    }
+                }
+                if let (Some((cx, cy)), Some(window)) = (recenter, &self.window)
+                    && window.set_cursor_position(PhysicalPosition::new(cx, cy)).is_err()
+                {
+                    self.cursor_fallback.clear_recenter();
+                }
+            }
             WindowEvent::Resized(size) => {
+                self.cursor_fallback.reset(); // Lane R2-UPSTREAM
                 if let Some(gpu) = self.gpu.as_mut() {
                     gpu.resize(size.width, size.height);
                 }
@@ -453,6 +497,9 @@ impl<S: Simulation> ApplicationHandler for App<S> {
 
     fn device_event(&mut self, _event_loop: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
         if let DeviceEvent::MouseMotion { delta } = event {
+            if delta.0.is_finite() && delta.1.is_finite() && (delta.0 != 0.0 || delta.1 != 0.0) {
+                self.cursor_fallback.note_raw_motion(Instant::now()); // Lane R2-UPSTREAM
+            }
             if let Some(drawer) = self.drawer.as_mut() {
                 drawer.mouse_motion(delta.0, delta.1);
             }

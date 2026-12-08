@@ -92,6 +92,8 @@ pub struct Snapshot {
     pub pawns: Option<Vec<crate::world::PawnActor>>,
     /// BL2_MMO fork: what the first-person arms react to besides shots (reloads asked for, crouch, sprint, air).
     pub arms: ArmsCues,
+    /// Lane R2-UPSTREAM: doors whose collision switched during this frame's steps (`crate::doors`), for the audio.
+    pub door_audio_cues: Vec<crate::doors::DoorAudioCue>,
 }
 
 /// BL2_MMO fork: the play mode's cues for the first-person arms' animation tree.
@@ -176,6 +178,7 @@ impl Simulation for StubWorld {
             shot: None,
             pawns: None,
             arms: ArmsCues::default(),
+            door_audio_cues: Vec::new(), // Lane R2-UPSTREAM
         })
     }
 }

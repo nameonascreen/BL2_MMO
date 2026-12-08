@@ -1,0 +1,1336 @@
+//! Verified Borderlands 2 Wwise event catalog and live-play audio cue router.
+//!
+//! BL2_MMO fork: ported from upstream BL2_ReBased commits cbbcb7d7 (A2), bb3302bb (A3, adapted) and 626b2b8d (F3) by lane R2-UPSTREAM (AI-assisted, Claude
+//! Code); decision `docs/decisions/2026-12/2026-12-08-17-port-upstream-audio-door-and-level-collision-and-mouse-look.md`.
+//!
+//! AI-assisted (Antigravity / Gemini 4 Neon). Lanes `A2` (`lane/a2-live-play-audio`) and `F3`
+//! (`lane/f3-accurate-wwise-audio-attribution`).
+//! Decisions:
+//! - `docs/decisions/2026-12/2026-12-08-14-live-play-audio-cues.md`
+//! - `docs/decisions/2026-12/2026-12-08-19-accurate-wwise-switch-and-weapon-audio-attribution.md`
+//!
+//! Maps high-level gameplay cues ([`PlayAudioCue`]) and per-weapon `(WeaponFamily, WeaponManufacturerAudio, is_etech)`
+//! profiles to real Borderlands 2 Wwise `AkEvent` names verified against the player's installed `.pck` banks and
+//! `.wem` Vorbis decoders (`ow_assets::wwise::WwiseAudioStore` + [`crate::audio::decode_wem_to_pcm`]), passing
+//! verified Wwise bank-v62 switch priorities (`FirstPerson` and Sanctuary `PM_Concrete`) and driving live audio
+//! playback from per-frame [`Snapshot`] diffs via [`PlayAudioBridge`].
+//!
+//! ## Verification status
+//! - **Event identity, v62 `SwitchCntr` routing & decoding**: every primary, per-weapon, and fallback event name in
+//!   [`cue_candidates`], [`weapon_fire_candidates`], [`weapon_reload_candidates`], and [`weapon_equip_candidates`] was
+//!   scanned from installed BL2 `.upk` packages (`Startup.upk`, `WillowGame.upk`, `Sanctuary_P.upk`,
+//!   `Sanctuary_Dynamic.upk`, `Sanctuary_Audio.upk`, `GD_Siren_Streaming_SF.upk`) and verified to resolve in
+//!   `WwiseAudioStore` (following Play-only `0x0403` actions and parsed v62 `SwitchCntr` branches) and decode to
+//!   finite, non-silent PCM via `ww2ogg` (aoTuV 6.03 codebooks) + `lewton`.
+//! - **Host stand-ins (UNVERIFIED in the running game)**:
+//!   - Relative per-cue mix gains ([`cue_default_gain`]) are tasteful host stand-ins (BL2's Wwise bus hierarchy,
+//!     attenuation curves, RTPCs, and voice ducking are not modelled here).
+//!   - Footstep stride cadence ([`FOOTSTEP_STRIDE_SECONDS`] = `0.42 s`), minimum horizontal speed
+//!     ([`FOOTSTEP_MIN_HORIZ_SPEED_UU`] = `90 uu/s`), grounded threshold ([`GROUNDED_MAX_VZ_UU`] = `40 uu/s`),
+//!     and jump/fall velocity thresholds are clean-room host stand-ins (**UNVERIFIED**).
+//!   - Sanctuary movement cues default to `PM_Concrete` (`Ground_Textures` switch); dynamic per-triangle
+//!     `PhysicalMaterial` raycast switching is not yet wired (**UNVERIFIED**).
+//!   - E-Tech weapon detection from `LoadoutHudView` (`title`/`weapon_type`/`rarity_name`) is a clean-room host
+//!     heuristic until live weapon-part barrel audio properties are read directly (**UNVERIFIED**).
+//!   - Random-container variation selection uses [`AudioEngine`]'s deterministic round-robin (**UNVERIFIED**).
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use ow_assets::wwise::{SWITCH_FIRST_PERSON, SWITCH_PM_CONCRETE};
+use ow_core::num::sqrt_f64;
+
+use crate::audio::AudioEngine;
+use crate::sim::{Snapshot, ViewPose};
+
+// ---- Lane R2-UPSTREAM (BL2_MMO fork): the port's own input types. ----
+// Upstream's bridge read its `crate::sim::Snapshot`, which carries upstream's loadout HUD, arms action, door and
+// world cues and Phaselock orb. The fork's snapshot has none of those (its weapon, arms and doors are its own), so the
+// bridge reads an [`AudioFrame`] the fork's play mode fills from what it does have; the types below stand in for
+// upstream's `loadout::WeaponFamily`, `anim::arms::ArmsAction`, `doors::DoorAudioCue`, `sim::WorldAudioCue` and
+// `sim::LoadoutHudView`, with the same variants and fields the router reads.
+
+/// The weapon family the per-weapon routing keys on (upstream `loadout::WeaponFamily`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum WeaponFamily {
+    Pistol,
+    Smg,
+    AssaultRifle,
+    Shotgun,
+    SniperRifle,
+    Launcher,
+}
+
+impl WeaponFamily {
+    pub const fn label(self) -> &'static str {
+        match self {
+            WeaponFamily::Pistol => "Pistol",
+            WeaponFamily::Smg => "SMG",
+            WeaponFamily::AssaultRifle => "Assault Rifle",
+            WeaponFamily::Shotgun => "Shotgun",
+            WeaponFamily::SniperRifle => "Sniper Rifle",
+            WeaponFamily::Launcher => "Rocket Launcher",
+        }
+    }
+
+    /// The family a weapon type or definition path names (`WT_Vladof_Pistol`, `GD_Weap_SMG.A_Weapons.WT_...`):
+    /// a name match, the host's own rule (UNVERIFIED: the game reads the family from the weapon type's
+    /// `WeaponType`/`WeaponTypeDefinition`, not from its name). `None` when no family word is in the name.
+    pub fn from_name(name: &str) -> Option<WeaponFamily> {
+        let lower = name.to_ascii_lowercase();
+        if lower.contains("sniper") {
+            Some(WeaponFamily::SniperRifle)
+        } else if lower.contains("launcher") || lower.contains("_rl") || lower.contains("rocket") {
+            Some(WeaponFamily::Launcher)
+        } else if lower.contains("shotgun") {
+            Some(WeaponFamily::Shotgun)
+        } else if lower.contains("smg") {
+            Some(WeaponFamily::Smg)
+        } else if lower.contains("assaultrifle") || lower.contains("assault_rifle") || lower.contains("_ar") {
+            Some(WeaponFamily::AssaultRifle)
+        } else if lower.contains("pistol") {
+            Some(WeaponFamily::Pistol)
+        } else {
+            None
+        }
+    }
+}
+
+/// An arms action edge the router listens for (upstream `anim::arms::ArmsAction`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArmsAction {
+    Idle,
+    Fire,
+    Reload,
+    Equip,
+    PhaselockCast,
+}
+
+/// A door starting to open or close.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DoorAudioCue {
+    Open,
+    Close,
+}
+
+/// A world interaction (upstream `sim::WorldAudioCue`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorldAudioCue {
+    ChestOpen,
+    PickupCash,
+    PickupAmmo,
+    PickupHealth,
+    PickupWeapon,
+    VendorOpen,
+    VendorBuy,
+    VendorSell,
+    VendorDenied,
+    VendorClose,
+}
+
+/// What the router reads about the held weapon (the fields of upstream's `sim::LoadoutHudView` it used).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WeaponAudioHud {
+    pub weapon_family: WeaponFamily,
+    pub manufacturer: String,
+    pub title: String,
+    pub weapon_type: String,
+    pub rarity_name: String,
+}
+
+impl WeaponAudioHud {
+    /// From a weapon definition or type path (the fork's `--weapon` file's `definition`): family and manufacturer by
+    /// name ([`WeaponFamily::from_name`], [`WeaponManufacturerAudio::parse`]; UNVERIFIED host rules). `None` when the
+    /// name gives no family.
+    pub fn from_definition(definition: &str) -> Option<WeaponAudioHud> {
+        let family = WeaponFamily::from_name(definition)?;
+        Some(WeaponAudioHud {
+            weapon_family: family,
+            manufacturer: definition.to_string(),
+            title: String::new(),
+            weapon_type: definition.to_string(),
+            rarity_name: String::new(),
+        })
+    }
+}
+
+/// One frame's audio input (upstream read these fields off its snapshot).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AudioFrame {
+    /// The view, for footsteps, jumps and landings.
+    pub view: Option<ViewPose>,
+    /// A shot fired during this frame's steps.
+    pub shot_this_frame: bool,
+    /// The held weapon, when known (else the pistol routing).
+    pub loadout_hud: Option<WeaponAudioHud>,
+    pub arms_action: Option<ArmsAction>,
+    pub active_weapon_slot: Option<usize>,
+    pub door_audio_cues: Vec<DoorAudioCue>,
+    pub world_audio_cues: Vec<WorldAudioCue>,
+    /// A Phaselock orb is up (the fork's host has none yet: always false there).
+    pub phaselock_active: bool,
+}
+
+impl AudioFrame {
+    /// The fields the fork's snapshot gives: the view and this frame's shot.
+    pub fn from_snapshot(snap: &Snapshot, weapon: Option<&WeaponAudioHud>) -> AudioFrame {
+        AudioFrame {
+            view: snap.view,
+            shot_this_frame: snap.shot.as_ref().is_some_and(|s| s.this_frame),
+            loadout_hud: weapon.cloned(),
+            ..AudioFrame::default()
+        }
+    }
+}
+// ---- end lane R2-UPSTREAM ----
+
+/// Named looping voice tag used for Sanctuary's ambient bed inside [`crate::audio::AudioMixer`].
+pub const SANCTUARY_AMBIENCE_LOOP_TAG: &str = "sanctuary_ambience";
+
+/// Host stand-in footstep stride interval in seconds (**UNVERIFIED** in the running game).
+pub const FOOTSTEP_STRIDE_SECONDS: f32 = 0.42;
+
+/// Minimum horizontal ground speed (uu/s) before footsteps cadence triggers (**UNVERIFIED** host stand-in).
+pub const FOOTSTEP_MIN_HORIZ_SPEED_UU: f64 = 90.0;
+
+/// Maximum absolute vertical speed (uu/s) treated as roughly grounded (**UNVERIFIED** host stand-in).
+pub const GROUNDED_MAX_VZ_UU: f64 = 40.0;
+
+/// Upward vertical velocity threshold (uu/s) that triggers a jump audio cue (**UNVERIFIED** host stand-in).
+pub const JUMP_MIN_VZ_UU: f64 = 140.0;
+
+/// Downward vertical velocity threshold (uu/s) that arms a landing thud on touchdown (**UNVERIFIED** host stand-in).
+pub const FALL_MIN_SPEED_UU: f64 = 120.0;
+
+/// Maximum plausible single-frame speed (uu/s) before treating eye motion as a teleport/respawn (**UNVERIFIED**).
+const TELEPORT_SPEED_GUARD_UU: f64 = 3_000.0;
+
+/// High-level gameplay audio cues routed by [`PlayAudioBridge`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum PlayAudioCue {
+    WeaponFirePistol,
+    WeaponFireSmg,
+    WeaponFireAssaultRifle,
+    WeaponFireShotgun,
+    WeaponFireSniper,
+    WeaponFireLauncher,
+    WeaponReload,
+    WeaponEquip,
+    PhaselockCast,
+    PhaselockMiss,
+    PhaselockEnd,
+    Footstep,
+    Jump,
+    Land,
+    DoorOpen,
+    DoorClose,
+    ChestOpen,
+    PickupCash,
+    PickupAmmo,
+    PickupHealth,
+    PickupWeapon,
+    VendorOpen,
+    VendorBuy,
+    VendorSell,
+    VendorDenied,
+    VendorClose,
+    UiClick,
+    SanctuaryAmbience,
+}
+
+impl PlayAudioCue {
+    /// Every [`PlayAudioCue`] variant in deterministic order (used by tests and diagnostics).
+    pub const ALL: &'static [PlayAudioCue] = &[
+        PlayAudioCue::WeaponFirePistol,
+        PlayAudioCue::WeaponFireSmg,
+        PlayAudioCue::WeaponFireAssaultRifle,
+        PlayAudioCue::WeaponFireShotgun,
+        PlayAudioCue::WeaponFireSniper,
+        PlayAudioCue::WeaponFireLauncher,
+        PlayAudioCue::WeaponReload,
+        PlayAudioCue::WeaponEquip,
+        PlayAudioCue::PhaselockCast,
+        PlayAudioCue::PhaselockMiss,
+        PlayAudioCue::PhaselockEnd,
+        PlayAudioCue::Footstep,
+        PlayAudioCue::Jump,
+        PlayAudioCue::Land,
+        PlayAudioCue::DoorOpen,
+        PlayAudioCue::DoorClose,
+        PlayAudioCue::ChestOpen,
+        PlayAudioCue::PickupCash,
+        PlayAudioCue::PickupAmmo,
+        PlayAudioCue::PickupHealth,
+        PlayAudioCue::PickupWeapon,
+        PlayAudioCue::VendorOpen,
+        PlayAudioCue::VendorBuy,
+        PlayAudioCue::VendorSell,
+        PlayAudioCue::VendorDenied,
+        PlayAudioCue::VendorClose,
+        PlayAudioCue::UiClick,
+        PlayAudioCue::SanctuaryAmbience,
+    ];
+
+    /// Maps a [`WeaponFamily`] to its corresponding weapon-fire cue.
+    pub const fn weapon_fire(family: WeaponFamily) -> Self {
+        match family {
+            WeaponFamily::Pistol => PlayAudioCue::WeaponFirePistol,
+            WeaponFamily::Smg => PlayAudioCue::WeaponFireSmg,
+            WeaponFamily::AssaultRifle => PlayAudioCue::WeaponFireAssaultRifle,
+            WeaponFamily::Shotgun => PlayAudioCue::WeaponFireShotgun,
+            WeaponFamily::SniperRifle => PlayAudioCue::WeaponFireSniper,
+            WeaponFamily::Launcher => PlayAudioCue::WeaponFireLauncher,
+        }
+    }
+
+    /// Concise diagnostic label for this cue.
+    pub const fn label(self) -> &'static str {
+        match self {
+            PlayAudioCue::WeaponFirePistol => "weapon_fire_pistol",
+            PlayAudioCue::WeaponFireSmg => "weapon_fire_smg",
+            PlayAudioCue::WeaponFireAssaultRifle => "weapon_fire_assault_rifle",
+            PlayAudioCue::WeaponFireShotgun => "weapon_fire_shotgun",
+            PlayAudioCue::WeaponFireSniper => "weapon_fire_sniper",
+            PlayAudioCue::WeaponFireLauncher => "weapon_fire_launcher",
+            PlayAudioCue::WeaponReload => "weapon_reload",
+            PlayAudioCue::WeaponEquip => "weapon_equip",
+            PlayAudioCue::PhaselockCast => "phaselock_cast",
+            PlayAudioCue::PhaselockMiss => "phaselock_miss",
+            PlayAudioCue::PhaselockEnd => "phaselock_end",
+            PlayAudioCue::Footstep => "footstep",
+            PlayAudioCue::Jump => "jump",
+            PlayAudioCue::Land => "land",
+            PlayAudioCue::DoorOpen => "door_open",
+            PlayAudioCue::DoorClose => "door_close",
+            PlayAudioCue::ChestOpen => "chest_open",
+            PlayAudioCue::PickupCash => "pickup_cash",
+            PlayAudioCue::PickupAmmo => "pickup_ammo",
+            PlayAudioCue::PickupHealth => "pickup_health",
+            PlayAudioCue::PickupWeapon => "pickup_weapon",
+            PlayAudioCue::VendorOpen => "vendor_open",
+            PlayAudioCue::VendorBuy => "vendor_buy",
+            PlayAudioCue::VendorSell => "vendor_sell",
+            PlayAudioCue::VendorDenied => "vendor_denied",
+            PlayAudioCue::VendorClose => "vendor_close",
+            PlayAudioCue::UiClick => "ui_click",
+            PlayAudioCue::SanctuaryAmbience => "sanctuary_ambience",
+        }
+    }
+}
+
+/// Ordered candidate BL2 Wwise `AkEvent` names for `cue`.
+///
+/// Every candidate below was verified against an installed Borderlands 2 base-game `.pck` archive set
+/// (`Startup_SFX`, `Sanctuary_P_SFX`, and shared player/UI banks). [`PlayAudioBridge`] tries candidates in order
+/// and caches the first event that resolves and decodes cleanly.
+pub const fn cue_candidates(cue: PlayAudioCue) -> &'static [&'static str] {
+    match cue {
+        PlayAudioCue::WeaponFirePistol => &[
+            "Ak_Play_Wep_Pistol_Maliwan_Shot",
+            "Ak_Play_Wep_Pistol_Vladof_Shot",
+            "Ak_Play_Wep_Pistol_Hyperion_Shot",
+            "Ak_Play_Wep_Pistol_Dahl_Shot",
+            "Ak_Play_Wep_Pistol_Jakobs_Shot",
+        ],
+        PlayAudioCue::WeaponFireSmg => &[
+            "Ak_Play_Wep_SMG_Dahl_Shot_Short",
+            "Ak_Play_Wep_SMG_Hyperion_Shot_Short",
+            "Ak_Play_Wep_SMG_BT_Shot_Short",
+            "Ak_Play_Wep_SMG_Alien_Shot_Short",
+        ],
+        PlayAudioCue::WeaponFireAssaultRifle => &[
+            "Ak_Play_Wep_Rifle_Dahl_Shot",
+            "Ak_Play_Wep_Rifle_Vladof_Shot_Short",
+            "Ak_Play_Wep_Rifle_Jakobs_Shot",
+            "Ak_Play_Wep_Rifle_Bandit_Shot_Short",
+        ],
+        PlayAudioCue::WeaponFireShotgun => &[
+            "Ak_Play_Wep_Shotgun_Tediore_Shot",
+            "Ak_Play_Wep_Shotgun_Jakobs_Shot",
+            "Ak_Play_Wep_Shotgun_Hyperion_Shot",
+            "Ak_Play_Wep_Shotgun_Torgue_Shot",
+        ],
+        PlayAudioCue::WeaponFireSniper => &[
+            "Ak_Play_wep_Sniper_Jakobs_shot",
+            "Ak_Play_wep_Sniper_Dahl_shot",
+            "Ak_Play_wep_Sniper_Maliwan_shot",
+            "Ak_Play_wep_Sniper_Hyperion_shot",
+        ],
+        PlayAudioCue::WeaponFireLauncher => &[
+            "Ak_Play_Wep_Rocket_Launcher_Torgue_Shot",
+            "Ak_Play_Wep_Rocket_Launcher_Vladof_Shot",
+            "Ak_Play_Wep_Rocket_Launcher_Maliwan_Shot",
+            "Ak_Play_Wep_Rocket_Launcher_BT_Shot",
+        ],
+        PlayAudioCue::WeaponReload => &[
+            "Ak_Play_Wep_Pistol_Maliwan_Clip_Out",
+            "Ak_Play_Wep_Pistol_Maliwan_Clip_In",
+            "Ak_Play_Wep_SMG_Dahl_Reload_Insert",
+            "Ak_Play_Wep_Rifle_Dahl_Reload_Clip_In",
+        ],
+        PlayAudioCue::WeaponEquip => &[
+            "Ak_Play_Obj_Pickup_Equip_Pistol",
+            "Ak_Play_Obj_Pickup_Equip_SMG",
+            "Ak_Play_Obj_Pickup_Equip_Rifle",
+            "Ak_Play_Obj_Pickup_Equip_Shotgun",
+            "Ak_Play_Fol_Player_Weapon_Up",
+        ],
+        PlayAudioCue::PhaselockCast => &[
+            "Ak_Play_FX_Player_Phaselock_Activate",
+            "Ak_Play_FX_GameContentOnly_Phaselock_Activate",
+        ],
+        PlayAudioCue::PhaselockMiss => &[
+            "Ak_Play_FX_Player_Phaselock_Miss",
+            "Ak_Play_FX_Maya_Phaselock_False_Start",
+        ],
+        PlayAudioCue::PhaselockEnd => &[
+            "Ak_Play_FX_Player_Phaselock_Collapse",
+            "Ak_Play_FX_GameContentOnly_Phaselock_Collapse",
+        ],
+        PlayAudioCue::Footstep => &[
+            "Ak_Play_Fs_Walk",
+            "Ak_Play_Fs_Run",
+            "Ak_Play_Fs_Ladder",
+        ],
+        PlayAudioCue::Jump => &[
+            "Ak_Play_Fs_Jump",
+            "Ak_Play_Foley_Armor_Jump",
+        ],
+        PlayAudioCue::Land => &[
+            "Ak_Play_Fs_Land",
+            "Ak_Play_Foley_Armor_Land",
+        ],
+        PlayAudioCue::DoorOpen => &[
+            "Ak_Play_Door_Wood_Open",
+            "Ak_Play_Obj_Door_BlackMarket_Slider_Open",
+            "Ak_Play_Seq_Ep04_anim_GenericDoor_open",
+        ],
+        PlayAudioCue::DoorClose => &[
+            "Ak_Play_Door_Wood_Close",
+            "Ak_Play_Obj_Door_BlackMarket_Slider_Close",
+            "Ak_Play_Seq_Ep04_anim_GenericDoor_close",
+        ],
+        PlayAudioCue::ChestOpen => &[
+            "Ak_Play_Chest_Open_01",
+            "Ak_Play_Metal_Crate_Open",
+            "Ak_Play_Locker_Open",
+            "Ak_Play_obj_Chest_Ammo_Open",
+        ],
+        PlayAudioCue::PickupCash => &[
+            "Ak_Play_Obj_Pickup_Cash",
+            "Ak_Play_Obj_Pickup_Eridium",
+        ],
+        PlayAudioCue::PickupAmmo => &[
+            "Ak_Play_Obj_Pickup_Ammo",
+            "Ak_Play_Obj_Drop_Ammo",
+        ],
+        PlayAudioCue::PickupHealth => &[
+            "Ak_Play_Obj_Pickup_Health",
+            "Ak_Play_Obj_Drop_Health",
+        ],
+        PlayAudioCue::PickupWeapon => &[
+            "Ak_Play_Obj_Pickup_Pistol",
+            "Ak_Play_Obj_Pickup_SMG",
+            "Ak_Play_Obj_Pickup_Rifle",
+            "Ak_Play_Obj_Pickup_Shotgun",
+        ],
+        PlayAudioCue::VendorOpen => &[
+            "Ak_Play_UI_Vending_Open",
+            "Ak_Play_UI_BackMenu_Open_Main",
+        ],
+        PlayAudioCue::VendorBuy => &[
+            "Ak_Play_UI_Vending_Buy",
+            "Ak_Play_UI_Generic_Confirm",
+        ],
+        PlayAudioCue::VendorSell => &[
+            "Ak_Play_UI_Vending_Sell",
+            "Ak_Play_UI_Generic_Confirm",
+        ],
+        PlayAudioCue::VendorDenied => &[
+            "Ak_Play_UI_Vending_No_Money",
+            "Ak_Play_Obj_Button_Fail",
+            "Ak_Play_UI_Fast_Travel_Invalid_Location",
+        ],
+        PlayAudioCue::VendorClose => &[
+            "Ak_Play_UI_Generic_InGame_Close",
+            "Ak_Play_UI_BackMenu_Close_Main",
+            "Ak_Play_UI_Generic_Back",
+        ],
+        PlayAudioCue::UiClick => &[
+            "Ak_Play_UI_Generic_InGame_Select",
+            "Ak_Play_UI_Generic_Confirm",
+            "Ak_Play_UI_Generic_InGame_Movement",
+        ],
+        PlayAudioCue::SanctuaryAmbience => &[
+            "Ak_Play_map_Sanctuary_Wind_Soft_01_lp",
+            "Ak_Play_map_Sanctuary_amb_Gun_Stairs",
+            "Ak_Play_map_Sanct_amb_Roland_entrance_01_lp",
+            "Ak_Play_map_Sanctuary_amb_Roland_WaitRm",
+        ],
+    }
+}
+
+/// Default relative linear playback gain for `cue` (**UNVERIFIED** host stand-in mix levels).
+///
+/// Borderlands 2 mixes audio through Wwise buses, RTPC curves, distance attenuation, and voice ducking that are
+/// not yet modelled; these linear gains prevent full-scale Vorbis SFX from clipping harshly on first listen.
+pub const fn cue_default_gain(cue: PlayAudioCue) -> f32 {
+    match cue {
+        PlayAudioCue::WeaponFirePistol => 0.54,
+        PlayAudioCue::WeaponFireSmg => 0.50,
+        PlayAudioCue::WeaponFireAssaultRifle => 0.55,
+        PlayAudioCue::WeaponFireShotgun => 0.58,
+        PlayAudioCue::WeaponFireSniper => 0.58,
+        PlayAudioCue::WeaponFireLauncher => 0.62,
+        PlayAudioCue::WeaponReload => 0.46,
+        PlayAudioCue::WeaponEquip => 0.45,
+        PlayAudioCue::PhaselockCast => 0.60,
+        PlayAudioCue::PhaselockMiss => 0.56,
+        PlayAudioCue::PhaselockEnd => 0.56,
+        PlayAudioCue::Footstep => 0.22,
+        PlayAudioCue::Jump => 0.28,
+        PlayAudioCue::Land => 0.34,
+        PlayAudioCue::DoorOpen => 0.48,
+        PlayAudioCue::DoorClose => 0.48,
+        PlayAudioCue::ChestOpen => 0.50,
+        PlayAudioCue::PickupCash => 0.46,
+        PlayAudioCue::PickupAmmo => 0.45,
+        PlayAudioCue::PickupHealth => 0.46,
+        PlayAudioCue::PickupWeapon => 0.46,
+        PlayAudioCue::VendorOpen => 0.44,
+        PlayAudioCue::VendorBuy => 0.45,
+        PlayAudioCue::VendorSell => 0.45,
+        PlayAudioCue::VendorDenied => 0.45,
+        PlayAudioCue::VendorClose => 0.42,
+        PlayAudioCue::UiClick => 0.40,
+        PlayAudioCue::SanctuaryAmbience => 0.18,
+    }
+}
+
+/// Preferred Wwise switch IDs (priority order) for resolving `cue` through bank-v62 `SwitchCntr` (`0x06`) objects.
+///
+/// - Player movement cues (`Footstep`, `Jump`, `Land`) select `FirstPerson` (`FirstOrThirdPerson`) plus `PM_Concrete`
+///   (`Ground_Textures`), matching Sanctuary's `PhysMat_Concrete` pavement so footsteps play only clean concrete steps
+///   instead of 147 mixed water/snow/mud/ice/flesh/3rd-person clips.
+/// - All other player-centric cues prefer `FirstPerson`.
+pub const fn cue_switches(cue: PlayAudioCue) -> &'static [u32] {
+    match cue {
+        PlayAudioCue::Footstep | PlayAudioCue::Jump | PlayAudioCue::Land => {
+            &[SWITCH_FIRST_PERSON, SWITCH_PM_CONCRETE]
+        }
+        _ => &[SWITCH_FIRST_PERSON],
+    }
+}
+
+/// Borderlands 2 weapon manufacturer classification for per-weapon Wwise event attribution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum WeaponManufacturerAudio {
+    Maliwan,
+    Vladof,
+    Jakobs,
+    Hyperion,
+    Dahl,
+    Torgue,
+    Bandit,
+    Tediore,
+    Unknown,
+}
+
+impl WeaponManufacturerAudio {
+    /// Parses a manufacturer display string (e.g. `"Vladof"`, `"Bandit"`, `"Torgue"`) case-insensitively.
+    pub fn parse(raw: &str) -> Self {
+        let lower = raw.trim().to_ascii_lowercase();
+        if lower.contains("maliwan") {
+            Self::Maliwan
+        } else if lower.contains("vladof") {
+            Self::Vladof
+        } else if lower.contains("jakobs") {
+            Self::Jakobs
+        } else if lower.contains("hyperion") {
+            Self::Hyperion
+        } else if lower.contains("dahl") {
+            Self::Dahl
+        } else if lower.contains("torgue") {
+            Self::Torgue
+        } else if lower.contains("bandit") || lower.contains("scav") || lower == "bt" {
+            Self::Bandit
+        } else if lower.contains("tediore") {
+            Self::Tediore
+        } else {
+            Self::Unknown
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Maliwan => "Maliwan",
+            Self::Vladof => "Vladof",
+            Self::Jakobs => "Jakobs",
+            Self::Hyperion => "Hyperion",
+            Self::Dahl => "Dahl",
+            Self::Torgue => "Torgue",
+            Self::Bandit => "Bandit",
+            Self::Tediore => "Tediore",
+            Self::Unknown => "Unknown",
+        }
+    }
+}
+
+/// Compact weapon audio routing key extracted from [`WeaponAudioHud`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WeaponAudioProfile {
+    pub family: WeaponFamily,
+    pub manufacturer: WeaponManufacturerAudio,
+    pub is_etech: bool,
+}
+
+impl Default for WeaponAudioProfile {
+    fn default() -> Self {
+        Self {
+            family: WeaponFamily::Pistol,
+            manufacturer: WeaponManufacturerAudio::Unknown,
+            is_etech: false,
+        }
+    }
+}
+
+impl WeaponAudioProfile {
+    pub fn from_loadout_hud(hud: Option<&WeaponAudioHud>) -> Self {
+        let Some(hud) = hud else {
+            return Self::default();
+        };
+        Self {
+            family: hud.weapon_family,
+            manufacturer: WeaponManufacturerAudio::parse(&hud.manufacturer),
+            is_etech: is_etech_weapon(&hud.title, &hud.weapon_type, &hud.rarity_name),
+        }
+    }
+}
+
+/// Detects Borderlands 2 E-Tech (Alien barrel) weapons from HUD metadata (`title`, `weapon_type`, `rarity_name`).
+///
+/// Uses whole-word matching for canonical E-Tech barrel titles (`Dart`, `Spiker`, `Blaster`, `Splatgun`, `Railer`,
+/// `PBFG`, `Topneaa`, `Moloko`, `Longbow`) plus substring checks for `"plasma caster"`, `"prazma"`, `"e-tech"`,
+/// `"etech"`, and `"alien"` (**UNVERIFIED** host heuristic until barrel audio properties are read directly).
+pub fn is_etech_weapon(title: &str, weapon_type: &str, rarity_name: &str) -> bool {
+    let check_marker = |s: &str| {
+        let lower = s.to_ascii_lowercase();
+        lower.contains("e-tech")
+            || lower.contains("etech")
+            || lower.contains("e_tech")
+            || lower.contains("alien")
+            || lower.contains("plasma caster")
+            || lower.contains("prazma")
+    };
+    if check_marker(rarity_name) || check_marker(weapon_type) || check_marker(title) {
+        return true;
+    }
+    let lower_title = title.to_ascii_lowercase();
+    for word in lower_title.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if matches!(
+            word,
+            "dart" | "spiker" | "blaster" | "splatgun" | "railer" | "pbfg" | "topneaa" | "moloko" | "longbow"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Ordered verified BL2 Wwise firing `AkEvent` candidates for `(family, manufacturer, is_etech)`.
+///
+/// Every event name below was scanned from `Startup.upk` and verified to resolve in `Startup_SFX` with a
+/// `FirstOrThirdPerson` `SwitchCntr` (`FirstPerson` branch) and decode cleanly via `ww2ogg` + `lewton`.
+pub const fn weapon_fire_candidates(
+    family: WeaponFamily,
+    manufacturer: WeaponManufacturerAudio,
+    is_etech: bool,
+) -> &'static [&'static str] {
+    use WeaponManufacturerAudio as M;
+    match family {
+        WeaponFamily::Pistol => {
+            if is_etech {
+                match manufacturer {
+                    M::Vladof => &["Ak_Play_Wep_Pistol_Alien_Shot", "Ak_Play_Wep_Pistol_Vladof_Shot"],
+                    M::Maliwan => &["Ak_Play_Wep_Pistol_Alien_Shot", "Ak_Play_Wep_Pistol_Maliwan_Shot"],
+                    M::Hyperion => &["Ak_Play_Wep_Pistol_Alien_Shot", "Ak_Play_Wep_Pistol_Hyperion_Shot"],
+                    M::Dahl => &["Ak_Play_Wep_Pistol_Alien_Shot", "Ak_Play_Wep_Pistol_Dahl_Shot"],
+                    M::Bandit => &["Ak_Play_Wep_Pistol_Alien_Shot", "Ak_Play_Wep_Pistol_BT_Shot"],
+                    M::Tediore => &["Ak_Play_Wep_Pistol_Alien_Shot", "Ak_Play_Wep_Pistol_Tediore_Shot"],
+                    _ => &["Ak_Play_Wep_Pistol_Alien_Shot", "Ak_Play_Wep_Pistol_Maliwan_Shot"],
+                }
+            } else {
+                match manufacturer {
+                    M::Maliwan => &["Ak_Play_Wep_Pistol_Maliwan_Shot"],
+                    M::Vladof => &["Ak_Play_Wep_Pistol_Vladof_Shot", "Ak_Play_Wep_Pistol_Maliwan_Shot"],
+                    M::Jakobs => &["Ak_Play_Wep_Pistol_Jakobs_Shot", "Ak_Play_Wep_Pistol_Maliwan_Shot"],
+                    M::Hyperion => &["Ak_Play_Wep_Pistol_Hyperion_Shot", "Ak_Play_Wep_Pistol_Maliwan_Shot"],
+                    M::Dahl => &["Ak_Play_Wep_Pistol_Dahl_Shot", "Ak_Play_Wep_Pistol_Maliwan_Shot"],
+                    M::Torgue => &["Ak_Play_Wep_Pistol_Torgue_Shot", "Ak_Play_Wep_Pistol_Maliwan_Shot"],
+                    M::Bandit => &["Ak_Play_Wep_Pistol_BT_Shot", "Ak_Play_Wep_Pistol_Maliwan_Shot"],
+                    M::Tediore => &["Ak_Play_Wep_Pistol_Tediore_Shot", "Ak_Play_Wep_Pistol_Maliwan_Shot"],
+                    M::Unknown => cue_candidates(PlayAudioCue::WeaponFirePistol),
+                }
+            }
+        }
+        WeaponFamily::Smg => {
+            if is_etech {
+                &["Ak_Play_Wep_SMG_Alien_Shot_Short", "Ak_Play_Wep_SMG_Maliwan_Shot_Short"]
+            } else {
+                match manufacturer {
+                    M::Maliwan => &["Ak_Play_Wep_SMG_Maliwan_Shot_Short", "Ak_Play_Wep_SMG_Dahl_Shot_Short"],
+                    M::Dahl => &["Ak_Play_Wep_SMG_Dahl_Shot_Short"],
+                    M::Hyperion => &["Ak_Play_Wep_SMG_Hyperion_Shot_Short", "Ak_Play_Wep_SMG_Dahl_Shot_Short"],
+                    M::Bandit => &["Ak_Play_Wep_SMG_BT_Shot_Short", "Ak_Play_Wep_SMG_Dahl_Shot_Short"],
+                    M::Tediore => &["Ak_Play_Wep_SMG_Tediore_Shot_Short", "Ak_Play_Wep_SMG_Dahl_Shot_Short"],
+                    _ => cue_candidates(PlayAudioCue::WeaponFireSmg),
+                }
+            }
+        }
+        WeaponFamily::AssaultRifle => {
+            if is_etech {
+                &["Ak_Play_Wep_Rifle_Alien_Shot_Short", "Ak_Play_Wep_Rifle_Dahl_Shot"]
+            } else {
+                match manufacturer {
+                    M::Dahl => &["Ak_Play_Wep_Rifle_Dahl_Shot"],
+                    M::Vladof => &["Ak_Play_Wep_Rifle_Vladof_Shot_Short", "Ak_Play_Wep_Rifle_Dahl_Shot"],
+                    M::Jakobs => &["Ak_Play_Wep_Rifle_Jakobs_Shot", "Ak_Play_Wep_Rifle_Dahl_Shot"],
+                    M::Bandit => &["Ak_Play_Wep_Rifle_Bandit_Shot_Short", "Ak_Play_Wep_Rifle_Dahl_Shot"],
+                    M::Torgue => &["Ak_Play_Wep_Rifle_Torgue_Shot_Long", "Ak_Play_Wep_Rifle_Dahl_Shot"],
+                    _ => cue_candidates(PlayAudioCue::WeaponFireAssaultRifle),
+                }
+            }
+        }
+        WeaponFamily::Shotgun => {
+            if is_etech {
+                &["Ak_Play_Wep_Shotgun_Alien_Shot", "Ak_Play_Wep_Shotgun_Tediore_Shot"]
+            } else {
+                match manufacturer {
+                    M::Tediore => &["Ak_Play_Wep_Shotgun_Tediore_Shot"],
+                    M::Jakobs => &["Ak_Play_Wep_Shotgun_Jakobs_Shot", "Ak_Play_Wep_Shotgun_Tediore_Shot"],
+                    M::Hyperion => &["Ak_Play_Wep_Shotgun_Hyperion_Shot", "Ak_Play_Wep_Shotgun_Tediore_Shot"],
+                    M::Torgue => &["Ak_Play_Wep_Shotgun_Torgue_Shot", "Ak_Play_Wep_Shotgun_Tediore_Shot"],
+                    M::Bandit => &["Ak_Play_Wep_Shotgun_BT_Shot", "Ak_Play_Wep_Shotgun_Tediore_Shot"],
+                    _ => cue_candidates(PlayAudioCue::WeaponFireShotgun),
+                }
+            }
+        }
+        WeaponFamily::SniperRifle => {
+            // BL2 has no separate Play_Wep_Sniper_Alien_Shot in Audio_Banks.pck; E-Tech railers prefer Maliwan's
+            // energy sniper shot when manufacturer is unknown, or the manufacturer's verified sniper shot otherwise.
+            match manufacturer {
+                M::Jakobs => &["Ak_Play_wep_Sniper_Jakobs_shot"],
+                M::Dahl => &["Ak_Play_wep_Sniper_Dahl_shot", "Ak_Play_wep_Sniper_Jakobs_shot"],
+                M::Maliwan => &["Ak_Play_wep_Sniper_Maliwan_shot", "Ak_Play_wep_Sniper_Jakobs_shot"],
+                M::Hyperion => &["Ak_Play_wep_Sniper_Hyperion_shot", "Ak_Play_wep_Sniper_Jakobs_shot"],
+                M::Vladof => &["Ak_Play_wep_Sniper_Vladof_shot", "Ak_Play_wep_Sniper_Jakobs_shot"],
+                _ if is_etech => &["Ak_Play_wep_Sniper_Maliwan_shot", "Ak_Play_wep_Sniper_Jakobs_shot"],
+                _ => cue_candidates(PlayAudioCue::WeaponFireSniper),
+            }
+        }
+        WeaponFamily::Launcher => {
+            if is_etech {
+                &["Ak_Play_Wep_Rocket_Launcher_Alien_Shot", "Ak_Play_Wep_Rocket_Launcher_Torgue_Shot"]
+            } else {
+                match manufacturer {
+                    M::Torgue => &["Ak_Play_Wep_Rocket_Launcher_Torgue_Shot"],
+                    M::Vladof => &[
+                        "Ak_Play_Wep_Rocket_Launcher_Vladof_Shot",
+                        "Ak_Play_Wep_Rocket_Launcher_Torgue_Shot",
+                    ],
+                    M::Maliwan => &[
+                        "Ak_Play_Wep_Rocket_Launcher_Maliwan_Shot",
+                        "Ak_Play_Wep_Rocket_Launcher_Torgue_Shot",
+                    ],
+                    M::Bandit => &[
+                        "Ak_Play_Wep_Rocket_Launcher_BT_Shot",
+                        "Ak_Play_Wep_Rocket_Launcher_Torgue_Shot",
+                    ],
+                    M::Tediore => &[
+                        "Ak_Play_Wep_Rocket_Launcher_Tediore_Shot",
+                        "Ak_Play_Wep_Rocket_Launcher_Torgue_Shot",
+                    ],
+                    _ => cue_candidates(PlayAudioCue::WeaponFireLauncher),
+                }
+            }
+        }
+    }
+}
+
+/// Ordered verified BL2 Wwise reload `AkEvent` candidates for `(family, manufacturer)`.
+pub const fn weapon_reload_candidates(
+    family: WeaponFamily,
+    manufacturer: WeaponManufacturerAudio,
+) -> &'static [&'static str] {
+    use WeaponManufacturerAudio as M;
+    match family {
+        WeaponFamily::Pistol => match manufacturer {
+            M::Maliwan => &["Ak_Play_Wep_Pistol_Maliwan_Clip_In", "Ak_Play_Wep_Pistol_Maliwan_Clip_Out"],
+            M::Vladof => &["Ak_Play_Wep_Pistol_Vladof_Clip_In", "Ak_Play_Wep_Pistol_Vladof_Clip_Out"],
+            M::Jakobs => &["Ak_Play_Wep_Pistol_Jakobs_Clip_In", "Ak_Play_Wep_Pistol_Maliwan_Clip_In"],
+            M::Hyperion => &["Ak_Play_Wep_Pistol_Hyperion_Clip_In", "Ak_Play_Wep_Pistol_Hyperion_Clip_Out"],
+            M::Dahl => &["Ak_Play_Wep_Pistol_Dahl_Clip_In", "Ak_Play_Wep_Pistol_Dahl_Clip_Out"],
+            M::Torgue => &["Ak_Play_Wep_Pistol_Torgue_Clip_In", "Ak_Play_Wep_Pistol_Torgue_Cyl_Open"],
+            M::Bandit => &["Ak_Play_Wep_Pistol_BT_Clip_In", "Ak_Play_Wep_Pistol_BT_Clip_Out"],
+            M::Tediore => &["Ak_Play_Wep_Shotgun_Tediore_Reload_Throw", "Ak_Play_Wep_Pistol_Maliwan_Clip_In"],
+            M::Unknown => &["Ak_Play_Wep_Pistol_Maliwan_Clip_In", "Ak_Play_Wep_Pistol_Maliwan_Clip_Out"],
+        },
+        WeaponFamily::Smg => match manufacturer {
+            M::Maliwan => &["Ak_Play_Wep_SMG_Maliwan_Reload_Insert", "Ak_Play_Wep_SMG_Maliwan_Reload_Eject"],
+            M::Dahl => &["Ak_Play_Wep_SMG_Dahl_Reload_Insert", "Ak_Play_Wep_SMG_Dahl_Reload_Eject"],
+            M::Hyperion => &["Ak_Play_Wep_SMG_Hyperion_Reload_Insert", "Ak_Play_Wep_SMG_Hyperion_Reload_Eject"],
+            M::Bandit => &["Ak_Play_Wep_SMG_BT_Reload_Insert", "Ak_Play_Wep_SMG_BT_Reload_Eject"],
+            M::Tediore => &["Ak_Play_Wep_Rifle_Tediore_Reload_Throw", "Ak_Play_Wep_SMG_Dahl_Reload_Insert"],
+            _ => &["Ak_Play_Wep_SMG_Dahl_Reload_Insert", "Ak_Play_Wep_SMG_Maliwan_Reload_Insert"],
+        },
+        WeaponFamily::AssaultRifle => match manufacturer {
+            M::Dahl => &["Ak_Play_Wep_Rifle_Dahl_Reload_Clip_In", "Ak_Play_Wep_Rifle_Dahl_Reload_Clip_Out"],
+            M::Vladof => &["Ak_Play_Wep_Rifle_Vladof_Reload_Clip_In", "Ak_Play_Wep_Rifle_Vladof_Reload_Clip_Out"],
+            M::Jakobs => &["Ak_Play_Wep_Rifle_Jakobs_Reload_Clip_In", "Ak_Play_Wep_Rifle_Jakobs_Reload_Clip_Out"],
+            M::Torgue => &["Ak_Play_Wep_Rifle_Torgue_Reload_Clip_In", "Ak_Play_Wep_Rifle_Torgue_Reload_Clip_Out"],
+            M::Bandit => &["Ak_Play_Wep_Rifle_BT_Clip_In", "Ak_Play_Wep_Rifle_BT_Clip_Out"],
+            M::Tediore => &["Ak_Play_Wep_Rifle_Tediore_Reload_Throw", "Ak_Play_Wep_Rifle_Tediore_Reload"],
+            _ => &["Ak_Play_Wep_Rifle_Dahl_Reload_Clip_In", "Ak_Play_Wep_Rifle_Vladof_Reload_Clip_In"],
+        },
+        WeaponFamily::Shotgun => match manufacturer {
+            M::Tediore => &["Ak_Play_Wep_Shotgun_Tediore_Reload_Throw", "Ak_Play_Wep_Shotgun_Tediore_Reload"],
+            M::Jakobs => &["Ak_Play_Wep_Shotgun_Jakobs_Reload_Load", "Ak_Play_Wep_Shotgun_Jakobs_Reload_Open"],
+            M::Hyperion => &[
+                "Ak_Play_Wep_Shotgun_Hyperion_Reload_Insert",
+                "Ak_Play_Wep_Shotgun_Hyperion_Reload_Eject",
+            ],
+            M::Torgue => &[
+                "Ak_Play_Wep_Shotgun_Torgue_Reload_Insert",
+                "Ak_Play_Wep_Shotgun_Torgue_Reload_Eject",
+            ],
+            M::Bandit => &["Ak_Play_Wep_Shotgun_BT_Reload_Insert", "Ak_Play_Wep_Shotgun_BT_Reload_Start"],
+            _ => &["Ak_Play_Wep_Shotgun_Jakobs_Reload_Load", "Ak_Play_Wep_Shotgun_Hyperion_Reload_Insert"],
+        },
+        WeaponFamily::SniperRifle => match manufacturer {
+            M::Jakobs => &[
+                "Ak_Play_Wep_Sniper_Jakobs_Reload_Insert",
+                "Ak_Play_Wep_Sniper_Jakobs_Reload_Bolt_Back",
+            ],
+            M::Dahl => &["Ak_Play_Wep_Sniper_Dahl_Reload_Eject", "Ak_Play_Wep_Sniper_Dahl_Reload_Insert"],
+            M::Maliwan => &[
+                "Ak_Play_Wep_Sniper_Reload_Maliwan_Insert",
+                "Ak_Play_Wep_Sniper_Maliwan_Reload_Open",
+            ],
+            M::Hyperion => &[
+                "Ak_Play_Wep_Sniper_Hyperion_Reload_Insert",
+                "Ak_Play_Wep_Sniper_Hyperion_Reload_Eject",
+            ],
+            M::Vladof => &["Ak_Play_Wep_Sniper_Vladof_Reload_Insert", "Ak_Play_Wep_Sniper_Vladof_Reload_Bolt"],
+            _ => &["Ak_Play_Wep_Sniper_Jakobs_Reload_Insert", "Ak_Play_Wep_Sniper_Vladof_Reload_Insert"],
+        },
+        WeaponFamily::Launcher => match manufacturer {
+            M::Torgue => &[
+                "Ak_Play_Wep_Rocket_Launcher_Torgue_Reload_Insert",
+                "Ak_Play_Wep_Rocket_Launcher_Torgue_Reload_Eject",
+            ],
+            M::Vladof => &[
+                "Ak_Play_Wep_Rocket_Launcher_Vladof_Reload_Insert",
+                "Ak_Play_Wep_Rocket_Launcher_Vladof_Reload_Start",
+            ],
+            M::Maliwan => &[
+                "Ak_Play_Wep_Rocket_Launcher_Maliwan_Reload_Load",
+                "Ak_Play_Wep_Rocket_Launcher_Maliwan_Reload_Spin",
+            ],
+            M::Bandit => &[
+                "Ak_Play_Wep_Rocket_Launcher_BT_Reload_Eject",
+                "Ak_Play_Wep_Rocket_Launcher_BT_Reload_End",
+            ],
+            M::Tediore => &[
+                "Ak_Play_Wep_Rocket_Launcher_Tediore_Reload_Throw",
+                "Ak_Play_Wep_Rocket_Launcher_Tediore_Reload",
+            ],
+            _ => &[
+                "Ak_Play_Wep_Rocket_Launcher_Torgue_Reload_Insert",
+                "Ak_Play_Wep_Rocket_Launcher_Vladof_Reload_Insert",
+            ],
+        },
+    }
+}
+
+/// Ordered verified BL2 Wwise weapon-equip `AkEvent` candidates for `family`.
+pub const fn weapon_equip_candidates(family: WeaponFamily) -> &'static [&'static str] {
+    match family {
+        WeaponFamily::Pistol => &["Ak_Play_Obj_Pickup_Equip_Pistol"],
+        WeaponFamily::Smg => &["Ak_Play_Obj_Pickup_Equip_SMG", "Ak_Play_Obj_Pickup_Equip_Pistol"],
+        WeaponFamily::AssaultRifle => &["Ak_Play_Obj_Pickup_Equip_Rifle", "Ak_Play_Obj_Pickup_Equip_SMG"],
+        WeaponFamily::Shotgun => &["Ak_Play_Obj_Pickup_Equip_Shotgun", "Ak_Play_Obj_Pickup_Equip_Rifle"],
+        WeaponFamily::SniperRifle => &["Ak_Play_Obj_Pickup_Equip_Rifle", "Ak_Play_Obj_Pickup_Equip_Shotgun"],
+        WeaponFamily::Launcher => &["Ak_Play_Obj_Pickup_Equip_RL", "Ak_Play_Obj_Pickup_Equip_Shotgun"],
+    }
+}
+
+/// Core frequent cues prewarmed at bridge startup `(cue, max_clips_per_event)`.
+///
+/// Starter weapon shots (5 sources each) are warmed in full so the very first trigger hits the decoded clip cache
+/// in sub-millisecond time regardless of variation index; concrete footsteps + armor foley warm a bounded interleaved
+/// slice so startup stays well under 1.5 s and within the clip cache budget.
+const CORE_PREWARM_CUES: &[(PlayAudioCue, usize)] = &[
+    (PlayAudioCue::WeaponFirePistol, 5),
+    (PlayAudioCue::WeaponFireSmg, 2),
+    (PlayAudioCue::WeaponFireAssaultRifle, 1),
+    (PlayAudioCue::WeaponFireShotgun, 2),
+    (PlayAudioCue::WeaponReload, 1),
+    (PlayAudioCue::WeaponEquip, 1),
+    (PlayAudioCue::Footstep, 2),
+    (PlayAudioCue::Jump, 2),
+    (PlayAudioCue::Land, 2),
+    (PlayAudioCue::DoorOpen, 1),
+    (PlayAudioCue::DoorClose, 1),
+    (PlayAudioCue::PickupCash, 1),
+    (PlayAudioCue::PickupAmmo, 1),
+    (PlayAudioCue::PickupHealth, 1),
+    (PlayAudioCue::PickupWeapon, 1),
+    (PlayAudioCue::UiClick, 1),
+];
+
+/// Starter-loadout specific weapon events prewarmed in addition to [`CORE_PREWARM_CUES`] so Maya's 4 rolled starter
+/// weapons (Vladof E-Tech Dart Pistol, Dahl SMG, Jakobs AR, Tediore Shotgun) hit cache in microseconds on first use.
+const STARTER_WEAPON_PREWARM_EVENTS: &[(&str, usize)] = &[
+    ("Ak_Play_Wep_Pistol_Alien_Shot", 5),
+    ("Ak_Play_Wep_Rifle_Jakobs_Shot", 2),
+    ("Ak_Play_Wep_Pistol_Vladof_Clip_In", 1),
+    ("Ak_Play_Wep_SMG_Dahl_Reload_Insert", 1),
+    ("Ak_Play_Wep_Rifle_Jakobs_Reload_Clip_In", 1),
+    ("Ak_Play_Wep_Shotgun_Tediore_Reload_Throw", 1),
+    ("Ak_Play_Obj_Pickup_Equip_SMG", 1),
+    ("Ak_Play_Obj_Pickup_Equip_Rifle", 1),
+    ("Ak_Play_Obj_Pickup_Equip_Shotgun", 1),
+];
+
+/// Diagnostic counters reported by [`PlayAudioBridge::stats`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AudioBridgeStats {
+    /// True when the underlying [`AudioEngine`] has a live OS `cpal` output stream.
+    pub has_output_device: bool,
+    /// Number of distinct [`PlayAudioCue`] variants with a cached winning BL2 event name.
+    pub resolved_cues: usize,
+    /// Number of `.wem` clips pre-decoded during bridge initialization.
+    pub prewarmed_clips: usize,
+    /// True when the map's ambient loop voice is currently active in the mixer.
+    pub ambience_active: bool,
+    /// Total number of cue triggers that successfully queued a voice in [`AudioEngine`].
+    pub total_triggered: u64,
+}
+
+/// Bridges live [`Snapshot`] updates and explicit gameplay triggers to [`AudioEngine`].
+pub struct PlayAudioBridge {
+    engine: AudioEngine,
+    resolved_cues: BTreeMap<PlayAudioCue, &'static str>,
+    last_triggered_event: Option<&'static str>,
+    prewarmed_clips: usize,
+    ambience_active: bool,
+    total_triggered: u64,
+    last_frame_cues: Vec<PlayAudioCue>,
+    last_arms_action: Option<ArmsAction>,
+    last_weapon_slot: Option<usize>,
+    phaselock_was_active: bool,
+    last_eye: Option<[f32; 3]>,
+    footstep_accum: f32,
+    was_rising: bool,
+    was_falling: bool,
+}
+
+impl PlayAudioBridge {
+    /// Opens an optional live OS audio engine for `cooked_dir`, prewarms core frequent gameplay cues, and starts
+    /// Sanctuary ambience when `map_name` contains `"sanctuary"` (case-insensitive).
+    pub fn new(cooked_dir: &Path, map_name: &str) -> Self {
+        let engine = AudioEngine::new_optional(cooked_dir);
+        Self::from_engine(engine, map_name)
+    }
+
+    /// Creates a deterministic headless bridge (never opens hardware audio devices) for tests and `--slice-gate`.
+    pub fn new_headless(cooked_dir: Option<&Path>, sample_rate: u32, map_name: &str) -> Self {
+        let engine = AudioEngine::new_headless(cooked_dir, sample_rate);
+        Self::from_engine(engine, map_name)
+    }
+
+    fn from_engine(engine: AudioEngine, map_name: &str) -> Self {
+        let mut bridge = Self {
+            engine,
+            resolved_cues: BTreeMap::new(),
+            last_triggered_event: None,
+            prewarmed_clips: 0,
+            ambience_active: false,
+            total_triggered: 0,
+            last_frame_cues: Vec::new(),
+            last_arms_action: None,
+            last_weapon_slot: None,
+            phaselock_was_active: false,
+            last_eye: None,
+            footstep_accum: 0.0,
+            was_rising: false,
+            was_falling: false,
+        };
+        bridge.prewarm_core_cues();
+        if map_name.to_ascii_lowercase().contains("sanctuary") {
+            bridge.start_sanctuary_ambience();
+        }
+        bridge
+    }
+
+    fn prewarm_core_cues(&mut self) {
+        if self.engine.store().is_none() {
+            return;
+        }
+        for &(cue, max_clips) in CORE_PREWARM_CUES {
+            let switches = cue_switches(cue);
+            for &candidate in cue_candidates(cue) {
+                let warmed = self.engine.prewarm_event_max_with_switches(candidate, switches, max_clips);
+                if warmed > 0 {
+                    self.resolved_cues.insert(cue, candidate);
+                    self.prewarmed_clips = self.prewarmed_clips.saturating_add(warmed);
+                    break;
+                }
+            }
+        }
+        for &(event_name, max_clips) in STARTER_WEAPON_PREWARM_EVENTS {
+            let warmed = self
+                .engine
+                .prewarm_event_max_with_switches(event_name, &[SWITCH_FIRST_PERSON], max_clips);
+            self.prewarmed_clips = self.prewarmed_clips.saturating_add(warmed);
+        }
+    }
+
+    fn start_sanctuary_ambience(&mut self) -> bool {
+        if self.engine.store().is_none() {
+            return false;
+        }
+        let gain = cue_default_gain(PlayAudioCue::SanctuaryAmbience);
+        let switches = cue_switches(PlayAudioCue::SanctuaryAmbience);
+        for &candidate in cue_candidates(PlayAudioCue::SanctuaryAmbience) {
+            if self
+                .engine
+                .play_looping_event_with_switches(SANCTUARY_AMBIENCE_LOOP_TAG, candidate, switches, gain)
+            {
+                self.resolved_cues.insert(PlayAudioCue::SanctuaryAmbience, candidate);
+                self.prewarmed_clips = self.prewarmed_clips.saturating_add(1);
+                self.ambience_active = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Stops the Sanctuary ambient loop if active; returns `true` if a loop was stopped.
+    pub fn stop_ambience(&mut self) -> bool {
+        let stopped = self.engine.stop_loop(SANCTUARY_AMBIENCE_LOOP_TAG);
+        self.ambience_active = false;
+        stopped
+    }
+
+    /// Triggers `cue` at [`cue_default_gain`], caching the winning BL2 event name for fast repeat playback.
+    ///
+    /// Returns `true` if a voice was queued in [`AudioEngine`].
+    pub fn trigger(&mut self, cue: PlayAudioCue) -> bool {
+        self.trigger_with_gain(cue, cue_default_gain(cue))
+    }
+
+    /// Triggers `cue` with an explicit linear `gain`, caching the winning BL2 event name on first resolution.
+    ///
+    /// Returns `true` if a voice was queued in [`AudioEngine`].
+    pub fn trigger_with_gain(&mut self, cue: PlayAudioCue, gain: f32) -> bool {
+        let switches = cue_switches(cue);
+        if cue == PlayAudioCue::SanctuaryAmbience {
+            if let Some(&cached) = self.resolved_cues.get(&cue)
+                && self
+                    .engine
+                    .play_looping_event_with_switches(SANCTUARY_AMBIENCE_LOOP_TAG, cached, switches, gain)
+            {
+                self.ambience_active = true;
+                self.last_triggered_event = Some(cached);
+                self.total_triggered = self.total_triggered.saturating_add(1);
+                return true;
+            }
+            for &candidate in cue_candidates(cue) {
+                if self
+                    .engine
+                    .play_looping_event_with_switches(SANCTUARY_AMBIENCE_LOOP_TAG, candidate, switches, gain)
+                {
+                    self.resolved_cues.insert(cue, candidate);
+                    self.ambience_active = true;
+                    self.last_triggered_event = Some(candidate);
+                    self.total_triggered = self.total_triggered.saturating_add(1);
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        if let Some(&cached) = self.resolved_cues.get(&cue)
+            && self.engine.play_event_with_switches(cached, switches, gain)
+        {
+            self.last_triggered_event = Some(cached);
+            self.total_triggered = self.total_triggered.saturating_add(1);
+            return true;
+        }
+
+        for &candidate in cue_candidates(cue) {
+            if self.engine.play_event_with_switches(candidate, switches, gain) {
+                self.resolved_cues.insert(cue, candidate);
+                self.last_triggered_event = Some(candidate);
+                self.total_triggered = self.total_triggered.saturating_add(1);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Triggers a weapon-fire sound tailored to `profile` (`(family, manufacturer, is_etech)`), falling back to
+    /// the generic family cue if a synthetic archive only provides fallback events.
+    pub fn trigger_weapon_fire(&mut self, profile: WeaponAudioProfile) -> bool {
+        let cue = PlayAudioCue::weapon_fire(profile.family);
+        let gain = cue_default_gain(cue);
+        let primary = weapon_fire_candidates(profile.family, profile.manufacturer, profile.is_etech);
+        self.trigger_candidates_with_fallback(primary, cue, gain)
+    }
+
+    /// Triggers a weapon-reload sound tailored to `profile` (`(family, manufacturer)`), falling back to
+    /// [`PlayAudioCue::WeaponReload`].
+    pub fn trigger_weapon_reload(&mut self, profile: WeaponAudioProfile) -> bool {
+        let gain = cue_default_gain(PlayAudioCue::WeaponReload);
+        let primary = weapon_reload_candidates(profile.family, profile.manufacturer);
+        self.trigger_candidates_with_fallback(primary, PlayAudioCue::WeaponReload, gain)
+    }
+
+    /// Triggers a weapon-equip sound tailored to `family`, falling back to [`PlayAudioCue::WeaponEquip`].
+    pub fn trigger_weapon_equip(&mut self, family: WeaponFamily) -> bool {
+        let gain = cue_default_gain(PlayAudioCue::WeaponEquip);
+        let primary = weapon_equip_candidates(family);
+        self.trigger_candidates_with_fallback(primary, PlayAudioCue::WeaponEquip, gain)
+    }
+
+    fn trigger_candidates_with_fallback(
+        &mut self,
+        candidates: &'static [&'static str],
+        fallback_cue: PlayAudioCue,
+        gain: f32,
+    ) -> bool {
+        let switches = cue_switches(fallback_cue);
+        for &candidate in candidates {
+            if self.engine.play_event_with_switches(candidate, switches, gain) {
+                self.last_triggered_event = Some(candidate);
+                self.total_triggered = self.total_triggered.saturating_add(1);
+                return true;
+            }
+        }
+        self.trigger_with_gain(fallback_cue, gain)
+    }
+
+    /// Inspects `snap` and frame delta `dt` (seconds), triggering audio cues for shots, edge-detected arms actions,
+    /// door cues, world interaction cues (chests, pickups, vendors), Phaselock collapse, and synthesized grounded
+    /// footstep/jump/land movement.
+    ///
+    /// Returns the number of gameplay cues dispatched this frame (also available via [`Self::last_frame_cues`]).
+    /// When running without Wwise archives (`cooked_dir == None`), cues are still detected and counted while
+    /// playback degrades silently.
+    pub fn sync_snapshot(&mut self, snap: &AudioFrame, dt: f32) -> usize {
+        self.last_frame_cues.clear();
+
+        let weapon_profile = WeaponAudioProfile::from_loadout_hud(snap.loadout_hud.as_ref());
+
+        // 1. Weapon fire (per-frame pulse on `snap.shot.this_frame`), routed by (family, manufacturer, is_etech).
+        if snap.shot_this_frame {
+            self.last_frame_cues.push(PlayAudioCue::weapon_fire(weapon_profile.family));
+            let _ = self.trigger_weapon_fire(weapon_profile);
+        }
+
+        // 2. Edge-detected arms actions (Reload / Equip / PhaselockCast; never machine-guns on held states).
+        let current_action = match snap.arms_action {
+            Some(ArmsAction::Idle) | None => None,
+            other => other,
+        };
+        let slot_changed = snap.active_weapon_slot != self.last_weapon_slot
+            && snap.active_weapon_slot.is_some();
+        self.last_weapon_slot = snap.active_weapon_slot;
+
+        if let Some(action) = current_action {
+            let is_new_edge = Some(action) != self.last_arms_action
+                || (action == ArmsAction::Equip && slot_changed);
+            if is_new_edge {
+                match action {
+                    ArmsAction::Reload => {
+                        self.last_frame_cues.push(PlayAudioCue::WeaponReload);
+                        let _ = self.trigger_weapon_reload(weapon_profile);
+                    }
+                    ArmsAction::Equip => {
+                        self.last_frame_cues.push(PlayAudioCue::WeaponEquip);
+                        let _ = self.trigger_weapon_equip(weapon_profile.family);
+                    }
+                    ArmsAction::PhaselockCast => self.dispatch_frame_cue(PlayAudioCue::PhaselockCast),
+                    ArmsAction::Idle | ArmsAction::Fire => {}
+                }
+            }
+        }
+        self.last_arms_action = current_action;
+
+        // 3. Door open / close cues emitted by DoorsState.
+        for &door_cue in &snap.door_audio_cues {
+            match door_cue {
+                DoorAudioCue::Open => self.dispatch_frame_cue(PlayAudioCue::DoorOpen),
+                DoorAudioCue::Close => self.dispatch_frame_cue(PlayAudioCue::DoorClose),
+            }
+        }
+
+        // 4. World interaction cues (loot chests, pickups, and vending machines).
+        for &world_cue in &snap.world_audio_cues {
+            let cue = match world_cue {
+                WorldAudioCue::ChestOpen => PlayAudioCue::ChestOpen,
+                WorldAudioCue::PickupCash => PlayAudioCue::PickupCash,
+                WorldAudioCue::PickupAmmo => PlayAudioCue::PickupAmmo,
+                WorldAudioCue::PickupHealth => PlayAudioCue::PickupHealth,
+                WorldAudioCue::PickupWeapon => PlayAudioCue::PickupWeapon,
+                WorldAudioCue::VendorOpen => PlayAudioCue::VendorOpen,
+                WorldAudioCue::VendorBuy => PlayAudioCue::VendorBuy,
+                WorldAudioCue::VendorSell => PlayAudioCue::VendorSell,
+                WorldAudioCue::VendorDenied => PlayAudioCue::VendorDenied,
+                WorldAudioCue::VendorClose => PlayAudioCue::VendorClose,
+            };
+            self.dispatch_frame_cue(cue);
+        }
+
+        // 5. Phaselock collapse when an active orb disappears.
+        let phaselock_active = snap.phaselock_active;
+        if self.phaselock_was_active && !phaselock_active {
+            self.dispatch_frame_cue(PlayAudioCue::PhaselockEnd);
+        }
+        self.phaselock_was_active = phaselock_active;
+
+        // 6. Grounded footstep cadence + jump / landing detection (UNVERIFIED host stand-in).
+        self.update_movement_audio(snap, dt);
+
+        self.last_frame_cues.len()
+    }
+
+    fn update_movement_audio(&mut self, snap: &AudioFrame, dt: f32) {
+        let Some(view) = snap.view else {
+            self.reset_movement_state();
+            return;
+        };
+        if !view.eye.iter().all(|c| c.is_finite()) || view.fly {
+            self.reset_movement_state();
+            return;
+        }
+        let Some(prev) = self.last_eye else {
+            self.last_eye = Some(view.eye);
+            self.footstep_accum = 0.0;
+            self.was_rising = false;
+            self.was_falling = false;
+            return;
+        };
+        self.last_eye = Some(view.eye);
+
+        if !dt.is_finite() || dt <= 1e-5 || dt >= 1.0 {
+            self.footstep_accum = 0.0;
+            self.was_rising = false;
+            self.was_falling = false;
+            return;
+        }
+
+        let dt_f64 = f64::from(dt);
+        let dx = f64::from(view.eye[0]) - f64::from(prev[0]);
+        let dy = f64::from(view.eye[1]) - f64::from(prev[1]);
+        let dz = f64::from(view.eye[2]) - f64::from(prev[2]);
+        let horiz_speed = sqrt_f64(dx * dx + dy * dy) / dt_f64;
+        let vz = dz / dt_f64;
+
+        if !horiz_speed.is_finite()
+            || !vz.is_finite()
+            || horiz_speed > TELEPORT_SPEED_GUARD_UU
+            || vz.abs() > TELEPORT_SPEED_GUARD_UU
+        {
+            self.footstep_accum = 0.0;
+            self.was_rising = false;
+            self.was_falling = false;
+            return;
+        }
+
+        let grounded = vz.abs() < GROUNDED_MAX_VZ_UU;
+        if vz > JUMP_MIN_VZ_UU {
+            if !self.was_rising && !self.was_falling {
+                self.dispatch_frame_cue(PlayAudioCue::Jump);
+            }
+            self.was_rising = true;
+            self.was_falling = false;
+            self.footstep_accum = 0.0;
+        } else if vz < -FALL_MIN_SPEED_UU {
+            self.was_falling = true;
+            self.was_rising = false;
+            self.footstep_accum = 0.0;
+        } else if grounded {
+            if self.was_falling {
+                self.dispatch_frame_cue(PlayAudioCue::Land);
+                self.was_falling = false;
+                self.was_rising = false;
+                self.footstep_accum = 0.0;
+            } else {
+                self.was_rising = false;
+                if horiz_speed >= FOOTSTEP_MIN_HORIZ_SPEED_UU {
+                    self.footstep_accum += dt;
+                    if self.footstep_accum >= FOOTSTEP_STRIDE_SECONDS {
+                        self.footstep_accum %= FOOTSTEP_STRIDE_SECONDS;
+                        self.dispatch_frame_cue(PlayAudioCue::Footstep);
+                    }
+                } else {
+                    self.footstep_accum = 0.0;
+                }
+            }
+        }
+    }
+
+    fn reset_movement_state(&mut self) {
+        self.last_eye = None;
+        self.footstep_accum = 0.0;
+        self.was_rising = false;
+        self.was_falling = false;
+    }
+
+    fn dispatch_frame_cue(&mut self, cue: PlayAudioCue) {
+        self.last_frame_cues.push(cue);
+        let _ = self.trigger(cue);
+    }
+
+    /// Returns diagnostic statistics for this audio bridge.
+    pub fn stats(&self) -> AudioBridgeStats {
+        AudioBridgeStats {
+            has_output_device: self.engine.has_output_device(),
+            resolved_cues: self.resolved_cues.len(),
+            prewarmed_clips: self.prewarmed_clips,
+            ambience_active: self.ambience_active,
+            total_triggered: self.total_triggered,
+        }
+    }
+
+    /// Returns the cached winning BL2 Wwise event name for `cue`, if already resolved.
+    pub fn resolved_event_name(&self, cue: PlayAudioCue) -> Option<&'static str> {
+        self.resolved_cues.get(&cue).copied()
+    }
+
+    /// Returns the most recently triggered BL2 Wwise event name (including per-weapon overrides).
+    pub fn last_triggered_event(&self) -> Option<&'static str> {
+        self.last_triggered_event
+    }
+
+    /// Cues dispatched during the most recent [`Self::sync_snapshot`] call.
+    pub fn last_frame_cues(&self) -> &[PlayAudioCue] {
+        &self.last_frame_cues
+    }
+
+    /// Shared access to the underlying [`AudioEngine`] (for diagnostics and headless PCM inspection).
+    pub fn engine(&self) -> &AudioEngine {
+        &self.engine
+    }
+
+    /// Mutable access to the underlying [`AudioEngine`] (for master gain control or custom event triggers).
+    pub fn engine_mut(&mut self) -> &mut AudioEngine {
+        &mut self.engine
+    }
+}
+
+#[cfg(test)]
+mod tests;
