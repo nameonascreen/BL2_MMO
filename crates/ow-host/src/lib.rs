@@ -102,6 +102,8 @@ pub mod movement;
 pub mod nav;
 pub mod overlay;
 pub mod play;
+/// BL2_MMO fork: the play-mode frame profiler.
+pub mod profile;
 pub mod weapon;
 pub mod world;
 pub mod movie_overlay;

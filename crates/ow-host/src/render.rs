@@ -1874,20 +1874,32 @@ impl SceneRenderer {
         let (frame_lighting, frame_stats) = self.frame_lighting(view_proj, eye);
         self.dynamic_frame = frame_stats;
         queue.write_buffer(&self.globals, 0, &globals_bytes(view_proj, &frame_lighting, self.time as f32, eye));
-        self.encode_shadow_casters(queue, encoder, &frame_lighting.shadow, eye); // Lane V3-SHADOWS hook
+        {
+            let _p = crate::profile::scope("scene: shadow map");
+            self.encode_shadow_casters(queue, encoder, &frame_lighting.shadow, eye); // Lane V3-SHADOWS hook
+        }
         // Lane V1-ANIM hook: the animated material parameters at this frame's clock, into the slots' uniforms.
         let emissive = &self.emissive;
-        self.animated.write(queue, self.time, &|slot| emissive.slot(slot).1);
+        {
+            let _p = crate::profile::scope("scene: animated materials");
+            self.animated.write(queue, self.time, &|slot| emissive.slot(slot).1);
+        }
         // Lane V2-CULL hook (lane V2-FOLIAGE's foliage cull, generalised): a placement beyond its draw distance from
         // `eye` is hidden, and each other one shows the LOD its screen size picks.
         if let Some(buffer) = &self.instances {
-            self.cull.update(eye, view_proj, &mut |offset, bytes| queue.write_buffer(buffer, offset, bytes));
+            {
+                let _p = crate::profile::scope("scene: cull and LOD");
+                self.cull.update(eye, view_proj, &mut |offset, bytes| queue.write_buffer(buffer, offset, bytes));
+            }
         }
         let depth = self.depth_view(device, size.0, size.1);
         // Lane V2-WATER hook: the water slots' uniforms and depth-reading groups, bound only in the translucent pass.
         if !self.water.is_empty() {
             let frame = crate::water::FrameWater::new(view_proj, eye, self.time, size);
-            self.water.prepare(device, queue, &depth, &frame);
+            {
+                let _p = crate::profile::scope("scene: water prepare");
+                self.water.prepare(device, queue, &depth, &frame);
+            }
         }
         // Lane V5-OUTLINE hook: the outline's mask target and uniform for this frame (`None`: no ink is drawn).
         let mask = self.post.outline.prepare(device, queue, &depth, size, view_proj);
@@ -2014,7 +2026,10 @@ impl SceneRenderer {
         // Lane V4-DECALS hook: the decals read the opaque depth (so the scene pass ends first), then the caller's world
         // objects draw in a pass of their own over them, so a pawn hides a decal (crate::decals).
         if let Some(decals) = self.decals.as_mut().filter(|d| !d.is_empty()) {
-            decals.encode(device, queue, encoder, target, &depth, size, view_proj, eye, &self.lighting);
+            {
+                let _p = crate::profile::scope("scene: decals");
+                decals.encode(device, queue, encoder, target, &depth, size, view_proj, eye, &self.lighting);
+            }
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("scene world objects"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -2072,11 +2087,20 @@ impl SceneRenderer {
         }
         // Lane V4-PSYSSIM hook: the particle sprites over the blended meshes, depth-tested (crate::particles).
         if let Some(particles) = &mut self.particles {
-            particles.encode(device, queue, encoder, target, &depth, view_proj, eye);
+            {
+                let _p = crate::profile::scope("scene: particles draw");
+                particles.encode(device, queue, encoder, target, &depth, view_proj, eye);
+            }
         }
         self.water.finish_frame(); // Lane V2-WATER hook
-        foreground(encoder, target); // Lane V2-VIEWMODEL hook: the view model, on the HDR image
-        self.post.finish(device, queue, encoder, &depth, output, view_proj, eye);
+        {
+            let _p = crate::profile::scope("scene: view model");
+            foreground(encoder, target); // Lane V2-VIEWMODEL hook: the view model, on the HDR image
+        }
+        {
+            let _p = crate::profile::scope("scene: post chain (bloom, grade, output)");
+            self.post.finish(device, queue, encoder, &depth, output, view_proj, eye);
+        }
     }
 
     /// Lane V3-SHADOWS hook: the dynamic shadow map's pass (the movers near `eye` from the instance buffer, then the

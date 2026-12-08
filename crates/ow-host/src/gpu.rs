@@ -137,6 +137,103 @@ pub struct Gpu {
     drawable: bool,
     faults: Arc<Faults>,
     pub adapter: AdapterSummary,
+    /// BL2_MMO fork: GPU frame time from timestamp queries, where the adapter offers them (`crate::profile`).
+    timer: Option<GpuTimer>,
+}
+
+/// BL2_MMO fork (AI-assisted, Claude Code): the GPU's frame time, from a timestamp written at the start and the end of
+/// each frame's command encoder (`Features::TIMESTAMP_QUERY` and `TIMESTAMP_QUERY_INSIDE_ENCODERS`). [`RING`] slots,
+/// each read back with `map_async` and collected on a later frame by a non-blocking poll, so the frame never waits on
+/// the GPU for it. A slot still mapping is skipped (that frame goes untimed).
+struct GpuTimer {
+    set: wgpu::QuerySet,
+    resolve: wgpu::Buffer,
+    read: Vec<wgpu::Buffer>,
+    state: Vec<Arc<std::sync::atomic::AtomicU8>>,
+    period_ns: f64,
+    next: usize,
+}
+
+const RING: usize = 4;
+const IDLE: u8 = 0;
+const MAPPING: u8 = 1;
+const READY: u8 = 2;
+
+impl GpuTimer {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> GpuTimer {
+        let set = device.create_query_set(&wgpu::QuerySetDescriptor {
+            label: Some("ow-host frame timer"),
+            ty: wgpu::QueryType::Timestamp,
+            count: (RING * 2) as u32,
+        });
+        let stride = wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT;
+        let resolve = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ow-host frame timer resolve"),
+            size: stride * RING as u64,
+            usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let read = (0..RING)
+            .map(|_| {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("ow-host frame timer read"),
+                    size: 16,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })
+            })
+            .collect();
+        let state = (0..RING).map(|_| Arc::new(std::sync::atomic::AtomicU8::new(IDLE))).collect();
+        GpuTimer { set, resolve, read, state, period_ns: f64::from(queue.get_timestamp_period()), next: 0 }
+    }
+
+    /// Collects finished slots into the profiler (never blocks).
+    fn collect(&mut self, device: &wgpu::Device) {
+        use std::sync::atomic::Ordering;
+        let _ = device.poll(wgpu::PollType::Poll);
+        for i in 0..RING {
+            if self.state[i].load(Ordering::Acquire) != READY {
+                continue;
+            }
+            if let Ok(view) = self.read[i].get_mapped_range(..) {
+                let a = u64::from_le_bytes(view[0..8].try_into().unwrap_or([0; 8]));
+                let b = u64::from_le_bytes(view[8..16].try_into().unwrap_or([0; 8]));
+                drop(view);
+                if b > a {
+                    crate::profile::gpu_frame((b - a) as f64 * self.period_ns / 1.0e6);
+                }
+            }
+            self.read[i].unmap();
+            self.state[i].store(IDLE, Ordering::Release);
+        }
+    }
+
+    /// The slot to time this frame, if one is free.
+    fn begin(&mut self, encoder: &mut wgpu::CommandEncoder) -> Option<usize> {
+        let i = self.next;
+        if self.state[i].load(std::sync::atomic::Ordering::Acquire) != IDLE {
+            return None;
+        }
+        self.next = (self.next + 1) % RING;
+        encoder.write_timestamp(&self.set, (i * 2) as u32);
+        Some(i)
+    }
+
+    fn end(&self, encoder: &mut wgpu::CommandEncoder, i: usize) {
+        let stride = wgpu::QUERY_RESOLVE_BUFFER_ALIGNMENT;
+        encoder.write_timestamp(&self.set, (i * 2 + 1) as u32);
+        encoder.resolve_query_set(&self.set, (i * 2) as u32..(i * 2 + 2) as u32, &self.resolve, stride * i as u64);
+        encoder.copy_buffer_to_buffer(&self.resolve, stride * i as u64, &self.read[i], 0, 16);
+    }
+
+    fn after_submit(&self, i: usize) {
+        use std::sync::atomic::Ordering;
+        self.state[i].store(MAPPING, Ordering::Release);
+        let state = Arc::clone(&self.state[i]);
+        self.read[i].slice(..).map_async(wgpu::MapMode::Read, move |r| {
+            state.store(if r.is_ok() { READY } else { IDLE }, Ordering::Release);
+        });
+    }
 }
 
 impl Gpu {
@@ -151,12 +248,22 @@ impl Gpu {
         }))
         .map_err(|e| GpuError::NoAdapter(e.to_string()))?;
         let summary = AdapterSummary::from_info(&adapter.get_info());
+        // BL2_MMO fork: timestamp queries for the frame profiler, where the adapter offers them.
+        let timing = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+        let timed = adapter.features().contains(timing);
         let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("ow-host"),
+            required_features: if timed { timing } else { wgpu::Features::empty() },
             required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
             ..Default::default()
         }))
         .map_err(|e| GpuError::Device(e.to_string()))?;
+        let timer = if timed {
+            Some(GpuTimer::new(&device, &queue))
+        } else {
+            crate::profile::gpu_note("the adapter offers no timestamp queries inside encoders");
+            None
+        };
 
         let faults = Arc::new(Faults::default());
         let on_error = Arc::clone(&faults);
@@ -187,6 +294,7 @@ impl Gpu {
             drawable: size.width > 0 && size.height > 0,
             faults,
             adapter: summary,
+            timer,
         };
         gpu.check()?;
         Ok(gpu)
@@ -258,6 +366,10 @@ impl Gpu {
         if !self.drawable {
             return Ok(FrameOutcome::Skipped);
         }
+        if let Some(timer) = &mut self.timer {
+            timer.collect(&self.device);
+        }
+        let acquire = crate::profile::scope("acquire (waits on the GPU/vsync)");
         let (frame, suboptimal) = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(frame) => (frame, false),
             wgpu::CurrentSurfaceTexture::Suboptimal(frame) => (frame, true),
@@ -283,14 +395,31 @@ impl Gpu {
                     .unwrap_or_else(|| GpuError::Validation("acquiring the next frame failed validation".into())));
             }
         };
+        drop(acquire);
         let view = frame.texture.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder =
             self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ow-host frame") });
         let size = (self.config.width, self.config.height);
-        draw(&self.device, &self.queue, &mut encoder, &view, size).map_err(GpuError::Draw)?;
-        self.queue.submit([encoder.finish()]);
+        let slot = self.timer.as_mut().and_then(|t| t.begin(&mut encoder));
+        {
+            let _p = crate::profile::scope("draw (cpu encode)");
+            draw(&self.device, &self.queue, &mut encoder, &view, size).map_err(GpuError::Draw)?;
+        }
+        if let (Some(t), Some(i)) = (&self.timer, slot) {
+            t.end(&mut encoder, i);
+        }
+        {
+            let _p = crate::profile::scope("submit");
+            self.queue.submit([encoder.finish()]);
+        }
+        if let (Some(t), Some(i)) = (&self.timer, slot) {
+            t.after_submit(i);
+        }
         self.window.pre_present_notify();
-        self.queue.present(frame);
+        {
+            let _p = crate::profile::scope("present");
+            self.queue.present(frame);
+        }
         if suboptimal {
             self.surface.configure(&self.device, &self.config);
         }

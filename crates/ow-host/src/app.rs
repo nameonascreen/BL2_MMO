@@ -322,6 +322,7 @@ impl<S: Simulation> App<S> {
         if event_loop.exiting() || self.past_deadline(event_loop) {
             return;
         }
+        crate::profile::frame_begin(); // BL2_MMO fork: the frame profiler
         let now = Instant::now();
         let dt = self.last_step.map_or(Duration::ZERO, |last| now.duration_since(last));
         self.last_step = Some(now);
@@ -329,12 +330,17 @@ impl<S: Simulation> App<S> {
         if let Some(input) = self.input.as_mut() {
             self.pending.push(HostCommand::Play(input.take()));
         }
-        let snapshot = match self.sim.step(&self.pending, dt) {
+        let stepped = {
+            let _p = crate::profile::scope("sim step");
+            self.sim.step(&self.pending, dt)
+        };
+        let snapshot = match stepped {
             Ok(snapshot) => snapshot,
             Err(e) => return self.stop(event_loop, Outcome::Failed(e.to_string())),
         };
         self.pending.clear();
         if let Some(drawer) = self.drawer.as_mut() {
+            let _p = crate::profile::scope("snapshot");
             drawer.snapshot(&snapshot);
         }
         let Some(gpu) = self.gpu.as_mut() else { return };
@@ -351,6 +357,7 @@ impl<S: Simulation> App<S> {
         };
         match rendered {
             Ok(FrameOutcome::Presented) => {
+                let _p = crate::profile::scope("after present");
                 if let Some(drawer) = self.drawer.as_mut()
                     && let Err(e) = drawer.presented(gpu.device(), gpu.queue())
                 {

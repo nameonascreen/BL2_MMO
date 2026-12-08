@@ -61,6 +61,10 @@ pub fn step_seconds() -> f64 {
 
 /// The most steps one frame may take; frame time beyond them is dropped ([`PlayStats::dropped_steps`]).
 pub const MAX_STEPS_PER_FRAME: u32 = 8;
+
+/// BL2_MMO fork: the wall time an interactive frame may spend stepping the simulation before it drops the rest (a
+/// host choice: two 60 Hz frames' worth, so stepping alone can't hold the window under 30 fps).
+pub const STEP_BUDGET: Duration = Duration::from_millis(33);
 /// Rotator units per pixel of mouse motion (a host choice, as `crate::camera`'s: about 0.11 degrees).
 pub const TURN_PER_PIXEL: f64 = 20.0;
 /// The most turn one frame's mouse motion may add, rotator units (four turns): a wild motion is clamped, not
@@ -576,14 +580,27 @@ impl Simulation for PlayWorld {
         self.accumulator += real_dt.as_secs_f64();
         let mut taken = 0u32;
         let shots_before = self.stats.borrow().shots.len();
+        // BL2_MMO fork: an interactive run stops stepping once this frame has spent STEP_BUDGET on the simulation, so
+        // a slow tick cannot make every later frame slower (the catch-up spiral); the time left over is dropped and
+        // counted like the time beyond MAX_STEPS_PER_FRAME. Headless runs keep the fixed rule (they stay
+        // deterministic).
+        let stepping_since = Instant::now();
+        let mut over_budget = false;
         while self.accumulator >= dt && taken < MAX_STEPS_PER_FRAME && !self.finished() {
+            if self.echo && taken > 0 && stepping_since.elapsed() >= STEP_BUDGET {
+                over_budget = true;
+                break;
+            }
             let Some((segment, input)) = self.next_input() else { break };
             // Segments the cursor passed without a tick end where the previous one did.
             if let Some(segment) = segment {
                 self.report_segments_before(segment);
             }
             self.prev_eye = self.mover.eye();
-            self.mover.tick(&self.world, &input, dt);
+            {
+                let _p = crate::profile::scope("sim: player mover");
+                self.mover.tick(&self.world, &input, dt);
+            }
             self.accumulator -= dt;
             taken += 1;
             let mut stats = self.stats.borrow_mut();
@@ -606,7 +623,10 @@ impl Simulation for PlayWorld {
                         pitch: self.mover.view.pitch,
                     });
                 }
-                let frame = world.tick(DEFAULT_STEP_SECONDS);
+                let frame = {
+                    let _p = crate::profile::scope("sim: world tick (VM, actors)");
+                    world.tick(DEFAULT_STEP_SECONDS)
+                };
                 // The fork's map travel (`crate::world::travel`): an interactive run starts itself again on the
                 // destination and exits; a headless run only reports it.
                 if self.echo
@@ -667,7 +687,8 @@ impl Simulation for PlayWorld {
             stats.frames = stats.frames.saturating_add(1);
             stats.max_steps_in_frame = stats.max_steps_in_frame.max(taken);
             stats.finished = finished;
-            if taken == MAX_STEPS_PER_FRAME && self.accumulator >= dt {
+            crate::profile::count("sim steps", u64::from(taken));
+            if (taken == MAX_STEPS_PER_FRAME || over_budget) && self.accumulator >= dt {
                 let whole = floor_index(self.accumulator / dt, i32::MAX as usize);
                 stats.dropped_steps = stats.dropped_steps.saturating_add(whole as u64);
                 self.accumulator -= whole as f64 * dt;
@@ -826,6 +847,10 @@ pub fn stats_text(s: &PlayStats) -> String {
         s.digest.0
     );
     let _ = writeln!(out, "play shots: {}, shot digest {:016x}", s.shots.len(), s.shot_digest.0);
+    // BL2_MMO fork: the frame profiler's table for the whole run (empty in headless runs, where it is off).
+    for line in crate::profile::report() {
+        let _ = writeln!(out, "{line}");
+    }
     if let Some(at) = s.player_moved_to {
         let _ = writeln!(out, "play: the mover was moved to the game's player pawn at {}", p3(at));
     }
@@ -1125,9 +1150,15 @@ fn draw_world(
     view_model: Option<(&mut crate::weapon::view::ViewModel, crate::weapon::view::ViewFrame)>, // Lane V2-VIEWMODEL hook
 ) -> Result<(), String> {
     // Lane V3-SHADOWS hook: this frame's pawn casters, before the frame's lighting fits the map to them.
-    renderer.shadows.pawns = pawns.as_ref().map(|p| p.shadow_casters()).unwrap_or_default();
+    renderer.shadows.pawns = {
+        let _p = crate::profile::scope("pawn shadow casters");
+        pawns.as_ref().map(|p| p.shadow_casters()).unwrap_or_default()
+    };
     // Lane V3-DYNLIGHTS hook: the pawns and arms take the frame's lighting (tracks and run-time lights applied).
-    let (frame_lighting, _) = renderer.frame_lighting(vp, eye);
+    let (frame_lighting, _) = {
+        let _p = crate::profile::scope("frame lighting (light list, tracks)");
+        renderer.frame_lighting(vp, eye)
+    };
     let lighting = &frame_lighting;
     // Lane V2-VIEWMODEL hook: the view model drawn on the HDR image before the after-scene post entries.
     let mut view_model = view_model;
@@ -1142,15 +1173,23 @@ fn draw_world(
     match pawns {
         Some(pawns) => {
             // Lane V3-LIGHTENV hook: each pawn lit by its own light environment, on the renderer's clock.
-            pawns.prepare_lit(queue, encoder, vp, lighting, Some((&renderer.dynamic_lights, renderer.clock())))?;
+            {
+                let _p = crate::profile::scope("pawns: animate, skin, light environments");
+                pawns.prepare_lit(queue, encoder, vp, lighting, Some((&renderer.dynamic_lights, renderer.clock())))?;
+            }
+            let _p = crate::profile::scope("scene encode");
             renderer.encode_with_foreground(device, queue, encoder, target, size, vp, eye, &mut |pass| pawns.draw(pass), &mut foreground);
         }
-        None => renderer.encode_with_foreground(device, queue, encoder, target, size, vp, eye, &mut |_| {}, &mut foreground),
+        None => {
+            let _p = crate::profile::scope("scene encode");
+            renderer.encode_with_foreground(device, queue, encoder, target, size, vp, eye, &mut |_| {}, &mut foreground)
+        }
     }
     if let Some(e) = fg_error {
         return Err(e);
     }
     if let Some(arms) = arms {
+        let _p = crate::profile::scope("arms");
         arms.encode(device, queue, encoder, target, size, lighting)?;
     }
     Ok(())
@@ -1163,6 +1202,7 @@ impl Drawer for PlayDrawer {
 
     fn attach(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Result<(), String> {
         let started = Instant::now();
+        crate::profile::enable(); // BL2_MMO fork: the frame profiler runs in every play window
         let mut plan = self.plan.take().ok_or("the scene is attached already")?;
         // Lane V2-MOVERS hook.
         if self.mover_source.is_some() {
@@ -1264,7 +1304,10 @@ impl Drawer for PlayDrawer {
         renderer.advance_time(dt.as_secs_f64()); // Lane V2-FOLIAGE hook: the wind's clock
         // Lane V2-VIEWMODEL hook: the view model's pose and placements, and its muzzle for this frame's shots.
         let view_frame = match &mut self.view_model {
-            Some(vm) => Some(vm.frame(size, vertical_fov_deg() as f32)?),
+            Some(vm) => {
+                let _p = crate::profile::scope("view model pose");
+                Some(vm.frame(size, vertical_fov_deg() as f32)?)
+            }
             None => None,
         };
         if let (Some(f), Some((fx, _, _))) = (&view_frame, &mut self.combat) {
@@ -1272,6 +1315,7 @@ impl Drawer for PlayDrawer {
         }
         // Lane V4-PSYSSIM hook: the particles step by the frame's interval (at most PLAY_MAX_STEP, a host limit).
         if let Some(particles) = &mut renderer.particles {
+            let _p = crate::profile::scope("particles: simulate + combat fx");
             particles.hear_world(&self.emitter_flags); // Lane V4-MAPFX hook: the world's emitter flags
             particles.world.step(dt.as_secs_f32().min(crate::particles::PLAY_MAX_STEP));
             // Lane V4-COMBATFX hook: the effects of the shots fired since the last frame.
@@ -1286,6 +1330,7 @@ impl Drawer for PlayDrawer {
             }
         }
         if let Some(streamer) = &mut self.streamer {
+            let _p = crate::profile::scope("level streaming");
             // Lane V2-STREAMING hook: levels shown and hidden by the view and the world's Kismet.
             let eye = view.eye.map(f64::from);
             for (level, name, shown) in streamer.update(dt.as_secs_f64(), eye, &self.level_requests) {
@@ -1296,6 +1341,7 @@ impl Drawer for PlayDrawer {
             }
         }
         if let Some(animator) = &mut self.movers {
+            let _p = crate::profile::scope("movers");
             // Lane V2-MOVERS hook.
             animator.apply(&mut crate::draw::movers::RenderSink { renderer, queue, missed: 0 });
         }
