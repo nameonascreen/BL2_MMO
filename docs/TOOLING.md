@@ -1852,6 +1852,37 @@ Records: [behavior data](verification/BEHAVIOR_DATA_DECODE.md),
 [audio chain](verification/SLICE_AUDIO_CHAIN.md),
 [NPC assets](verification/SLICE_NPC_ASSETS.md).
 
+<!-- lane V0-DIFF: begin -->
+## Reference screenshots for the visual comparison (V0-DIFF)
+
+AI-assisted (Claude Code). `tools/visual/compare.py` scores the host's `--capture` PNGs against real-game screenshots
+taken at the same named views, view by view (edges and colour; decision
+[2026-12-08-09](decisions/2026-12/2026-12-08-09-reference-comparison-of-host-captures-v0-diff.md)). Screenshots,
+captures and reports are game-derived: they stay under ignored `local/` and are never committed.
+
+1. **Host captures:** `ow-host --game <install> --capture tools/visual/views_sanctuary.toml --out local/visual/capture`
+   (add `--view NAME` for one view). Then run `python tools/visual/compare.py` once: with no references it says so,
+   and its `report.md` lists each view's camera position (uu), yaw and pitch in degrees and in rotator units.
+2. **In the game** (a real-game session: back up the saves first, as `AGENTS.md` asks), match what the host draws:
+   - **Resolution** as the views file says (1280x720 for `views_sanctuary.toml`), the full frame without window borders.
+   - **HUD and first-person gun hidden**: the captures draw neither. Which way works in BL2 (a console command, a
+     bl-sdk write) is not recorded here.
+   - **Field of view:** the host's angle is 70 degrees vertical. By the native note (`NATIVE_PLAYER_MOVEMENT.md`,
+     section 18) the FOV setting is a horizontal angle at 16:9, so about 102 would give 70 vertical. UNVERIFIED:
+     check with a bl-sdk read of `PlayerCamera.CameraCache.POV.FOV`; the report's scale hint also flags a mismatch.
+   - **Camera:** the table's position is the camera, not the feet. The records' probes move the pawn by writing its
+     `Location` (SetLocation failed) and turn with `ClientSetRotation` in rotator units (SetRotation kept the pitch at
+     0); then read `POV.Location` and `POV.Rotation` and correct for the eye height. Views far above the ground
+     (`overview` and the other high ones) need the pawn held in the air, and the game may clamp a near-vertical pitch:
+     both UNVERIFIED.
+   - Let streaming settle. Time of day and placed pawns are not controlled and show up as colour differences.
+3. **Save** each screenshot as PNG named after its view (`start_street.png`), in `local/visual/reference/sanctuary/`
+   (the folder is the views file's name without `views_`). Other formats are read only if Pillow is installed.
+4. **Compare:** `python tools/visual/compare.py --views tools/visual/views_sanctuary.toml --captures
+   local/visual/capture` writes `local/visual/compare/sanctuary/report.md`, `report.json` and a `<view>_compare.png`
+   sheet per view. The score ranks views (worst first); it is the tool's own measure, not a parity claim.
+<!-- lane V0-DIFF: end -->
+
 ## Retired with the UE5 host (2026-11-14)
 
 These sections documented the UE5 host and the tools that built, seeded, imported into, launched or tested it. They
