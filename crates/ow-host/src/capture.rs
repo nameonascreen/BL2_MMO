@@ -593,6 +593,26 @@ fn capture_fx(
     Ok(fx)
 }
 
+/// Lane V5-SCREENFX: how long a forced screen state has lasted at a capture view's first frame, s (a capture choice:
+/// past the injured overlay's 1 s fade-in, inside the status particles' 5 s play).
+const SCREEN_SECONDS: f64 = 2.5;
+
+/// Lane V5-SCREENFX: the screen overlays for the capture (`crate::post::screen::load`) through a store of their own,
+/// their particle systems' looks in `looks`; the census printed.
+fn capture_screen(
+    cooked: &std::path::Path,
+    map: &str,
+    assets: SceneAssets,
+    looks: &mut crate::particles::render::LookSet,
+) -> Result<crate::post::screen::ScreenFx, String> {
+    let mut defs = DefStore::open(cooked.to_path_buf(), IdentityPolicy::FirstInScanOrder, ParityMode::Off).map_err(|e| e.to_string())?;
+    let mut space = ow_object::heap::ObjectSpace::new();
+    let own = Scene::empty(map, assets);
+    let fx = crate::post::screen::load(cooked, &mut defs, &mut space, &own, Some(looks), crate::post::screen::Scan::Install);
+    fx.census().iter().for_each(|l| println!("capture {l}"));
+    Ok(fx)
+}
+
 /// Lane V2-VIEWMODEL: the first-person view model for the capture (`crate::weapon::view`), read by a store of its own
 /// after the map's is dropped: Maya's arms and a weapon. The weapon type is `OW_COMBAT_WEAPON` when set (its parts
 /// then only from a weapon file), else a weapon file's (`OW_CAPTURE_WEAPON=FILE`, the `--weapon` format), else the
@@ -905,6 +925,7 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
     drop(library);
     drop(baked);
     let assets = scene.assets.clone(); // Lane V4-COMBATFX hook
+    let screen_assets = assets.clone(); // Lane V5-SCREENFX hook
     drop(scene);
     drop(space);
     drop(defs);
@@ -931,6 +952,17 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
                 .map(|fx| (fx, hits))
         }
         _ => None,
+    };
+    // Lane V5-SCREENFX hook: `OW_CAPTURE_SCREEN` (crate::post::screen::capture_vitals) forces the vitals the screen
+    // overlays draw from; the definitions read by a store of their own.
+    let mut screen = match std::env::var("OW_CAPTURE_SCREEN") {
+        Ok(spec) => {
+            let fx = capture_screen(&install.cooked, &map, screen_assets, &mut particles.looks)?;
+            let vitals = crate::post::screen::capture_vitals(&spec, &fx.defs)?;
+            println!("capture screen fx: forced vitals (a capture stand-in, not the game's): {vitals:?}");
+            Some((fx, vitals))
+        }
+        Err(_) => None,
     };
     particles.attach(&device, &queue); // Lane V4-PSYSSIM hook
     renderer.particles = Some(particles);
@@ -979,6 +1011,19 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
         // Lane V4-COMBATFX hook: the events at this view's traced hit, spawned `OW_CAPTURE_FX_FRAMES` frames (default 1)
         // before the last frame; the world is truncated after the view.
         let systems_before = renderer.particles.as_ref().map_or(0, |p| p.world.systems.len());
+        // Lane V5-SCREENFX hook: the forced vitals' screen particles spawned and warmed up, and the overlay settled.
+        if let Some((fx, vitals)) = &mut screen {
+            fx.reset();
+            let aspect = width as f32 / height.max(1) as f32;
+            let world = renderer.particles.as_mut().map(|p| &mut p.world);
+            fx.frame(Some(vitals), 0.0, eye, camera.rotation(), crate::camera::FOV_DEG, aspect, world);
+            if let Some(p) = &mut renderer.particles {
+                // `OW_CAPTURE_SCREEN_SECONDS` (default SCREEN_SECONDS): how long the forced state has lasted at the
+                // view's first frame; the status screen particles play once over about 5 s, so not the map warm-up.
+                let seconds = std::env::var("OW_CAPTURE_SCREEN_SECONDS").ok().and_then(|v| v.parse().ok()).unwrap_or(SCREEN_SECONDS);
+                fx.warm(&mut p.world, seconds, FRAME_SECONDS);
+            }
+        }
         // Lane V4-COMBATFX hook: `OW_CAPTURE_FX_SHOOTER=RIGHT,UP,FORWARD` (uu) moves the shot's origin off the eye.
         let fx_shooter: [f32; 3] = std::env::var("OW_CAPTURE_FX_SHOOTER")
             .ok()
@@ -1017,6 +1062,13 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
             };
             // Lane V2-FOLIAGE hook: the wind's clock, FRAME_SECONDS per frame from 0 at each view's first frame.
             renderer.set_time(f64::from(index) * FRAME_SECONDS);
+            // Lane V5-SCREENFX hook: the overlays follow the forced vitals; the screen particles at the camera.
+            if let Some((fx, vitals)) = &mut screen {
+                let aspect = width as f32 / height.max(1) as f32;
+                let world = renderer.particles.as_mut().map(|p| &mut p.world);
+                let dt = if index > 0 { FRAME_SECONDS as f32 } else { 0.0 };
+                renderer.post.overlay = fx.frame(Some(vitals), dt, eye, camera.rotation(), crate::camera::FOV_DEG, aspect, world);
+            }
             // Lane V4-PSYSSIM hook: frame 0 is the warm-up's end.
             if let (Some(p), true) = (&mut renderer.particles, index > 0) {
                 p.world.step(FRAME_SECONDS as f32);
@@ -1140,6 +1192,10 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
         );
         if std::env::var_os("OW_SHADOW_DETAILS").is_some() {
             renderer.shadows.pawn_lines().iter().for_each(|l| println!("capture shadows view {}: {l}", view.name));
+        }
+        // Lane V5-SCREENFX hook: what the screen overlays did at this view.
+        if let Some((fx, _)) = &screen {
+            println!("capture screen fx view {}: {}", view.name, fx.frame_line());
         }
         // Lane V4-PSYSSIM hook: the particles at this view.
         if let Some(p) = &renderer.particles {

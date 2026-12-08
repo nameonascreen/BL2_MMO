@@ -1006,9 +1006,18 @@ pub struct PlayDrawer {
     /// its census was printed.
     view_model: Option<crate::weapon::view::ViewModel>,
     view_model_reported: bool,
+    /// Lane V5-SCREENFX hook: the screen overlays (`crate::post::screen`), the run's stats whose world frames carry
+    /// the player's vitals, and whether the census was printed.
+    screen: Option<(crate::post::screen::ScreenFx, Rc<RefCell<PlayStats>>, bool)>,
 }
 
 impl PlayDrawer {
+    /// Lane V5-SCREENFX hook: draws the screen overlays from the player's vitals in `stats`' world frames.
+    pub fn with_screen(mut self, fx: Option<crate::post::screen::ScreenFx>, stats: Rc<RefCell<PlayStats>>) -> PlayDrawer {
+        self.screen = fx.map(|fx| (fx, stats, false));
+        self
+    }
+
     /// Lane V2-VIEWMODEL hook: draws the first-person view model (`crate::weapon::view`) and gives the combat effects its
     /// muzzle.
     pub fn with_view_model(mut self, vm: Option<crate::weapon::view::ViewModel>) -> PlayDrawer {
@@ -1083,6 +1092,7 @@ impl PlayDrawer {
             combat: None, // Lane V4-COMBATFX hook
             view_model: None, // Lane V2-VIEWMODEL hook
             view_model_reported: false,
+            screen: None, // Lane V5-SCREENFX hook
         }
     }
 
@@ -1348,6 +1358,14 @@ impl Drawer for PlayDrawer {
                 *seen = stats.shots.len();
             }
         }
+        // Lane V5-SCREENFX hook: the screen overlays from the player's vitals (crate::post::screen).
+        if let Some((fx, stats, _)) = &mut self.screen {
+            let vitals = stats.borrow().world.as_ref().and_then(|w| w.last.vitals.clone());
+            let aspect = size.0 as f32 / size.1.max(1) as f32;
+            let world = renderer.particles.as_mut().map(|p| &mut p.world);
+            renderer.post.overlay =
+                fx.frame(vitals.as_ref(), dt.as_secs_f32(), view.eye, view.rotation, vertical_fov_deg() as f32, aspect, world);
+        }
         if let Some(streamer) = &mut self.streamer {
             let _p = crate::profile::scope("level streaming");
             // Lane V2-STREAMING hook: levels shown and hidden by the view and the world's Kismet.
@@ -1416,6 +1434,14 @@ impl Drawer for PlayDrawer {
         {
             fx.census_lines().iter().for_each(|l| println!("play {l}"));
             *seen = usize::MAX;
+        }
+        // Lane V5-SCREENFX hook: the screen overlays' census, once the run finishes.
+        if self.finished
+            && let Some((fx, _, reported)) = &mut self.screen
+            && !*reported
+        {
+            fx.census().iter().chain([&fx.frame_line()]).for_each(|l| println!("play {l}"));
+            *reported = true;
         }
         match self.start_shot.take() {
             Some((frame, path)) if start_shot_due(frame, self.presented, self.finished) => {
