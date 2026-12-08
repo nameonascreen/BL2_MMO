@@ -696,6 +696,10 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
         println!("capture terrain light refused: {e}");
     }
     println!("capture terrain light plan: {}", plan.terrain_layers.light.stats);
+    // Lane V2-TERRAINHOLES hook: holes, edge turns and tessellation against the cooked strips, seams, layer maps.
+    for line in crate::terrain::holes::census(&map, &defs, &scene, &plan) {
+        println!("capture {line}");
+    }
     // Lane V4-DECALS hook: the decals drawn at the start visibility, their looks, and the census (crate::decals).
     let mut decals = crate::decals::DecalLayer::new(&decals_read, Some(&visibility.start), &scene, &library, &mut |p| {
         decode_texture(&defs, &scene, &library, p)
@@ -739,6 +743,7 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
         Err(e) => println!("capture grade: not drawn: {e}"),
     }
     println!("capture terrain upload: {}", renderer.terrain_layers.upload);
+    println!("capture terrain upload: {}", renderer.terrain_layers.normals); // Lane V2-TERRAINHOLES hook
     println!("capture terrain light upload: {}", renderer.terrain_layers.light); // Lane V2-TERRAINLIGHT hook
     // Lane V1-MASTERS hook: the per-master rule census (crate::material::masters).
     for line in crate::material::masters::plan_census(&plan) {
