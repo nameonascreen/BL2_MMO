@@ -115,6 +115,9 @@ pub struct WorldFrame {
     /// Lane V4-MAPFX hook: each `Engine.Emitter` actor's path and `bCurrentlyActive` after the tick
     /// (`crate::particles::placed`).
     pub emitters: Vec<(String, bool)>,
+    /// Lane V5-SCREENFX hook: the local player's health, shield, down state and status effects after the tick
+    /// (`crate::post::screen::read_vitals`).
+    pub vitals: Option<crate::post::screen::Vitals>,
 }
 
 /// BL2_MMO fork: a player pawn's pose in the game's units (uu, Z-up; rotator units).
@@ -517,6 +520,9 @@ fn serve(
                 _ => None,
             }
         });
+        // Lane V5-SCREENFX hook: what the screen overlays read.
+        frame.vitals = player_pawn(&world.vm)
+            .map(|(_, pawn)| crate::post::screen::read_vitals(&world.vm, pawn, frame.player_archetype.clone()));
         let t = Instant::now();
         let reply = frame.clone();
         let clone_time = t.elapsed();

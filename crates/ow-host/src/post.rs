@@ -14,3 +14,4 @@ pub mod chain;
 pub mod dof; // Lane V5-DOF: depth of field and ambient occlusion (crate::post::dof)
 pub mod grade; // Lane V5-GRADE: the colour grade (crate::post::grade)
 pub mod outline;
+pub mod screen; // Lane V5-SCREENFX: screen overlays (crate::post::screen)

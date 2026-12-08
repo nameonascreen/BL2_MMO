@@ -141,6 +141,11 @@ fn main() -> ExitCode {
             Ok(()) => ow_host::lighting::shadows::run(&s),
             Err(code) => code,
         },
+        // Hook (lane V5-SCREENFX): the screen overlay census.
+        Command::ScreenCensus(s) => match check(&s.game) {
+            Ok(()) => ow_host::post::screen::run(&s),
+            Err(code) => code,
+        },
         _ => ExitCode::from(2),
     }
 }
@@ -718,6 +723,9 @@ fn play(
         }
         None => (None, Vec::new()),
     };
+    // Lane V5-SCREENFX hook: the screen overlays' definitions, their particle systems and looks; the census printed.
+    let screen = ow_host::post::screen::load(&install.cooked, &mut defs, &mut space, &scene, particles.as_mut().map(|p| &mut p.looks), ow_host::post::screen::Scan::Loaded);
+    screen.census().iter().for_each(|l| println!("{l}"));
     let lights = SceneLights::read(&mut defs, &mut space, &scene);
     let mut lighting = Lighting::from_scene(&lights);
     // Lane V3-FOG hook: the levels' fog (ow_host::fog), its census printed.
@@ -864,6 +872,7 @@ fn play(
     .with_shadows(scene_shadows) // Lane V3-SHADOWS hook
     .with_decals(Some(decals)) // Lane V4-DECALS hook
     .with_combat(combat, Rc::clone(&stats)) // Lane V4-COMBATFX hook
+    .with_screen(Some(screen), Rc::clone(&stats)) // Lane V5-SCREENFX hook
     .with_view_model(view_model); // Lane V2-VIEWMODEL hook
     let mut sim = PlayWorld::new(collision.world, mover, script, Rc::clone(&stats)).with_gun(gun, labels, !scripted);
     if let Some((mut link, pawns)) = world {

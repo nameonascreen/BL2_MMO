@@ -131,6 +131,8 @@ pub enum Command {
     WaterCensus(crate::water::CensusArgs),
     /// BL2_MMO fork, lane V2-TERRAINHOLES: the terrain holes, strips, seams and layer maps census (`crate::terrain::holes`).
     TerrainCensus(crate::terrain::holes::CensusArgs),
+    /// BL2_MMO fork, lane V5-SCREENFX: the screen overlay census (`crate::post::screen`).
+    ScreenCensus(crate::post::screen::CensusArgs),
 }
 
 /// `WxH` with both parts positive whole numbers.
@@ -181,6 +183,10 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
     // Hook (lane V3-SHADOWS): `--shadows-census` has its own flags, parsed in `crate::lighting::shadows`.
     if args.iter().any(|a| a == "--shadows-census") {
         return crate::lighting::shadows::parse_args(args).map(Command::ShadowsCensus);
+    }
+    // Hook (lane V5-SCREENFX): `--screen-census` has its own flags, parsed in `crate::post::screen`.
+    if args.iter().any(|a| a == "--screen-census") {
+        return crate::post::screen::parse_args(args).map(Command::ScreenCensus);
     }
     let mut game: Option<PathBuf> = None;
     let mut window = false;

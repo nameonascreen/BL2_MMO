@@ -250,6 +250,18 @@ impl Settings {
 
 // ---------------------------------------------------------------------------------------------- reading
 
+/// Lane V5-SCREENFX hook: a post-process settings struct value read field by field, as the chain reads the levels'
+/// (for the overlays' `DestPostProcessOverlay`, `crate::post::screen`).
+pub fn settings_of(defs: &DefStore, space: &ObjectSpace, v: &Value) -> Settings {
+    Reader { defs, space }.settings(v)
+}
+
+/// Lane V5-SCREENFX hook: property `name` of `o` as a [`Field`] (enum bytes named, objects by path); `None` when the
+/// class declares no such property.
+pub fn field_of(defs: &DefStore, space: &ObjectSpace, o: ObjRef, name: &str) -> Option<Field> {
+    Reader { defs, space }.prop(o, name)
+}
+
 /// Reads values out of the object space, naming objects through the store's packages.
 struct Reader<'a> {
     defs: &'a DefStore,
@@ -1147,6 +1159,10 @@ pub struct PostChain {
     /// Lane V5-DOF hook: the view model's depth and near plane for this frame, set by the caller before encoding
     /// (`None`: no view model drawn).
     pub foreground: Option<(wgpu::TextureView, f32)>,
+    /// Lane V5-SCREENFX hook: a post-process overlay (its settings and weight 0..=1) laid over the resolved settings
+    /// at each `begin` (`crate::post::screen::apply_overlay`); `None` costs nothing.
+    pub overlay: Option<(Settings, f32)>,
+    overlaid: Option<Resolved>,
 }
 
 fn hdr_target(device: &wgpu::Device, size: (u32, u32), layout: &wgpu::BindGroupLayout) -> (wgpu::TextureView, wgpu::BindGroup) {
@@ -1234,6 +1250,8 @@ impl PostChain {
             targets: None,
             current: 0,
             foreground: None, // Lane V5-DOF hook
+            overlay: None,    // Lane V5-SCREENFX hook
+            overlaid: None,
         }
     }
 
@@ -1258,7 +1276,7 @@ impl PostChain {
 
     /// The settings in effect this frame (after [`PostChain::begin`]): every field of the struct, by name.
     pub fn settings(&self) -> Option<&Resolved> {
-        self.blend.resolved()
+        self.overlaid.as_ref().or_else(|| self.blend.resolved()) // Lane V5-SCREENFX hook
     }
 
     /// The chain's first entry of `kind`.
@@ -1280,6 +1298,13 @@ impl PostChain {
     /// target the scene draws into.
     pub fn begin(&mut self, device: &wgpu::Device, size: (u32, u32), eye: [f32; 3], time: f64) -> wgpu::TextureView {
         self.blend.update(&self.inputs, eye.map(f64::from), time);
+        // Lane V5-SCREENFX hook: the overlay over the resolved settings.
+        self.overlaid = match (&self.overlay, self.blend.resolved()) {
+            (Some((o, w)), Some(r)) if *w > 0.0 => {
+                Some(Resolved { settings: crate::post::screen::apply_overlay(&r.settings, o, *w), ..r.clone() })
+            }
+            _ => None,
+        };
         if self.targets.as_ref().is_none_or(|t| t.size != size) {
             self.targets = Some(Targets { size, views: vec![hdr_target(device, size, &self.layout)] });
         }
@@ -1321,7 +1346,7 @@ impl PostChain {
     ) {
         let Some(targets) = &mut self.targets else { return };
         let size = targets.size;
-        let settings = self.blend.resolved().cloned().unwrap_or_default();
+        let settings = self.overlaid.as_ref().or_else(|| self.blend.resolved()).cloned().unwrap_or_default(); // Lane V5-SCREENFX hook
         let foreground = self.foreground.as_ref().map(|(v, near)| (v, *near));
         for slot in &mut self.slots {
             if slot.effect.stage != stage {
