@@ -855,7 +855,10 @@ fn play(
     .with_combat(combat, Rc::clone(&stats)) // Lane V4-COMBATFX hook
     .with_view_model(view_model); // Lane V2-VIEWMODEL hook
     let mut sim = PlayWorld::new(collision.world, mover, script, Rc::clone(&stats)).with_gun(gun, labels, !scripted);
-    if let Some((link, pawns)) = world {
+    if let Some((mut link, pawns)) = world {
+        // BL2_MMO fork: the window's world ticks pipelined (the world thread ticks while this thread draws; frames
+        // are one tick behind). Headless runs keep the strict request/reply.
+        link.set_pipelined(true);
         sim = sim.with_world(link, pawns);
     }
     let options = RunOptions { frames: None, vsync: window.vsync, time_limit: None };

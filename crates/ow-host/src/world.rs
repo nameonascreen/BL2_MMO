@@ -257,6 +257,9 @@ pub trait WorldTick {
     /// BL2_MMO fork: the host player's pose, written into the game's player pawn before the next tick (module notes of
     /// [`apply_player_pose`]). The default ignores it.
     fn set_player(&mut self, _pose: PlayerPose) {}
+    /// BL2_MMO fork: pipelined ticks ([`WorldLink::tick`]): each tick is sent and the previous one's frame returned,
+    /// so the world's tick runs while the host draws. The default ignores it (a test world ticks in place).
+    fn set_pipelined(&mut self, _on: bool) {}
 }
 
 /// What builds the world on its thread: the world with its map loaded, and the load's summary.
@@ -274,6 +277,10 @@ pub struct WorldLink {
     replies: Receiver<WorldFrame>,
     thread: Option<JoinHandle<()>>,
     last: WorldFrame,
+    /// BL2_MMO fork: whether ticks are pipelined ([`WorldTick::set_pipelined`]), and whether a sent tick's frame has
+    /// not been received yet.
+    pipelined: bool,
+    in_flight: bool,
 }
 
 impl std::fmt::Debug for WorldLink {
@@ -312,7 +319,18 @@ impl WorldLink {
             unplaced: summary.unplaced.clone(),
             ..WorldFrame::default()
         };
-        Ok((WorldLink { pose: None, requests: Some(request_tx), replies: reply_rx, thread: Some(thread), last }, summary))
+        Ok((
+            WorldLink {
+                pose: None,
+                requests: Some(request_tx),
+                replies: reply_rx,
+                thread: Some(thread),
+                last,
+                pipelined: false,
+                in_flight: false,
+            },
+            summary,
+        ))
     }
 }
 
@@ -321,24 +339,48 @@ impl WorldTick for WorldLink {
         self.pose = Some(pose);
     }
 
+    fn set_pipelined(&mut self, on: bool) {
+        self.pipelined = on;
+    }
+
     fn tick(&mut self, dt: f32) -> WorldFrame {
         if self.last.halted.is_some() {
             return self.last.clone();
         }
-        let pose = self.pose.take();
-        let sent = self.requests.as_ref().is_some_and(|tx| tx.send(Request::Tick(dt, pose)).is_ok());
-        match sent.then(|| self.replies.recv().ok()).flatten() {
-            Some(frame) => self.last = frame,
-            None => {
-                // The thread is gone: join it for its panic message, if it panicked.
-                let why = match self.thread.take().map(JoinHandle::join) {
-                    Some(Err(payload)) => format!("the world thread panicked: {}", panic_text(payload.as_ref())),
-                    _ => "the world thread stopped".to_string(),
-                };
-                self.last.halted =
-                    Some(Halt { tick: self.last.ticks + 1, message: why, not_yet: false, partial_writes: true });
+        // BL2_MMO fork: pipelined, the tick sent last time is received first (it has usually finished while the host
+        // drew), then this one is sent and not waited for: the frame returned is one tick behind.
+        if self.pipelined && self.in_flight {
+            self.in_flight = false;
+            match self.replies.recv() {
+                Ok(frame) => self.last = frame,
+                Err(_) => return self.stopped(),
+            }
+            if self.last.halted.is_some() {
+                return self.last.clone();
             }
         }
+        let pose = self.pose.take();
+        let sent = self.requests.as_ref().is_some_and(|tx| tx.send(Request::Tick(dt, pose)).is_ok());
+        if self.pipelined && sent {
+            self.in_flight = true;
+            return self.last.clone();
+        }
+        match sent.then(|| self.replies.recv().ok()).flatten() {
+            Some(frame) => self.last = frame,
+            None => return self.stopped(),
+        }
+        self.last.clone()
+    }
+}
+
+impl WorldLink {
+    /// The thread is gone: join it for its panic message, if it panicked, and halt.
+    fn stopped(&mut self) -> WorldFrame {
+        let why = match self.thread.take().map(JoinHandle::join) {
+            Some(Err(payload)) => format!("the world thread panicked: {}", panic_text(payload.as_ref())),
+            _ => "the world thread stopped".to_string(),
+        };
+        self.last.halted = Some(Halt { tick: self.last.ticks + 1, message: why, not_yet: false, partial_writes: true });
         self.last.clone()
     }
 }

@@ -721,6 +721,56 @@ fn material_bytes(slot: Option<&MaterialSlot>, pass: Pass) -> Vec<u8> {
     bytes
 }
 
+/// BL2_MMO fork: where [`SceneRenderer::encode_batch`] records: a render pass (whose methods take resources of any
+/// lifetime) or a render bundle encoder (which keeps them for `'a`).
+trait DrawTarget<'a> {
+    fn set_pipeline(&mut self, pipeline: &'a wgpu::RenderPipeline);
+    fn set_bind_group(&mut self, index: u32, group: Option<&'a wgpu::BindGroup>, offsets: &[u32]);
+    fn set_vertex_buffer(&mut self, slot: u32, slice: Option<wgpu::BufferSlice<'a>>);
+    fn set_index_buffer(&mut self, slice: wgpu::BufferSlice<'a>, format: wgpu::IndexFormat);
+    fn draw_indexed(&mut self, indices: std::ops::Range<u32>, base_vertex: i32, instances: std::ops::Range<u32>);
+}
+
+impl<'a> DrawTarget<'a> for wgpu::RenderPass<'_> {
+    fn set_pipeline(&mut self, pipeline: &'a wgpu::RenderPipeline) {
+        wgpu::RenderPass::set_pipeline(self, pipeline);
+    }
+    fn set_bind_group(&mut self, index: u32, group: Option<&'a wgpu::BindGroup>, offsets: &[u32]) {
+        wgpu::RenderPass::set_bind_group(self, index, group, offsets);
+    }
+    fn set_vertex_buffer(&mut self, slot: u32, slice: Option<wgpu::BufferSlice<'a>>) {
+        if let Some(slice) = slice {
+            wgpu::RenderPass::set_vertex_buffer(self, slot, slice);
+        }
+    }
+    fn set_index_buffer(&mut self, slice: wgpu::BufferSlice<'a>, format: wgpu::IndexFormat) {
+        wgpu::RenderPass::set_index_buffer(self, slice, format);
+    }
+    fn draw_indexed(&mut self, indices: std::ops::Range<u32>, base_vertex: i32, instances: std::ops::Range<u32>) {
+        wgpu::RenderPass::draw_indexed(self, indices, base_vertex, instances);
+    }
+}
+
+impl<'a> DrawTarget<'a> for wgpu::RenderBundleEncoder<'a> {
+    fn set_pipeline(&mut self, pipeline: &'a wgpu::RenderPipeline) {
+        wgpu::RenderBundleEncoder::set_pipeline(self, pipeline);
+    }
+    fn set_bind_group(&mut self, index: u32, group: Option<&'a wgpu::BindGroup>, offsets: &[u32]) {
+        wgpu::RenderBundleEncoder::set_bind_group(self, index, group, offsets);
+    }
+    fn set_vertex_buffer(&mut self, slot: u32, slice: Option<wgpu::BufferSlice<'a>>) {
+        if let Some(slice) = slice {
+            wgpu::RenderBundleEncoder::set_vertex_buffer(self, slot, slice);
+        }
+    }
+    fn set_index_buffer(&mut self, slice: wgpu::BufferSlice<'a>, format: wgpu::IndexFormat) {
+        wgpu::RenderBundleEncoder::set_index_buffer(self, slice, format);
+    }
+    fn draw_indexed(&mut self, indices: std::ops::Range<u32>, base_vertex: i32, instances: std::ops::Range<u32>) {
+        wgpu::RenderBundleEncoder::draw_indexed(self, indices, base_vertex, instances);
+    }
+}
+
 /// What a frame's render pass has bound so far: a draw sets only what differs.
 #[derive(Default)]
 struct Bound {
@@ -793,6 +843,11 @@ pub struct SceneRenderer {
     /// Lane V2-CULL hook (it took over lane V2-FOLIAGE's foliage cull list): every placement's draw distance and LOD
     /// (crate::draw::cull). Lane V2-FOLIAGE hook: the clock the wind reads, seconds.
     pub cull: crate::draw::cull::CullGpu,
+    /// BL2_MMO fork: the scene pass's opaque and masked draws recorded once as a render bundle and replayed every
+    /// frame (their list never changes: culling and LODs rewrite the instance buffer, not the draws). `None` until the
+    /// first frame records it; [`SceneRenderer::bundle_refused`] when a draw cannot go in one.
+    opaque_bundle: Option<wgpu::RenderBundle>,
+    bundle_refused: bool,
     time: f64,
     /// Lane V1-SPEC hook: what the specular upload drew (crate::material::specular).
     pub specular: crate::material::specular::SpecularUpload,
@@ -1652,6 +1707,8 @@ impl SceneRenderer {
         Ok(SceneRenderer {
             bloom, // Lane V5-BLOOM hook
             cull, // Lane V2-CULL hook
+            opaque_bundle: None,
+            bundle_refused: false,
             time: 0.0,
             format: output_format, // Lane V5-CHAIN hook
             pipelines,
@@ -1854,6 +1911,112 @@ impl SceneRenderer {
         self.encode_with_foreground(device, queue, encoder, target, size, view_proj, eye, world, &mut |_, _| {});
     }
 
+    /// One batch's draw (`range` of its instances) with only the state that differs from `bound` set; into a render
+    /// pass or a render bundle.
+    fn encode_batch<'a, E: DrawTarget<'a>>(
+        &'a self,
+        pass: &mut E,
+        bound: &mut Bound,
+        b: &GpuBatch,
+        range: std::ops::Range<u32>,
+    ) {
+            let (Some(mesh), Some(pipeline)) = (
+                self.meshes.get(b.key.mesh as usize),
+                self.pipelines
+                    .get(&(b.pass, b.key.two_sided, b.key.mirrored)),
+            ) else {
+                return;
+            };
+            let pipeline_key = (b.pass, b.key.two_sided, b.key.mirrored);
+            // Lane V2-TERRAINLAYERS hook: a blended terrain draws with the terrain pass and its layer group.
+            if let Some((terrain, layers)) =
+                self.terrain_layers.binding(b.key.mesh, b.key.two_sided, b.key.mirrored)
+            {
+                pass.set_pipeline(terrain);
+                pass.set_bind_group(3, Some(layers), &[]);
+                bound.pipeline = None;
+            } else if let Some((water, group)) =
+                self.water.binding(b.key.material, b.key.two_sided, b.key.mirrored) // Lane V2-WATER hook
+            {
+                pass.set_pipeline(water);
+                pass.set_bind_group(3, Some(group), &[]);
+                bound.pipeline = None;
+            } else if bound.pipeline != Some(pipeline_key) {
+                pass.set_pipeline(pipeline);
+                bound.pipeline = Some(pipeline_key);
+            }
+            if bound.material != Some(b.key.material) {
+                let group = b
+                    .key
+                    .material
+                    .and_then(|m| self.material_groups.get(m as usize))
+                    .unwrap_or(&self.default_group);
+                pass.set_bind_group(1, Some(group), &[]);
+                bound.material = Some(b.key.material);
+            }
+            if bound.lighting != Some(b.key.lighting) {
+                let lighting = b.key.lighting.map(|l| l as usize);
+                let light_group = lighting
+                    .and_then(|l| self.lighting_groups.get(l))
+                    .unwrap_or(&self.default_lighting);
+                pass.set_bind_group(2, Some(light_group), &[]);
+                let vertex_light = lighting
+                    .and_then(|l| self.vertex_lights.get(l))
+                    .and_then(Option::as_ref)
+                    .unwrap_or(&self.zero_light);
+                pass.set_vertex_buffer(2, Some(vertex_light.slice(..)));
+                bound.lighting = Some(b.key.lighting);
+            }
+            if bound.mesh != Some(b.key.mesh) {
+                pass.set_vertex_buffer(0, Some(mesh.vertices.slice(..)));
+                // Lane V1-NORMAL hook.
+                pass.set_vertex_buffer(3, Some(self.normals.tangent_buffer(b.key.mesh).slice(..)));
+                pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
+                bound.mesh = Some(b.key.mesh);
+            }
+            let Ok(base) = u32::try_from(b.instance_offset / INSTANCE_BYTES) else {
+                return;
+            };
+            let first = b.first_index;
+            pass.draw_indexed(
+                first..first + b.index_count,
+                0,
+                base + range.start..base + range.end,
+            );
+        
+    }
+
+    /// BL2_MMO fork: the scene pass's opaque and masked draws as a render bundle, in the order the pass draws them,
+    /// or `None` when one of them draws with water's per-frame group (rebuilt every frame) or there is no instance
+    /// buffer.
+    fn record_opaque_bundle(&self, device: &wgpu::Device) -> Option<wgpu::RenderBundle> {
+        let instances = self.instances.as_ref()?;
+        for b in self.batches.iter().filter(|b| !b.pass.blended()) {
+            if self.water.binding(b.key.material, b.key.two_sided, b.key.mirrored).is_some() {
+                return None;
+            }
+        }
+        let mut enc = device.create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
+            label: Some("scene opaque draws"),
+            color_formats: &[Some(SCENE_FORMAT)],
+            depth_stencil: Some(wgpu::RenderBundleDepthStencil {
+                format: DEPTH_FORMAT,
+                depth_read_only: false,
+                stencil_read_only: true,
+            }),
+            sample_count: 1,
+            multiview: None,
+        });
+        enc.set_bind_group(0, &self.globals_group, &[]);
+        enc.set_vertex_buffer(1, instances.slice(..));
+        let mut bound = Bound::default();
+        for b in self.batches.iter().filter(|b| !b.pass.blended()) {
+            self.encode_batch(&mut enc, &mut bound, b, 0..b.instances);
+        }
+        Some(enc.finish(&wgpu::RenderBundleDescriptor { label: Some("scene opaque draws") }))
+    }
+
+
     /// Lane V2-VIEWMODEL hook: [`SceneRenderer::encode_with`] with `foreground` called on the HDR scene image after the
     /// world (its ink, translucency and particles) and before the post-process chain's after-scene entries, so the
     /// first-person view model takes bloom and the grade (`crate::weapon::view`).
@@ -1908,74 +2071,11 @@ impl SceneRenderer {
         let output = target;
         let hdr = self.post.begin(device, size, eye, self.time);
         let target = &hdr;
-        let draw = |pass: &mut wgpu::RenderPass<'_>,
-                    bound: &mut Bound,
-                    b: &GpuBatch,
-                    range: std::ops::Range<u32>| {
-                let (Some(mesh), Some(pipeline)) = (
-                    self.meshes.get(b.key.mesh as usize),
-                    self.pipelines
-                        .get(&(b.pass, b.key.two_sided, b.key.mirrored)),
-                ) else {
-                    return;
-                };
-                let pipeline_key = (b.pass, b.key.two_sided, b.key.mirrored);
-                // Lane V2-TERRAINLAYERS hook: a blended terrain draws with the terrain pass and its layer group.
-                if let Some((terrain, layers)) =
-                    self.terrain_layers.binding(b.key.mesh, b.key.two_sided, b.key.mirrored)
-                {
-                    pass.set_pipeline(terrain);
-                    pass.set_bind_group(3, layers, &[]);
-                    bound.pipeline = None;
-                } else if let Some((water, group)) =
-                    self.water.binding(b.key.material, b.key.two_sided, b.key.mirrored) // Lane V2-WATER hook
-                {
-                    pass.set_pipeline(water);
-                    pass.set_bind_group(3, group, &[]);
-                    bound.pipeline = None;
-                } else if bound.pipeline != Some(pipeline_key) {
-                    pass.set_pipeline(pipeline);
-                    bound.pipeline = Some(pipeline_key);
-                }
-                if bound.material != Some(b.key.material) {
-                    let group = b
-                        .key
-                        .material
-                        .and_then(|m| self.material_groups.get(m as usize))
-                        .unwrap_or(&self.default_group);
-                    pass.set_bind_group(1, group, &[]);
-                    bound.material = Some(b.key.material);
-                }
-                if bound.lighting != Some(b.key.lighting) {
-                    let lighting = b.key.lighting.map(|l| l as usize);
-                    let light_group = lighting
-                        .and_then(|l| self.lighting_groups.get(l))
-                        .unwrap_or(&self.default_lighting);
-                    pass.set_bind_group(2, light_group, &[]);
-                    let vertex_light = lighting
-                        .and_then(|l| self.vertex_lights.get(l))
-                        .and_then(Option::as_ref)
-                        .unwrap_or(&self.zero_light);
-                    pass.set_vertex_buffer(2, vertex_light.slice(..));
-                    bound.lighting = Some(b.key.lighting);
-                }
-                if bound.mesh != Some(b.key.mesh) {
-                    pass.set_vertex_buffer(0, mesh.vertices.slice(..));
-                    // Lane V1-NORMAL hook.
-                    pass.set_vertex_buffer(3, self.normals.tangent_buffer(b.key.mesh).slice(..));
-                    pass.set_index_buffer(mesh.indices.slice(..), wgpu::IndexFormat::Uint32);
-                    bound.mesh = Some(b.key.mesh);
-                }
-                let Ok(base) = u32::try_from(b.instance_offset / INSTANCE_BYTES) else {
-                    return;
-                };
-                let first = b.first_index;
-                pass.draw_indexed(
-                    first..first + b.index_count,
-                    0,
-                    base + range.start..base + range.end,
-                );
-            };
+        // BL2_MMO fork: the opaque and masked draws in a render bundle, recorded on the first frame (see the field).
+        if self.opaque_bundle.is_none() && !self.bundle_refused && self.instances.is_some() {
+            self.opaque_bundle = self.record_opaque_bundle(device);
+            self.bundle_refused = self.opaque_bundle.is_none();
+        }
         // The scene pass: the sky, the opaque and masked batches, then the caller's world objects. The pass ends
         // there (lane V5-OUTLINE hook) so the outline can read its depth before the blended instances are drawn.
         let mut blended = Vec::new();
@@ -2008,13 +2108,17 @@ impl SceneRenderer {
                 // sorted by mesh, then material, then lighting, so consecutive draws often share them).
                 pass.set_vertex_buffer(1, instances.slice(..));
                 let mut bound = Bound::default();
+                // BL2_MMO fork: with the bundle, the opaque draws are replayed from it (it binds what it needs).
+                if let Some(bundle) = &self.opaque_bundle {
+                    pass.execute_bundles(std::iter::once(bundle));
+                }
                 for (i, b) in self.batches.iter().enumerate() {
                     if b.pass.blended() {
                         for (k, origin) in b.origins.iter().enumerate() {
                             blended.push((i, u32::try_from(k).unwrap_or(u32::MAX), *origin));
                         }
-                    } else {
-                        draw(&mut pass, &mut bound, b, 0..b.instances);
+                    } else if self.opaque_bundle.is_none() {
+                        self.encode_batch(&mut pass, &mut bound, b, 0..b.instances);
                     }
                 }
             }
@@ -2081,7 +2185,7 @@ impl SceneRenderer {
             let mut bound = Bound::default();
             for (i, k) in back_to_front(&blended, eye) {
                 if let Some(b) = self.batches.get(i) {
-                    draw(&mut pass, &mut bound, b, k..k + 1);
+                    self.encode_batch(&mut pass, &mut bound, b, k..k + 1);
                 }
             }
         }
