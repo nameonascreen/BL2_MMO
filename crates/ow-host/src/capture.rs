@@ -567,13 +567,14 @@ fn capture_fx(
     placement_materials: &[Option<String>],
     looks: &mut crate::particles::render::LookSet,
     decals: &mut crate::decals::DecalLayer,
+    parts: Vec<(String, String)>, // Lane V2-VIEWMODEL hook: the drawn weapon's parts (its barrel's firing mode)
 ) -> Result<crate::particles::combat::CombatFx, String> {
     use crate::particles::combat;
     let mut defs = DefStore::open(cooked.to_path_buf(), IdentityPolicy::FirstInScanOrder, ParityMode::Off).map_err(|e| e.to_string())?;
     let mut space = ow_object::heap::ObjectSpace::new();
     let sources = combat::Sources {
         weapon: Some(std::env::var("OW_COMBAT_WEAPON").unwrap_or_else(|_| FX_WEAPON.to_string())),
-        parts: Vec::new(),
+        parts,
         shield: Some(std::env::var("OW_COMBAT_SHIELD").unwrap_or_else(|_| FX_SHIELD.to_string())),
     };
     let table = combat::CombatDefs::read(&mut defs, &mut space, placement_materials, &sources);
@@ -588,6 +589,34 @@ fn capture_fx(
     let fx = combat::CombatFx::new(table, templates, refused);
     fx.census_lines().iter().for_each(|l| println!("capture {l}"));
     Ok(fx)
+}
+
+/// Lane V2-VIEWMODEL: the first-person view model for the capture (`crate::weapon::view`), read by a store of its own
+/// after the map's is dropped: Maya's arms and a weapon. The weapon type is `OW_COMBAT_WEAPON` when set (its parts
+/// then only from a weapon file), else a weapon file's (`OW_CAPTURE_WEAPON=FILE`, the `--weapon` format), else the
+/// stand-in balance (`OW_CAPTURE_VIEWMODEL` when it names one, else `crate::weapon::view::VIEW_BALANCE`).
+fn capture_view_model(cooked: &std::path::Path, map: &str, assets: SceneAssets) -> Result<crate::weapon::view::ViewModel, String> {
+    use crate::weapon::view;
+    let mut sources = view::ViewSources { body_class: view::BODY_CLASS.to_string(), ..Default::default() };
+    if let Ok(path) = std::env::var("OW_CAPTURE_WEAPON") {
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("OW_CAPTURE_WEAPON {path}: {e}"))?;
+        let spec = crate::weapon::parse_spec(&text).map_err(|e| format!("OW_CAPTURE_WEAPON {path}: {e}"))?;
+        sources.weapon_type = Some(spec.definition);
+        sources.parts = spec.parts;
+    }
+    match std::env::var("OW_COMBAT_WEAPON") {
+        Ok(t) => sources.weapon_type = Some(t),
+        Err(_) if sources.weapon_type.is_none() => {
+            let named = std::env::var("OW_CAPTURE_VIEWMODEL").ok().filter(|v| v.contains('.'));
+            sources.balance = Some(named.unwrap_or_else(|| view::VIEW_BALANCE.to_string()));
+        }
+        Err(_) => {}
+    }
+    let mut defs = DefStore::open(cooked.to_path_buf(), IdentityPolicy::FirstInScanOrder, ParityMode::Off).map_err(|e| e.to_string())?;
+    let mut space = ow_object::heap::ObjectSpace::new();
+    let read = view::ViewDefs::read(&mut defs, &mut space, &sources);
+    let mut own = Scene::empty(map, assets);
+    view::ViewModel::load(&mut defs, &mut space, &mut own, read, &[])
 }
 
 fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
@@ -853,9 +882,25 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
     drop(defs);
     // Lane V4-COMBATFX hook: the combat table, its systems and looks, read by a store of its own now that the map's is
     // gone; the particles are attached after it so the combat looks upload with theirs.
+    // Lane V2-VIEWMODEL hook: the view model, with `OW_CAPTURE_VIEWMODEL` or a `fire` combat item (unless
+    // `OW_CAPTURE_FX_SHOOTER` moves the shot off the eye), read by a store of its own; its parts go to the combat table.
+    let fires = fx_spec.as_ref().is_some_and(|(items, _)| items.iter().any(|i| i == "fire"))
+        && std::env::var_os("OW_CAPTURE_FX_SHOOTER").is_none();
+    let mut view_model = if std::env::var_os("OW_CAPTURE_VIEWMODEL").is_some() || fires {
+        let mut vm = capture_view_model(&install.cooked, &map, assets.clone())?;
+        vm.attach(&device, &queue, renderer.scene_format())?;
+        Some(vm)
+    } else {
+        None
+    };
+    let view_parts: Vec<(String, String)> = view_model
+        .as_ref()
+        .map(|v| v.defs.parts.iter().map(|p| (p.slot.clone(), p.path.clone())).collect())
+        .unwrap_or_default();
     let mut fx = match (&fx_spec, fx_hits) {
         (Some((items, _)), Some((hits, materials))) => {
-            Some(capture_fx(&install.cooked, &map, assets, items, &materials, &mut particles.looks, &mut decals)?).map(|fx| (fx, hits))
+            Some(capture_fx(&install.cooked, &map, assets, items, &materials, &mut particles.looks, &mut decals, view_parts)?)
+                .map(|fx| (fx, hits))
         }
         _ => None,
     };
@@ -890,6 +935,9 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
         // Lane V2-PAWNS hook: the pawns skinned before and drawn inside the scene pass, their clock at
         // `FRAME_SECONDS` per frame from 0 at each view's first frame (module documentation, "Frames").
         pawns.reset_clock();
+        if let Some(vm) = &mut view_model {
+            vm.reset_clock(); // Lane V2-VIEWMODEL hook
+        }
         // Lane V4-PSYSSIM hook: every system from its spawn state, warmed up, then one FRAME_SECONDS a frame.
         if let Some(p) = &mut renderer.particles {
             p.world.reset();
@@ -919,6 +967,21 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
                          renderer: &mut SceneRenderer|
          -> Result<(), String> {
             pawns.snapshot(std::time::Duration::from_secs_f64(FRAME_SECONDS * f64::from(index)));
+            // Lane V2-VIEWMODEL hook: the view model's pose and placements for this frame, and its muzzle for the shots.
+            let view_frame = match &mut view_model {
+                Some(vm) => {
+                    vm.snapshot(
+                        Some(crate::sim::ViewPose { eye, rotation: camera.rotation(), fly: true }),
+                        std::time::Duration::from_secs_f64(FRAME_SECONDS * f64::from(index)),
+                    );
+                    let f = vm.frame(set.size, crate::camera::FOV_DEG)?;
+                    if let Some((fx, _)) = &mut fx {
+                        fx.muzzle = f.muzzle.map(|m| m.at);
+                    }
+                    Some(f)
+                }
+                None => None,
+            };
             // Lane V2-FOLIAGE hook: the wind's clock, FRAME_SECONDS per frame from 0 at each view's first frame.
             renderer.set_time(f64::from(index) * FRAME_SECONDS);
             // Lane V4-PSYSSIM hook: frame 0 is the warm-up's end.
@@ -938,10 +1001,26 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
             let (frame_lighting, _) = renderer.frame_lighting(&view_proj, eye);
             // Lane V3-LIGHTENV hook: each pawn lit by its own light environment (rebuilt every frame in captures).
             pawns.prepare_lit(&queue, encoder, &view_proj, &frame_lighting, Some((&renderer.dynamic_lights, renderer.clock())))?;
-            renderer.encode_with(&device, &queue, encoder, target, set.size, &view_proj, eye, &mut |pass| {
-                pawns.draw(pass)
-            });
-            Ok(())
+            // Lane V2-VIEWMODEL hook: the view model drawn on the HDR image before the after-scene post entries.
+            let mut fg_error = None;
+            renderer.encode_with_foreground(
+                &device,
+                &queue,
+                encoder,
+                target,
+                set.size,
+                &view_proj,
+                eye,
+                &mut |pass| pawns.draw(pass),
+                &mut |encoder, hdr| {
+                    if let (Some(vm), Some(f)) = (&mut view_model, &view_frame)
+                        && let Err(e) = vm.encode(&device, &queue, encoder, hdr, set.size, f, &frame_lighting)
+                    {
+                        fg_error = Some(e);
+                    }
+                },
+            );
+            fg_error.map_or(Ok(()), Err)
         };
         for index in 0..set.frames.saturating_sub(1) {
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("warm-up") });
@@ -1007,6 +1086,10 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
         // Lane V4-DECALS hook: the decals at this view.
         if let Some(d) = &renderer.decals {
             println!("capture decals view {}: {}", view.name, d.frame_line());
+        }
+        // Lane V2-VIEWMODEL hook: the view model's census at this view.
+        if let Some(vm) = &view_model {
+            vm.census_lines().iter().for_each(|l| println!("capture view {}: {l}", view.name));
         }
         // Lane V4-COMBATFX hook: what the view's combat events spawned; the world and decals back as they were.
         if let Some((fx, _)) = &mut fx

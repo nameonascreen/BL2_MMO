@@ -736,8 +736,28 @@ fn play(
             println!("{line}");
         }
     }
+    // Lane V2-VIEWMODEL hook: with a weapon type named, the first-person view model from the packages (arms and gun,
+    // ow_host::weapon::view); its arms replace the `--arms` layer (whose folder then only overrides clips).
+    let view_model = combat_sources.weapon.as_ref().and_then(|t| {
+        let sources = ow_host::weapon::view::ViewSources {
+            body_class: ow_host::weapon::view::BODY_CLASS.to_string(),
+            weapon_type: Some(t.clone()),
+            parts: combat_sources.parts.clone(),
+            balance: None,
+        };
+        let read = ow_host::weapon::view::ViewDefs::read(&mut defs, &mut space, &sources);
+        let mut own = ow_host::scene::Scene::empty(&scene.map, scene.assets.clone());
+        let roots: Vec<std::path::PathBuf> = window.arms.iter().cloned().collect();
+        match ow_host::weapon::view::ViewModel::load(&mut defs, &mut space, &mut own, read, &roots) {
+            Ok(vm) => Some(vm),
+            Err(e) => {
+                println!("view model: not drawn: {e}");
+                None
+            }
+        }
+    });
     // The arms load through the scene's store and object space, before the store moves into the texture source.
-    let arms = match &window.arms {
+    let arms = match window.arms.as_ref().filter(|_| view_model.is_none()) {
         Some(dir) => match ow_host::anim::arms::load(&mut defs, &mut space, std::slice::from_ref(dir)) {
             Ok(arms) => {
                 println!(
@@ -827,7 +847,8 @@ fn play(
     .with_dynamic_lights(dynamic_lights) // Lane V3-DYNLIGHTS hook
     .with_shadows(scene_shadows) // Lane V3-SHADOWS hook
     .with_decals(Some(decals)) // Lane V4-DECALS hook
-    .with_combat(combat, Rc::clone(&stats)); // Lane V4-COMBATFX hook
+    .with_combat(combat, Rc::clone(&stats)) // Lane V4-COMBATFX hook
+    .with_view_model(view_model); // Lane V2-VIEWMODEL hook
     let mut sim = PlayWorld::new(collision.world, mover, script, Rc::clone(&stats)).with_gun(gun, labels, !scripted);
     if let Some((link, pawns)) = world {
         sim = sim.with_world(link, pawns);

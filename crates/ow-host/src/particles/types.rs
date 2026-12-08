@@ -242,6 +242,32 @@ pub struct InstanceTyped {
     pub next_id: u32,
     /// Per source particle id: where it laid its last point.
     pub last_point: BTreeMap<u32, [f32; 3]>,
+    /// Lane V2-VIEWMODEL hook: a beam's source and target set by the game side ([`set_beam_ends`]), world uu.
+    pub beam_ends: BeamEnds,
+}
+
+/// Lane V2-VIEWMODEL hook: a beam emitter instance's ends set from outside the template, as UE3's
+/// `ParticleSystemComponent.SetBeamSourcePoint` / `SetBeamTargetPoint` set them for a script (public UE3 API; how BL2's
+/// native firing code drives a tracer is not read, UNVERIFIED). World positions, uu. `None` keeps the template's end.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct BeamEnds {
+    pub source: Option<[f32; 3]>,
+    pub target: Option<[f32; 3]>,
+}
+
+/// Lane V2-VIEWMODEL hook: sets `ends` on every beam emitter of system `s` (its sprite, mesh and trail emitters are
+/// left alone). Returns how many beam emitters took them. A set source replaces the template's source; a set target
+/// replaces the target whatever the `BeamMethod` (a distance or branch beam is drawn to it too: the host's reading of
+/// a game-set target, UNVERIFIED).
+pub fn set_beam_ends(s: &mut SystemInstance, ends: BeamEnds) -> usize {
+    let mut n = 0;
+    for e in &mut s.emitters {
+        if matches!(e.program.types.kind, Kind::Beam(_)) {
+            e.typed.beam_ends = ends;
+            n += 1;
+        }
+    }
+    n
 }
 
 /// A mesh's LOD 0 as the particle pass draws it.
@@ -911,15 +937,21 @@ fn end_point(end: Option<&BeamEnd>, default: [f32; 3], at: &Placement, rng: &mut
 }
 
 /// A beam particle's points (world), before tapering (module documentation).
-fn beam_points(b: &BeamType, q: &Particle, at: &Placement, counts: &mut TypeCounts) -> Vec<[f32; 3]> {
+fn beam_points(b: &BeamType, q: &Particle, at: &Placement, ends: &BeamEnds, counts: &mut TypeCounts) -> Vec<[f32; 3]> {
     let mut rng = Rng::new(q.typed.seed);
     let mut unresolved = false;
     let origin = at.origin();
     let x = component_axis(at, 0, false);
     let source = end_point(b.source.as_ref(), origin, at, &mut rng, &mut unresolved);
+    // Lane V2-VIEWMODEL hook: a source set from outside wins (the template's draw is still taken, so the stream of
+    // random values is the same either way).
+    let source = ends.source.unwrap_or(source);
     let distance = b.distance.as_ref().map_or(0.0, |d| d.eval1(0.0, &mut rng));
     let along = add(source, scale(x, distance));
-    let target = match b.method {
+    let target = match (ends.target, b.method) {
+        // Lane V2-VIEWMODEL hook: a target set from outside wins, whatever the method.
+        (Some(t), _) => t,
+        (None, method) => match method {
         BeamMethod::Target => match &b.target {
             Some(t) if t.method == "PEB2STM_UserSet" || (t.resolved() && t.point.is_some()) => match &t.point {
                 Some(d) => {
@@ -939,6 +971,7 @@ fn beam_points(b: &BeamType, q: &Particle, at: &Placement, counts: &mut TypeCoun
             along
         }
         BeamMethod::Distance => along,
+        },
     };
     if unresolved {
         counts.beam_unresolved += 1;
@@ -1095,7 +1128,7 @@ pub fn build_emitter(e: &EmitterInstance, s: &SystemInstance, looks: &LookSet, e
             let max = b.max_beams.map_or(usize::MAX, |m| m as usize);
             out.types.beams_over_max += e.particles.len().saturating_sub(max);
             for q in e.particles.iter().take(max) {
-                let points = beam_points(b, q, &at, &mut out.types);
+                let points = beam_points(b, q, &at, &e.typed.beam_ends, &mut out.types); // Lane V2-VIEWMODEL hook: set ends
                 if points.len() < 2 {
                     continue;
                 }

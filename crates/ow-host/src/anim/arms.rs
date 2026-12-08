@@ -98,7 +98,29 @@ pub fn load(
     Ok(arms)
 }
 
+/// Lane V2-VIEWMODEL hook: the arms from a mesh and clip library read elsewhere (the packages, in
+/// `crate::weapon::view`), with the hands tree from `defs`, checked as [`load`] checks them.
+pub fn from_parts(
+    defs: &mut DefStore,
+    space: &mut ObjectSpace,
+    mesh: SkeletalMesh,
+    clips: ClipLibrary,
+) -> Result<Arms, String> {
+    let skeleton = Skeleton::new(&mesh).map_err(|e| e.to_string())?;
+    let camera_bone = mesh.bone_index(CAMERA_BONE).ok_or("the arms mesh has no Camera bone")?;
+    let tree = load_tree(defs, space, HANDS_TREE).map_err(|e| e.to_string())?;
+    let normals = bind_normals(&mesh);
+    let mut arms = Arms { mesh, skeleton, tree, clips, normals, camera_bone, state: None };
+    arms.advance(0.0)?;
+    Ok(arms)
+}
+
 impl Arms {
+    /// Lane V2-VIEWMODEL hook: the pose back to the tree's start (a capture view starts its clock at 0).
+    pub fn reset(&mut self) {
+        self.state = None;
+    }
+
     /// Ticks the tree `steps` times by `step` seconds and returns the pose.
     pub fn advance_steps(&mut self, steps: u32, step: f64) -> Result<Pose, String> {
         let mut d = match self.state.take() {

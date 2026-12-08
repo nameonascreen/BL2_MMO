@@ -177,6 +177,34 @@ fn a_distance_beam_runs_along_the_component_x_with_its_tiles_and_sheets() {
     assert!(d.vertices.iter().any(|v| (v.uv[0] - 3.0).abs() < 1e-4));
 }
 
+/// Lane V2-VIEWMODEL: a source and target set from outside move a distance beam onto them, and the setter touches only
+/// beam emitters.
+#[test]
+fn set_beam_ends_draws_the_beam_between_the_points_given() {
+    let td = module("TypeDataBeam2", vec![("BeamMethod", Value::Enum("PEB2M_Distance".into())), ("Distance", constant(300.0))]);
+    let sprite = emitter("Glow", None, 2.0, base_modules());
+    let def = system(vec![emitter("Beam", Some(td), 2.0, base_modules()), sprite]);
+    let mut w = ParticleWorld::new(5);
+    w.spawn(&def, at([0.0, 0.0, 50.0]), "test");
+    w.warm_up(1.0, 0.1);
+    let ends = BeamEnds { source: Some([10.0, 20.0, 30.0]), target: Some([10.0, 520.0, 30.0]) };
+    assert_eq!(set_beam_ends(&mut w.systems[0], ends), 1, "one beam emitter, the sprite left alone");
+    assert_eq!(w.systems[0].emitters[1].typed.beam_ends, BeamEnds::default());
+    let s = &w.systems[0];
+    let e = &s.emitters[0];
+    assert!(!e.particles.is_empty());
+    let looks = looks_for(&["Test.Mat_Fx"]);
+    let mut d = FrameDraw::default();
+    build_emitter(e, s, &looks, [150.0, -400.0, 50.0], &mut d);
+    assert!(d.types.beams > 0);
+    // Every corner lies on the segment between the two points, give or take half the beam's width across it.
+    for v in &d.vertices {
+        let p = v.position;
+        assert!(p[1] >= 20.0 - 1e-3 && p[1] <= 520.0 + 1e-3, "{p:?}");
+        assert!((p[0] - 10.0).abs() < 50.0 && (p[2] - 30.0).abs() < 50.0, "{p:?}");
+    }
+}
+
 #[test]
 fn noise_points_stay_within_their_range_and_are_locked_in_time() {
     let td = module("TypeDataBeam2", vec![("Distance", constant(400.0))]);
@@ -197,9 +225,9 @@ fn noise_points_stay_within_their_range_and_are_locked_in_time() {
     q.typed.seed = 77;
     let place = Placement { affine: at([0.0; 3]) };
     let mut counts = TypeCounts::default();
-    let a = beam_points(b, &q, &place, &mut counts);
+    let a = beam_points(b, &q, &place, &BeamEnds::default(), &mut counts);
     q.age = 5.0;
-    let later = beam_points(b, &q, &place, &mut counts);
+    let later = beam_points(b, &q, &place, &BeamEnds::default(), &mut counts);
     assert_eq!(a.len(), 5);
     assert_eq!(a, later, "a negative lock time keeps the noise");
     for (i, pt) in a.iter().enumerate() {

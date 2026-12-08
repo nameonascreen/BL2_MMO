@@ -345,5 +345,8 @@ impl Gun {
     }
 }
 
+/// Lane V2-VIEWMODEL hook: the first-person arms and weapon (`weapon/view.rs`).
+pub mod view;
+
 #[cfg(test)]
 mod tests;
