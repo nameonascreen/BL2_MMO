@@ -1100,6 +1100,8 @@ pub struct DefStore {
     /// For `exports_of_class`: every census path with its first holder's `Package.Class`, built once (the census
     /// itself is not kept: on the installed game it holds over a million paths).
     classes_of_paths: Option<Vec<(String, String)>>,
+    /// BL2_MMO fork: the class index being built on a background thread ([`DefStore::start_class_index`]).
+    class_index_job: Option<std::thread::JoinHandle<Vec<(String, String)>>>,
 }
 
 impl Default for DefStore {
@@ -1976,6 +1978,7 @@ impl DefStore {
             tails: Tails::default(),
             class_props: ClassProps::default(),
             classes_of_paths: None,
+            class_index_job: None,
         }
     }
 
@@ -2800,21 +2803,29 @@ impl DefStore {
         Tail::new(package, self.packages.shared(package), range)
     }
 
+    /// BL2_MMO fork (AI-assisted, Claude Code): starts building the index [`DefStore::exports_of_class`] reads (one
+    /// read of every package of the install) on a background thread, so that a later first call waits less or not at
+    /// all. The index is the same as the one that call builds itself. Nothing when it is built or started already.
+    pub fn start_class_index(&mut self) {
+        if self.classes_of_paths.is_some() || self.class_index_job.is_some() {
+            return;
+        }
+        let files = self.packages.scan_order().to_vec();
+        self.class_index_job = std::thread::Builder::new()
+            .name("class index".to_string())
+            .spawn(move || class_index(&files))
+            .ok();
+    }
+
     /// Every object path whose export's class is exactly `class_path` (`Package.Class`; subclasses are not included)
     /// over every file of the scan, `Default__` objects left out, each path once at its first holder's place, in scan
     /// order then export order: the tools' census (`tools/weapon_catalog.py` `Census`). Loads no definition.
     pub fn exports_of_class(&mut self, class_path: &str) -> Result<Vec<ObjectPath>, DefError> {
         if self.classes_of_paths.is_none() {
-            let built = build_census(self.packages.scan_order());
-            self.classes_of_paths = Some(
-                built
-                    .census
-                    .entries
-                    .into_iter()
-                    .map(|e| e.path)
-                    .zip(built.first_class)
-                    .collect(),
-            );
+            // BL2_MMO fork: a background build started earlier is waited for; one that failed is redone here.
+            let from_job = self.class_index_job.take().and_then(|job| job.join().ok());
+            self.classes_of_paths =
+                Some(from_job.unwrap_or_else(|| class_index(self.packages.scan_order())));
         }
         let mut out = Vec::new();
         for (path, class) in self.classes_of_paths.iter().flatten() {
@@ -2922,6 +2933,7 @@ impl DefStore {
             tails: self.tails.clone(),
             class_props: self.class_props.clone(),
             classes_of_paths: None,
+            class_index_job: None,
         }
     }
 
@@ -2969,30 +2981,11 @@ fn build_census(files: &[PathBuf]) -> CensusBuilt {
     let mut first_class = Vec::new();
     let mut entry_at: FixedHashMap<String, usize> = FixedHashMap::default();
     let mut default_at: FixedHashMap<String, usize> = FixedHashMap::default();
-    for file in files {
-        let pkg = match Package::load(file) {
-            Ok(pkg) => pkg,
-            Err(e) => {
-                census
-                    .failures
-                    .push(FileFailure::new(file.clone(), package_error(e)));
-                continue;
-            }
-        };
-        // The whole listing first: a file whose listing fails contributes nothing (a failing `--exports`).
-        let listing: Result<Vec<(String, String, String)>, PackageError> = (1..=pkg.exports.len()
-            as i32)
-            .map(|i| {
-                let class = pkg.object(i)?.class;
-                Ok((
-                    pkg.path_of(i)?,
-                    class_text(&pkg, class)?,
-                    full_class(&pkg, class)?,
-                ))
-            })
-            .collect();
-        let listing = match listing {
-            Ok(listing) => listing,
+    // BL2_MMO fork (AI-assisted, Claude Code): each file's listing is read on a pool of threads (the files are
+    // independent), then merged below in scan order, so the census is the same as one read in order.
+    for (file, listed) in files.iter().zip(list_files(files)) {
+        let (pkg_name, listing) = match listed {
+            Ok(listed) => listed,
             Err(e) => {
                 census
                     .failures
@@ -3001,7 +2994,7 @@ fn build_census(files: &[PathBuf]) -> CensusBuilt {
             }
         };
         for (i, (path, class, full)) in listing.into_iter().enumerate() {
-            let owner = Owner::new(pkg.name.clone(), file.clone(), i as i32 + 1, class, None);
+            let owner = Owner::new(pkg_name.clone(), file.clone(), i as i32 + 1, class, None);
             let (entries, at) = if is_class_default(&path) {
                 (&mut census.class_defaults, &mut default_at)
             } else {
@@ -3023,6 +3016,60 @@ fn build_census(files: &[PathBuf]) -> CensusBuilt {
         census,
         first_class,
     }
+}
+
+/// The census paths with their first holder's `Package.Class` ([`DefStore::exports_of_class`]).
+fn class_index(files: &[PathBuf]) -> Vec<(String, String)> {
+    let built = build_census(files);
+    built.census.entries.into_iter().map(|e| e.path).zip(built.first_class).collect()
+}
+
+/// One file's census listing: its package name and, per export in order, (path, class, full class).
+type FileListing = Result<(String, Vec<(String, String, String)>), PackageError>;
+
+/// BL2_MMO fork: one file's listing (`build_census`): the whole listing or the first error (a file whose listing
+/// fails contributes nothing, as a failing `--exports`).
+fn list_file(file: &Path) -> FileListing {
+    let pkg = Package::load(file)?;
+    let listing = (1..=pkg.exports.len() as i32)
+        .map(|i| {
+            let class = pkg.object(i)?.class;
+            Ok((pkg.path_of(i)?, class_text(&pkg, class)?, full_class(&pkg, class)?))
+        })
+        .collect::<Result<Vec<_>, PackageError>>()?;
+    Ok((pkg.name.clone(), listing))
+}
+
+/// BL2_MMO fork: every file's [`list_file`], in `files` order, read on up to 8 threads (fewer on a smaller machine;
+/// 8 bounds the packages held in memory at once). Each file is read by exactly one thread, its result put in its slot.
+fn list_files(files: &[PathBuf]) -> Vec<FileListing> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(files.len()).max(1);
+    if threads == 1 {
+        return files.iter().map(|f| list_file(f)).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let slots: Vec<std::sync::Mutex<Option<FileListing>>> = files.iter().map(|_| std::sync::Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..threads {
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(file) = files.get(i) else { break };
+                    let listed = list_file(file);
+                    if let Ok(mut slot) = slots[i].lock() {
+                        *slot = Some(listed);
+                    }
+                }
+            });
+        }
+    });
+    slots
+        .into_iter()
+        .zip(files)
+        .map(|(slot, file)| {
+            slot.into_inner().ok().flatten().unwrap_or_else(|| list_file(file))
+        })
+        .collect()
 }
 
 mod collection;

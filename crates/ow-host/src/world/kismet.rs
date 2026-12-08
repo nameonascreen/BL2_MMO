@@ -361,7 +361,13 @@ pub struct KismetReport {
     /// BL2_MMO fork (host profiling): wall time and activations by op class, while [`Kismet::time_ops`] is on;
     /// taken and cleared by the host. Phases outside an activation are named in parentheses.
     pub op_times: DetMap<String, (std::time::Duration, u64)>,
+    /// BL2_MMO fork (host profiling): one line per activation slower than [`SLOW_OP`] while `time_ops` is on: the op,
+    /// its time and the functions it called most (the VM's call census); taken and cleared by the host.
+    pub slow_ops: Vec<String>,
 }
+
+/// BL2_MMO fork: an activation at least this slow gets a [`KismetReport::slow_ops`] line.
+pub const SLOW_OP: std::time::Duration = std::time::Duration::from_millis(100);
 
 impl KismetReport {
     fn note(&mut self, line: String) {
@@ -551,6 +557,8 @@ pub struct Kismet {
     pub level_requests: Vec<crate::streaming::KismetAction>,
     /// BL2_MMO fork: time each activation by op class into `report.op_times` (host profiling).
     pub time_ops: bool,
+    /// BL2_MMO fork: the last generic action's phase times while `time_ops` is on (for the slow-op line).
+    phases: Vec<(&'static str, std::time::Duration)>,
 }
 
 impl Kismet {
@@ -594,6 +602,7 @@ impl Kismet {
             report: KismetReport::default(),
             level_requests: Vec::new(),
             time_ops: false,
+            phases: Vec::new(),
         }
     }
 
@@ -697,10 +706,65 @@ impl Kismet {
             }
             runs += 1;
             let t = self.time_ops.then(std::time::Instant::now);
+            // BL2_MMO fork: a call census around the activation, unless someone else has one running.
+            let own_census = self.time_ops && vm.census.is_none();
+            let own_times = self.time_ops && vm.call_times.is_none();
+            if own_census {
+                vm.census = Some(Default::default());
+            }
+            if own_times {
+                vm.call_times = Some(Default::default());
+            }
+            self.phases.clear();
             self.activate(vm, op, input);
-            if t.is_some() {
+            let census = if own_census { vm.census.take() } else { None };
+            let call_times = if own_times { vm.call_times.take() } else { None };
+            if let Some(started) = t {
+                let took = started.elapsed();
                 let class = self.class_of(vm, op);
-                self.time_op(t, class);
+                self.time_op(t, class.clone());
+                if took >= SLOW_OP {
+                    let path = ow_attr::eval::object_path(&vm.space, op);
+                    let calls = census.map(|c| {
+                        let mut all: Vec<(String, u64)> = c
+                            .script_calls
+                            .into_iter()
+                            .chain(c.native_calls)
+                            .chain(c.stub_calls.into_iter().map(|(k, n)| (format!("{k} (stub)"), n)))
+                            .collect();
+                        let total: u64 = all.iter().map(|(_, n)| n).sum();
+                        all.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                        let top: Vec<String> = all.iter().take(15).map(|(k, n)| format!("{k} x{n}")).collect();
+                        format!("{total} calls; most: {}", top.join(", "))
+                    });
+                    let slowest = call_times.map(|t| {
+                        let mut all: Vec<(String, std::time::Duration, u64)> =
+                            t.into_iter().map(|(k, (d, n))| (k, d, n)).collect();
+                        all.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+                        let top: Vec<String> = all
+                            .iter()
+                            .take(10)
+                            .map(|(k, d, n)| format!("{k} {:.0} ms x{n}", d.as_secs_f64() * 1000.0))
+                            .collect();
+                        format!("slowest (inclusive): {}", top.join(", "))
+                    });
+                    self.report.slow_ops.push(format!(
+                        "{path} ({class}) took {:.0} ms; {}; {}",
+                        took.as_secs_f64() * 1000.0,
+                        calls.unwrap_or_else(|| "no census (another one was running)".to_string()),
+                        slowest.unwrap_or_default()
+                    ));
+                    if !self.phases.is_empty() {
+                        let p: Vec<String> = self
+                            .phases
+                            .iter()
+                            .map(|(n, d)| format!("{n} {:.0} ms", d.as_secs_f64() * 1000.0))
+                            .collect();
+                        if let Some(last) = self.report.slow_ops.last_mut() {
+                            last.push_str(&format!("; phases: {}", p.join(", ")));
+                        }
+                    }
+                }
             }
         }
     }
@@ -849,9 +913,19 @@ impl Kismet {
     // not written yet) is counted in the report by op class and what failed; the op's outputs still follow the rule.
 
     fn generic_action(&mut self, vm: &mut Vm, op: ObjRef, input: usize) {
+        let mut mark = self.time_ops.then(std::time::Instant::now);
+        let mut phase = |me: &mut Self, name: &'static str| {
+            if let Some(m) = mark.as_mut() {
+                me.phases.push((name, m.elapsed()));
+                *m = std::time::Instant::now();
+            }
+        };
+        self.phases.clear();
         let class = self.class_of(vm, op);
         let links = self.variable_links(vm, op);
+        phase(self, "variable links");
         let targets = self.populate(vm, op, &raw_variable_links(vm, op), &links);
+        phase(self, "populate");
         set_input_impulse(vm, op, input, true);
         let mut failed = false;
         let handles_activated = {
@@ -864,6 +938,7 @@ impl Kismet {
                 self.report.note(format!("{class}.Activated: {}", first_line(&e.to_string())));
             }
         }
+        phase(self, "Activated");
         let call_handler = read_bool(&vm.space, op, "bCallHandler").unwrap_or(true);
         let handler = read_name(vm, op, "HandlerName").filter(|h| h != "None");
         let mut handled = 0usize;
@@ -881,6 +956,7 @@ impl Kismet {
                 }
             }
         }
+        phase(self, "handlers");
         set_input_impulse(vm, op, input, false);
         if failed {
             *self.report.ops_not_run.entry(format!("{class} (a script call failed)")).or_default() += 1;
@@ -898,6 +974,7 @@ impl Kismet {
                 self.fire_output(vm, op, i);
             }
         }
+        phase(self, "outputs");
     }
 
     /// Copies linked variables into the op's properties by `PropertyName` (object variables as objects, an array

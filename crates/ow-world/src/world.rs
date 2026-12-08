@@ -278,6 +278,9 @@ pub struct World {
     isolation: Option<Isolation>,
     /// BL2_MMO fork: per-class actor tick times ([`World::time_actor_classes`]); None when off.
     class_times: Option<ClassTimes>,
+    /// BL2_MMO fork: the `Tick` each (class, state) resolves to and whether its body is a bare return, while
+    /// [`World::skip_bare_ticks`] is on (None when off).
+    bare_ticks: Option<std::collections::HashMap<(ow_object::ids::ClassId, Option<ow_object::ids::NameId>), Option<(ow_object::ids::FuncId, bool)>>>,
 }
 
 /// BL2_MMO fork (host profiling, not the game's): wall time spent in each actor class's tick, and in the tick hooks,
@@ -361,6 +364,7 @@ impl World {
             state_step: None,
             isolation: None,
             class_times: None,
+            bare_ticks: None,
             physics_step: None,
         })
     }
@@ -398,6 +402,14 @@ impl World {
     /// host turns it on. Errors outside an actor's tick (the clock, the plan) still halt.
     pub fn isolate_actor_failures(&mut self) {
         self.isolation.get_or_insert_with(Isolation::default);
+    }
+
+    /// BL2_MMO fork: an actor whose resolved script `Tick` is exactly a bare return (`Vm::script_is_bare_return`) is
+    /// not called: the call would write nothing and return nothing, so the tick's outcome is the same, minus the
+    /// VM's frame setup. The resolution is cached per class and state. Off by default (upstream calls every `Tick`,
+    /// which only VM traces and call censuses can tell apart); a host turns it on.
+    pub fn skip_bare_ticks(&mut self) {
+        self.bare_ticks.get_or_insert_with(Default::default);
     }
 
     /// BL2_MMO fork: starts timing each actor's tick by its class (host profiling; costs two clock reads per actor).
@@ -563,7 +575,32 @@ impl World {
             }
             return Ok(());
         }
-        send_event(&mut self.vm, actor, "Tick", vec![Value::Float(dt)])?;
+        if self.bare_ticks.is_some() {
+            // BL2_MMO fork ([`World::skip_bare_ticks`]): resolve once per class and state; skip a bare-return Tick.
+            let (class, state) = {
+                let o = self.vm.space.heap.get(actor).map_err(VmError::from)?;
+                (o.class, o.state)
+            };
+            let cached = self.bare_ticks.as_ref().and_then(|m| m.get(&(class, state)).copied());
+            let resolved = match cached {
+                Some(r) => r,
+                None => {
+                    let r = self
+                        .vm
+                        .find_method(class, "Tick", state)?
+                        .map(|f| (f, self.vm.script_is_bare_return(f) == Some(true)));
+                    if let Some(m) = self.bare_ticks.as_mut() {
+                        m.insert((class, state), r);
+                    }
+                    r
+                }
+            };
+            if let Some((f, false)) = resolved {
+                actors::call_with_zeros(&mut self.vm, f, Some(actor), vec![Value::Float(dt)])?;
+            }
+        } else {
+            send_event(&mut self.vm, actor, "Tick", vec![Value::Float(dt)])?;
+        }
         if is_destroyed(&self.vm.space, actor)? {
             return Ok(());
         }

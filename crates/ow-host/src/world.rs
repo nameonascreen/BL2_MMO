@@ -565,6 +565,10 @@ fn step(world: &mut World, frame: &mut WorldFrame, dt: f32) {
             k.time_ops = profiling();
             k.run(&mut world.vm, dt_dilated);
             frame.timings.push(("world: kismet", t.elapsed()));
+            // BL2_MMO fork: each slow activation as it happens.
+            for line in std::mem::take(&mut k.report.slow_ops) {
+                frame.profile_lines.push(format!("world profile, slow kismet op (tick {tick}): {line}"));
+            }
             // BL2_MMO fork: the Kismet op classes by time, on the first tick and every PROFILE_EVERY ticks.
             if k.time_ops && (tick == 1 || tick % PROFILE_EVERY == 0) {
                 let ticks = if tick == 1 { 1 } else { PROFILE_EVERY };
@@ -1406,7 +1410,12 @@ fn installed_packages(cooked: &std::path::Path, mode: ParityMode) -> Result<ow_p
 /// Off the INT localization roots of the install (as `ow-cli --slice-run` builds its VM). Runs on the world thread.
 pub fn build_installed(cooked: PathBuf, map: String, mode: ParityMode) -> Result<(World, LoadSummary), String> {
     let started = Instant::now();
-    let defs = DefStore::new(installed_packages(&cooked, mode)?, IdentityPolicy::FirstInScanOrder, mode);
+    let mut defs = DefStore::new(installed_packages(&cooked, mode)?, IdentityPolicy::FirstInScanOrder, mode);
+    if mode == ParityMode::Off {
+        // BL2_MMO fork: the install's class index (the travel station lookup reads it on the first ticks) is read
+        // in the background while the map loads (`DefStore::start_class_index`).
+        defs.start_class_index();
+    }
     let attrs = AttributeSystem::standard().map_err(|e| e.to_string())?;
     let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::new(attrs), mode);
     // BL2_MMO fork: the fork's delegate operand reading (decision 2026-12-04-35), a service since the 2026-12-06 merge.
@@ -1468,6 +1477,8 @@ pub fn build_installed(cooked: PathBuf, map: String, mode: ParityMode) -> Result
         host_noops::install_state_step(&mut world)?;
         // The fork's policy: one actor's failing tick stops that actor, counted, not the world.
         world.isolate_actor_failures();
+        // The fork's tick fast path: a bare-return script Tick is not called (`ow_world::World::skip_bare_ticks`).
+        world.skip_bare_ticks();
     }
     install_physics(&mut world, bindings)?;
     summary.load_time = started.elapsed();

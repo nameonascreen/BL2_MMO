@@ -678,6 +678,8 @@ pub struct Vm {
     pub census: Option<CallCensus>,
     /// Call order, off when `None`: every call appends its function path as it starts (C++ `callTrace`).
     pub trace: Option<Vec<String>>,
+    /// BL2_MMO fork (host profiling): inclusive wall time and calls per function path, off when `None`.
+    pub call_times: Option<DetMap<String, (std::time::Duration, u64)>>,
     functions: Vec<Function>,
     function_by_path: DetMap<ObjectPath, FuncId>,
     /// Natives bound VM-wide by key ([`Vm::register_native`]): every function with that key uses one.
@@ -763,6 +765,7 @@ impl Vm {
             limits: Limits::default(),
             stub_policy: StubPolicy::refuse_all(),
             census: None,
+            call_times: None,
             trace: None,
             functions: Vec::new(),
             function_by_path: DetMap::new(),
@@ -1623,7 +1626,10 @@ impl Vm {
     ) -> Result<CallResult, VmError> {
         self.tick()?;
         let function = &self.functions[f.index()];
-        let path = function.decl.path.as_str().to_string();
+        // BL2_MMO fork: the path is built only when a trace, census or timing will use it (one allocation per call
+        // otherwise).
+        let wants_path = self.trace.is_some() || self.census.is_some() || self.call_times.is_some();
+        let path = if wants_path { function.decl.path.as_str().to_string() } else { String::new() };
         let native = function
             .decl
             .native_key
@@ -1642,6 +1648,26 @@ impl Vm {
             };
             *counter.entry(path.clone()).or_insert(0) += 1;
         }
+        let started = self.call_times.is_some().then(std::time::Instant::now);
+        let result = self.invoke_inner(f, this, args, native, binding, wrap);
+        if let (Some(started), Some(times)) = (started, self.call_times.as_mut()) {
+            let e = times.entry(path).or_default();
+            e.0 += started.elapsed();
+            e.1 += 1;
+        }
+        result
+    }
+
+    /// [`Vm::invoke`]'s dispatch: the native, the stub policy or the script branch.
+    fn invoke_inner(
+        &mut self,
+        f: FuncId,
+        this: Option<ObjRef>,
+        args: Vec<Arg>,
+        native: Option<(String, Option<NativeFn>)>,
+        binding: Option<NativeFn>,
+        wrap: Option<ScriptWrapFn>,
+    ) -> Result<CallResult, VmError> {
         match native {
             Some((_, Some(imp))) => self.run_native(&imp, f, this, args),
             Some((key, None)) => self.stub(f, &key, args),

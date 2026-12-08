@@ -1181,11 +1181,15 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         let class = c.vm.find_class("WillowGame.FastTravelStationsLookup")?;
         let l = ow_vm::interp::instantiate_from_defaults(c.vm, class)?;
         let mut counts = Vec::new();
+        let (mut scan, mut load) = (std::time::Duration::ZERO, std::time::Duration::ZERO);
         for (list, def_class) in [
             ("FastTravelStationLookupList", "WillowGame.FastTravelStationDefinition"),
             ("LevelTravelStationLookupList", "WillowGame.LevelTravelStationDefinition"),
         ] {
+            let t = std::time::Instant::now();
             let paths = c.vm.defs.exports_of_class(def_class).map_err(VmError::Def)?;
+            scan += t.elapsed();
+            let t = std::time::Instant::now();
             let mut objs = Vec::new();
             for p in paths {
                 let found = c.vm.defs.find(&mut c.vm.space, &p);
@@ -1195,13 +1199,20 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
                     objs.push(Value::Object(Some(o)));
                 }
             }
+            load += t.elapsed();
             counts.push(objs.len());
             write(c.vm, l, list, Value::Array(std::rc::Rc::new(objs)))?;
         }
         if matches!(read(c.vm, me, "MasterFastTravelStationList"), Some(Value::Object(None))) {
             let _ = write(c.vm, me, "MasterFastTravelStationList", Value::Object(Some(l)));
         }
-        service(c.vm)?.borrow_mut().count(format!("built the travel station lookup: {} fast travel, {} level stations", counts[0], counts[1]));
+        service(c.vm)?.borrow_mut().count(format!(
+            "built the travel station lookup: {} fast travel, {} level stations (BL2_MMO fork timing: install scan {} ms, station loads {} ms)",
+            counts[0],
+            counts[1],
+            scan.as_millis(),
+            load.as_millis()
+        ));
         Ok(Value::Object(Some(l)))
     })?;
     // FastTravelStationsLookup.FindTravelStationLookupObject(Name) / FindFastTravelStationLookupObject(Name): the
