@@ -89,7 +89,8 @@ pub const TRACE_EVERY: u64 = 15;
 
 /// The vertical field of view of [`DEFAULT_FOV_DEG`] at 16:9: `ToVFOV` of section 18, `2 atan(tan(h / 2) x 0.5625)`.
 pub fn vertical_fov_deg() -> f64 {
-    let half = DEFAULT_FOV_DEG.to_radians() / 2.0;
+    // Lane V7-OPTIONS: the options menu's field of view once the host's settings were loaded (crate::settings).
+    let half = crate::settings::loaded_fov_h_deg().unwrap_or(DEFAULT_FOV_DEG).to_radians() / 2.0;
     (2.0 * atan_f64(tan_f64(half) * 0.5625)).to_degrees()
 }
 
@@ -290,9 +291,10 @@ impl InputCollector {
             return;
         }
         let clamp = |v: f64| v.clamp(-MAX_TURN_PER_FRAME, MAX_TURN_PER_FRAME);
-        self.turn[0] = clamp(self.turn[0] + dx * TURN_PER_PIXEL);
+        let (scale, invert) = crate::settings::mouse(); // Lane V7-OPTIONS: sensitivity and invert
+        self.turn[0] = clamp(self.turn[0] + dx * TURN_PER_PIXEL * scale);
         // Mouse down is positive; pitch up is positive.
-        self.turn[1] = clamp(self.turn[1] - dy * TURN_PER_PIXEL);
+        self.turn[1] = clamp(self.turn[1] - dy * TURN_PER_PIXEL * scale * if invert { -1.0 } else { 1.0 });
     }
 
     /// This frame's message: the held keys, the presses since the last one, and the whole rotator units turned (the
@@ -1276,6 +1278,8 @@ impl Drawer for PlayDrawer {
         report.draw.upload = renderer.upload;
         report.draw.draw_calls = renderer.draw_calls();
         report.draw.blended_instances = renderer.blended_instances();
+        // Lane V7-OPTIONS: the options menu drives the FXAA and depth of field / AO switches (crate::settings).
+        crate::settings::register_renderer(crate::settings::RendererHandles { aa: renderer.aa.clone(), dof: renderer.dof.clone() });
         self.renderer = Some(renderer);
         self.overlay = Some(crate::overlay::Overlay::new(device, format));
         Ok(())

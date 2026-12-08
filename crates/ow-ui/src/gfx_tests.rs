@@ -140,6 +140,8 @@ fn localization_reads_sections_quotes_and_patched_files() {
     assert_eq!(t.get("menu.title.start").map(String::as_str), Some("Press Any Key"));
     assert_eq!(t.get("menu.title.quit").map(String::as_str), Some("Leave"));
     assert!(!t.contains_key("menu.title.skip"));
+    // Lane V7-OPTIONS: a patch file's keys are also under its own name.
+    assert_eq!(t.get("patchedmenu.title.quit").map(String::as_str), Some("Leave"));
     let mut utf16 = vec![0xFF, 0xFE];
     for u in "[S]\nK=Vé\n".encode_utf16() {
         utf16.extend_from_slice(&u.to_le_bytes());

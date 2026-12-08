@@ -277,6 +277,9 @@ pub fn load_localization(files: &[(String, Vec<u8>)]) -> BTreeMap<String, String
     let mut table = BTreeMap::new();
     for (stem, raw) in ordered {
         let text = decode_int(raw);
+        // Lane V7-OPTIONS: a patch file's keys are also kept under its own name, which script names directly
+        // (`$PatchedWillowMenu.MenuOptionDisplayNames.TextureFade` on the video options page).
+        let own = stem.to_ascii_lowercase().starts_with("patched").then(|| stem.clone());
         let stem = if stem.to_ascii_lowercase().starts_with("patched") { &stem[7..] } else { stem.as_str() };
         let mut section: Option<String> = None;
         for line in text.lines() {
@@ -292,6 +295,9 @@ pub fn load_localization(files: &[(String, Vec<u8>)]) -> BTreeMap<String, String
                 let v = v.strip_suffix('"').unwrap_or(v);
                 let v = v.trim_matches('"');
                 table.insert(format!("{stem}.{sec}.{}", k.trim()).to_lowercase(), v.to_string());
+                if let Some(own) = &own {
+                    table.insert(format!("{own}.{sec}.{}", k.trim()).to_lowercase(), v.to_string());
+                }
             }
         }
     }

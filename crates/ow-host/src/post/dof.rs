@@ -573,6 +573,9 @@ impl Stats {
 #[derive(Default)]
 struct Shared {
     census: bool,
+    /// Lane V7-OPTIONS hook: the options menu's system switches (depth of field, ambient occlusion) set while the host
+    /// runs (`crate::settings`); `None` keeps the value the pass was built with.
+    system: [Option<Option<bool>>; 2],
     /// Per effect (depth of field, ambient occlusion): this frame's line, and the readback when drawn.
     lines: [Option<String>; 2],
     readback: [Option<(wgpu::Buffer, u32, (u32, u32))>; 2],
@@ -595,6 +598,18 @@ impl DofHandle {
             s.lines[index] = line;
             s.readback[index] = readback;
         }
+    }
+
+    /// Lane V7-OPTIONS hook: sets the system switches from the host's settings (the next frame).
+    pub fn set_system(&self, dof: Option<bool>, ao: Option<bool>) {
+        if let Ok(mut s) = self.0.lock() {
+            s.system = [Some(dof), Some(ao)];
+        }
+    }
+
+    /// Lane V7-OPTIONS hook: effect `index`'s switch, the settings' when set, else `built`.
+    fn system_or(&self, index: usize, built: Option<bool>) -> Option<bool> {
+        self.0.lock().ok().and_then(|s| s.system[index]).unwrap_or(built)
     }
 
     fn census_on(&self) -> bool {
@@ -1016,7 +1031,7 @@ fn dof_bytes(p: &DofParams, focus: f32, dir: [f32; 2], near: f32, fg_near: f32, 
 
 impl PostPass for DofPass {
     fn active(&mut self, frame: &PostFrame<'_>) -> bool {
-        let params = DofParams::of(frame.settings, self.uber.as_ref(), self.system);
+        let params = DofParams::of(frame.settings, self.uber.as_ref(), self.handle.system_or(0, self.system)); // V7-OPTIONS
         let census = self.handle.census_on();
         let line = match &params {
             Some(p) => p.line(frame.size.0, frame.eye),
@@ -1323,7 +1338,8 @@ fn ao_bytes(p: &AoParams, rel_vp: &Mat4, inv: &Mat4, near: f32, size: (u32, u32)
 impl PostPass for AoPass {
     fn active(&mut self, frame: &PostFrame<'_>) -> bool {
         let census = self.handle.census_on();
-        let params = self.entry.as_ref().and_then(|e| AoParams::of(e, frame.settings, self.system));
+        let system = self.handle.system_or(1, self.system); // V7-OPTIONS
+        let params = self.entry.as_ref().and_then(|e| AoParams::of(e, frame.settings, system));
         let rel = eye_relative(frame.view_proj, frame.eye);
         let inv = inverse(&rel);
         if census {
