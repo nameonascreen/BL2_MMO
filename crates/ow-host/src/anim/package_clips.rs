@@ -165,7 +165,8 @@ fn package_set(
         };
         *census.by_format.entry(key).or_insert(0) += 1;
         let notifies = tags.notifies.get(&clip.name).cloned().unwrap_or_default();
-        clips.push(ClipInfo::new(clip, seq.rate_scale, notifies));
+        // BL2_MMO fork (coordinator): the sequence's `bIsAdditive`, for special moves played over the tree.
+        clips.push(ClipInfo::new(clip, seq.rate_scale, notifies).with_additive(seq.additive));
     }
     Ok(clips)
 }

@@ -71,6 +71,8 @@ pub struct ClipInfo {
     /// seconds, so it is divided back out to sample).
     pub rate_scale: f32,
     pub notifies: Vec<Notify>,
+    /// BL2_MMO fork: the sequence's `bIsAdditive` (false for clips from `.psa` exports, which do not carry it).
+    pub additive: bool,
 }
 
 impl ClipInfo {
@@ -79,7 +81,14 @@ impl ClipInfo {
             clip,
             rate_scale,
             notifies,
+            additive: false,
         }
+    }
+
+    /// BL2_MMO fork: the same clip with its `bIsAdditive`.
+    pub fn with_additive(mut self, additive: bool) -> Self {
+        self.additive = additive;
+        self
     }
 
     /// The clip's length in its own seconds (`SequenceLength`).
@@ -793,10 +802,24 @@ impl<'a> Driver<'a> {
 
     /// BL2_MMO fork: the tree's pose with the additive clip `clip` applied at `time` seconds (clamped at its end)
     /// over it at full weight, as the tree's own additive sequences apply theirs. A missing clip adds nothing.
-    pub fn locals_with_additive(&mut self, clip: &str, time: f64) -> Result<Vec<Local>, EvalError> {
+    pub fn locals_with_additive(&mut self, clip: &str, time: f64, weight: f64) -> Result<Vec<Local>, EvalError> {
         let base = self.locals()?;
+        let w = weight.clamp(0.0, 1.0);
+        // An additive clip adds its change; a full-pose clip (a special move such as `Fire_Fan_Recoil`) is blended
+        // over the tree's pose by the weight, as a blend node with that weight would (public UE3; UNVERIFIED).
+        if self.clips.find(clip).is_some_and(|(_, c)| !c.additive) {
+            let over = self.sample_named(Some(clip), time, false, false)?;
+            return Ok(base
+                .iter()
+                .zip(&over)
+                .map(|(b, o)| Local {
+                    rotation: nlerp(b.rotation, o.rotation, w).unwrap_or(b.rotation),
+                    translation: [0, 1, 2].map(|k| b.translation[k] + (o.translation[k] - b.translation[k]) * w),
+                })
+                .collect());
+        }
         let delta = self.sample_named(Some(clip), time, false, true)?;
-        Ok(self.apply_additive(&base, &delta, 1.0))
+        Ok(self.apply_additive(&base, &delta, w))
     }
 
     /// Node `id`'s pose. `additive` is set below an additive input: there a missing clip is the identity delta, not
@@ -1016,11 +1039,12 @@ impl<'a> Driver<'a> {
             .enumerate()
             .map(|(bone, (b, d))| {
                 let dw = nlerp([0.0, 0.0, 0.0, 1.0], d.rotation, w).unwrap_or(b.rotation);
-                let rotation = if self.skeleton.parents.get(bone).copied().flatten().is_some() {
-                    mul(b.rotation, dw)
-                } else {
-                    mul(dw, b.rotation)
-                };
+                // BL2_MMO fork, 2026-12-08: the delta applies after the base in the parent's frame (`delta * base`,
+                // UE3's accumulate order) for every bone. The earlier `base * delta` for non-root bones turned the
+                // first-person pistol's `ADD_Fire_Recoil` into a throw of the gun and hand; `delta * base` gives a
+                // small kick up and back that settles by 0.2 s (host captures; UNVERIFIED in the running game).
+                let _ = bone;
+                let rotation = mul(dw, b.rotation);
                 let rotation = normalize(rotation).unwrap_or(b.rotation);
                 let translation = [0, 1, 2].map(|k| b.translation[k] + w * d.translation[k]);
                 Local {

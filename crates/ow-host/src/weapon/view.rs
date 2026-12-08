@@ -195,8 +195,39 @@ pub struct ViewDefs {
     /// (fragment, original socket name, mangled socket name).
     pub socket_map: Vec<(String, String, String)>,
     pub hands: HandsDef,
+    /// BL2_MMO fork: the first-person weapon hold the type's `BodyWeaponHoldName` picks from the body class's
+    /// `FirstPersonWeaponHoldDefs` (through `WeaponActionParentClass` when the class lists none): its name, its
+    /// `AnimSetList`, and the special move its fire action (`Action` 1) names, from the hold or else the class's
+    /// `DefaultFirstPersonWeaponHoldDef`. Which of a hold's conditional fire moves the game picks is not read (the
+    /// first one is taken, UNVERIFIED).
+    pub hold: Option<HoldDef>,
+    /// BL2_MMO fork: the type's `RecoilAnimScaleCurve` (in value, out value) points and `ZoomedRecoilAnimScale`.
+    pub recoil_curve: Vec<(f32, f32)>,
+    pub zoomed_recoil_scale: Option<f32>,
     /// What did not read, with why.
     pub notes: Vec<String>,
+}
+
+/// BL2_MMO fork: one first-person weapon hold (see [`ViewDefs::hold`]).
+#[derive(Debug, Clone, Default)]
+pub struct HoldDef {
+    pub name: String,
+    pub path: String,
+    pub anim_sets: Vec<String>,
+    pub fire: Option<FireMove>,
+    /// The reload action's (`Action` 3) first ungated special move, from the hold or the default hold.
+    pub reload: Option<FireMove>,
+}
+
+/// BL2_MMO fork: a `SpecialMove_FirstPerson` the hold plays on fire.
+#[derive(Debug, Clone, Default)]
+pub struct FireMove {
+    pub path: String,
+    pub clip: String,
+    pub node: String,
+    pub play_rate: f32,
+    pub blend_in: f32,
+    pub blend_out: f32,
 }
 
 /// What [`ViewDefs::read`] is asked for.
@@ -307,6 +338,85 @@ impl Reader<'_> {
         (0..dim as u32)
             .filter_map(|i| self.space.read(o, ow_object::ids::PropAddr::element(p, i)).ok().cloned())
             .collect()
+    }
+    /// BL2_MMO fork: the body class (or its `WeaponActionParentClass`) and its first-person holds.
+    fn hold_class(&mut self, body: ObjRef) -> Option<ObjRef> {
+        let mut c = body;
+        for _ in 0..4 {
+            if !self.array(c, "FirstPersonWeaponHoldDefs").is_empty() {
+                return Some(c);
+            }
+            c = self.object(c, "WeaponActionParentClass").and_then(|p| self.loaded(p))?;
+        }
+        None
+    }
+    /// BL2_MMO fork: the hold called `name` (see [`ViewDefs::hold`]).
+    fn hold(&mut self, body: ObjRef, name: &str) -> Option<HoldDef> {
+        let class = self.hold_class(body)?;
+        let holds: Vec<ObjRef> = self
+            .array(class, "FirstPersonWeaponHoldDefs")
+            .iter()
+            .filter_map(|v| match v {
+                Value::Object(Some(o)) => Some(*o),
+                _ => None,
+            })
+            .collect();
+        let default = self.object(class, "DefaultFirstPersonWeaponHoldDef").and_then(|d| self.loaded(d));
+        for h in holds {
+            let Some(h) = self.loaded(h) else { continue };
+            if self.name(h, "HoldName").as_deref() != Some(name) {
+                continue;
+            }
+            let anim_sets = self
+                .array(h, "AnimSetList")
+                .iter()
+                .filter_map(|v| match v {
+                    Value::Object(Some(o)) => Some(self.path(*o)),
+                    _ => None,
+                })
+                .collect();
+            let fire = self.action_move(h, 1).or_else(|| default.and_then(|d| self.action_move(d, 1)));
+            let reload = self.action_move(h, 3).or_else(|| default.and_then(|d| self.action_move(d, 3)));
+            return Some(HoldDef { name: name.to_string(), path: self.path(h), anim_sets, fire, reload });
+        }
+        None
+    }
+    /// BL2_MMO fork: the first ungated special move of the hold's action `code` (1 fire, 3 reload, as the holds'
+    /// entries read) in its postures.
+    fn action_move(&mut self, hold: ObjRef, code: u8) -> Option<FireMove> {
+        let postures = self.array(hold, "WeaponActions");
+        for posture in &postures {
+            let Some(Value::Array(actions)) = self.field(posture, "Actions") else { continue };
+            for a in actions.iter() {
+                let is_it = match self.field(a, "Action") {
+                    Some(Value::Byte(b)) => b == code,
+                    Some(Value::Int(i)) => i == i32::from(code),
+                    _ => false,
+                };
+                if !is_it {
+                    continue;
+                }
+                let Some(Value::Array(anims)) = self.field(a, "Animations") else { continue };
+                // Entries gated by an `Expression` (a manufacturer or part condition) are not evaluated: they are
+                // skipped, and a hold with only gated entries falls back to the default hold's (UNVERIFIED).
+                let ungated: Vec<Value> =
+                    anims.iter().filter(|e| matches!(self.field(e, "Expression"), None | Some(Value::Object(None)))).cloned().collect();
+                for anim in &ungated {
+                    let Some(Value::Object(Some(m))) = self.field(anim, "SpecialMove") else { continue };
+                    let Some(m) = self.loaded(m) else { continue };
+                    let Some(clip) = self.name(m, "AnimName") else { continue };
+                    return Some(FireMove {
+                        path: self.path(m),
+                        clip,
+                        node: self.name(m, "AnimNodeName").unwrap_or_default(),
+                        play_rate: Reader::f32_of(self.value(m, "PlayRate")).unwrap_or(1.0),
+                        blend_in: Reader::f32_of(self.value(m, "BlendInTime")).unwrap_or(0.0),
+                        blend_out: Reader::f32_of(self.value(m, "BlendOutTime")).unwrap_or(0.0),
+                    });
+                }
+            }
+        }
+        None
     }
     fn as_text(&self, v: &Value) -> String {
         match v {
@@ -472,6 +582,24 @@ impl ViewDefs {
         } else {
             r.notes.push("no weapon type: the arms are drawn without a gun".into());
         }
+        // BL2_MMO fork: the weapon hold, its arms sets and fire move, and the type's recoil scale (fields' notes).
+        if let Some(t) = out.weapon_type.clone().as_deref().and_then(|t| r.find(t)) {
+            let points = r.value(t, "RecoilAnimScaleCurve").and_then(|c| r.field(&c, "Points"));
+            if let Some(Value::Array(points)) = points {
+                for p in points.iter() {
+                    if let (Some(i), Some(o)) = (Reader::f32_of(r.field(p, "InVal")), Reader::f32_of(r.field(p, "OutVal"))) {
+                        out.recoil_curve.push((i, o));
+                    }
+                }
+            }
+            out.zoomed_recoil_scale = Reader::f32_of(r.value(t, "ZoomedRecoilAnimScale"));
+            if let (Some(hold_name), Some(body)) = (r.name(t, "BodyWeaponHoldName"), r.find(&sources.body_class)) {
+                out.hold = r.hold(body, &hold_name);
+                if out.hold.is_none() {
+                    r.notes.push(format!("no first-person weapon hold named {hold_name}"));
+                }
+            }
+        }
         out.notes = r.notes;
         out
     }
@@ -510,6 +638,29 @@ pub fn mapped_socket(drawn: &[&FragmentDef], map: &[(String, String, String)], o
 
 /// BL2_MMO fork: the additive clip laid over the hands after a shot (the pistol set's own; module notes, UNVERIFIED).
 pub const RECOIL_CLIP: &str = "ADD_Fire_Recoil";
+
+/// BL2_MMO fork: the weapon type's `RecoilAnimScaleCurve` at `x`, linear between points and held past the ends (its
+/// points' `InterpMode` 0, linear, as read); 1 with no curve. What the game feeds in as `x` is not read: the host uses
+/// 0, the first shot's value (UNVERIFIED).
+pub fn recoil_scale(curve: &[(f32, f32)], x: f32) -> f32 {
+    match curve {
+        [] => 1.0,
+        [only] => only.1,
+        _ => {
+            if x <= curve[0].0 {
+                return curve[0].1;
+            }
+            for w in curve.windows(2) {
+                let ((x0, y0), (x1, y1)) = (w[0], w[1]);
+                if x <= x1 {
+                    let t = if x1 > x0 { (x - x0) / (x1 - x0) } else { 1.0 };
+                    return y0 + (y1 - y0) * t;
+                }
+            }
+            curve[curve.len() - 1].1
+        }
+    }
+}
 
 /// BL2_MMO fork: an eye speed above this (uu per second) is a teleport or travel, not walking, and moves nothing.
 pub const MAX_STAND_IN_SPEED: f64 = 3000.0;
@@ -629,6 +780,12 @@ pub struct ViewModel {
     shot_at: Option<Duration>,
     /// BL2_MMO fork: a capture's forced hands inputs (speed uu/s, direction radians) in place of the eye's motion.
     pub forced_inputs: Option<(f32, f32)>,
+    /// BL2_MMO fork: the hands tree's posture (0 standing, 1 crouched, 2 sprinting: `AnimNodeBlendByPosture`'s
+    /// children) and whether the player is in the air (`WillowAnimNode_Falling` idle), set by play.
+    pub posture: usize,
+    pub airborne: bool,
+    /// The reload count of the last cues seen.
+    reloads_seen: u64,
     /// BL2_MMO fork: shots that started a recoil, and frames posed with a speed above zero, for the census.
     recoils: usize,
     moving_frames: usize,
@@ -693,7 +850,16 @@ impl ViewModel {
             defs_store,
             space,
             &arms_read.mesh,
-            &crate::anim::tree::report::HANDS_SETS,
+            // BL2_MMO fork: the weapon hold's `AnimSetList` in place of the pistol's set (fields' notes on `hold`).
+            &{
+                let base = crate::anim::tree::report::HANDS_SETS;
+                let mut sets: Vec<&str> = base[..base.len() - 1].to_vec();
+                match defs.hold.as_ref().filter(|h| !h.anim_sets.is_empty()) {
+                    Some(h) => sets.extend(h.anim_sets.iter().map(String::as_str)),
+                    None => sets.push(base[base.len() - 1]),
+                }
+                sets
+            },
             roots,
         )?;
         let mut notes = Vec::new();
@@ -832,6 +998,9 @@ impl ViewModel {
             last_eye: None,
             shot_at: None,
             forced_inputs: None,
+            posture: 0,
+            airborne: false,
+            reloads_seen: 0,
             recoils: 0,
             moving_frames: 0,
             drawn,
@@ -964,6 +1133,37 @@ impl ViewModel {
         self.recoils += 1;
     }
 
+    /// BL2_MMO fork: the play mode's arms cues: posture and air from its state, one reload move per new reload.
+    pub fn cues(&mut self, c: crate::sim::ArmsCues) {
+        self.posture = if c.crouched { 1 } else if c.sprinting { 2 } else { 0 };
+        self.airborne = c.airborne;
+        if c.reloads > self.reloads_seen {
+            self.reloads_seen = c.reloads;
+            if self.reload().is_none() {
+                eprintln!("ow-host: reload asked for, but the weapon hold names no reload move");
+            }
+        }
+    }
+
+    /// BL2_MMO fork: plays the weapon hold's reload special move on its node (the hold's first ungated reload
+    /// entry; which conditional one the game picks for a manufacturer is not evaluated, UNVERIFIED). Returns the
+    /// move's clip, or `None` when the hold names none.
+    pub fn reload(&mut self) -> Option<String> {
+        let m = self.defs.hold.as_ref()?.reload.clone()?;
+        let play = crate::anim::tree::Play::once(m.clip.clone(), m.blend_in, m.blend_out);
+        let mut play = play;
+        play.rate = m.play_rate.max(1e-3);
+        self.arms.pending.push((m.node.clone(), play));
+        Some(m.clip)
+    }
+
+    /// BL2_MMO fork: plays the hold set's `Draw` (or `Holster`) clip on the hands tree's `WeaponAction` node, as
+    /// on a weapon switch (blend times are host choices, UNVERIFIED).
+    pub fn draw(&mut self, holster: bool) {
+        let clip = if holster { "Holster" } else { "Draw" };
+        self.arms.pending.push(("WeaponAction".to_string(), crate::anim::tree::Play::once(clip, 0.0, 0.1)));
+    }
+
     /// BL2_MMO fork: a shot fired on this frame's steps starts the recoil (`age_steps` steps before `sim_time`).
     pub fn shot(&mut self, shot: Option<crate::sim::ShotView>) {
         if let Some(s) = shot
@@ -1016,6 +1216,8 @@ impl ViewModel {
                 }
             }
         }
+        inputs.select.insert("posture".into(), self.posture.min(2));
+        inputs.select.insert("falling".into(), if self.airborne { 2 } else { 0 });
         if let Some((speed, direction)) = self.forced_inputs {
             inputs.speed = speed;
             inputs.direction = direction;
@@ -1024,10 +1226,18 @@ impl ViewModel {
             self.last_eye = Some((view.eye, self.sim_time));
         }
         self.moving_frames += usize::from(inputs.speed > 1.0);
+        // The hold's fire special move (its clip, play rate and blend times) at the weapon type's recoil scale.
+        let fire = self.defs.hold.as_ref().and_then(|h| h.fire.clone());
+        let recoil_clip = fire.as_ref().map_or(RECOIL_CLIP.to_string(), |f| f.clip.clone());
+        let scale = f64::from(recoil_scale(&self.defs.recoil_curve, 0.0));
         let recoil = self.shot_at.and_then(|at| {
-            let t = self.sim_time.saturating_sub(at).as_secs_f64();
-            let len = self.arms.clips.clip_seconds(RECOIL_CLIP)?;
-            (t <= len).then_some((RECOIL_CLIP, t))
+            let rate = f64::from(fire.as_ref().map_or(1.0, |f| f.play_rate)).max(1e-3);
+            let t = self.sim_time.saturating_sub(at).as_secs_f64() * rate;
+            let len = self.arms.clips.clip_seconds(&recoil_clip)?;
+            let (bin, bout) = fire.as_ref().map_or((0.0, 0.0), |f| (f64::from(f.blend_in), f64::from(f.blend_out)));
+            let envelope = (if bin > 0.0 { (t / bin).min(1.0) } else { 1.0 })
+                * (if bout > 0.0 { ((len - t) / bout).clamp(0.0, 1.0) } else { 1.0 });
+            (t <= len).then_some((recoil_clip.as_str(), t, scale * envelope))
         });
         let pose = match (&self.pose, steps) {
             (Some(p), 0) => p.clone(),
@@ -1249,6 +1459,48 @@ impl ViewModel {
                 let mut out = String::new();
                 walk(t, t.root, 0, &mut out);
                 out
+            }),
+            format!(
+                "view model weapon hold (BL2_MMO fork): {}; recoil curve {:?} (scale {} at the first shot, UNVERIFIED input), zoomed scale {:?}",
+                self.defs.hold.as_ref().map_or_else(
+                    || "none read (the pistol set and ADD_Fire_Recoil stand in)".to_string(),
+                    |h| format!(
+                        "{} ({}), arms sets {:?}, fire move {}",
+                        h.name,
+                        h.path,
+                        h.anim_sets,
+                        h.fire.as_ref().map_or_else(
+                            || "none".to_string(),
+                            |f| format!("{} clip {} on {} rate {} blend in {} out {}", f.path, f.clip, f.node, f.play_rate, f.blend_in, f.blend_out)
+                        )
+                    )
+                ),
+                self.defs.recoil_curve,
+                recoil_scale(&self.defs.recoil_curve, 0.0),
+                self.defs.zoomed_recoil_scale
+            ),
+            format!("view model recoil clip deltas (BL2_MMO fork diagnosis): {}", {
+                let clip = self.defs.hold.as_ref().and_then(|h| h.fire.as_ref()).map_or(RECOIL_CLIP.to_string(), |f| f.clip.clone());
+                match self.arms.clips.find(&clip) {
+                    None => "not found".to_string(),
+                    Some((_, info)) => {
+                        let ang = |q: [f32; 4]| 2.0 * q[3].abs().min(1.0).acos().to_degrees();
+                        let mut rows: Vec<(f32, f32, String)> = info
+                            .clip
+                            .tracks
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(b, t)| {
+                                let t = t.as_ref()?;
+                                let first = ang(t.first()?.rotation);
+                                let max = t.iter().map(|k| ang(k.rotation)).fold(0.0, f32::max);
+                                Some((max, first, self.arms.mesh.bones[b].name.clone()))
+                            })
+                            .collect();
+                        rows.sort_by(|a, b| b.0.total_cmp(&a.0));
+                        rows.iter().take(10).map(|(m, f, n)| format!("{n} max {m:.1} first {f:.1}")).collect::<Vec<_>>().join(", ")
+                    }
+                }
             }),
             format!(
                 "view model hands tree skeletal controls (not applied; BL2_MMO fork diagnosis): {}",

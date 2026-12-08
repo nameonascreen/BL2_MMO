@@ -66,6 +66,8 @@ pub struct Arms {
     pub normals: Vec<[f32; 3]>,
     pub camera_bone: usize,
     state: Option<DriverState>,
+    /// BL2_MMO fork: special moves asked for since the last advance, as (node, play), started on the next one.
+    pub pending: Vec<(String, crate::anim::tree::Play)>,
 }
 
 /// Loads the arms from UModel exports under `roots` and the hands tree and AnimSet tags from `defs` (the store the
@@ -92,6 +94,7 @@ pub fn load(
         normals,
         camera_bone,
         state: None,
+        pending: Vec::new(),
     };
     // Check the tree evaluates at once, so a broken set-up fails at load and not on the first frame.
     arms.advance(0.0)?;
@@ -110,7 +113,7 @@ pub fn from_parts(
     let camera_bone = mesh.bone_index(CAMERA_BONE).ok_or("the arms mesh has no Camera bone")?;
     let tree = load_tree(defs, space, HANDS_TREE).map_err(|e| e.to_string())?;
     let normals = bind_normals(&mesh);
-    let mut arms = Arms { mesh, skeleton, tree, clips, normals, camera_bone, state: None };
+    let mut arms = Arms { mesh, skeleton, tree, clips, normals, camera_bone, state: None, pending: Vec::new() };
     arms.advance(0.0)?;
     Ok(arms)
 }
@@ -133,7 +136,7 @@ impl Arms {
         steps: u32,
         step: f64,
         inputs: Inputs,
-        additive: Option<(&str, f64)>,
+        additive: Option<(&str, f64, f64)>,
     ) -> Result<Pose, String> {
         let mut d = match self.state.take() {
             Some(s) => Driver::resume(&self.tree, &self.clips, &self.skeleton, inputs, s),
@@ -141,11 +144,17 @@ impl Arms {
         }
         .map_err(|e| e.to_string())?;
         d.unsupported = Unsupported::PassFirstChild;
+        // BL2_MMO fork: start the special moves asked for (a missing node or clip is logged, not fatal).
+        for (node, play) in std::mem::take(&mut self.pending) {
+            if let Err(e) = d.play(&node, play) {
+                eprintln!("ow-host: arms special move on {node} not started: {e}");
+            }
+        }
         for _ in 0..steps {
             d.tick(step).map_err(|e| e.to_string())?;
         }
         let locals = match additive {
-            Some((clip, t)) => d.locals_with_additive(clip, t),
+            Some((clip, t, w)) => d.locals_with_additive(clip, t, w),
             None => d.locals(),
         }
         .map_err(|e| e.to_string())?;

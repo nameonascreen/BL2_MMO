@@ -537,12 +537,11 @@ fn rotated_base_and_delta() -> ClipLibrary {
     ])
 }
 
-/// What the additive rule gives on that base: for B1 (a child) the delta after the base, Z90 * X90 =
-/// (0.5, 0.5, 0.5, 0.5), and (5, 0, 0) + (1, 2, 3); for the root the delta before the base, X90 * Z90 =
-/// (0.5, -0.5, 0.5, 0.5). A replace rule would give X90 and (1, 2, 3); a blend rule something between.
+/// What the additive rule gives on that base: for every bone the delta applied after the base in the parent's frame
+/// (BL2_MMO fork, 2026-12-08), X90 * Z90 = (0.5, -0.5, 0.5, 0.5), and for B1 (5, 0, 0) + (1, 2, 3). A replace rule would give X90 and (1, 2, 3); a blend rule something between.
 fn assert_rotated_additive(out: &[Local]) {
     assert!(
-        same_rotation(out[1].rotation, [0.5, 0.5, 0.5, 0.5], 1e-6),
+        same_rotation(out[1].rotation, [0.5, -0.5, 0.5, 0.5], 1e-6),
         "{:?}",
         out[1].rotation
     );

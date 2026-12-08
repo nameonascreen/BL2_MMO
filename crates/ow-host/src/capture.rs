@@ -1009,9 +1009,13 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
         let hands = std::env::var("OW_CAPTURE_HANDS").ok().and_then(|spec| {
             spec.split(';').find_map(|item| {
                 let f: Vec<&str> = item.split(':').map(str::trim).collect();
-                (f.len() == 5 && f[0] == view.name).then(|| {
+                // Optional sixth and seventh fields: the posture (0 standing, 1 crouched, 2 sprinting) and `R` to
+                // start a reload at the pose clock's start.
+                ((5..=7).contains(&f.len()) && f[0] == view.name).then(|| {
                     let n = |i: usize| f[i].parse::<f64>().ok().filter(|v| v.is_finite()).unwrap_or(0.0);
-                    (n(1) as f32, n(2).to_radians() as f32, n(3), n(4).max(0.0))
+                    let posture = f.get(5).and_then(|p| p.parse::<usize>().ok()).unwrap_or(0);
+                    let reload = f.get(6).is_some_and(|r| r.eq_ignore_ascii_case("r"));
+                    (n(1) as f32, n(2).to_radians() as f32, n(3), n(4).max(0.0), posture, reload)
                 })
             })
         });
@@ -1022,6 +1026,10 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
             if let Some(h) = hands {
                 if h.2 >= 0.0 {
                     vm.force_shot_at(std::time::Duration::from_secs_f64(h.2));
+                }
+                vm.posture = h.4;
+                if h.5 {
+                    println!("capture view {}: reload move {:?}", view.name, vm.reload());
                 }
                 println!(
                     "capture view {}: hands forced (BL2_MMO fork stand-in): speed {} uu/s, direction {:.0} deg, shot {}, pose clock from {} s",

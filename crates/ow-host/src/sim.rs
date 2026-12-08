@@ -51,6 +51,9 @@ pub struct PlayInput {
     /// Turn since the last step, rotator units: yaw right positive, pitch up positive.
     pub yaw: i32,
     pub pitch: i32,
+    /// BL2_MMO fork: crouch held, and reloads asked for so far (a count, so a press shorter than a frame counts).
+    pub crouch: bool,
+    pub reloads: u64,
 }
 
 /// Where the view is: an eye position in uu (Z-up) and a rotation, for the renderer to build its matrices from
@@ -87,6 +90,19 @@ pub struct Snapshot {
     /// The loaded world's placed pawns as its last tick left them, when the play mode runs on a world (lane
     /// H-WORLD); the drawer places their meshes from these and never writes back.
     pub pawns: Option<Vec<crate::world::PawnActor>>,
+    /// BL2_MMO fork: what the first-person arms react to besides shots (reloads asked for, crouch, sprint, air).
+    pub arms: ArmsCues,
+}
+
+/// BL2_MMO fork: the play mode's cues for the first-person arms' animation tree.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ArmsCues {
+    /// Reloads asked for so far (R presses); the drawer starts one reload move per new count.
+    pub reloads: u64,
+    pub crouched: bool,
+    pub sprinting: bool,
+    pub airborne: bool,
 }
 
 /// The last shot, as the overlay draws it: where it hit and how long ago.
@@ -159,6 +175,7 @@ impl Simulation for StubWorld {
             finished: false,
             shot: None,
             pawns: None,
+            arms: ArmsCues::default(),
         })
     }
 }

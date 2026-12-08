@@ -254,6 +254,10 @@ impl InputCollector {
             }
             KeyCode::KeyQ => self.held.down = down,
             KeyCode::ShiftLeft | KeyCode::ShiftRight => self.held.fast = down,
+            // BL2_MMO fork: crouch (held) and reload, for the first-person arms (`crate::sim::ArmsCues`); crouch
+            // does not change the movement yet.
+            KeyCode::KeyC | KeyCode::ControlLeft => self.held.crouch = down,
+            KeyCode::KeyR if press => self.held.reloads += 1,
             KeyCode::Space if press => self.jump = true,
             _ => {}
         }
@@ -280,7 +284,8 @@ impl InputCollector {
 
     /// The window lost focus: every key counts as released, a pending jump is dropped, the cursor is let go.
     pub fn focus_lost(&mut self) {
-        self.held = PlayInput::default();
+        // BL2_MMO fork: the reload count is a running total; a focus loss keeps it.
+        self.held = PlayInput { reloads: self.held.reloads, ..PlayInput::default() };
         self.jump = false;
         self.want_grab = false;
     }
@@ -733,6 +738,12 @@ impl Simulation for PlayWorld {
                 damage_known,
             }),
             pawns: self.stats.borrow().world.as_ref().map(|w| w.last.pawns.clone()),
+            arms: crate::sim::ArmsCues {
+                reloads: self.held.reloads,
+                crouched: self.held.crouch,
+                sprinting: self.held.fast && self.held.forward && !self.held.crouch,
+                airborne: self.fly.is_none() && matches!(self.mover.physics, ow_assets::movement::mover::Physics::Falling),
+            },
         })
     }
 }
@@ -1322,6 +1333,7 @@ impl Drawer for PlayDrawer {
         if let Some(vm) = &mut self.view_model {
             vm.snapshot(snapshot.view, snapshot.sim_time); // Lane V2-VIEWMODEL hook
             vm.shot(snapshot.shot); // BL2_MMO fork: the recoil's start
+            vm.cues(snapshot.arms); // BL2_MMO fork: reload, crouch, sprint and air for the arms
         }
         if let Some(pawns) = &mut self.pawns {
             pawns.snapshot(snapshot.sim_time);
