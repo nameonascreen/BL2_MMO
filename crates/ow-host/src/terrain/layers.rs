@@ -35,6 +35,8 @@
 //! or 256 there; [`weight_sums`] counts them per terrain). The game's normalisation, slope and height filters, noise,
 //! and how it combines more than one material per layer are **UNVERIFIED**. The lighting is the scene shader's,
 //! copied (keep in step with `render.rs` `fs_main`).
+//! Lane V2-TERRAINHOLES: each layer's normal map, blended by the same weights, perturbs that lighting's normal
+//! (`crate::terrain::holes`, "Layer normal maps").
 //!
 //! **Textures in arrays.** The layers' diffuse textures go into one sRGB 2D array at the largest decoded size (at most
 //! [`MAX_ARRAY_SIZE`]); a smaller one is resampled bilinearly (wrapping), and the mips are 2 x 2 box averages of the
@@ -360,6 +362,10 @@ struct TerrainOut {
     @location(8) s1: vec3<f32>,
     // Lane V3-FOG hook: the world position, for the fog (crate::fog).
     @location(9) world: vec3<f32>,
+    // Lane V2-TERRAINHOLES hook: the model's linear part, for the layers' tangents (crate::terrain::holes).
+    @location(10) @interpolate(flat) m0: vec3<f32>,
+    @location(11) @interpolate(flat) m1: vec3<f32>,
+    @location(12) @interpolate(flat) m2: vec3<f32>,
 };
 
 // `vs_main`'s work (render.rs), copied as an entry point cannot call another: keep in step. Plus the local position.
@@ -373,6 +379,9 @@ fn vs_terrain(v: VertexIn) -> TerrainOut {
     let normal_matrix = mat3x3<f32>(v.n0.xyz, v.n1.xyz, v.n2.xyz);
     out.normal = normal_matrix * v.normal;
     out.local = v.position;
+    out.m0 = v.m0.xyz; // Lane V2-TERRAINHOLES hook
+    out.m1 = v.m1.xyz;
+    out.m2 = v.m2.xyz;
     // Lane V1-NORMAL hook: the light-map UVs are the second half of the vertex's UV attribute.
     out.light_uv = v.uvs.zw;
     out.l0 = v.l0;
@@ -401,6 +410,19 @@ fn fs_terrain(in: TerrainOut, @builtin(front_facing) front: bool) -> @location(0
     var sum = vec3<f32>(0.0, 0.0, 0.0);
     var total = 0.0;
     var first = vec3<f32>(0.0, 0.0, 0.0);
+    // Lane V2-TERRAINHOLES hook: each layer's normal (its normal map's, else the surface's), blended by the weights.
+    var geo = in.normal;
+    if (!front) {
+        geo = -geo;
+    }
+    let geo_len = length(geo);
+    var geo_unit = vec3<f32>(0.0, 0.0, 1.0);
+    if (geo_len > 0.0) {
+        geo_unit = geo / geo_len;
+    }
+    let model3 = mat3x3<f32>(in.m0, in.m1, in.m2);
+    var nsum = vec3<f32>(0.0, 0.0, 0.0);
+    var nfirst = geo_unit;
     for (var i = 0u; i < 16u; i = i + 1u) {
         if (i >= count) {
             break;
@@ -409,9 +431,14 @@ fn fs_terrain(in: TerrainOut, @builtin(front_facing) front: bool) -> @location(0
         let w = textureSample(terrain_weights, weight_sampler, wuv, i).r;
         let uv = vec2<f32>(dot(p, layer.u), dot(p, layer.v));
         let texel = textureSample(terrain_colour, terrain_sampler, uv, i).rgb * layer.colour.rgb;
+        let ninfo = terrain_normal_info[i];
+        let ntexel = textureSample(terrain_normals, terrain_sampler, uv, i32(ninfo.y));
+        let ln = terrain_layer_normal(geo_unit, model3, layer.u, layer.v, ntexel, ninfo.x);
         if (i == 0u) {
             first = texel;
+            nfirst = ln;
         }
+        nsum = nsum + ln * w;
         sum = sum + texel * w;
         total = total + w;
     }
@@ -429,6 +456,11 @@ fn fs_terrain(in: TerrainOut, @builtin(front_facing) front: bool) -> @location(0
     var sun = vec3<f32>(0.0, 0.0, 0.0);
     if (len > 0.0) {
         unit = n / len;
+        // Lane V2-TERRAINHOLES hook: the blended layer normal replaces the surface's (fs_main's perturbed normal).
+        unit = nfirst;
+        if (total > 0.0 && length(nsum) > 1e-6) {
+            unit = normalize(nsum);
+        }
         sun = globals.sun.rgb * max(dot(unit, normalize(globals.sun_dir.xyz)), 0.0);
     }
     var indirect = mix(globals.sky_lower.rgb, globals.sky_upper.rgb, unit.z * 0.5 + 0.5);
@@ -519,6 +551,8 @@ pub struct TerrainLayersGpu {
     pub upload: LayerUpload,
     /// Lane V2-TERRAINLIGHT hook: what the light tables drew (crate::terrain::light).
     pub light: crate::terrain::light::LightUpload,
+    /// Lane V2-TERRAINHOLES hook: what the layer normals uploaded (crate::terrain::holes).
+    pub normals: crate::terrain::holes::NormalUpload,
 }
 
 /// The scene renderer's parts the terrain pass shares.
@@ -551,6 +585,7 @@ impl TerrainLayersGpu {
             groups: DetMap::new(),
             upload: LayerUpload::default(),
             light: Default::default(),
+            normals: Default::default(), // Lane V2-TERRAINHOLES hook
         };
         if plan.terrain_layers.blends.is_empty() {
             return out;
@@ -591,6 +626,16 @@ impl TerrainLayersGpu {
                         min_binding_size: None,
                     },
                 ),
+                // Lane V2-TERRAINHOLES hook: the layer normal array and its per-layer info (crate::terrain::holes).
+                entry(6, array),
+                entry(
+                    7,
+                    wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                ),
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -607,7 +652,9 @@ impl TerrainLayersGpu {
             label: Some("terrain layers"),
             // Lane V2-TERRAINLIGHT hook: the light table's WGSL before the pass's.
             source: wgpu::ShaderSource::Wgsl(
-                format!("{}{}{TERRAIN_SHADER}", shared.scene_source, crate::terrain::light::SHADER).into(),
+                // Lane V2-TERRAINHOLES hook: the layer normals' WGSL too.
+                format!("{}{}{}{TERRAIN_SHADER}", shared.scene_source, crate::terrain::light::SHADER, crate::terrain::holes::SHADER)
+                    .into(),
             ),
         });
         for two_sided in [false, true] {
@@ -827,6 +874,10 @@ impl TerrainLayersGpu {
                 contents: &crate::terrain::light::table_bytes(light_plan, light_ok, shadow_ok, &mut out.light),
                 usage: wgpu::BufferUsages::UNIFORM,
             });
+            // Lane V2-TERRAINHOLES hook: the layers' normal maps (crate::terrain::holes).
+            let normals = crate::terrain::holes::layer_normals(plan, blend, max_dimension, textures, &mut out.normals);
+            let (normal_view, normal_info) = crate::terrain::holes::upload_normals(device, queue, &normals);
+            drop(normals);
             let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("terrain layers"),
                 layout: &layout,
@@ -837,6 +888,8 @@ impl TerrainLayersGpu {
                     wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&weight_sampler) },
                     wgpu::BindGroupEntry { binding: 4, resource: uniform.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 5, resource: light_table.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(&normal_view) },
+                    wgpu::BindGroupEntry { binding: 7, resource: normal_info.as_entire_binding() },
                 ],
             });
             out.groups.insert(blend.mesh, group);

@@ -111,6 +111,11 @@ fn main() -> ExitCode {
             Ok(()) => ow_host::decals::run(&d),
             Err(code) => code,
         },
+        // Lane V2-TERRAINHOLES hook: the terrain census.
+        Command::TerrainCensus(d) => match check(&d.game) {
+            Ok(()) => ow_host::terrain::holes::run(&d),
+            Err(code) => code,
+        },
         // Lane V2-WATER hook: the water census.
         Command::WaterCensus(d) => match check(&d.game) {
             Ok(()) => ow_host::water::run(&d),

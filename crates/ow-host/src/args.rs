@@ -54,6 +54,7 @@ pub const USAGE: &str = "usage: ow-host --game <Borderlands 2 install folder> [-
                          ow-host --game <Borderlands 2 install folder> --particles MAP [MAP]... [--system NAME]...\n       \
                          ow-host --game <Borderlands 2 install folder> --decal-census MAP [MAP]...\n       \
                          ow-host --game <Borderlands 2 install folder> --water-census MAP [MAP]...\n       \
+                         ow-host --game <Borderlands 2 install folder> --terrain-census MAP [MAP]...\n       \
                          ow-host --headless-probe";
 
 /// One `--pawn NAME DIR X Y Z YAW` (lane H-PAWNS): a pawn kind (`anim::pawns::KINDS`), the UModel export folder of
@@ -126,6 +127,8 @@ pub enum Command {
     DecalCensus(crate::decals::CensusArgs),
     /// BL2_MMO fork, lane V2-WATER: the water census of each map (`crate::water`).
     WaterCensus(crate::water::CensusArgs),
+    /// BL2_MMO fork, lane V2-TERRAINHOLES: the terrain holes, strips, seams and layer maps census (`crate::terrain::holes`).
+    TerrainCensus(crate::terrain::holes::CensusArgs),
 }
 
 /// `WxH` with both parts positive whole numbers.
@@ -148,6 +151,10 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
     // Hook (lane V4-PSYSREAD): `--particles` has its own flags, parsed in `crate::particle_census`.
     if args.iter().any(|a| a == "--particles") {
         return crate::particle_census::parse_args(args).map(Command::Particles);
+    }
+    // Hook (lane V2-TERRAINHOLES): `--terrain-census` has its own flags, parsed in `crate::terrain::holes`.
+    if args.iter().any(|a| a == "--terrain-census") {
+        return crate::terrain::holes::parse_args(args).map(Command::TerrainCensus);
     }
     // Hook (lane V2-WATER): `--water-census` has its own flags, parsed in `crate::water`.
     if args.iter().any(|a| a == "--water-census") {
