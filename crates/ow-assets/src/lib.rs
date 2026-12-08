@@ -23,3 +23,4 @@ pub mod skeletal_lods;
 pub mod texture;
 pub mod terrain;
 pub mod tfc;
+pub mod wwise; // lane R2-UPSTREAM: upstream A1 (Wwise .pck/.bnk reader)

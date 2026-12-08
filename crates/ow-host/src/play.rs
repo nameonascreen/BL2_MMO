@@ -67,6 +67,10 @@ pub const MAX_STEPS_PER_FRAME: u32 = 8;
 pub const STEP_BUDGET: Duration = Duration::from_millis(33);
 /// Rotator units per pixel of mouse motion (a host choice, as `crate::camera`'s: about 0.11 degrees).
 pub const TURN_PER_PIXEL: f64 = 20.0;
+/// Lane R2-UPSTREAM (upstream 82a2c6ab): rotator units per second for held arrow-key look (about 110 degrees a
+/// second; a host fallback, UNVERIFIED in game), and the longest frame it is scaled by, so a stall cannot spin the view.
+pub const KEY_TURN_PER_SECOND: f64 = 20_000.0;
+const MAX_KEY_TURN_DT_SECS: f64 = 0.1;
 /// The most turn one frame's mouse motion may add, rotator units (four turns): a wild motion is clamped, not
 /// wrapped through the int conversion.
 pub const MAX_TURN_PER_FRAME: f64 = 4.0 * 65536.0;
@@ -125,6 +129,10 @@ pub struct InputCollector {
     want_grab: bool,
     /// Whether mouse motion turns the view: set by the host from the grab it got.
     look: bool,
+    /// Lane R2-UPSTREAM (upstream 82a2c6ab): drag-look while the right button is held with the cursor let go, and the
+    /// held arrow keys (look backup).
+    drag_look: bool,
+    arrows: [bool; 4],
     /// The trigger was pressed since the last message (a click shorter than a frame still counts).
     fire_press: bool,
     /// The window's inner size and the cursor's position in it, physical pixels (BL2_MMO fork: the UI movies' mouse).
@@ -183,10 +191,34 @@ impl InputCollector {
     /// held button does not keep firing behind the menu-less cursor (review r1 of PR #366).
     pub fn set_look(&mut self, look: bool) {
         self.look = look;
-        if !look {
-            self.turn = [0.0; 2];
+        if look {
+            self.drag_look = false; // Lane R2-UPSTREAM
+        } else {
+            if !self.drag_look {
+                self.turn = [0.0; 2];
+            }
             self.held.fire = false;
             self.fire_press = false;
+        }
+    }
+
+    /// Lane R2-UPSTREAM (upstream 82a2c6ab): whether right-button drag-look is on (the cursor let go).
+    pub fn is_drag_looking(&self) -> bool {
+        self.drag_look
+    }
+
+    /// Lane R2-UPSTREAM (upstream 82a2c6ab): the right button. With the cursor let go, holding it turns the view by
+    /// the mouse without a grab (for remote desktops that refuse one); a release ends it.
+    pub fn right_button(&mut self, down: bool) {
+        if !down {
+            if self.drag_look {
+                self.drag_look = false;
+                if !self.look {
+                    self.turn = [0.0; 2];
+                }
+            }
+        } else if self.interactive && !self.look && !crate::world::movies::visible() {
+            self.drag_look = true;
         }
     }
 
@@ -215,6 +247,9 @@ impl InputCollector {
             }
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
                 self.left_button(*state == ElementState::Pressed);
+            }
+            WindowEvent::MouseInput { state, button: MouseButton::Right, .. } => {
+                self.right_button(*state == ElementState::Pressed); // Lane R2-UPSTREAM
             }
             WindowEvent::Focused(false) => self.focus_lost(),
             _ => {}
@@ -255,6 +290,17 @@ impl InputCollector {
             KeyCode::KeyQ => self.held.down = down,
             KeyCode::ShiftLeft | KeyCode::ShiftRight => self.held.fast = down,
             KeyCode::Space if press => self.jump = true,
+            // Lane R2-UPSTREAM (upstream 82a2c6ab): the arrow keys look (left, right, up, down); a release always
+            // counts, a press only while no UI movie has the keys.
+            KeyCode::ArrowLeft | KeyCode::ArrowRight | KeyCode::ArrowUp | KeyCode::ArrowDown => {
+                let i = match code {
+                    KeyCode::ArrowLeft => 0,
+                    KeyCode::ArrowRight => 1,
+                    KeyCode::ArrowUp => 2,
+                    _ => 3,
+                };
+                self.arrows[i] = down && !crate::world::movies::visible();
+            }
             _ => {}
         }
     }
@@ -283,12 +329,16 @@ impl InputCollector {
         self.held = PlayInput::default();
         self.jump = false;
         self.want_grab = false;
+        // Lane R2-UPSTREAM
+        self.arrows = [false; 4];
+        self.drag_look = false;
+        self.turn = [0.0; 2];
     }
 
     /// Raw mouse motion, pixels (right and down positive); counted only while the host says the view turns.
     pub fn mouse_motion(&mut self, dx: f64, dy: f64) {
-        if !self.look || !dx.is_finite() || !dy.is_finite() {
-            return;
+        if (!self.look && !self.drag_look) || !dx.is_finite() || !dy.is_finite() {
+            return; // Lane R2-UPSTREAM: right-button drag-look counts too
         }
         let clamp = |v: f64| v.clamp(-MAX_TURN_PER_FRAME, MAX_TURN_PER_FRAME);
         let (scale, invert) = crate::settings::mouse(); // Lane V7-OPTIONS: sensitivity and invert
@@ -300,6 +350,20 @@ impl InputCollector {
     /// This frame's message: the held keys, the presses since the last one, and the whole rotator units turned (the
     /// fraction stays for the next frame).
     pub fn take(&mut self) -> PlayInput {
+        self.take_with_dt(Duration::from_secs_f64(step_seconds()))
+    }
+
+    /// Lane R2-UPSTREAM (upstream 82a2c6ab): like [`Self::take`], with held arrow-key look scaled by the frame's
+    /// length `dt` (at most 0.1 s). [`Self::take`] uses one step.
+    pub fn take_with_dt(&mut self, dt: Duration) -> PlayInput {
+        if self.interactive && self.look {
+            let secs = dt.as_secs_f64().clamp(0.0, MAX_KEY_TURN_DT_SECS);
+            let yaw_axis = i32::from(self.arrows[1]) - i32::from(self.arrows[0]);
+            let pitch_axis = i32::from(self.arrows[2]) - i32::from(self.arrows[3]);
+            let clamp = |v: f64| v.clamp(-MAX_TURN_PER_FRAME, MAX_TURN_PER_FRAME);
+            self.turn[0] = clamp(self.turn[0] + f64::from(yaw_axis) * KEY_TURN_PER_SECOND * secs);
+            self.turn[1] = clamp(self.turn[1] + f64::from(pitch_axis) * KEY_TURN_PER_SECOND * secs);
+        }
         let whole = |v: f64| trunc_i32_f64(v.trunc());
         let (yaw, pitch) = (whole(self.turn[0]), whole(self.turn[1]));
         self.turn[0] -= f64::from(yaw);
@@ -348,6 +412,10 @@ pub struct PlayStats {
     pub world: Option<WorldStats>,
     /// The fork: where the mover was moved to when the game's player pawn first appeared.
     pub player_moved_to: Option<V3>,
+    /// Lane R2-UPSTREAM: the mover collision toggle's summary line, when it runs (`crate::doors`).
+    pub doors: Option<String>,
+    /// Lane R2-UPSTREAM: the hidden levels' collision summary line (`crate::doors::LevelCollision`).
+    pub level_collision: Option<String>,
 }
 
 /// What the loaded world did over a play run (lane H-WORLD).
@@ -415,6 +483,11 @@ pub struct PlayWorld {
     loaded: Option<Box<dyn WorldTick>>,
     /// The fork: whether the mover has been moved to the game's player pawn (then it drives it).
     player_synced: bool,
+    /// Lane R2-UPSTREAM: the movers' collision toggle (`crate::doors`) and this frame's door cues.
+    doors: Option<crate::doors::MoverCollision>,
+    door_cues: Vec<crate::doors::DoorAudioCue>,
+    /// Lane R2-UPSTREAM: the collision of levels hidden at start, following streaming (`crate::doors::LevelCollision`).
+    level_collision: Option<crate::doors::LevelCollision>,
 }
 
 impl PlayWorld {
@@ -444,6 +517,9 @@ impl PlayWorld {
             echo: false,
             loaded: None,
             player_synced: false,
+            doors: None,
+            door_cues: Vec::new(),
+            level_collision: None,
         }
     }
 
@@ -453,6 +529,21 @@ impl PlayWorld {
         self.loaded = Some(world);
         let last = WorldFrame { pawns, ..WorldFrame::default() };
         self.stats.borrow_mut().world = Some(WorldStats { last, ..WorldStats::default() });
+        self
+    }
+
+    /// Lane R2-UPSTREAM: switches the movers' collision as the world moves them (`crate::doors`).
+    pub fn with_doors(mut self, doors: crate::doors::MoverCollision) -> PlayWorld {
+        self.stats.borrow_mut().doors = Some(doors.summary());
+        self.doors = Some(doors);
+        self
+    }
+
+    /// Lane R2-UPSTREAM: the hidden levels' collision, already switched off in this run's world by
+    /// [`crate::doors::LevelCollision::new`], follows streaming from here.
+    pub fn with_level_collision(mut self, levels: crate::doors::LevelCollision) -> PlayWorld {
+        self.stats.borrow_mut().level_collision = Some(levels.summary());
+        self.level_collision = Some(levels);
         self
     }
 
@@ -661,6 +752,22 @@ impl Simulation for PlayWorld {
                     self.player_synced = true;
                     self.stats.borrow_mut().player_moved_to = Some(p.location);
                 }
+                // Lane R2-UPSTREAM: the hidden levels' collision follows the streaming decision.
+                if let Some(levels) = self.level_collision.as_mut() {
+                    let before = levels.stats();
+                    levels.update(&mut self.world, dt, self.mover.eye(), &frame.level_requests);
+                    if levels.stats() != before {
+                        self.stats.borrow_mut().level_collision = Some(levels.summary());
+                    }
+                }
+                // Lane R2-UPSTREAM: the movers' collision follows the world's read-back.
+                if let Some(doors) = self.doors.as_mut() {
+                    let cues = doors.hear(&mut self.world, &frame.movers);
+                    if !cues.is_empty() {
+                        self.door_cues.extend(cues);
+                        self.stats.borrow_mut().doors = Some(doors.summary());
+                    }
+                }
                 if let Some(w) = self.stats.borrow_mut().world.as_mut() {
                     w.record(step, frame);
                 }
@@ -733,6 +840,7 @@ impl Simulation for PlayWorld {
                 damage_known,
             }),
             pawns: self.stats.borrow().world.as_ref().map(|w| w.last.pawns.clone()),
+            door_audio_cues: std::mem::take(&mut self.door_cues), // Lane R2-UPSTREAM
         })
     }
 }
@@ -862,6 +970,12 @@ pub fn stats_text(s: &PlayStats) -> String {
     if let Some(at) = s.player_moved_to {
         let _ = writeln!(out, "play: the mover was moved to the game's player pawn at {}", p3(at));
     }
+    if let Some(d) = &s.doors {
+        let _ = writeln!(out, "play {d}"); // Lane R2-UPSTREAM
+    }
+    if let Some(l) = &s.level_collision {
+        let _ = writeln!(out, "play {l}"); // Lane R2-UPSTREAM
+    }
     if let Some(w) = &s.world {
         out.push_str(&world_text(w));
     }
@@ -946,6 +1060,8 @@ pub struct PlayDrawReport {
     pub draw: DrawReport,
     pub start_shot: Option<Result<PathBuf, String>>,
     pub end_shot: Option<Result<PathBuf, String>>,
+    /// Lane R2-UPSTREAM: the audio router's counters, when attached (`crate::audio::cues`).
+    pub audio: Option<crate::audio::cues::AudioBridgeStats>,
 }
 
 /// Whether the start screenshot (asked for at presented frame `frame`) is due at presented frame `presented`: at
@@ -1015,9 +1131,20 @@ pub struct PlayDrawer {
     /// Lane V5-SCREENFX hook: the screen overlays (`crate::post::screen`), the run's stats whose world frames carry
     /// the player's vitals, and whether the census was printed.
     screen: Option<(crate::post::screen::ScreenFx, Rc<RefCell<PlayStats>>, bool)>,
+    /// Lane R2-UPSTREAM (upstream A3): the Wwise audio router, the held weapon's audio key, and the previous
+    /// snapshot's simulated time (the router's frame delta).
+    audio: Option<(crate::audio::cues::PlayAudioBridge, Option<crate::audio::cues::WeaponAudioHud>, Option<Duration>)>,
 }
 
 impl PlayDrawer {
+    /// Lane R2-UPSTREAM (upstream A3): routes each snapshot's shot, movement and door cues to `audio`; `weapon` keys
+    /// the per-weapon events (else the pistol's).
+    pub fn with_audio(mut self, audio: crate::audio::cues::PlayAudioBridge, weapon: Option<crate::audio::cues::WeaponAudioHud>) -> PlayDrawer {
+        self.report.borrow_mut().audio = Some(audio.stats());
+        self.audio = Some((audio, weapon, None));
+        self
+    }
+
     /// Lane V5-SCREENFX hook: draws the screen overlays from the player's vitals in `stats`' world frames.
     pub fn with_screen(mut self, fx: Option<crate::post::screen::ScreenFx>, stats: Rc<RefCell<PlayStats>>) -> PlayDrawer {
         self.screen = fx.map(|fx| (fx, stats, false));
@@ -1104,6 +1231,7 @@ impl PlayDrawer {
             movers: None,
             mover_source: None,
             movers_reported: false,
+            audio: None, // Lane R2-UPSTREAM
             emitter_flags: Vec::new(),
             streamer: None,
             levels: Default::default(),
@@ -1331,6 +1459,21 @@ impl Drawer for PlayDrawer {
         }
         self.finished = snapshot.finished;
         self.shot = snapshot.shot;
+        // Lane R2-UPSTREAM (upstream A3): the audio router, with the simulated time since the last snapshot (0 on the
+        // first, at most 0.25 s, upstream's clamp).
+        if let Some((bridge, weapon, last)) = &mut self.audio {
+            let dt = match last.replace(snapshot.sim_time) {
+                Some(prev) => {
+                    let raw = snapshot.sim_time.saturating_sub(prev).as_secs_f32();
+                    if raw.is_finite() && raw > 0.0 { raw.min(0.25) } else { 0.0 }
+                }
+                None => 0.0,
+            };
+            let mut frame = crate::audio::cues::AudioFrame::from_snapshot(snapshot, weapon.as_ref());
+            frame.door_audio_cues.clone_from(&snapshot.door_audio_cues);
+            bridge.sync_snapshot(&frame, dt);
+            self.report.borrow_mut().audio = Some(bridge.stats());
+        }
         // Lane V2-MOVERS hook: the world's latest mover poses, applied when the next frame is encoded.
         if let (Some(animator), Some(stats)) = (&mut self.movers, &self.mover_source)
             && let Some(w) = stats.borrow().world.as_ref()

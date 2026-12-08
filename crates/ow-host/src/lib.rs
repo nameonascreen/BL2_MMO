@@ -10,6 +10,8 @@
 
 pub mod app;
 pub mod args;
+pub mod audio; // lane R2-UPSTREAM: upstream A1/A2/F3 (Wwise reader, engine, cue router)
+pub mod doors; // lane R2-UPSTREAM: door collision through the movers (upstream I1, in part)
 pub mod executor;
 pub mod gpu;
 pub mod sim;

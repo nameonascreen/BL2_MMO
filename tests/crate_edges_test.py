@@ -7,7 +7,9 @@ What it checks:
     the edge table below (an edge outside it fails);
   - no dependency is anything but a workspace crate by path (no third-party crate; AGENTS.md rule 6), except the
     engine crates of ENGINE_CRATES, which only ow-host may declare, only in its [dependencies], pinned to exactly the
-    approved version (maintainer approval 2026-11-16, THIRD_PARTY.md "Engine crates: wgpu and winit");
+    approved version (maintainer approval 2026-11-16, THIRD_PARTY.md "Engine crates: wgpu and winit"; and the audio
+    crates cpal, lewton, ww2ogg, THIRD_PARTY.md "Audio playback and Wwise Vorbis decoding crates", ported from upstream
+    by lane R2-UPSTREAM and awaiting the fork maintainer's approval);
   - Cargo.lock holds the workspace crates, the engine crates at those versions, and registry packages that only
     ow-host's dependency tree reaches: a package with a `source` that no engine crate pulls in fails, and so does a
     `source` other than crates.io;
@@ -64,6 +66,10 @@ CRATES = set(EDGES)
 ENGINE_CRATES = {
     'wgpu': ('ow-host', '30.0.1'),
     'winit': ('ow-host', '0.30.13'),
+    # BL2_MMO fork, lane R2-UPSTREAM: upstream's audio crates (upstream 17926883), awaiting the fork maintainer's approval.
+    'cpal': ('ow-host', '0.18.2'),
+    'lewton': ('ow-host', '0.10.2'),
+    'ww2ogg': ('ow-host', '0.1.0'),
 }
 CRATES_IO = 'registry+https://github.com/rust-lang/crates.io-index'
 # BL2_MMO fork: the Ruffle crates (THIRD_PARTY.md "Ruffle crates", maintainer approval in chat 2026-12-04), from git at

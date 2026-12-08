@@ -60,6 +60,17 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**R2-UPSTREAM (2026-12-08, BL2_MMO fork Linux runner, llvmpipe, on visual/r2-upstream from kismet-runtime 46f49c36):**
+AI-assisted (Claude Code). `cargo test --workspace --release --no-fail-fast`: 5,324 passed / 4 failed / 82 ignored (the
+4 known Linux numeric-oracle failures); the ported audio, Wwise, cursor-fallback, input, collision-toggle and doors
+tests pass. `tests/crate_edges_test.py`: 18 of 19, `test_banned_patterns_in_the_tree` failing on 203 float-function
+hits, none in a file this lane touched (the base fails it too). `ow-host --audio-census Sanctuary_P`: 156 of 157
+catalog event names found as `AkEvent` exports of the 6 packages read, 28 of 28 cues with a candidate; the Wwise
+archives are absent from this install copy, so no event resolved or decoded. Headless `--play --no-world`
+Sanctuary_P: 1 level hidden at start lost 16 placements' collision; path digest `4121241900f6b3d2` before and after.
+`--capture start_street` byte-identical to before. Headless `--play` Sanctuary_P with the world: 0 "world bring-up
+failure" lines (then killed for memory, exit 137, the known limit here). Decision `2026-12-08-14`.
+
 **V5-AA (2026-12-08, BL2_MMO fork Linux runner, llvmpipe, on visual/v5-aa from kismet-runtime bfca07b8):**
 AI-assisted (Claude Code). `cargo test --workspace --release --no-fail-fast`: 5,230 passed / 5 failed / 78 ignored: the
 4 known Linux numeric-oracle failures and `ow-cli` `off_url_and_config_have_no_readers_in_source`, which flagged an

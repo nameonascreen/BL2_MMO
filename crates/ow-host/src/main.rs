@@ -151,6 +151,11 @@ fn main() -> ExitCode {
             Ok(()) => ow_host::nav::audit::run(&a),
             Err(code) => code,
         },
+        // Lane R2-UPSTREAM: the Wwise cue catalog census.
+        Command::AudioCensus(a) => match check(&a.game) {
+            Ok(()) => ow_host::audio::census::run(&a),
+            Err(code) => code,
+        },
         _ => ExitCode::from(2),
     }
 }
@@ -608,7 +613,10 @@ fn play(
         .map(|p| format!("{} ({})", p.path, p.mesh))
         .collect();
     // Lane V2-PAWNS: the scene is mutable, so the pawns' materials are read into it before the library.
-    let sanctuary::Loaded { mut scene, mut defs, mut space, collision, .. } = loaded;
+    let sanctuary::Loaded { mut scene, mut defs, mut space, mut collision, .. } = loaded; // R2-UPSTREAM: mut collision
+    // Lane R2-UPSTREAM: the movers' collision toggle (ow_host::doors), read while the scene's placements are as the
+    // collision was built from them.
+    let doors = on_world.then(|| ow_host::doors::MoverCollision::from_scene(&scene, &collision.world));
     // The map as a world (lane H-WORLD), on its own thread, in Off: the slice gate counts only there.
     let world = if on_world {
         let (cooked, name) = (install.cooked.clone(), map.clone());
@@ -850,6 +858,15 @@ fn play(
         ow_core::fmt::fmt_f(play::step_seconds(), 6),
         play::MAX_STEPS_PER_FRAME
     );
+    // Lane R2-UPSTREAM (upstream F1, in part): the levels hidden at start lose their placements' collision; with a
+    // world, dynamic ones follow streaming in play.
+    let level_collision = ow_host::doors::LevelCollision::new(
+        &scene,
+        &mut collision.world,
+        &visibility.start.hidden_levels,
+        world.is_some().then_some(&plan.movers.levels.streaming),
+    );
+    println!("{}", level_collision.summary());
     // Lane V3-SHADOWS hook: the dynamic shadow settings, the casters and their census (ow_host::lighting::shadows).
     let archetypes: Vec<String> =
         pawns.as_ref().map(|p| p.archetypes().iter().map(|a| a.to_string()).collect()).unwrap_or_default();
@@ -887,6 +904,23 @@ fn play(
     .with_screen(Some(screen), Rc::clone(&stats)) // Lane V5-SCREENFX hook
     .with_view_model(view_model) // Lane V2-VIEWMODEL hook
     .with_timed_shots(window.screenshot.as_deref()); // BL2_MMO fork: OW_PLAY_SHOTS
+    // Lane R2-UPSTREAM (upstream A3): the Wwise audio router; headless (no output device opened) for a scripted run.
+    let audio = if scripted {
+        ow_host::audio::cues::PlayAudioBridge::new_headless(Some(&install.cooked), 48_000, &map)
+    } else {
+        ow_host::audio::cues::PlayAudioBridge::new(&install.cooked, &map)
+    };
+    let audio_stats = audio.stats();
+    let audio_weapon = combat_sources.weapon.as_deref().and_then(ow_host::audio::cues::WeaponAudioHud::from_definition);
+    println!(
+        "audio: {} ({} cues resolved, {} clips prewarmed, ambience {}, weapon routing {})",
+        if scripted { "headless (scripted)" } else if audio_stats.has_output_device { "live output" } else { "silent (no output device)" },
+        audio_stats.resolved_cues,
+        audio_stats.prewarmed_clips,
+        if audio_stats.ambience_active { "on" } else { "off" },
+        audio_weapon.as_ref().map_or("pistol (default)", |w| w.weapon_family.label()),
+    );
+    let drawer = drawer.with_audio(audio, audio_weapon);
     let mut sim = PlayWorld::new(collision.world, mover, script, Rc::clone(&stats)).with_gun(gun, labels, !scripted);
     if let Some((mut link, pawns)) = world {
         // BL2_MMO fork: the window's world ticks pipelined (the world thread ticks while this thread draws; frames
@@ -894,6 +928,11 @@ fn play(
         link.set_pipelined(true);
         sim = sim.with_world(link, pawns);
     }
+    if let Some(doors) = doors {
+        println!("{}", doors.summary()); // Lane R2-UPSTREAM
+        sim = sim.with_doors(doors);
+    }
+    sim = sim.with_level_collision(level_collision); // Lane R2-UPSTREAM
     let options = RunOptions { frames: None, vsync: window.vsync && ow_host::settings::loaded_vsync(), time_limit: None }; // V7-OPTIONS
     let code = match app::run_play(options, sim, Some(Box::new(drawer)), InputCollector::new(!scripted)) {
         Ok(report) => print_run(&report, options),
@@ -940,6 +979,12 @@ fn play(
             }
             _ => {}
         }
+    }
+    if let Some(a) = d.audio {
+        println!(
+            "audio: {} cues resolved, {} clips prewarmed, {} cue triggers queued a voice", // Lane R2-UPSTREAM
+            a.resolved_cues, a.prewarmed_clips, a.total_triggered
+        );
     }
     let s = stats.borrow();
     print!("{}", play::stats_text(&s));
