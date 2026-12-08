@@ -74,7 +74,8 @@ impl TextureCache {
         self.by_path.values().filter(|v| v.is_some()).count()
     }
 
-    /// The decoded index of `path` (decoded once; `None` when it does not decode). Lane V1-CHARMAT hook: crate-visible.
+    /// The decoded index of `path` (decoded once; `None` when it does not decode). Lane V1-CHARMAT and V1-WEAPMAT
+    /// hooks: crate-visible, so the character materials and the gun's paint textures share the view model's cache.
     pub(crate) fn fetch(
         &mut self,
         path: &str,

@@ -121,6 +121,11 @@ fn main() -> ExitCode {
             Ok(()) => ow_host::water::run(&d),
             Err(code) => code,
         },
+        // Hook (lane V1-WEAPMAT): the weapon material census.
+        Command::WeaponMaterialCensus(w) => match check(&w.game) {
+            Ok(()) => ow_host::weapon::material::run(&w),
+            Err(code) => code,
+        },
         // Hook (lane V1-MASTERS): the master material census.
         Command::MastersCensus(m) => match check(&m.game) {
             Ok(()) => ow_host::material::masters::run(&m),

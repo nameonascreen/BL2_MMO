@@ -537,6 +537,13 @@ fn base_vectors(
 /// (`tools/material_static_parameters.py` `decode_tail`, the layout recovered from `Startup.upk`). Refused unless the
 /// bytes are consumed exactly. `names` is the holding package's name table.
 pub fn static_switches(tail: &[u8], names: &[String]) -> Result<Vec<(String, bool)>, String> {
+    static_parameter_set(tail, names).map(|(switches, _)| switches)
+}
+
+/// Lane V1-WEAPMAT hook: the static switches and the static component masks (name, R G B A) of a material
+/// instance's trailing bytes, read as [`static_switches`] reads them (the same layout and exact-consumption check).
+#[allow(clippy::type_complexity)]
+pub fn static_parameter_set(tail: &[u8], names: &[String]) -> Result<(Vec<(String, bool)>, Vec<(String, [bool; 4])>), String> {
     let mut c = Cursor { bytes: tail, at: 0 };
     // The compiled resource: no error strings, no texture dependencies, then counts and references only.
     if c.count(4)? != 0 {
@@ -560,12 +567,13 @@ pub fn static_switches(tail: &[u8], names: &[String]) -> Result<Vec<(String, boo
         c.take(16)?;
         switches.push((name, value));
     }
+    let mut masks = Vec::new();
     for _ in 0..c.count(44)? {
-        c.name(names)?;
-        for _ in 0..5 {
-            c.boolean()?;
-        }
+        let name = c.name(names)?;
+        let rgba = [c.boolean()?, c.boolean()?, c.boolean()?, c.boolean()?];
+        c.boolean()?;
         c.take(16)?;
+        masks.push((name, rgba));
     }
     for _ in 0..c.count(29)? {
         c.name(names)?;
@@ -581,7 +589,7 @@ pub fn static_switches(tail: &[u8], names: &[String]) -> Result<Vec<(String, boo
     if c.at != tail.len() {
         return Err(format!("{} bytes left over", tail.len() - c.at));
     }
-    Ok(switches)
+    Ok((switches, masks))
 }
 
 /// A reader over trailing bytes, as `tools/material_static_parameters.py`'s `Cursor`.
