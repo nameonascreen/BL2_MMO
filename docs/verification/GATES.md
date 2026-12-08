@@ -60,6 +60,15 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**R2-OPTIONS (2026-12-08, BL2_MMO fork Linux runner, llvmpipe, on visual/r2-options from kismet-runtime 46f49c36):**
+AI-assisted (Claude Code). `cargo test --workspace --release --no-fail-fast`: 5,302 passed / 4 failed / 79 ignored (the
+4 known Linux numeric-oracle failures: `ow-core` `num::tests` x3 and `ow-attr` `pow_forms`); the 10 new
+`settings::apply` and `settings::bindings` tests pass. `ow-host --capture` (`rooftops`): with `OW_SETTINGS_DIR` at the
+seeds the PNG is byte-identical to the capture without it (fnv1a64 `586f6197c105d99b`); brightness 0 / 15 and view
+distance Low with foliage Near and texture quality Low with anisotropy Off each drew a different image (numbers in
+`OPTIONS_MENU.md`). Headless `--play` Sanctuary_P with `OW_SETTINGS_DIR`: world bring-up `failures 0`, 0 "world
+bring-up failure" lines (then killed for memory, exit 137, the known limit here). Decision `2026-12-08-14`.
+
 **V5-AA (2026-12-08, BL2_MMO fork Linux runner, llvmpipe, on visual/v5-aa from kismet-runtime bfca07b8):**
 AI-assisted (Claude Code). `cargo test --workspace --release --no-fail-fast`: 5,230 passed / 5 failed / 78 ignored: the
 4 known Linux numeric-oracle failures and `ow-cli` `off_url_and_config_have_no_readers_in_source`, which flagged an

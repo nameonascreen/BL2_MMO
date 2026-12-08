@@ -1019,12 +1019,16 @@ impl CullGpu {
     pub fn update(&mut self, eye: [f32; 3], view_proj: &Mat4, write: &mut dyn FnMut(u64, &[u8])) {
         const ZERO: [u8; 64] = [0; 64];
         let scale = projection_scale(view_proj);
+        // Lane R2-OPTIONS hook: the view distance and foliage distance options' factors on every cull distance
+        // (crate::settings::draw_scales; 1 and 1 unless the settings file was loaded).
+        let options = crate::settings::draw_scales();
         self.culled = 0;
         self.foliage_culled = 0;
         self.lod_picks.clear();
         for g in &mut self.groups {
             let d2: f64 = (0..3).map(|k| (f64::from(g.center[k]) - f64::from(eye[k])).powi(2)).sum();
-            let want = if g.distance_squared.is_some_and(|m| d2 > m) {
+            let factor = f64::from(options.factor(g.foliage)); // Lane R2-OPTIONS hook
+            let want = if g.distance_squared.is_some_and(|m| d2 > m * factor * factor) {
                 None
             } else if let Some(f) = g.forced {
                 Some(f.min(g.offsets.len() - 1))

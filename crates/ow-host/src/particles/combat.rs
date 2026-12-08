@@ -1306,6 +1306,10 @@ impl CombatFx {
                         SpawnOutcome::BadShape => {
                             *self.census.unresolved.entry((what, "the decal's shape was refused".into())).or_default() += 1
                         }
+                        // Lane R2-OPTIONS hook: the bullet decals option is Off.
+                        SpawnOutcome::Off => {
+                            *self.census.unresolved.entry((what, "bullet decals are off in the options".into())).or_default() += 1
+                        }
                     },
                     None => *self.census.unresolved.entry((what, "no decal layer".into())).or_default() += 1,
                 },

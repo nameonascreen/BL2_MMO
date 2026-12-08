@@ -76,6 +76,9 @@ pub struct HudInputs {
     pub weapon_type: Option<String>,
     /// The view's yaw in rotator units (65536 a turn).
     pub view_yaw: Option<i32>,
+    /// Lane R2-OPTIONS hook: the HUD scale options as the movie's (horizontal, vertical) scale
+    /// (`crate::settings::HudScale::movie_scale`); `None` writes nothing.
+    pub scale: Option<(f32, f32)>,
 }
 
 /// The held weapon's ammunition.
@@ -210,6 +213,9 @@ pub const HIDDEN_WITHOUT_INPUT: &[&str] = &["bossModule", "grenades"];
 pub fn plan(i: &HudInputs) -> Vec<Call> {
     let (w, h) = crate::world::movies::STAGE;
     let mut out = vec![Call::goto("_level1", Ext::String(root_label(w, h).into()))];
+    if let Some((sx, sy)) = i.scale {
+        out.extend(scale_calls(sx, sy)); // Lane R2-OPTIONS hook
+    }
     let health = format!("{P1}.health");
     match i.health {
         Some((c, m)) if m > 0.0 => {
@@ -374,7 +380,22 @@ pub fn inputs(vm: &Vm, controller: ObjRef, pawn: Option<ObjRef>, vitals: Option<
         ammo: None,
         weapon_type: None,
         view_yaw,
+        scale: Some(crate::settings::hud_scale().movie_scale()), // Lane R2-OPTIONS hook
     }
+}
+
+/// Lane R2-OPTIONS hook: the root's writes for a movie scale `(sx, sy)`: `_xscale` / `_yscale` in percent and the
+/// position that keeps the stage centre where it is. How the original's native applies the controller's HUD scales
+/// to its 3D movie is not read; scaling the flat movie about the centre is the host's stand-in (UNVERIFIED).
+pub fn scale_calls(sx: f32, sy: f32) -> Vec<Call> {
+    let (w, h) = crate::world::movies::STAGE;
+    let (sx, sy) = (f64::from(sx), f64::from(sy));
+    vec![
+        Call::set("_level1", "_xscale", Ext::Number(sx * 100.0)),
+        Call::set("_level1", "_yscale", Ext::Number(sy * 100.0)),
+        Call::set("_level1", "_x", Ext::Number(twip(f64::from(w) * (1.0 - sx) / 2.0))),
+        Call::set("_level1", "_y", Ext::Number(twip(f64::from(h) * (1.0 - sy) / 2.0))),
+    ]
 }
 
 /// One world tick of the HUD: finds the movie, works out play's values and sends the changed writes through the movies

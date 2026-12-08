@@ -183,6 +183,9 @@ struct App<S> {
     /// Frames in a row not presented since the simulation said finished.
     skips_since_finished: u32,
     report: RunReport,
+    /// Lane R2-OPTIONS hook: the options' frame cap (crate::settings::frame_cap) and when the next frame may start.
+    pacer: crate::settings::FramePacer,
+    next_frame_at: Option<Instant>,
 }
 
 impl<S: Simulation> App<S> {
@@ -204,6 +207,8 @@ impl<S: Simulation> App<S> {
             backing_off: false,
             stopped: false,
             skips_since_finished: 0,
+            pacer: Default::default(), // Lane R2-OPTIONS hook
+            next_frame_at: None,       // Lane R2-OPTIONS hook
             report: RunReport {
                 outcome: Outcome::Closed,
                 adapter: None,
@@ -327,6 +332,8 @@ impl<S: Simulation> App<S> {
         let now = Instant::now();
         let dt = self.last_step.map_or(Duration::ZERO, |last| now.duration_since(last));
         self.last_step = Some(now);
+        // Lane R2-OPTIONS hook: the frame cap holds the next frame until its interval has passed.
+        self.next_frame_at = self.pacer.next_frame_at(crate::settings::frame_cap(), now, dt.as_secs_f64());
         self.sync_grab();
         crate::settings::apply_window(self.window.as_deref(), self.gpu.as_mut()); // Lane V7-OPTIONS
         if let Some(input) = self.input.as_mut() {
@@ -461,12 +468,15 @@ impl<S: Simulation> ApplicationHandler for App<S> {
         }
         // Wake for the next try after a skipped frame, and in any case by the deadline.
         let retry = self.backing_off.then(|| Instant::now() + SKIP_WAIT);
+        // Lane R2-OPTIONS hook: under a frame cap, wake for the next frame instead of drawing at once.
+        let capped = self.next_frame_at.filter(|t| !self.backing_off && *t > Instant::now());
+        let retry = retry.or(capped);
         let wake = match (retry, self.deadline) {
             (Some(retry), Some(deadline)) => Some(retry.min(deadline)),
             (retry, deadline) => retry.or(deadline),
         };
         event_loop.set_control_flow(wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
-        if !self.backing_off {
+        if !self.backing_off && capped.is_none() {
             if let Some(window) = &self.window {
                 window.request_redraw();
             }

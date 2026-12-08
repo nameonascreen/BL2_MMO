@@ -24,6 +24,11 @@
 //!   window now). Any other command is counted and answers an empty string (stand-in: no console is hosted).
 //! - **`WillowSystemSettings.UpdateTextureFade`**: counted (the host has no texture fade-in); the choice is saved by
 //!   the wrapper above.
+//! - Lane R2-OPTIONS: the `gamma` command sets the post chain's output gamma; a wrapper after
+//!   `OptionsGFxMovie.OnClose` applies what the original applies on close (`crate::settings::options_closed`); the
+//!   keyboard bindings' defaults are read from the globals' input device collection at registration
+//!   ([`read_default_bindings`]), with the stored rebinding (profile 149) applied, and `WillowPlayerInput.GetKeyForAction`
+//!   / `SetKeyRebindings` answer from them (stand-ins, UNVERIFIED: the natives are not read).
 
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -43,6 +48,8 @@ const STORAGE: &str = "Engine.OnlinePlayerStorage";
 const PROFILE: &str = "Engine.OnlineProfileSettings";
 const SYSTEM: &str = "WillowGame.WillowSystemSettings";
 const CONSOLE: &str = "Engine.PlayerController.ConsoleCommand";
+/// Lane R2-OPTIONS: the movie's close, wrapped to apply the on-close settings.
+const ON_CLOSE: &str = "WillowGame.OptionsGFxMovie.OnClose";
 
 /// One profile mapping as the class defaults give it.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -516,13 +523,29 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         count(c.vm, "colour blind mode set (loot beam and card colours are not drawn by the host)");
         Ok(Value::None)
     })?;
-    // The view distance the video page applies on leaving (`SetGlobalViewDistance(choice)`): the host's draw
-    // distances do not take it yet; counted (the choice is in the settings file).
+    // The view distance the video page applies on leaving (`SetGlobalViewDistance(choice)`). Lane R2-OPTIONS: the
+    // host's cull distances take the `ViewDistance` choice the page's `SCALE SET` already stored
+    // (crate::settings::draw_scales); this call names the same choice, so it is counted.
     bind(vm, "WillowGame.WillowPlayerController.SetGlobalViewDistance", |c| {
         let v = arg_int(c, 0)?;
-        count(c.vm, format!("global view distance {v} asked (not applied by the host yet)"));
+        count(c.vm, format!("global view distance {v} (the cull distances take the ViewDistance choice)"));
         Ok(Value::None)
     })?;
+    // Lane R2-OPTIONS: after the menu's own close (`OptionsGFxMovie.OnClose`: save, `SetSettingsFromProfile`, the
+    // decal cap), what the original applies on close takes the saved values (crate::settings::options_closed).
+    if vm.find_function(ON_CLOSE).is_ok() {
+        vm.wrap_script(
+            ON_CLOSE,
+            Rc::new(|vm: &mut Vm, _this: Option<ObjRef>, body: &mut ScriptBody<'_>| -> Result<CallResult, VmError> {
+                let r = body(vm)?;
+                settings::options_closed();
+                count(vm, "options closed: the on-close settings applied");
+                Ok(r)
+            }),
+        )?;
+    } else {
+        count(vm, format!("{ON_CLOSE} not declared"));
+    }
     // The volume sliders' sample sounds (`Play*VolumeSound` / `StopLoopingSound`): the host has no audio; counted.
     for native in ["WillowGame.WillowPlayerController.StopLoopingSound"] {
         bind(vm, native, |c| {
@@ -564,6 +587,38 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         "badass ranks per token asked (answers 0: the host's profile holds no badass points)",
         Value::Int(0),
     );
+    // Lane R2-OPTIONS: the keyboard bindings by the game's action names (crate::settings::bindings): the defaults from
+    // the globals' input device collection, the stored rebinding applied, and the two `WillowPlayerInput` natives the
+    // keyboard page asks (stand-ins; the natives are not read).
+    match read_default_bindings(vm) {
+        Ok(defaults) => {
+            let n = defaults.len();
+            let text = match profile_get(vm, settings::ids::KEY_REBINDING) {
+                Some(ProfileValue::Text(t)) => t,
+                _ => String::new(),
+            };
+            settings::bindings::set_defaults(defaults, &text);
+            count(vm, format!("key bindings: {n} action defaults read, rebinding of {} pairs applied", settings::bindings::parse_rebinding(&text).len()));
+        }
+        Err(e) => count(vm, format!("key bindings not read: {e}")),
+    }
+    // GetKeyForAction(ActionName, ..., bDefault): the page's populate and reset ask with the third argument empty (the
+    // key now), its leaving with it true (the default, the left half of each rebinding pair).
+    bind(vm, "WillowGame.WillowPlayerInput.GetKeyForAction", |c| {
+        let action = name_text(c.vm, Some(c.arg(0)?));
+        let default = c.arg_count() > 2 && matches!(c.arg(2)?, Value::Bool(true));
+        let key = settings::bindings::key_for_action(&action, default).unwrap_or_else(|| "None".into());
+        Ok(Value::Name(c.vm.space.names.intern(&key)))
+    })?;
+    bind(vm, "WillowGame.WillowPlayerInput.SetKeyRebindings", |c| {
+        let text = match c.arg(0)? {
+            Value::Str(s) => s.to_string(),
+            _ => String::new(),
+        };
+        settings::bindings::apply_rebinding(&text);
+        count(c.vm, "key rebinding applied to the play bindings");
+        Ok(Value::None)
+    })?;
     // No PhysX in the host: the GPU question answers false (stand-in, UNVERIFIED; the game asks the PhysX runtime).
     bind(vm, "GearboxFramework.GearboxGlobals.HasPhysXCapableGPU", |_| Ok(Value::Bool(false)))?;
     bind(vm, CONSOLE, |c| {
@@ -576,6 +631,63 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         Ok(Value::Str("".into()))
     })?;
     Ok(())
+}
+
+/// Lane R2-OPTIONS: the globals definition the keyboard page reads its devices from (`GetGlobalsDefinition`, the
+/// object the installed packages name).
+const GLOBALS: &str = "GD_Globals.General.Globals";
+
+/// Lane R2-OPTIONS: each action's default key, as the keyboard page's script reads them: the globals'
+/// `InputDeviceCollection`, its `PCInputDevices`, each device's `Axes` (`AxisName`, `ActionName`) and `Buttons`
+/// (`KeyName`, the press, tap and hold actions' `ActionName`).
+pub fn read_default_bindings(vm: &mut Vm) -> Result<Vec<settings::bindings::DefaultBinding>, String> {
+    use settings::bindings::DefaultBinding;
+    let object = |vm: &mut Vm, path: &str| -> Option<ObjRef> {
+        let parsed = ow_core::ObjectPath::parse(path).ok()?;
+        let found = vm.defs.find(&mut vm.space, &parsed);
+        vm.log.extend(vm.defs.take_log());
+        let o = found.ok()??;
+        let _ = vm.defs.ensure_loaded(&mut vm.space, o);
+        Some(o)
+    };
+    let obj_of = |vm: &mut Vm, v: Option<Value>| -> Option<ObjRef> {
+        match v? {
+            Value::Object(Some(o)) => {
+                let _ = vm.defs.ensure_loaded(&mut vm.space, o);
+                Some(o)
+            }
+            _ => None,
+        }
+    };
+    let globals = object(vm, GLOBALS).ok_or_else(|| format!("{GLOBALS} not found"))?;
+    let collection = obj_of(vm, prop_value(vm, globals, "InputDeviceCollection")).ok_or("no InputDeviceCollection")?;
+    let mut out = Vec::new();
+    for device in array(prop_value(vm, collection, "PCInputDevices")) {
+        let Some(device) = obj_of(vm, Some(device)) else { continue };
+        for axis in array(prop_value(vm, device, "Axes")) {
+            let key = name_text(vm, field(vm, &axis, "AxisName").as_ref());
+            let action = name_text(vm, field(vm, &axis, "ActionName").as_ref());
+            if !key.is_empty() && !action.is_empty() && action != "None" {
+                out.push(DefaultBinding { action, key });
+            }
+        }
+        for button in array(prop_value(vm, device, "Buttons")) {
+            let key = name_text(vm, field(vm, &button, "KeyName").as_ref());
+            for list in ["PressActions", "TapActions", "HoldActions"] {
+                for a in array(field(vm, &button, list)) {
+                    let Some(a) = obj_of(vm, Some(a)) else { continue };
+                    let action = name_text(vm, prop_value(vm, a, "ActionName").as_ref());
+                    if !key.is_empty() && !action.is_empty() && action != "None" {
+                        out.push(DefaultBinding { action, key: key.clone() });
+                    }
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err("the devices hold no bindings".into());
+    }
+    Ok(out)
 }
 
 /// Fills the menu's `SystemOptions` (and `SupportedResolutions`) from the settings (module notes).
@@ -697,7 +809,11 @@ pub fn console_command(text: &str) -> String {
             });
             "SetRes (the window now; saved once confirmed)".into()
         }
-        Command::Gamma(_) => "gamma (the host's output takes no gamma yet)".into(),
+        // Lane R2-OPTIONS: the post chain's output takes it (crate::settings::display_gamma).
+        Command::Gamma(g) => {
+            settings::set_gamma_now(g);
+            "gamma (the post chain's output gamma)".into()
+        }
         Command::Other(t) => {
             let verb = t.split_whitespace().next().unwrap_or("").to_string();
             format!("console command `{verb}` not hosted")

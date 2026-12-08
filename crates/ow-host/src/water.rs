@@ -912,7 +912,8 @@ impl WaterGpu {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
-            anisotropy_clamp: 8,
+            anisotropy_clamp: crate::settings::sampler_quality().anisotropy, // Lane R2-OPTIONS hook
+            lod_min_clamp: crate::settings::sampler_quality().lod_min_clamp, // Lane R2-OPTIONS hook
             ..Default::default()
         }));
         let max_dimension = device.limits().max_texture_dimension_2d;
