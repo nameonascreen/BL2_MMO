@@ -16,8 +16,9 @@
 //!   against its `ElemBox` when one is tagged (valid, ordered, every vertex inside it within 0.1 uu).
 //! - `BoxElems`: the eight corners of the box `X`, `Y`, `Z` (full sizes) placed by its `TM` (rows X, Y, Z axes, W the
 //!   origin; the W column must be 0, 0, 0, 1 within 1e-5).
-//! - `SphereElems` and `SphylElems` are refused, as `hulls()` refuses them: the tool decodes them only for blocking
-//!   volumes, and the capsule's axis convention is UNVERIFIED (decision 2026-10-21-02).
+//! - `SphereElems` and `SphylElems` (lane V6-MESHCOLL): convex hulls of points on the shape, from
+//!   [`static_mesh::sphere_hull`] and [`static_mesh::sphyl_hull`]; `hulls()` refuses them. The capsule's axis
+//!   convention is UNVERIFIED (decision 2026-10-21-02).
 //! - An element with `bNoRBCollision` or `bPerPolyShape` set, an untyped aggregate field, a hull without volume, a
 //!   non-finite value or more than 4,096 hulls refuses the whole body, never part of it.
 //!
@@ -36,8 +37,8 @@
 //!
 //! Which of these shapes the game's pawn movement tests against is UNVERIFIED in general. One live observation
 //! supports it for Sanctuary's stair ramps: the pawn's floor normal there equals the ramp hull's
-//! (`COLLISION_WALKING_VERIFICATION.md`, 2026-10-21). The cooked PhysX data and the per-polygon (kDOP) collision of a
-//! mesh with no body are not read.
+//! (`COLLISION_WALKING_VERIFICATION.md`, 2026-10-21). The cooked PhysX data is not read; a mesh's per-polygon (kDOP)
+//! collision is read by [`static_mesh`] (lane V6-MESHCOLL).
 
 use std::fmt;
 
@@ -188,7 +189,8 @@ pub fn read_body_setup(package: &Package, index: i32) -> Result<BodyCollision, C
 
 /// A volume's `BrushComponent` export `index` of `package`: the convex hulls of its tagged `BrushAggGeom` (the same
 /// `KAggregateGeom` layout as a body's `AggGeom`; `tools/collision_volumes.py`), in the actor's space. Tags start at
-/// the component prefix (8). Spheres and capsules refuse it, as for a body; no `BrushAggGeom` gives no hull.
+/// the component prefix (8). Spheres and capsules become hulls, as for a body (lane V6-MESHCOLL); no `BrushAggGeom`
+/// gives no hull.
 /// BL2_MMO fork.
 pub fn read_brush_aggregate(package: &Package, index: i32) -> Result<BodyCollision, CollisionError> {
     let mut typer = SchemaTyper::new_empty();
@@ -299,7 +301,17 @@ fn aggregate(value: &PropValue) -> Result<Vec<ConvexHull>, CollisionError> {
                     hulls.push(box_element(e)?);
                 }
             }
-            // `hulls()` refuses spheres and capsules (module documentation), as it refuses any other kind.
+            // Lane V6-MESHCOLL: spheres and capsules as convex hulls (`static_mesh`; the capsule's axis UNVERIFIED).
+            "SphereElems" => {
+                for e in elements {
+                    hulls.push(static_mesh::sphere_hull(e)?);
+                }
+            }
+            "SphylElems" => {
+                for e in elements {
+                    hulls.push(static_mesh::sphyl_hull(e)?);
+                }
+            }
             _ => return Err(CollisionError::UnsupportedShape(kind.to_string())),
         }
         if hulls.len() > MAX_BODY_HULLS {
@@ -442,6 +454,8 @@ fn volume_check(vertices: &[[f64; 3]]) -> Result<(), CollisionError> {
     }
     Err(CollisionError::Degenerate)
 }
+
+pub mod static_mesh; // lane V6-MESHCOLL
 
 #[cfg(test)]
 mod tests;

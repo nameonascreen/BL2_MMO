@@ -27,6 +27,9 @@ use crate::scene::{Scene, SceneAssets};
 /// The map the walk loads.
 pub const MAP: &str = "Sanctuary_P";
 
+/// Lane V6-MESHCOLL: how many times the walk is repeated for its timing line.
+pub const TIMING_REPEATS: u64 = 20;
+
 /// Samples printed: one every this many ticks (a quarter second at 1/60 s).
 pub const SAMPLE_EVERY: u64 = 15;
 
@@ -198,12 +201,21 @@ pub fn run(cooked: &Path) -> Result<WalkRun, String> {
     let mut out = loaded.text.clone();
     let mut mover = spawn(&loaded.scene, &loaded.collision.world, &mut out)?;
     let dt = walk_dt();
+    let start = mover;
     let walked = Instant::now();
     let report = scripted_walk(&loaded.collision.world, &mut mover);
     let walk_time = walked.elapsed();
     walk_text(&mut out, &report, dt);
     blockers(&mut out, &loaded.scene, &loaded.collision.world, &report);
     let _ = writeln!(out, "walk: {} ticks in {} s of real time", report.ticks, fmt_f(walk_time.as_secs_f64(), 3));
+    // Lane V6-MESHCOLL: the same walk repeated, for a per-tick cost that does not round to zero.
+    let repeated = Instant::now();
+    for _ in 0..TIMING_REPEATS {
+        let mut m = start;
+        scripted_walk(&loaded.collision.world, &mut m);
+    }
+    let per_tick = repeated.elapsed().as_secs_f64() * 1e6 / ((TIMING_REPEATS * report.ticks.max(1)) as f64);
+    let _ = writeln!(out, "walk timing: {TIMING_REPEATS} repeats, {} us per tick", fmt_f(per_tick, 2));
     Ok(WalkRun { text: out, passed: report.passed() })
 }
 
@@ -259,6 +271,32 @@ fn census_text(out: &mut String, c: &CollisionCensus) {
     );
     for (reason, n) in c.meshes_body_refused.iter() {
         let _ = writeln!(out, "  body refused: {n} x {reason}");
+    }
+    // Lane V6-MESHCOLL: what each kind of trace uses, and the kDOP reads.
+    let m = &c.mesh;
+    let _ = writeln!(
+        out,
+        "  mesh collision (V6-MESHCOLL): blocks neither trace {}, line only {}, extent only {}, bCollideComplex {}, split shapes {}, triangle brushes {}, per-poly with no triangle {}",
+        m.blocks_neither, m.line_only, m.extent_only, m.collide_complex, m.split, m.triangles, m.per_poly_empty
+    );
+    for (what, map) in [("extent traces", &m.extent), ("line traces", &m.line)] {
+        let parts: Vec<String> = map.iter().map(|(k, n)| format!("{k} {n}")).collect();
+        let _ = writeln!(out, "  mesh collision: {what} use: {}", parts.join(", "));
+    }
+    let _ = writeln!(
+        out,
+        "  mesh collision: meshes kDOP read {} (equal to LOD 0's collision sections {}, no triangle {}), UseSimpleBoxCollision false {}, UseSimpleLineCollision false {}",
+        m.meshes_kdop, m.meshes_kdop_match_sections, m.meshes_kdop_empty, m.meshes_simple_box_false, m.meshes_simple_line_false
+    );
+    for (label, map) in [
+        ("kDOP refused (meshes)", &m.meshes_kdop_refused),
+        ("mesh flags unreadable (meshes)", &m.meshes_flags_unreadable),
+        ("per-poly refused (placements)", &m.per_poly_refused),
+        ("flags unreadable (placements)", &m.flags_unreadable),
+    ] {
+        for (reason, n) in map.iter() {
+            let _ = writeln!(out, "  mesh collision: {label}: {n} x {reason}");
+        }
     }
     let _ = writeln!(
         out,

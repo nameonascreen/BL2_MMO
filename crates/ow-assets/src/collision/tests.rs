@@ -155,7 +155,8 @@ fn refusals() {
             Body { boxes: vec![([1.0, 1.0, 1.0], [[1.0, 0.0, 0.0, 0.5], IDENTITY[1], IDENTITY[2], IDENTITY[3]])], ..Body::default() },
             CollisionError::NonAffine,
         ),
-        (Body { spheres: 1, ..Body::default() }, CollisionError::UnsupportedShape("SphereElems".into())),
+        // Lane V6-MESHCOLL: a sphere is read now; this one has no TM.
+        (Body { spheres: 1, ..Body::default() }, CollisionError::Malformed("TM missing".into())),
     ];
     for (body, expected) in cases {
         assert_eq!(read_body_setup(&package(&body, "RB_BodySetup"), 1), Err(expected));
