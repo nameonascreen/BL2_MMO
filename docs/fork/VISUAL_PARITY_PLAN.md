@@ -135,6 +135,7 @@ Read `AGENTS.md`, `docs/LANE_BRIEF.md` and `docs/verification/GATES.md` first.
 | ID | Task | Owns |
 |---|---|---|
 | V7-HUD | The in-play HUD (health, shield, ammo, compass, crosshair) drawn from the game's own HUD movie, as the menus are | `crates/ow-host/src/hud.rs` |
+| V7-OPTIONS | The game's options menu, one to one with the original (every option, value, range, default and side effect), applied by the host and kept in the host's own settings file (never the game's; ruling 2026-12-08-07) | `crates/ow-host/src/settings.rs`, `crates/ow-host/src/menu/options.rs` |
 
 ### V8. Integration (kept by the coordinating session, not an agent)
 
