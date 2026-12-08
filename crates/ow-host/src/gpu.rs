@@ -238,15 +238,30 @@ impl GpuTimer {
 
 impl Gpu {
     pub fn new(window: Arc<Window>, display: OwnedDisplayHandle, vsync: bool) -> Result<Gpu, GpuError> {
-        let instance =
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle_from_env(Box::new(display)));
-        let surface = instance.create_surface(Arc::clone(&window)).map_err(|e| GpuError::Surface(e.to_string()))?;
-        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: Some(&surface),
-            ..Default::default()
-        }))
-        .map_err(|e| GpuError::NoAdapter(e.to_string()))?;
+        // BL2_MMO fork: on Windows, DX12 first when WGPU_BACKEND does not choose (measured on the maintainer's RX 9070
+        // XT: the windowed swapchain wait of Vulkan's present path went away, median frame 8.2 ms to 5.9 ms); every
+        // backend, as before, when that finds no adapter. WGPU_BACKEND still decides when it is set.
+        let open = |dx12_only: bool| -> Result<(wgpu::Instance, wgpu::Surface<'static>, wgpu::Adapter), GpuError> {
+            let mut desc = wgpu::InstanceDescriptor::new_with_display_handle_from_env(Box::new(display.clone()));
+            if dx12_only {
+                desc.backends = wgpu::Backends::DX12;
+            }
+            let instance = wgpu::Instance::new(desc);
+            let surface =
+                instance.create_surface(Arc::clone(&window)).map_err(|e| GpuError::Surface(e.to_string()))?;
+            let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                compatible_surface: Some(&surface),
+                ..Default::default()
+            }))
+            .map_err(|e| GpuError::NoAdapter(e.to_string()))?;
+            Ok((instance, surface, adapter))
+        };
+        let prefer_dx12 = cfg!(windows) && std::env::var_os("WGPU_BACKEND").is_none();
+        let (instance, surface, adapter) = match prefer_dx12.then(|| open(true)) {
+            Some(Ok(found)) => found,
+            _ => open(false)?,
+        };
         let summary = AdapterSummary::from_info(&adapter.get_info());
         // BL2_MMO fork: timestamp queries for the frame profiler, where the adapter offers them.
         let timing = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
