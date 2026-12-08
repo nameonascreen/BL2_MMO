@@ -638,7 +638,10 @@ fn capture_view_model(cooked: &std::path::Path, map: &str, assets: SceneAssets) 
     let mut space = ow_object::heap::ObjectSpace::new();
     let read = view::ViewDefs::read(&mut defs, &mut space, &sources);
     let mut own = Scene::empty(map, assets);
-    view::ViewModel::load(&mut defs, &mut space, &mut own, read, &[])
+    // BL2_MMO fork: `OW_CAPTURE_ARMS_ROOT` names a UModel export folder whose `.psa` sets replace the package
+    // decoder's (the comparison oracle; THIRD_PARTY.md, "Oracles").
+    let roots: Vec<std::path::PathBuf> = std::env::var_os("OW_CAPTURE_ARMS_ROOT").map(std::path::PathBuf::from).into_iter().collect();
+    view::ViewModel::load(&mut defs, &mut space, &mut own, read, &roots)
 }
 
 fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {

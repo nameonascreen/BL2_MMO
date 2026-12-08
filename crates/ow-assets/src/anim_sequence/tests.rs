@@ -26,17 +26,18 @@ fn polar_index_zero_is_the_z_axis_and_the_angle_spans_zero_to_pi() {
 
 #[test]
 fn polar_rings_place_x_and_y_on_the_last_ring() {
-    // Ring 511 starts at index 511² (phi 0: the X axis) and ends at 511² + 1022 (phi 90 degrees: the Y axis).
+    // The ring and step angles scale by POLAR_ANGLE_SCALE, a little over pi / 2, so the last ring sits 0.001 past
+    // the equator (hence the tolerance). Ring 511 starts at index 511² (phi 0: the X axis) and ends at 511² + 1022 (phi 90 degrees: the Y axis).
     let x = polar(polar32(0, 511 * 511, 2047), PolarForm::Bits32);
-    assert!(close(&x, &[1.0, 0.0, 0.0, 0.0], 1e-6), "{x:?}");
+    assert!(close(&x, &[1.0, 0.0, 0.0, 0.0], 2e-3), "{x:?}");
     let y = polar(polar32(0, 511 * 511 + 1022, 2047), PolarForm::Bits32);
-    assert!(close(&y, &[0.0, 1.0, 0.0, 0.0], 1e-6), "{y:?}");
+    assert!(close(&y, &[0.0, 1.0, 0.0, 0.0], 2e-3), "{y:?}");
     let neg_x = polar(polar32(0b100, 511 * 511, 2047), PolarForm::Bits32);
-    assert!(close(&neg_x, &[-1.0, 0.0, 0.0, 0.0], 1e-6), "{neg_x:?}");
+    assert!(close(&neg_x, &[-1.0, 0.0, 0.0, 0.0], 2e-3), "{neg_x:?}");
     // The 48-bit form: ring 16383, angle field 16 bits.
     let w48 = (0b010u64 << 45) | ((16383u64 * 16383 + 2 * 16383) << 16) | 0xffff;
     let y48 = polar(w48, PolarForm::Bits48);
-    assert!(close(&y48, &[0.0, -1.0, 0.0, 0.0], 1e-6), "{y48:?}");
+    assert!(close(&y48, &[0.0, -1.0, 0.0, 0.0], 2e-3), "{y48:?}");
 }
 
 #[test]
@@ -88,7 +89,8 @@ fn two_tracks() -> (SequenceTags, Vec<u8>) {
         s.extend_from_slice(&(x | (1023 << 10) | (1023 << 21)).to_le_bytes());
     }
     let r1 = s.len();
-    for angle in [0u64, 0x8000, 0xffff] {
+    // w = 1 - d²: d 0 is identity, d 35467/65535 is 90 degrees (w = cos 45), d 1 is 180 degrees.
+    for angle in [0u64, 35467, 0xffff] {
         s.extend_from_slice(&angle.to_le_bytes()[..6]); // index 0: about +Z
     }
     pad(&mut s);
@@ -264,7 +266,7 @@ fn per_track_stream() -> (SequenceTags, Vec<u8>) {
     s.extend_from_slice(&(polar32(0, 0, 2047) as u32).to_le_bytes()); // 180 degrees about +Z
     let r1 = s.len();
     header(&mut s, per_track::FORMAT_POLAR48, 7, true, 3);
-    for angle in [0u64, 0x8000, 0xffff] {
+    for angle in [0u64, 35467, 0xffff] {
         s.extend_from_slice(&angle.to_le_bytes()[..6]);
     }
     pad(&mut s);

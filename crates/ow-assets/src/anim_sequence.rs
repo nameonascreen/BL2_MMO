@@ -508,29 +508,43 @@ impl PolarForm {
 
 /// One polar-encoded rotation key, `(x, y, z, w)` with `w >= 0` (module notes). Always a unit quaternion (within
 /// float rounding).
+///
+/// BL2_MMO fork, 2026-12-08: the low field `d` (its value over its maximum) gives `w = 1 - d * d` directly, and the
+/// vector part has length `sqrt(1 - w * w)`; the earlier reading took `d` as a rotation angle over pi (`w =
+/// cos(d * pi / 2)`), which put every key up to about 7.6 degrees off. The ring and step angles scale by
+/// [`POLAR_ANGLE_SCALE`], slightly more than pi / 2. Both were learned by reading UE Viewer's decoder (MIT,
+/// THIRD_PARTY.md) as a format reference, not copied, and checked by the comparison oracle: our decode of the
+/// first-person pistol set against UModel's `.psa` export of the same set (decision 2026-12-08-13).
 pub fn polar(word: u64, form: PolarForm) -> [f32; 4] {
     let (bits, index_bits, angle_bits, rings) = form.widths();
-    let angle_max = (1u64 << angle_bits) - 1;
+    let field_max = (1u64 << angle_bits) - 1;
     // u64 to f64 is exact below 2^53; these fields have at most 29 bits.
-    let angle = (word & angle_max) as f64 / angle_max as f64 * std::f64::consts::PI;
+    let d = (word & field_max) as f64 / field_max as f64;
+    let w = 1.0 - d * d;
     let n = (word >> angle_bits) & ((1u64 << index_bits) - 1);
     let i = n.isqrt();
     let j = n - i * i;
-    let half_pi = std::f64::consts::FRAC_PI_2;
+    let scale = f64::from(POLAR_ANGLE_SCALE);
     // The 32-bit index cannot pass ring 511. The 48-bit one could pass ring 16383 (its top bit is clear in every census
     // key); such a ring is held at the equator rather than read past the octant.
-    let theta = (i.min(rings) as f64 / rings as f64) * half_pi;
-    let phi = if i == 0 { 0.0 } else { j as f64 / (2 * i) as f64 * half_pi };
-    let s = (angle / 2.0).sin();
-    let mut v = [theta.sin() * phi.cos() * s, theta.sin() * phi.sin() * s, theta.cos() * s];
+    let theta = i.min(rings) as f64 / rings as f64 * scale;
+    let phi = if i == 0 { 0.0 } else { j as f64 / (2 * i) as f64 * scale };
+    let dir = [theta.sin() * phi.cos(), theta.sin() * phi.sin(), theta.cos()];
+    let len = dir.iter().map(|c| c * c).sum::<f64>().sqrt();
+    let s = if len > 0.0 { (1.0 - w * w).max(0.0).sqrt() / len } else { 0.0 };
+    let mut v = dir.map(|c| c * s);
     let signs = word >> (bits - 3);
     for (k, c) in v.iter_mut().enumerate() {
         if signs & (4 >> k) != 0 {
             *c = -*c;
         }
     }
-    [v[0] as f32, v[1] as f32, v[2] as f32, (angle / 2.0).cos() as f32]
+    [v[0] as f32, v[1] as f32, v[2] as f32, w as f32]
 }
+
+/// The polar keys' angle scale (radians per full ring or step range): UE Viewer's reading, a little over pi / 2
+/// (see [`polar`]).
+pub const POLAR_ANGLE_SCALE: f32 = 1.571_796_3;
 
 impl PackageSequence {
     /// Frames per second, `NumFrames / SequenceLength * RateScale` (the `.psa` export's rate).

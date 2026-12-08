@@ -93,6 +93,12 @@ pub fn package_library(
         let short = path.rsplit('.').next().unwrap_or(path);
         if !roots.is_empty() && locate(roots, &format!("AnimSet/{short}.psa")).is_ok() {
             let one = library(defs, space, mesh, &[path], roots).map_err(|e| e.to_string())?;
+            if std::env::var_os("OW_DIAG_CLIPCMP").is_some() {
+                let mut scratch = ClipCensus::default();
+                if let Ok(ours) = package_set(defs, space, mesh, path, &mut scratch) {
+                    diag_compare(mesh, &one, &ours);
+                }
+            }
             lib.append(one);
             census.psa_sets += 1;
             continue;
@@ -176,5 +182,28 @@ fn reason(e: &ow_assets::anim_sequence::AnimSeqError) -> String {
         E::Layout { .. } => "stream layout".into(),
         E::BadKey { .. } => "bad key".into(),
         _ => "other".into(),
+    }
+}
+
+/// BL2_MMO fork (diagnosis, `OW_DIAG_CLIPCMP`): per clip and bone, the largest rotation angle (degrees) and
+/// translation distance (uu) between the UModel `.psa` decode and ours, over the frames both hold.
+fn diag_compare(mesh: &SkeletalMesh, psa: &ClipLibrary, ours: &[ClipInfo]) {
+    for info in ours {
+        let Some((_, theirs)) = psa.find(&info.clip.name) else { continue };
+        let (a, b) = (&theirs.clip, &info.clip);
+        let mut worst: Vec<(f32, f32, String)> = Vec::new();
+        for (bone, (ta, tb)) in a.tracks.iter().zip(&b.tracks).enumerate() {
+            let (Some(ta), Some(tb)) = (ta, tb) else { continue };
+            let (mut r, mut t) = (0.0f32, 0.0f32);
+            for (x, y) in ta.iter().zip(tb) {
+                let d: f32 = (0..4).map(|k| x.rotation[k] * y.rotation[k]).sum::<f32>().abs().min(1.0);
+                r = r.max(2.0 * d.acos().to_degrees());
+                t = t.max((0..3).map(|k| (x.translation[k] - y.translation[k]).powi(2)).sum::<f32>().sqrt());
+            }
+            worst.push((r, t, mesh.bones[bone].name.clone()));
+        }
+        worst.sort_by(|x, y| y.0.total_cmp(&x.0));
+        let line: Vec<String> = worst.iter().take(12).map(|(r, t, n)| format!("{n} {r:.1}deg {t:.2}uu")).collect();
+        eprintln!("diag clipcmp {} (frames {} vs {}): {}", b.name, a.frame_count, b.frame_count, line.join(", "));
     }
 }
