@@ -14,7 +14,7 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use ow_assets::anim_sequence::{apply_rotation_only, drop_unknown_tracks, read_set};
+use ow_assets::anim_sequence::{apply_bind_translations, apply_rotation_only, drop_unknown_tracks, read_set};
 use ow_assets::skeletal::SkeletalMesh;
 use ow_core::{DetMap, ObjectPath};
 use ow_defs::DefStore;
@@ -134,6 +134,10 @@ fn package_set(
     let mut bound = Vec::with_capacity(read.set.sequences.len());
     for i in 0..read.set.sequences.len() {
         let mut clip = read.set.bind(i, mesh).map_err(|e| format!("its tracks do not bind to the mesh ({e})"))?;
+        // Lane V2-ANIMPERTRACK hook: per-track tracks that store no translation keep the bone's bind translation.
+        if let Some(bones) = read.bind_translation_bones.get(i) {
+            apply_bind_translations(&mut clip, mesh, bones);
+        }
         apply_rotation_only(&mut clip, mesh, &read.tags);
         bound.push(clip);
     }
@@ -141,7 +145,15 @@ fn package_set(
     let mut clips = Vec::with_capacity(bound.len());
     for (clip, seq) in bound.into_iter().zip(&read.decoded) {
         census.decoded += 1;
-        *census.by_format.entry(format!("{}/{}", seq.translation_format, seq.rotation_format)).or_insert(0) += 1;
+        // Lane V2-ANIMPERTRACK hook: per-track sequences name their formats per part, so they count by encoding.
+        let key = if seq.key_encoding == "AKF_PerTrackCompression" {
+            "per-track".to_string()
+        } else if seq.key_encoding == "AKF_VariableKeyLerp" {
+            format!("variable-key {}/{}", seq.translation_format, seq.rotation_format)
+        } else {
+            format!("{}/{}", seq.translation_format, seq.rotation_format)
+        };
+        *census.by_format.entry(key).or_insert(0) += 1;
         let notifies = tags.notifies.get(&clip.name).cloned().unwrap_or_default();
         clips.push(ClipInfo::new(clip, seq.rate_scale, notifies));
     }

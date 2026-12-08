@@ -35,7 +35,8 @@
 //! anchors the pose's `Camera` bone at the eye plus `PlayerViewOffset` plus that offset ([`arms_placement`]): the live
 //! rule exactly when the pose is the idle, and the retired host's rule (it pinned the bone and added the offset; bone
 //! positions then matched the live ones to about 0.1 cm). It keeps the arms in view when the idle clip is not decoded
-//! (the package decoder refuses per-track compressed keys) and the tree falls back to the reference pose. That the arms take the view's rotation unchanged is UNVERIFIED (the live read was
+//! and the tree falls back to the reference pose (lane V2-ANIMPERTRACK: the hands' per-track compressed clips now
+//! decode, so the idle drives the pose). That the arms take the view's rotation unchanged is UNVERIFIED (the live read was
 //! of the origin). The hands component's own template translation and rotation are read and reported, not added (the
 //! live origin already is the component's world position). The gun's mesh hangs from the arms socket the type names
 //! ([`socket_world`]: the socket's relative location, rotation and scale on its bone, then the bone's pose, then the
@@ -1058,6 +1059,18 @@ impl ViewModel {
             show(self.view_points[0]),
             show(self.view_points[1]),
             show(self.view_points[2])
+        ));
+        // Lane V2-ANIMPERTRACK hook: the posed Camera bone in mesh space, and in the bind pose, as evidence that the
+        // decoded clip drives the pose. The live idle read measured the bone from the component origin with the game's
+        // camera-bone node applied (not read here), so it is printed but is not comparable to the mesh-space value.
+        let camera = self.pose.as_ref().and_then(|p| p.model.get(self.arms.camera_bone)).map(|c| c.translation.map(|v| v as f32));
+        let bind = self.arms.skeleton.bind_pose().model.get(self.arms.camera_bone).map(|c| c.translation.map(|v| v as f32));
+        lines.push(format!(
+            "view model pose: Camera bone in mesh space {} at the last frame, {} in the bind pose (the live idle offset \
+             from the component origin, {}, is measured after the game's camera-bone node and is not compared)",
+            show(camera),
+            show(bind),
+            show(Some(IDLE_CAMERA_OFFSET))
         ));
         if let Some(m) = self.last.and_then(|f| f.muzzle) {
             lines.push(format!(

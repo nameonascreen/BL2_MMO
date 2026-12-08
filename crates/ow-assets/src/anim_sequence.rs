@@ -47,10 +47,12 @@
 //!   bind pose and consecutive keys lying close together;
 //! - rotation `ACF_None` (4 floats), `ACF_Float96NoW` (3 floats) and `ACF_Identity` (no bytes) by UE3's public
 //!   layouts; no census multi-key track uses them, so they are untested against the packages;
-//! - anything else (`ACF_Fixed48NoW`, `ACF_IntervalFixed32NoW` and `ACF_Fixed32NoW` rotations, `ACF_Float32NoW`,
-//!   `AKF_VariableKeyLerp`, `AKF_PerTrackCompression`) is refused with [`AnimSeqError::NotDecoded`]: no census pawn
-//!   sequence uses it.
+//! - anything else (`ACF_Fixed48NoW`, `ACF_IntervalFixed32NoW` and `ACF_Fixed32NoW` rotations, `ACF_Float32NoW`) is
+//!   refused with [`AnimSeqError::NotDecoded`]: no census sequence uses it.
 //!
+//! **Other key encodings** (lane V2-ANIMPERTRACK, fitted, UNVERIFIED): `AKF_VariableKeyLerp` is this layout with a
+//! frame table after every part of more than one key; `AKF_PerTrackCompression` has its own layout, two offsets per
+//! track and a header per part. Both are described in [`per_track`].//!
 //! **Keys as stored.** The rotations are returned as stored. The stored key of a non-root bone is the conjugate of
 //! the convention the package mesh's reference skeleton uses (one-key tracks equal the conjugated bind rotation, and
 //! their translations equal the bind translation, to the printed precision), which is the convention of the `.psa`
@@ -166,8 +168,12 @@ pub struct SequenceTags {
     pub translation_format: String,
     pub rotation_format: String,
     pub key_encoding: String,
-    /// Per track: translation offset, translation keys, rotation offset, rotation keys.
+    /// Per track: translation offset, translation keys, rotation offset, rotation keys (constant-key and
+    /// variable-key encodings).
     pub tracks: Vec<[i32; 4]>,
+    /// Lane V2-ANIMPERTRACK. Per track: translation part offset, rotation part offset (per-track encoding; `-1` for
+    /// a part with no keys; [`per_track`]).
+    pub parts: Vec<[i32; 2]>,
     pub additive: bool,
 }
 
@@ -190,6 +196,7 @@ impl SequenceTags {
             rotation_format: rotation_format.into(),
             key_encoding: "AKF_ConstantKeyLerp".into(),
             tracks,
+            parts: Vec::new(),
             additive: false,
         }
     }
@@ -201,6 +208,21 @@ impl SequenceTags {
 pub struct DecodedTrack {
     pub translations: Vec<[f32; 3]>,
     pub rotations: Vec<[f32; 4]>,
+    /// Lane V2-ANIMPERTRACK: each translation key's frame when the stream has a frame table (variable-key and
+    /// per-track encodings); `None`: spread evenly over the frames.
+    pub translation_frames: Option<Vec<f32>>,
+    /// The same for the rotation keys.
+    pub rotation_frames: Option<Vec<f32>>,
+    /// Lane V2-ANIMPERTRACK: the track stores no translation (a per-track part of `-1`); the bone keeps its bind
+    /// translation ([`per_track`], UNVERIFIED). `translations` then holds one zero placeholder.
+    pub translation_from_bind: bool,
+}
+
+impl DecodedTrack {
+    /// A track with evenly spread keys and stored translations (the constant-key form).
+    pub fn new(translations: Vec<[f32; 3]>, rotations: Vec<[f32; 4]>) -> Self {
+        DecodedTrack { translations, rotations, translation_frames: None, rotation_frames: None, translation_from_bind: false }
+    }
 }
 
 /// A sequence read from its package.
@@ -250,10 +272,11 @@ fn read_tags(tags: &[props::PropEntry]) -> Result<SequenceTags, AnimSeqError> {
         None => Vec::new(),
         _ => return Err(AnimSeqError::Tag("CompressedTrackOffsets")),
     };
-    // Four integers per track with constant-key encoding; another encoding's layout is not read (it is refused by
-    // `decode_stream` with its name; per-track compression stores two per track in the census).
-    let constant = key_encoding == "AKF_ConstantKeyLerp";
-    if constant && offsets.len() % 4 != 0 {
+    // Four integers per track with constant-key and variable-key encoding, two with per-track compression (lane
+    // V2-ANIMPERTRACK); another encoding's layout is not read (it is refused by `decode_stream` with its name).
+    let per_track = key_encoding == "AKF_PerTrackCompression";
+    let constant = matches!(key_encoding.as_str(), "AKF_ConstantKeyLerp" | "AKF_VariableKeyLerp");
+    if (constant && offsets.len() % 4 != 0) || (per_track && offsets.len() % 2 != 0) {
         return Err(AnimSeqError::Tag("CompressedTrackOffsets"));
     }
     match find(tags, "CompressedScaleOffsets") {
@@ -271,6 +294,7 @@ fn read_tags(tags: &[props::PropEntry]) -> Result<SequenceTags, AnimSeqError> {
         rotation_format,
         key_encoding,
         tracks: if constant { offsets.chunks_exact(4).map(|c| [c[0], c[1], c[2], c[3]]).collect() } else { Vec::new() },
+        parts: if per_track { offsets.chunks_exact(2).map(|c| [c[0], c[1]]).collect() } else { Vec::new() },
         additive,
     })
 }
@@ -319,9 +343,14 @@ fn vec3_at(b: &[u8], at: usize) -> [f32; 3] {
 
 /// Decodes the stream for the tags' formats (module notes).
 pub fn decode_stream(tags: &SequenceTags, stream: &[u8]) -> Result<Vec<DecodedTrack>, AnimSeqError> {
-    if tags.key_encoding != "AKF_ConstantKeyLerp" {
-        return Err(AnimSeqError::NotDecoded(format!("key encoding {}", tags.key_encoding)));
-    }
+    // Lane V2-ANIMPERTRACK: the per-track stream has its own layout; the variable-key one is this layout plus a
+    // frame table after each multi-key part (module notes of `per_track`).
+    let variable = match tags.key_encoding.as_str() {
+        "AKF_ConstantKeyLerp" => false,
+        "AKF_VariableKeyLerp" => true,
+        "AKF_PerTrackCompression" => return per_track::decode(tags, stream),
+        other => return Err(AnimSeqError::NotDecoded(format!("key encoding {other}"))),
+    };
     let trans_size = match tags.translation_format.as_str() {
         "ACF_None" => 12,
         "ACF_IntervalFixed32NoW" => 4,
@@ -369,6 +398,7 @@ pub fn decode_stream(tags: &SequenceTags, stream: &[u8]) -> Result<Vec<DecodedTr
                 }
             }
         };
+        let (translation_frames, t_end) = variable_frames(stream, variable, tn, t_end, tags.num_frames).map_err(|w| layout(t, w))?;
         check_pad(stream, t_end, ro).map_err(|w| layout(t, w))?;
         // Rotation.
         let (rotations, r_end) = if rn == 1 {
@@ -394,6 +424,7 @@ pub fn decode_stream(tags: &SequenceTags, stream: &[u8]) -> Result<Vec<DecodedTr
                 .collect();
             (keys.ok_or(AnimSeqError::BadKey { track: t })?, ro + rot_size * rn)
         };
+        let (rotation_frames, r_end) = variable_frames(stream, variable, rn, r_end, tags.num_frames).map_err(|w| layout(t, w))?;
         let next = pad4(r_end);
         check_pad(stream, r_end, next).map_err(|w| layout(t, w))?;
         expected_start = next;
@@ -401,12 +432,23 @@ pub fn decode_stream(tags: &SequenceTags, stream: &[u8]) -> Result<Vec<DecodedTr
         if !finite {
             return Err(AnimSeqError::BadKey { track: t });
         }
-        tracks.push(DecodedTrack { translations, rotations });
+        tracks.push(DecodedTrack { translations, rotations, translation_frames, rotation_frames, translation_from_bind: false });
     }
     if expected_start != stream.len() {
         return Err(layout(tags.tracks.len(), format!("the tracks end at {expected_start} of {} bytes", stream.len())));
     }
     Ok(tracks)
+}
+
+/// Lane V2-ANIMPERTRACK: the variable-key form's frame table after a part of `n > 1` keys ending at `end` (fitted,
+/// UNVERIFIED: every census variable-key part with several keys has one, aligned to 4 and checked as the per-track
+/// tables are). Returns the frames and the table's end; nothing for the constant-key form or one key.
+fn variable_frames(stream: &[u8], variable: bool, n: usize, end: usize, frames: usize) -> Result<(Option<Vec<f32>>, usize), String> {
+    if !variable || n == 1 {
+        return Ok((None, end));
+    }
+    let (f, e) = per_track::frame_table(stream, end, n, frames)?;
+    Ok((Some(f), e))
 }
 
 fn take(stream: &[u8], at: usize, len: usize) -> Option<&[u8]> {
@@ -502,8 +544,15 @@ impl PackageSequence {
         let mut out = Vec::with_capacity(n * self.tracks.len());
         for f in 0..n {
             for track in &self.tracks {
-                let translation = sample(&track.translations, f, n, |a, b, t| [0, 1, 2].map(|i| a[i] + (b[i] - a[i]) * t));
-                let rotation = sample(&track.rotations, f, n, nlerp);
+                let lerp3 = |a: [f32; 3], b: [f32; 3], t: f32| [0, 1, 2].map(|i| a[i] + (b[i] - a[i]) * t);
+                let translation = match &track.translation_frames {
+                    Some(at) => sample_at(&track.translations, at, f, lerp3),
+                    None => sample(&track.translations, f, n, lerp3),
+                };
+                let rotation = match &track.rotation_frames {
+                    Some(at) => sample_at(&track.rotations, at, f, nlerp),
+                    None => sample(&track.rotations, f, n, nlerp),
+                };
                 out.push(RawKey { translation, rotation });
             }
         }
@@ -536,6 +585,22 @@ fn sample<T: Copy>(keys: &[T], f: usize, frames: usize, lerp: impl Fn(T, T, f32)
         return keys[n - 1];
     }
     lerp(keys[k], keys[k + 1], (pos - k as f64) as f32)
+}
+
+/// Lane V2-ANIMPERTRACK: the value of `keys`, key `k` at frame `frames[k]` (increasing), at frame `f`: the keys
+/// around it interpolated, held before the first key and after the last (UNVERIFIED for the game).
+fn sample_at<T: Copy>(keys: &[T], frames: &[f32], f: usize, lerp: impl Fn(T, T, f32) -> T) -> T {
+    // usize to f32 is exact for these bounded counts (MAX_FRAMES).
+    let x = f as f32;
+    let after = frames.partition_point(|&k| k <= x);
+    if after == 0 {
+        return keys[0];
+    }
+    if after >= keys.len() {
+        return keys[keys.len() - 1];
+    }
+    let (a, b) = (frames[after - 1], frames[after]);
+    lerp(keys[after - 1], keys[after], (x - a) / (b - a))
 }
 
 fn nlerp(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
@@ -601,6 +666,9 @@ pub struct ReadSet {
     pub tags: PackageAnimSet,
     /// Each decoded sequence's tags, in the order of `set.sequences`.
     pub decoded: Vec<SequenceTags>,
+    /// Lane V2-ANIMPERTRACK: per decoded sequence (the order of `decoded`), the track bones whose translation is the
+    /// bind translation ([`apply_bind_translations`]).
+    pub bind_translation_bones: Vec<Vec<String>>,
     pub refused: Vec<(String, AnimSeqError)>,
 }
 
@@ -610,6 +678,7 @@ pub fn read_set(package: &Package, index: i32, property_offset: usize) -> Result
     let tags = read_anim_set(package, index, property_offset)?;
     let mut sequences = Vec::new();
     let mut decoded = Vec::new();
+    let mut bind_bones = Vec::new();
     let mut refused = Vec::new();
     for &r in &tags.sequences {
         let label = package.path_of(r).unwrap_or_else(|_| format!("object {r}"));
@@ -619,6 +688,8 @@ pub fn read_set(package: &Package, index: i32, property_offset: usize) -> Result
         }
         match read_sequence(package, r, property_offset) {
             Ok(s) if s.tracks.len() == tags.track_bones.len() => {
+                let from_bind = s.tracks.iter().zip(&tags.track_bones).filter(|(t, _)| t.translation_from_bind);
+                bind_bones.push(from_bind.map(|(_, b)| b.clone()).collect());
                 sequences.push(s.to_anim_sequence());
                 decoded.push(s.tags);
             }
@@ -630,7 +701,22 @@ pub fn read_set(package: &Package, index: i32, property_offset: usize) -> Result
         }
     }
     let set = AnimSet { version: 0, track_bones: tags.track_bones.clone(), sequences, ignored_chunks: Vec::new() };
-    Ok(ReadSet { set, tags, decoded, refused })
+    Ok(ReadSet { set, tags, decoded, bind_translation_bones: bind_bones, refused })
+}
+
+/// Lane V2-ANIMPERTRACK: a bound clip's tracks for `bones` (by name) take the mesh's bind translation at every frame
+/// (a per-track translation part of `-1`; [`per_track`], UNVERIFIED). Bones the mesh lacks are skipped.
+pub fn apply_bind_translations(clip: &mut BoundClip, mesh: &SkeletalMesh, bones: &[String]) {
+    for name in bones {
+        let Some(i) = mesh.bone_index(name) else {
+            continue;
+        };
+        if let Some(keys) = clip.tracks.get_mut(i).and_then(|t| t.as_mut()) {
+            for k in keys.iter_mut() {
+                k.translation = mesh.bones[i].bind.translation;
+            }
+        }
+    }
 }
 
 /// UE3's `bAnimRotationOnly` (public engine behaviour; UNVERIFIED for BL2): a bound clip of such a set takes each
@@ -675,6 +761,8 @@ pub fn drop_unknown_tracks(set: &mut AnimSet, mesh: &SkeletalMesh) -> usize {
     set.track_bones = keep.iter().filter_map(|&k| names.next().filter(|_| k)).collect();
     dropped
 }
+
+pub mod per_track;
 
 #[cfg(test)]
 mod tests;
