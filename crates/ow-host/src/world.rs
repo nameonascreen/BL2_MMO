@@ -732,6 +732,13 @@ fn step(world: &mut World, frame: &mut WorldFrame, dt: f32) {
                     frame.kismet.extend(ch.lines());
                 }
             }
+            // Lane V7-OPTIONS: the options menu's natives' report.
+            if report_now
+                && let Some(o) = world.vm.service::<crate::menu::options::Options>()
+                && let Ok(o) = o.try_borrow()
+            {
+                frame.kismet.extend(o.lines());
+            }
             if let Some(st) = world.vm.service::<stand_in::StandIns>()
                 && let Ok(st) = st.try_borrow()
             {
@@ -1500,6 +1507,10 @@ pub fn build_installed(cooked: PathBuf, map: String, mode: ParityMode) -> Result
         movies::install(&mut world.vm, gpu, &game).map_err(|e| e.to_string())?;
         movies::register(&mut world.vm).map_err(|e| e.to_string())?;
         crate::hud::register(&mut world.vm).map_err(|e| e.to_string())?; // Lane V7-HUD
+        // Lane V7-OPTIONS: the options menu's natives over the host's own settings (crate::menu::options).
+        if let Err(e) = crate::menu::options::register(&mut world.vm) {
+            eprintln!("ow-host: the options menu's natives not bound: {e}");
+        }
         travel::register(&mut world.vm).map_err(|e| e.to_string())?;
         saves::register(&mut world.vm).map_err(|e| e.to_string())?;
         saves::set_game_dir(&mut world.vm, &game).map_err(|e| e.to_string())?;

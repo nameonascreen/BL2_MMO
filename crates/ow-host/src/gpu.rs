@@ -341,6 +341,25 @@ impl Gpu {
         }
     }
 
+    /// Lane V7-OPTIONS: switches vsync while running (the options menu), as [`Gpu::new`] picks the present mode.
+    pub fn set_vsync(&mut self, vsync: bool) {
+        let mode = if vsync {
+            wgpu::PresentMode::AutoVsync
+        } else {
+            let offered = self.surface.get_capabilities(&self.wgpu_adapter).present_modes;
+            [wgpu::PresentMode::Immediate, wgpu::PresentMode::Mailbox, wgpu::PresentMode::Fifo]
+                .into_iter()
+                .find(|m| offered.contains(m))
+                .unwrap_or(wgpu::PresentMode::AutoNoVsync)
+        };
+        if self.config.present_mode != mode {
+            self.config.present_mode = mode;
+            if self.drawable {
+                self.surface.configure(&self.device, &self.config);
+            }
+        }
+    }
+
     /// The instance and adapter (the fork's UI movies, `crate::movie_overlay`).
     pub fn instance_and_adapter(&self) -> (&wgpu::Instance, &wgpu::Adapter) {
         (&self.instance, &self.wgpu_adapter)

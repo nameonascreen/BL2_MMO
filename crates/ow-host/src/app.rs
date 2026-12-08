@@ -272,6 +272,7 @@ impl<S: Simulation> App<S> {
             }
             Err(e) => return self.stop(event_loop, Outcome::Failed(e.to_string())),
         }
+        crate::settings::on_window_open(&window); // Lane V7-OPTIONS: display modes, window mode from the settings
         self.deadline = self.options.limit().map(|limit| Instant::now() + limit);
         window.request_redraw();
         self.window = Some(window);
@@ -327,6 +328,7 @@ impl<S: Simulation> App<S> {
         let dt = self.last_step.map_or(Duration::ZERO, |last| now.duration_since(last));
         self.last_step = Some(now);
         self.sync_grab();
+        crate::settings::apply_window(self.window.as_deref(), self.gpu.as_mut()); // Lane V7-OPTIONS
         if let Some(input) = self.input.as_mut() {
             self.pending.push(HostCommand::Play(input.take()));
         }

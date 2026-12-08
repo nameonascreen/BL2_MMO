@@ -503,6 +503,13 @@ fn play(
     let Ok(install) = ow_host::find_install(game) else {
         return ExitCode::from(1);
     };
+    // Lane V7-OPTIONS: the host's own settings file (ow_host::settings): every window run; a headless run only when
+    // its folder is named, so scripted runs keep their own defaults.
+    if window.is_some() || std::env::var_os(ow_host::settings::DIR_ENV).is_some() {
+        for line in ow_host::settings::load_at_startup() {
+            println!("{line}");
+        }
+    }
     let script = match script {
         Some(path) => match std::fs::read_to_string(path)
             .map_err(|e| e.to_string())
@@ -863,7 +870,7 @@ fn play(
         plan,
         lighting,
         source,
-        window.size,
+        window.size.or_else(|| ow_host::settings::loaded_window_size()), // V7-OPTIONS
         window.screenshot.clone().map(|p| (u64::from(args::SCREENSHOT_FRAME), p)),
         end_shot,
         Rc::clone(&draw),
@@ -887,7 +894,7 @@ fn play(
         link.set_pipelined(true);
         sim = sim.with_world(link, pawns);
     }
-    let options = RunOptions { frames: None, vsync: window.vsync, time_limit: None };
+    let options = RunOptions { frames: None, vsync: window.vsync && ow_host::settings::loaded_vsync(), time_limit: None }; // V7-OPTIONS
     let code = match app::run_play(options, sim, Some(Box::new(drawer)), InputCollector::new(!scripted)) {
         Ok(report) => print_run(&report, options),
         Err(e) => {
