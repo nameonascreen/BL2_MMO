@@ -630,6 +630,9 @@ impl Simulation for PlayWorld {
                 for (name, took) in &frame.timings {
                     crate::profile::add(name, *took); // BL2_MMO fork: the world thread's stages
                 }
+                for line in &frame.profile_lines {
+                    println!("{line}"); // BL2_MMO fork: the world's class profile (`crate::world::PROFILE_EVERY`)
+                }
                 // The fork's map travel (`crate::world::travel`): an interactive run starts itself again on the
                 // destination and exits; a headless run only reports it.
                 if self.echo
@@ -1207,6 +1210,7 @@ impl Drawer for PlayDrawer {
         let started = Instant::now();
         crate::profile::enable(); // BL2_MMO fork: the frame profiler runs in every play window
         crate::world::set_report_every(30); // BL2_MMO fork: the world's report text twice a second, not every tick
+        crate::world::set_profile(true); // BL2_MMO fork: Kismet op and actor class times every 5 s
         let mut plan = self.plan.take().ok_or("the scene is attached already")?;
         // Lane V2-MOVERS hook.
         if self.mover_source.is_some() {

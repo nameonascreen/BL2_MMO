@@ -276,6 +276,18 @@ pub struct World {
     physics_step: Option<ActorStep>,
     /// BL2_MMO fork: the per-actor failure isolation ([`World::isolate_actor_failures`]); None keeps upstream's halt.
     isolation: Option<Isolation>,
+    /// BL2_MMO fork: per-class actor tick times ([`World::time_actor_classes`]); None when off.
+    class_times: Option<ClassTimes>,
+}
+
+/// BL2_MMO fork (host profiling, not the game's): wall time spent in each actor class's tick, and in the tick hooks,
+/// since the last [`World::take_class_times`].
+#[derive(Debug, Default, Clone)]
+pub struct ClassTimes {
+    /// Per class: total time and actor ticks.
+    pub classes: std::collections::HashMap<ow_object::ids::ClassId, (std::time::Duration, u64)>,
+    pub hooks: std::time::Duration,
+    pub ticks: u64,
 }
 
 /// BL2_MMO fork: the actors whose tick failed, which no longer tick, and the failures by class and first line.
@@ -348,6 +360,7 @@ impl World {
             balance,
             state_step: None,
             isolation: None,
+            class_times: None,
             physics_step: None,
         })
     }
@@ -385,6 +398,16 @@ impl World {
     /// host turns it on. Errors outside an actor's tick (the clock, the plan) still halt.
     pub fn isolate_actor_failures(&mut self) {
         self.isolation.get_or_insert_with(Isolation::default);
+    }
+
+    /// BL2_MMO fork: starts timing each actor's tick by its class (host profiling; costs two clock reads per actor).
+    pub fn time_actor_classes(&mut self) {
+        self.class_times.get_or_insert_with(ClassTimes::default);
+    }
+
+    /// BL2_MMO fork: the class times gathered since the last call (None when timing is off); timing goes on.
+    pub fn take_class_times(&mut self) -> Option<ClassTimes> {
+        self.class_times.as_mut().map(std::mem::take)
     }
 
     /// The isolation's failures, one line each (empty when it is off or nothing failed).
@@ -440,7 +463,20 @@ impl World {
                     if self.isolation.as_ref().is_some_and(|i| i.stopped.contains(&actor)) {
                         continue;
                     }
-                    match self.tick_actor(actor, step.dt) {
+                    let started = self.class_times.is_some().then(std::time::Instant::now);
+                    let result = self.tick_actor(actor, step.dt);
+                    if let Some(started) = started {
+                        let took = started.elapsed();
+                        if let Ok(o) = self.vm.space.heap.get(actor) {
+                            let class = o.class;
+                            if let Some(t) = self.class_times.as_mut() {
+                                let e = t.classes.entry(class).or_default();
+                                e.0 += took;
+                                e.1 += 1;
+                            }
+                        }
+                    }
+                    match result {
                         Ok(()) => {}
                         Err(e) if self.isolation.is_some() => {
                             let class = ow_attr::eval::class_path(&self.vm.space, actor);
@@ -456,7 +492,12 @@ impl World {
             }
             index += 1;
         }
+        let started = self.class_times.is_some().then(std::time::Instant::now);
         run_tick_hooks(&mut self.vm, step.dt)?;
+        if let (Some(started), Some(t)) = (started, self.class_times.as_mut()) {
+            t.hooks += started.elapsed();
+            t.ticks += 1;
+        }
         Ok(step)
     }
 

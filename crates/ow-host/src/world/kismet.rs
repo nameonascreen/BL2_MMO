@@ -358,6 +358,9 @@ pub struct KismetReport {
     pub prop_writes: usize,
     /// One line per problem met, first occurrence only.
     pub notes: Vec<String>,
+    /// BL2_MMO fork (host profiling): wall time and activations by op class, while [`Kismet::time_ops`] is on;
+    /// taken and cleared by the host. Phases outside an activation are named in parentheses.
+    pub op_times: DetMap<String, (std::time::Duration, u64)>,
 }
 
 impl KismetReport {
@@ -546,6 +549,8 @@ pub struct Kismet {
     pub report: KismetReport,
     /// Lane V2-STREAMING hook: every level request the level ops made, in order (`crate::streaming`).
     pub level_requests: Vec<crate::streaming::KismetAction>,
+    /// BL2_MMO fork: time each activation by op class into `report.op_times` (host profiling).
+    pub time_ops: bool,
 }
 
 impl Kismet {
@@ -588,6 +593,7 @@ impl Kismet {
             bound,
             report: KismetReport::default(),
             level_requests: Vec::new(),
+            time_ops: false,
         }
     }
 
@@ -624,7 +630,9 @@ impl Kismet {
         if !self.started {
             self.started = true;
             for event in self.load_events.clone() {
+                let t = self.time_ops.then(std::time::Instant::now);
                 self.fire_load_event(vm, event);
+                self.time_op(t, "(load event outputs)".to_string());
             }
         }
         let mut due = Vec::new();
@@ -640,10 +648,23 @@ impl Kismet {
         for d in due.into_iter().rev() {
             self.queue.push(d);
         }
+        let t = self.time_ops.then(std::time::Instant::now);
         self.take_pending(vm);
+        self.time_op(t, "(pending CheckActivate events)".to_string());
         self.drain(vm);
+        let t = self.time_ops.then(std::time::Instant::now);
         self.update_latent(vm, dt);
+        self.time_op(t, "(latent updates: delays, Matinee)".to_string());
         self.drain(vm);
+    }
+
+    /// BL2_MMO fork: adds the time since `started` (Some only while `time_ops` is on) to `name`.
+    fn time_op(&mut self, started: Option<std::time::Instant>, name: String) {
+        if let Some(started) = started {
+            let e = self.report.op_times.entry(name).or_default();
+            e.0 += started.elapsed();
+            e.1 += 1;
+        }
     }
 
     /// Fires the events `CheckActivate` queued since the last run (module notes).
@@ -675,7 +696,12 @@ impl Kismet {
                 break;
             }
             runs += 1;
+            let t = self.time_ops.then(std::time::Instant::now);
             self.activate(vm, op, input);
+            if t.is_some() {
+                let class = self.class_of(vm, op);
+                self.time_op(t, class);
+            }
         }
     }
 

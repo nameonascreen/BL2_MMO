@@ -33,3 +33,4 @@ near 19 fps), and the first world tick at about 26 s. So:
   every 30th, not every tick: it is only read for the run's summary, so at the end it can be up to half a second
   behind the counts. The functional steps between the text lines (the class switch, the pause ticker, the VM log
   tally, the UI movies tick) still run every tick. Headless runs rebuild it every tick, as before.
+- 2026-12-07: the play mode also times each Kismet op class (`Kismet::time_ops`, `KismetReport::op_times`) and each actor class's tick (`ow_world::World::time_actor_classes`, a fork addition off by default), and prints the top twelve of each as a `world profile, ...` line on the first tick and every 300 ticks. Host profiling only: no game behaviour changes. First reading from the maintainer's PC (build 22): the first Kismet tick took 26.6 s (the freeze after start); in steady state a 1/60 s step costs about 12.5 ms in the actor VM tick, 3.2 ms in the touch step and 1.3 ms in Kismet.

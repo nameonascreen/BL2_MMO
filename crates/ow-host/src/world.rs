@@ -97,6 +97,9 @@ pub struct WorldFrame {
     pub kismet: Vec<String>,
     /// BL2_MMO fork: the world thread's time per stage this tick, for the frame profiler (`crate::profile`).
     pub timings: Vec<(&'static str, Duration)>,
+    /// BL2_MMO fork: profile lines this tick produced (Kismet op classes and actor classes by time, every
+    /// [`PROFILE_EVERY`] ticks while profiling is on); empty on other ticks.
+    pub profile_lines: Vec<String>,
     /// The fork: the local player's pawn after the tick (the game's own, spawned by `RestartPlayer`), when there is one.
     pub player: Option<PlayerPose>,
     /// The fork: the player controller's `PlayerClass` definition (which Vault Hunter the pawn is).
@@ -369,6 +372,36 @@ fn report_tick(tick: u64) -> bool {
     tick == 1 || tick % REPORT_EVERY.load(std::sync::atomic::Ordering::Relaxed) == 0
 }
 
+/// BL2_MMO fork: whether the world times Kismet op classes and actor classes ([`set_profile`]).
+static PROFILE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// BL2_MMO fork: how often (in ticks) the class profile lines are made: 5 s at 60 ticks a second.
+pub const PROFILE_EVERY: u64 = 300;
+
+/// BL2_MMO fork: turns the class profile on (the play mode's profiler does).
+pub fn set_profile(on: bool) {
+    PROFILE.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn profiling() -> bool {
+    PROFILE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// BL2_MMO fork: the `n` largest entries of `times` as "name avg/tick ms (count)" over `ticks` ticks.
+fn top_times(times: Vec<(String, Duration, u64)>, ticks: u64, n: usize) -> String {
+    let mut times = times;
+    times.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let ticks = ticks.max(1) as f64;
+    times
+        .iter()
+        .take(n)
+        .map(|(name, took, count)| {
+            format!("{name} {:.2} ms/tick ({count})", took.as_secs_f64() * 1000.0 / ticks)
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// BL2_MMO fork: sets [`REPORT_EVERY`] (0 is taken as 1).
 pub fn set_report_every(ticks: u64) {
     REPORT_EVERY.store(ticks.max(1), std::sync::atomic::Ordering::Relaxed);
@@ -408,6 +441,7 @@ fn serve(
     let mut emitter_reader = crate::particles::placed::EmitterReader::default(); // Lane V4-MAPFX hook
     while let Ok(Request::Tick(dt, pose)) = requests.recv() {
         frame.timings.clear();
+        frame.profile_lines.clear();
         if let Some(pose) = pose {
             apply_player_pose(&mut world.vm, pose);
         }
@@ -528,8 +562,21 @@ fn step(world: &mut World, frame: &mut WorldFrame, dt: f32) {
         let taken = slot.try_borrow_mut().ok().and_then(|mut s| s.0.take());
         if let Some(mut k) = taken {
             let t = Instant::now();
+            k.time_ops = profiling();
             k.run(&mut world.vm, dt_dilated);
             frame.timings.push(("world: kismet", t.elapsed()));
+            // BL2_MMO fork: the Kismet op classes by time, on the first tick and every PROFILE_EVERY ticks.
+            if k.time_ops && (tick == 1 || tick % PROFILE_EVERY == 0) {
+                let ticks = if tick == 1 { 1 } else { PROFILE_EVERY };
+                let times = std::mem::take(&mut k.report.op_times)
+                    .into_iter()
+                    .map(|(name, (took, n))| (name, took, n))
+                    .collect();
+                frame.profile_lines.push(format!(
+                    "world profile, kismet op classes (tick {tick}, avg over {ticks}): {}",
+                    top_times(times, ticks, 12)
+                ));
+            }
             let t = Instant::now();
             // BL2_MMO fork: the report text only every REPORT_EVERY ticks (the counts behind it keep accumulating).
             let report_now = report_tick(tick);
@@ -670,8 +717,35 @@ fn step(world: &mut World, frame: &mut WorldFrame, dt: f32) {
     }
     let clock_before = world.vm.clock.tick();
     let t = Instant::now();
+    if profiling() {
+        world.time_actor_classes();
+    }
     let ticked = world.tick(dt);
     frame.timings.push(("world: actors tick (VM)", t.elapsed()));
+    // BL2_MMO fork: the actor classes by tick time, on the first tick and every PROFILE_EVERY ticks.
+    if profiling() && (tick == 1 || tick % PROFILE_EVERY == 0)
+        && let Some(times) = world.take_class_times()
+    {
+        let ticks = times.ticks;
+        let mut list: Vec<(String, Duration, u64)> = times
+            .classes
+            .into_iter()
+            .map(|(class, (took, n))| {
+                let name = world
+                    .vm
+                    .space
+                    .classes
+                    .get_layout(class)
+                    .map_or_else(|| format!("{class:?}"), |l| l.path().as_str().to_string());
+                (name, took, n)
+            })
+            .collect();
+        list.push(("(tick hooks)".to_string(), times.hooks, ticks));
+        frame.profile_lines.push(format!(
+            "world profile, actor classes (tick {tick}, avg over {ticks}): {}",
+            top_times(list, ticks, 12)
+        ));
+    }
     match ticked {
         Ok(_) => frame.ticks = tick,
         Err(e) => {
