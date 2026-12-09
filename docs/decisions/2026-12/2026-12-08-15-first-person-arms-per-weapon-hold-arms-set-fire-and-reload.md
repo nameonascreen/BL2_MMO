@@ -41,9 +41,16 @@ What the host does now:
   0.2 s (A/B captures of the Bandit pistol at 0.06 s and 0.2 s). This also changes the world pawns' additive nodes.
   Two synthetic tests now expect the new order. UNVERIFIED in the running game.
 
-Not done: the gun mesh's own animations (`WeaponAnimSet`, `WeaponAnimTree`, `WeaponFireAnimations` such as
-`Fire_Maliwan`) are not played, so slides and cylinders stay in the bind pose; ammo and reload timing are not
-hosted, so R only plays the arms move; view-model sway and bob are not applied.
+The gun mesh's own clips (added the same day): the type's `WeaponAnimSet` (the pistols' `Anim_1st_Person.Pistol`,
+32 per-track sequences) is decoded onto the gestalt mesh, and the first ungated `AnimationName` of the type's
+`WeaponIdleAnimations`, `WeaponFireAnimations` and `WeaponReloadAnimations` is sampled directly (fire while its clip
+runs after a shot, else reload, else idle looping). The type's `WeaponAnimTree` is not run. The pistol hold's
+reload moves are all gated, so R falls back to the type's reload animation (`Reload_BanditMade` for the Bandit
+pistol) in the arms slot the type names (`AnimNodeSlotName`, `CustomAnimSlot`), when the arms sets hold a clip of
+that name; blend times 0.2 s are host choices (UNVERIFIED).
+
+Not done: ammo and reload timing are not hosted, so R only plays the moves; view-model sway and bob are not
+applied; gated moves and animations are not evaluated.
 
 Verification: `cargo test --release -p ow-host` 545 passed. Captures of six weapon types (Bandit pistol, rifle,
 SMG, shotgun, launcher; Dahl sniper) at idle and two fire times were sent to the maintainer.

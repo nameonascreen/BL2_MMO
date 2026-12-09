@@ -204,6 +204,15 @@ pub struct ViewDefs {
     /// BL2_MMO fork: the type's `RecoilAnimScaleCurve` (in value, out value) points and `ZoomedRecoilAnimScale`.
     pub recoil_curve: Vec<(f32, f32)>,
     pub zoomed_recoil_scale: Option<f32>,
+    /// BL2_MMO fork: the gun mesh's own clips: the type's `WeaponAnimSet` and the first ungated `AnimationName` of
+    /// its `WeaponIdleAnimations`, `WeaponFireAnimations` and `WeaponReloadAnimations` (gated entries are not
+    /// evaluated, UNVERIFIED). The type's `WeaponAnimTree` is not run: the clips are sampled directly.
+    pub gun_anim_set: Option<String>,
+    pub gun_idle: Option<String>,
+    pub gun_fire: Option<String>,
+    pub gun_reload: Option<String>,
+    /// BL2_MMO fork: the type's `AnimNodeSlotName`, the arms tree slot its weapon animations play in.
+    pub arms_slot: Option<String>,
     /// What did not read, with why.
     pub notes: Vec<String>,
 }
@@ -593,6 +602,17 @@ impl ViewDefs {
                 }
             }
             out.zoomed_recoil_scale = Reader::f32_of(r.value(t, "ZoomedRecoilAnimScale"));
+            out.gun_anim_set = r.object(t, "WeaponAnimSet").map(|o| r.path(o));
+            let first_ungated = |r: &Reader, name: &str| {
+                r.array(t, name).iter().find_map(|e| {
+                    let gated = !matches!(r.field(e, "Expression"), None | Some(Value::Object(None)));
+                    if gated { None } else { r.field(e, "AnimationName").and_then(|v| r.name_text(&v)) }
+                })
+            };
+            out.gun_idle = first_ungated(&r, "WeaponIdleAnimations");
+            out.gun_fire = first_ungated(&r, "WeaponFireAnimations");
+            out.gun_reload = first_ungated(&r, "WeaponReloadAnimations");
+            out.arms_slot = r.name(t, "AnimNodeSlotName");
             if let (Some(hold_name), Some(body)) = (r.name(t, "BodyWeaponHoldName"), r.find(&sources.body_class)) {
                 out.hold = r.hold(body, &hold_name);
                 if out.hold.is_none() {
@@ -770,6 +790,9 @@ pub struct ViewModel {
     pub arms_piece: Piece,
     pub gun: Option<Piece>,
     gun_skeleton: Option<Skeleton>,
+    /// BL2_MMO fork: the gun mesh's clips (`ViewDefs::gun_anim_set`), and when the last reload started.
+    gun_clips: Option<crate::anim::tree::ClipLibrary>,
+    reload_at: Option<Duration>,
     gun_hidden: Vec<usize>,
     /// BL2_MMO fork (diagnosis): the right hand's bones at the last frame, for the census.
     diag_bones: Vec<String>,
@@ -878,6 +901,7 @@ impl ViewModel {
         let mut gun = None;
         let (mut drawn, mut missing, mut muzzle_mapped, mut gun_skeleton, mut gun_hidden) =
             (Vec::new(), Vec::new(), (None, 0), None, Vec::new());
+        let mut gun_clips: Option<crate::anim::tree::ClipLibrary> = None;
         // Lane V1-WEAPMAT hook: the drawn fragments' material slots and the weapon material's parent.
         let (mut fragment_slots, mut paint_parent): (Vec<usize>, Option<String>) = (Vec::new(), None);
         if let Some(mesh_ref) = defs.gestalt_mesh {
@@ -913,6 +937,16 @@ impl ViewModel {
                     let normals = bind_normals(&read.mesh);
                     let (tangents, tangent_check) = crate::anim::materials::tangents_of(&read.packed, &normals); // Lane V1-CHARMAT hook
                     gun_skeleton = Some(skeleton);
+                    // BL2_MMO fork: the gun mesh's own clips (`ViewDefs::gun_anim_set`).
+                    if let Some(set) = defs.gun_anim_set.as_deref() {
+                        match crate::anim::package_clips::package_library(defs_store, space, &read.mesh, &[set], roots) {
+                            Ok((lib, census)) => {
+                                notes.push(format!("gun clips ({set}): {}", census.line()));
+                                gun_clips = Some(lib);
+                            }
+                            Err(e) => notes.push(format!("gun clips ({set}): {e}")),
+                        }
+                    }
                     // Sections are chosen below with the arms', once the library is read.
                     gun = Some((Piece { label: "gun", mesh: read.mesh, normals, sections: Vec::new(), sockets, tangents, tangent_check, section_materials: Vec::new() }, sections));
                     notes.extend(read.unresolved.into_iter().map(|u| format!("gun {u}")));
@@ -993,6 +1027,8 @@ impl ViewModel {
             arms_piece,
             gun,
             gun_skeleton,
+            gun_clips,
+            reload_at: None,
             gun_hidden,
             diag_bones: Vec::new(),
             last_eye: None,
@@ -1125,6 +1161,10 @@ impl ViewModel {
         self.carry = 0.0;
         self.pose = None;
         self.arms.reset();
+        // BL2_MMO fork: a new clock starts with no reload, shot or pending move from the last.
+        self.reload_at = None;
+        self.shot_at = None;
+        self.arms.pending.clear();
     }
 
     /// BL2_MMO fork: a capture's shot at `at` on the pose clock (the recoil starts there).
@@ -1149,7 +1189,17 @@ impl ViewModel {
     /// entry; which conditional one the game picks for a manufacturer is not evaluated, UNVERIFIED). Returns the
     /// move's clip, or `None` when the hold names none.
     pub fn reload(&mut self) -> Option<String> {
-        let m = self.defs.hold.as_ref()?.reload.clone()?;
+        self.reload_at = Some(self.sim_time);
+        // The hold's reload move when it has an ungated one; else the weapon type's reload animation in the arms
+        // slot the type names (`AnimNodeSlotName`), when the arms sets hold a clip of that name (the hold's gated
+        // moves name the same manufacturer clips). Blend times 0.2 s are host choices (UNVERIFIED).
+        let Some(m) = self.defs.hold.as_ref().and_then(|h| h.reload.clone()) else {
+            let clip = self.defs.gun_reload.clone()?;
+            self.arms.clips.find(&clip)?;
+            let slot = self.defs.arms_slot.clone().unwrap_or_else(|| "CustomAnimSlot".to_string());
+            self.arms.pending.push((slot, crate::anim::tree::Play::once(clip.clone(), 0.2, 0.2)));
+            return Some(clip);
+        };
         let play = crate::anim::tree::Play::once(m.clip.clone(), m.blend_in, m.blend_out);
         let mut play = play;
         play.rate = m.play_rate.max(1e-3);
@@ -1269,7 +1319,27 @@ impl ViewModel {
         };
         let mut muzzle = None;
         if let (Some(gun), Some(skeleton), Some(place)) = (&self.gun, &self.gun_skeleton, gun_place) {
-            let mut model = skeleton.bind_pose();
+            // BL2_MMO fork: the gun's own clip: fire while its clip runs after a shot, else reload while its clip
+            // runs after a reload, else the idle looping on the clock; the bind pose without clips.
+            let mut model = {
+                let now = self.sim_time;
+                let pick = |at: Option<Duration>, name: &Option<String>| -> Option<(String, f64)> {
+                    let (at, name) = (at?, name.as_ref()?);
+                    let t = now.saturating_sub(at).as_secs_f64();
+                    let len = self.gun_clips.as_ref()?.clip_seconds(name)?;
+                    (t <= len).then(|| (name.clone(), t))
+                };
+                let chosen = pick(self.shot_at, &self.defs.gun_fire)
+                    .or_else(|| pick(self.reload_at, &self.defs.gun_reload))
+                    .map(|(n, t)| (n, t, crate::anim::pose::Wrap::Clamp))
+                    .or_else(|| self.defs.gun_idle.clone().map(|n| (n, now.as_secs_f64(), crate::anim::pose::Wrap::Loop)));
+                chosen
+                    .and_then(|(name, t, wrap)| {
+                        let (_, info) = self.gun_clips.as_ref()?.find(&name)?;
+                        skeleton.sample(&info.clip, t, wrap).ok()
+                    })
+                    .unwrap_or_else(|| skeleton.bind_pose())
+            };
             hide_bones(&mut model.model, &skeleton.parents, &self.gun_hidden);
             let socket = self.muzzle_mapped.0.as_deref().and_then(|m| gun.sockets.iter().find(|s| s.name == m));
             if let Some(s) = socket
@@ -1460,6 +1530,19 @@ impl ViewModel {
                 walk(t, t.root, 0, &mut out);
                 out
             }),
+            format!(
+                "view model gun clips (BL2_MMO fork): set {:?}, idle {:?}, fire {:?}, reload {:?}; clips found: {}",
+                self.defs.gun_anim_set,
+                self.defs.gun_idle,
+                self.defs.gun_fire,
+                self.defs.gun_reload,
+                [&self.defs.gun_idle, &self.defs.gun_fire, &self.defs.gun_reload]
+                    .iter()
+                    .filter_map(|n| n.as_ref())
+                    .map(|n| format!("{n} {}", self.gun_clips.as_ref().and_then(|c| c.clip_seconds(n)).map_or("missing".into(), |s| format!("{s:.2} s"))))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
             format!(
                 "view model weapon hold (BL2_MMO fork): {}; recoil curve {:?} (scale {} at the first shot, UNVERIFIED input), zoomed scale {:?}",
                 self.defs.hold.as_ref().map_or_else(
