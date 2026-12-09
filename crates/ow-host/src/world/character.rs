@@ -50,7 +50,7 @@ pub fn resolve(choice: &str) -> Option<String> {
 /// Writes the chosen class into the play controller class's default `DefaultPlayerCharacterClassName` (module
 /// notes). Returns the report line.
 pub fn choose(vm: &mut Vm, game: ow_object::ids::ObjRef) -> Result<String, VmError> {
-    let choice = std::env::var("OW_CHARACTER").unwrap_or_else(|_| "maya".into());
+    let choice = super::travel::var("OW_CHARACTER").unwrap_or_else(|| "maya".into()); // R6-TRAVEL: handed over in-process
     let Some(path) = resolve(&choice) else {
         return Ok(format!("character: the class default's own (OW_CHARACTER={choice})"));
     };

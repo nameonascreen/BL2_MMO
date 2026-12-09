@@ -558,6 +558,11 @@ pub fn fov_override_h_deg() -> Option<f64> {
     current_view().and_then(|v| v.fov_h_deg).map(f64::from)
 }
 
+/// Lane R6-TRAVEL hook: the menu camera's view is let go when the level changes (the next world publishes its own).
+pub fn clear_view() {
+    publish(None);
+}
+
 fn publish(view: Option<MenuView>) {
     if let Ok(mut v) = VIEW.lock() {
         *v = view;

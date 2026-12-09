@@ -60,6 +60,16 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**R6-TRAVEL (2026-12-09, BL2_MMO fork Linux runner, llvmpipe, on visual/r6-travel from kismet-runtime d4fe4355):**
+AI-assisted (Claude Code). `cargo test --workspace --release --no-fail-fast`: 5,419 passed / 4 failed / 84 ignored (the
+4 known Linux numeric-oracle failures: `ow-core` `num::tests` x3 and `ow-attr` `pow_forms`); the 4 new
+`loading_screen` and `world::travel` tests pass. Windowed (xvfb) `--map Menumap --play --play-script` with a
+`travel Glacial_P` segment: one process throughout (the same pid in 230 one-second samples, no child), the loading
+screen presented 16,785 frames, exit 0; VmRSS 2,250 MiB before, 1,648 MiB after the drop, sampled peak 5,627 MiB while
+loading, 5,513 MiB on arrival. Headless `OW_TRAVEL_HEADLESS=1`: Menumap to Glacial_P and back, bring-up `failures 0`
+in all three loads, exit 0; the front end's New Game travel entered Glacial_P in-process. Sanctuary_P `--play`
+bring-up: 0 "world bring-up failure" lines, `failures 0` (then killed for memory, exit 137, the known limit here).
+Capture `start_street` byte-identical before and after (fnv1a64 `d0d1c6b46148636a`). Decision `2026-12-09-03`.
 **R5-MELEE-GRENADE (2026-12-09, BL2_MMO fork Linux runner, llvmpipe, on visual/r5-melee-grenade from kismet-runtime 257aea9b):**
 AI-assisted (Claude Code). `cargo test --workspace --release --no-fail-fast`: 5,400 passed / 4 failed / 83 ignored (the
 4 known Linux numeric-oracle failures: `ow-core` `num::tests` x3 and `ow-attr` `pow_forms`); the 16 new `melee` and

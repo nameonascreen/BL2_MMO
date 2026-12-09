@@ -1017,6 +1017,13 @@ impl PlayAudioBridge {
         false
     }
 
+    /// Lane R6-TRAVEL hook: the same audio engine (its output device stays open) re-aimed at `map_name` after a level
+    /// change: the old map's ambience stops, and the new one's starts as [`Self::new`] would start it.
+    pub fn for_map(mut self, map_name: &str) -> Self {
+        self.stop_ambience();
+        Self::from_engine(self.engine, map_name)
+    }
+
     /// Stops the Sanctuary ambient loop if active; returns `true` if a loop was stopped.
     pub fn stop_ambience(&mut self) -> bool {
         let stopped = self.engine.stop_loop(SANCTUARY_AMBIENCE_LOOP_TAG);

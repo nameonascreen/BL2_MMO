@@ -9,8 +9,13 @@
 //! non-empty `WorldInfo.NextURL`, or a call of `WorldInfo.SeamlessTravel(URL, ...)` (kept), is a travel request: to the kept persistent map, else the URL's map part (before
 //! `?`). The request names the character too: the local controller's `DefaultPlayerCharacterClassName` (what
 //! `WillowGameInfo.StartNewGame` loads a new character from when there is no save). UNVERIFIED stand-in: the loader
-//! map, the streaming and the seamless travel are not modelled; the host carries the request out by starting itself
-//! again on the destination (`crate::play`), so the window closes and reopens.
+//! map, the streaming and the seamless travel are not modelled.
+//!
+//! **Carrying it out** (lane R6-TRAVEL, decision `2026-12-09-03-in-process-level-travel-behind-a-loading-screen`): the
+//! window changes level in the same process behind a loading screen (`crate::level_load`); what the new process used
+//! to get through its environment (the character, the save, the map left) is handed over in-process ([`hand_over`],
+//! read back with [`var`]). [`relaunch`] (the old way: start this program again on the destination, the window closes
+//! and reopens) stays as the fallback the host takes when the in-process load fails.
 
 use ow_object::ids::PropAddr;
 use ow_object::value::Value;
@@ -78,7 +83,7 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     })?;
     // WillowGameInfo.TravelToStation(StationDefinition, optional bool) (BL2_MMO fork, no record): the destination
     // station's level (`TravelStationDefinition.StationLevelName`, its definition loaded first) is asked for as a
-    // travel, as `SeamlessTravel` is (the host restarts on that map; the arrival is the station leading back to the map
+    // travel, as `SeamlessTravel` is (the host changes to that map, `crate::level_load`; the arrival is the station leading back to the map
     // left, `ow_assets::movement::sanctuary::travel_arrival`). The level transitions' and the fast travel's script ends
     // here (`InitiateTravel`). The station itself, the loading screen and the co-op countdown are not modelled.
     // UNVERIFIED.
@@ -148,6 +153,44 @@ pub fn pending(vm: &Vm) -> Option<TravelTo> {
     Some(TravelTo { map, character, save, from })
 }
 
+/// What a travel hands to the next level in this process (lane R6-TRAVEL): `OW_CHARACTER`, the save file
+/// ([`crate::world::saves::SAVE_FILE_ENV`]) and the map left (`ow_assets::movement::sanctuary::TRAVEL_FROM_ENV`), the
+/// values [`relaunch`] puts in the new process's environment.
+static HANDED_OVER: std::sync::Mutex<Vec<(&'static str, Option<String>)>> = std::sync::Mutex::new(Vec::new());
+
+/// Hands `t`'s character, save and map left to the next level loaded in this process (lane R6-TRAVEL), as [`relaunch`]
+/// sets them for a new process: a character or save the travel does not name keeps the one before, the map left is
+/// always replaced (none when the travel names none).
+pub fn hand_over(t: &TravelTo) {
+    merge(&mut HANDED_OVER.lock().unwrap_or_else(std::sync::PoisonError::into_inner), t);
+}
+
+/// [`hand_over`] on a list of settings.
+fn merge(h: &mut Vec<(&'static str, Option<String>)>, t: &TravelTo) {
+    let mut set = |name: &'static str, value: Option<String>, keep: bool| {
+        if keep && value.is_none() {
+            return;
+        }
+        h.retain(|(n, _)| *n != name);
+        h.push((name, value));
+    };
+    set("OW_CHARACTER", t.character.clone(), true);
+    set(crate::world::saves::SAVE_FILE_ENV, t.save.as_ref().map(|p| p.display().to_string()), true);
+    set(ow_assets::movement::sanctuary::TRAVEL_FROM_ENV, t.from.clone(), false);
+}
+
+/// The value of setting `name` (one [`hand_over`] sets) for this level: the in-process travel's when one handed it over
+/// (`None` there means unset), else the environment's (lane R6-TRAVEL).
+pub fn var(name: &str) -> Option<String> {
+    let h = HANDED_OVER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    lookup(&h, name).unwrap_or_else(|| std::env::var(name).ok())
+}
+
+/// The handed-over value of `name`: `Some(value)` when a travel set it, `None` when none did.
+fn lookup(h: &[(&'static str, Option<String>)], name: &str) -> Option<Option<String>> {
+    h.iter().find(|(n, _)| *n == name).map(|(_, v)| v.clone())
+}
+
 /// Starts this program again on the travel's map (the same arguments, `--map` replaced or added, `OW_CHARACTER` set
 /// to the character), for the window to exit after. The new process is a child of this one only until this exits.
 pub fn relaunch(t: &TravelTo) -> Result<(), String> {
@@ -200,6 +243,29 @@ mod tests {
 
     fn v(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_travel_hands_over_what_it_names_and_keeps_the_rest() {
+        use super::{TravelTo, lookup, merge};
+        let from = ow_assets::movement::sanctuary::TRAVEL_FROM_ENV;
+        let save = crate::world::saves::SAVE_FILE_ENV;
+        let t = |c: Option<&str>, s: Option<&str>, f: Option<&str>| TravelTo {
+            map: "Next_P".into(),
+            character: c.map(str::to_string),
+            save: s.map(std::path::PathBuf::from),
+            from: f.map(str::to_string),
+        };
+        let mut h = Vec::new();
+        assert_eq!(lookup(&h, "OW_CHARACTER"), None);
+        merge(&mut h, &t(Some("GD_Test.Class_A"), Some("/tmp/x/Save0001.sav"), Some("First_P")));
+        assert_eq!(lookup(&h, "OW_CHARACTER"), Some(Some("GD_Test.Class_A".into())));
+        assert_eq!(lookup(&h, save), Some(Some("/tmp/x/Save0001.sav".into())));
+        assert_eq!(lookup(&h, from), Some(Some("First_P".into())));
+        merge(&mut h, &t(None, None, None));
+        assert_eq!(lookup(&h, "OW_CHARACTER"), Some(Some("GD_Test.Class_A".into())));
+        assert_eq!(lookup(&h, save), Some(Some("/tmp/x/Save0001.sav".into())));
+        assert_eq!(lookup(&h, from), Some(None));
     }
 
     #[test]

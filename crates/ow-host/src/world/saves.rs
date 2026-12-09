@@ -1115,7 +1115,7 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         vm.add_service(ow_attr::api::ProfileBadassRanks { ranks: Vec::new(), unlisted: Some(0.0) })?;
     }
     if vm.service::<Saves>().is_none() {
-        let handed_over = std::env::var_os(SAVE_FILE_ENV).map(PathBuf::from);
+        let handed_over = super::travel::var(SAVE_FILE_ENV).map(PathBuf::from); // R6-TRAVEL: handed over in-process
         vm.add_service(Saves { dir: save_dir(), handed_over, ..Saves::default() })?;
     }
     const M: &str = "WillowGame.WillowSaveGameManager.";

@@ -126,10 +126,16 @@ pub fn spawn(scene: &Scene, world: &CollisionWorld, out: &mut String) -> Result<
 /// Lane R3-MOVE: [`spawn`] with movement numbers `params` (the play mode's, read from the packages by
 /// [`super::pawn_data::read_player`]; `--walk` keeps [`MovementParams::maya`]).
 pub fn spawn_with(scene: &Scene, world: &CollisionWorld, params: MovementParams, out: &mut String) -> Result<Mover, String> {
+    spawn_arriving(scene, world, params, &std::env::var(TRAVEL_FROM_ENV).unwrap_or_default(), out)
+}
+
+/// BL2_MMO fork (lane R6-TRAVEL): [`spawn_with`] arriving from map `from` (what [`TRAVEL_FROM_ENV`] names for a new
+/// process; an in-process travel names it itself).
+pub fn spawn_arriving(scene: &Scene, world: &CollisionWorld, params: MovementParams, from: &str, out: &mut String) -> Result<Mover, String> {
     let arrival;
     let start = match scene.player_starts.values().next() {
         Some(s) => s,
-        None => match travel_arrival(scene, &std::env::var(TRAVEL_FROM_ENV).unwrap_or_default()) {
+        None => match travel_arrival(scene, from) {
             Some(a) => {
                 arrival = a;
                 &arrival
