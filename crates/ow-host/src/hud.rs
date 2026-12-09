@@ -21,14 +21,16 @@
 //! | the root (`_level1`) | the frame `16_9` for the 16:9 stage ([`root_label`]; a stand-in for an unread native) | the movies' stage |
 //! | `p1.health` | bar frame `1 + round((1 - c/m) * 99)` (frame 1 full); `health.health_disp` the pool rounded | the player pawn's health (`post::screen::read_vitals`) |
 //! | `p1.shield` | the same; the label `none` when the pawn has no shield capacity | the pawn's shield |
-//! | `p1.bullets` | the same over magazine / size, `bullet_c` `<mag> / <reserve>` with no-break spaces | no input yet (below): hidden |
+//! | `p1.bullets` | the same over magazine / size, `bullet_c` `<mag> / <reserve>` with no-break spaces | the play mode's held weapon (`crate::ammo`, lane R3-AMMO: `ReloadCnt`, `ClipSize`, `AmmoNotInClip`) through [`set_play_ammo`]; hidden without one |
 //! | `p1.crosshairs.outer`, `.weapon`, `p1.bullets.bullet_icon` | style / idle spread / ammo icon frames, pistol 3/9/3, shotgun 7/17/5 (the only two types read) | no input yet: the movie's own frames |
 //! | `p1.minimapEcho.minimap` (the compass) | `mapPlaceholder._rotation = -yaw` in [-180, 180); the `north` marker where north (world +X) meets the 58 x 48 box, plus `NorthMarkerOffset` (-16, -18.8), twips rounded down; `DirArrow._rotation` 0 | the player controller's `Rotation.Yaw` (the host's view, `world::apply_player_pose`) |
 //!
 //! **No input yet, so not drawn or left static** (counted in the report):
-//! - Ammo: the game's player pawn in play holds no weapon (`Pawn.Weapon` None: no loadout is ported), and the play
-//!   mode's own gun (`crate::weapon`) has no ammunition model. The bullets panel is hidden rather than left showing the
-//!   movie's placeholder digits. With no weapon type the crosshair keeps the movie's own frames.
+//! - Ammo without a held weapon: the game's player pawn in play holds no weapon (`Pawn.Weapon` None: no loadout is
+//!   ported), so the panel is fed from the play mode's own gun (`--weapon`, lane R3-AMMO) when its ammunition was
+//!   read, and hidden otherwise rather than left showing the movie's placeholder digits. The weapon type key (the
+//!   crosshair and ammo icon frames) is not read: the crosshair keeps the movie's own frames. The reload and empty
+//!   prompts (`reload`) are native (`UpdateAmmo`, not read): not driven.
 //! - The minimap's map movie (`WillowMapInfo.TacticalMapMovie`, loaded by the clip's own `setMapMovie`) and its
 //!   icons: not loaded here; only the compass part (rotation and "N") is driven.
 //! - The damage direction indicators (`dmg_u`, `dmg_d`, `dmg_l`, `dmg_r`; the HUD definition's 3 indicators of 0.5 s,
@@ -60,6 +62,23 @@ pub const MINIMAP: &str = "_level1.p1.minimapEcho.minimap";
 pub const BOX_HALF: (f64, f64) = (58.0, 48.0);
 /// `HUDWidget_Minimap.NorthMarkerOffset` (read live; a float, kept as the game holds it).
 pub const NORTH_OFFSET: (f64, f64) = (-16.0, -18.800003051757812);
+
+/// Lane R3-AMMO: the play mode's held weapon's ammunition. `crate::play` sets it on the simulation thread and
+/// [`inputs`] reads it on the world thread, where the HUD runs; `None` while play holds no weapon whose ammunition
+/// was read.
+static PLAY_AMMO: std::sync::Mutex<Option<Ammo>> = std::sync::Mutex::new(None);
+
+/// Lane R3-AMMO: sets the ammunition the HUD shows (`None`: hidden).
+pub fn set_play_ammo(ammo: Option<Ammo>) {
+    if let Ok(mut slot) = PLAY_AMMO.lock() {
+        *slot = ammo;
+    }
+}
+
+/// Lane R3-AMMO: the ammunition last set by play.
+pub fn play_ammo() -> Option<Ammo> {
+    PLAY_AMMO.lock().ok().and_then(|slot| *slot)
+}
 
 /// The no-break space the game puts around `/` in the ammo text (HUD_PARITY.md, read live).
 const NBSP: char = '\u{a0}';
@@ -371,13 +390,13 @@ fn object(vm: &Vm, o: ObjRef, name: &str) -> Option<ObjRef> {
 /// view yaw, and the held weapon (none in play yet: module notes).
 pub fn inputs(vm: &Vm, controller: ObjRef, pawn: Option<ObjRef>, vitals: Option<&crate::post::screen::Vitals>) -> HudInputs {
     let view_yaw = read(vm, controller, "Rotation").and_then(|r| ow_world::fork_pose::rotation(&r)).map(|(_, y, _)| y);
-    // A held weapon would feed the ammo panel and the crosshair; reading its magazine, reserve and type is not ported
-    // (the play pawn holds none), so a weapon is only counted (`tick`).
+    // The game's pawn holds no weapon in play, so a weapon of its is only counted (`tick`); the ammo panel is fed from
+    // the play mode's own gun (lane R3-AMMO, [`set_play_ammo`]).
     let _ = pawn;
     HudInputs {
         health: vitals.and_then(|v| v.health),
         shield: vitals.and_then(|v| v.shield),
-        ammo: None,
+        ammo: play_ammo(), // Lane R3-AMMO hook
         weapon_type: None,
         view_yaw,
         scale: Some(crate::settings::hud_scale().movie_scale()), // Lane R2-OPTIONS hook

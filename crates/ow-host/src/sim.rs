@@ -100,8 +100,12 @@ pub struct Snapshot {
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ArmsCues {
-    /// Reloads asked for so far (R presses); the drawer starts one reload move per new count.
+    /// Reloads started so far, manual and automatic (lane R3-AMMO, `crate::ammo`; R presses when the weapon's
+    /// ammunition is not read); the drawer starts one reload move per new count.
     pub reloads: u64,
+    /// Lane R3-AMMO: the weapon's `ReloadTime`, which the game passes to the reload animations as their duration;
+    /// `None` when not read.
+    pub reload_seconds: Option<Duration>,
     pub crouched: bool,
     pub sprinting: bool,
     pub airborne: bool,

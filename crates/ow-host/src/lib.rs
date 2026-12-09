@@ -8,6 +8,7 @@
 //! refuses to start without it. [`find_install`] checks that the install's folders and code packages exist; it reads
 //! nothing from them. Only `--headless-probe`, a GPU diagnostic that opens no window and runs nothing, skips it.
 
+pub mod ammo; // Lane R3-AMMO: the held weapon's magazine, reserve and reload
 pub mod app;
 pub mod args;
 pub mod audio; // lane R2-UPSTREAM: upstream A1/A2/F3 (Wwise reader, engine, cue router)

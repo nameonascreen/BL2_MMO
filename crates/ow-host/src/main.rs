@@ -592,6 +592,11 @@ fn play(
                         stats.notifications_text(),
                         millis(started.elapsed())
                     );
+                    // Lane R3-AMMO hook: the ammunition read with it, or why not (then the gun fires without it).
+                    match &stats.ammo {
+                        Ok(a) => println!("weapon {}", a.text()),
+                        Err(e) => println!("weapon ammo: {e}; the gun fires without ammunition"),
+                    }
                     Ok(stats)
                 }
                 Err(e) => {

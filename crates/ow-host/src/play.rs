@@ -449,7 +449,15 @@ pub struct PlayStats {
     pub doors: Option<String>,
     /// Lane R2-UPSTREAM: the hidden levels' collision summary line (`crate::doors::LevelCollision`).
     pub level_collision: Option<String>,
+    /// Lane R3-AMMO: the ammunition's event lines (at most [`AMMO_LOG_LIMIT`], the rest counted) and its summary,
+    /// when the weapon's ammunition was read (`crate::ammo`).
+    pub ammo_log: Vec<String>,
+    pub ammo_log_dropped: u64,
+    pub ammo: Option<String>,
 }
+
+/// Lane R3-AMMO: the most ammunition event lines a run keeps.
+pub const AMMO_LOG_LIMIT: usize = 4096;
 
 /// What the loaded world did over a play run (lane H-WORLD).
 #[non_exhaustive]
@@ -521,6 +529,11 @@ pub struct PlayWorld {
     door_cues: Vec<crate::doors::DoorAudioCue>,
     /// Lane R2-UPSTREAM: the collision of levels hidden at start, following streaming (`crate::doors::LevelCollision`).
     level_collision: Option<crate::doors::LevelCollision>,
+    /// Lane R3-AMMO hook: the held weapon's ammunition (`crate::ammo`) when it was read, the R presses heard so far
+    /// and the script segment last started (a segment named `reload` asks for one on its first tick).
+    ammo: Option<crate::ammo::Ammo>,
+    reloads_heard: u64,
+    segment_started: Option<usize>,
 }
 
 impl PlayWorld {
@@ -553,6 +566,9 @@ impl PlayWorld {
             doors: None,
             door_cues: Vec::new(),
             level_collision: None,
+            ammo: None,          // Lane R3-AMMO
+            reloads_heard: 0,    // Lane R3-AMMO
+            segment_started: None, // Lane R3-AMMO
         }
     }
 
@@ -586,6 +602,12 @@ impl PlayWorld {
         self.gun = gun;
         self.labels = labels;
         self.echo = echo;
+        // Lane R3-AMMO hook: the gun's ammunition, when read; the HUD shows it from the start.
+        self.ammo = self.gun.stats().as_ref().ok().and_then(|s| s.ammo.as_ref().ok()).cloned().map(crate::ammo::Ammo::new);
+        crate::hud::set_play_ammo(self.ammo.as_ref().map(crate::ammo::Ammo::hud));
+        if let Some(a) = &self.ammo {
+            self.stats.borrow_mut().ammo = Some(a.summary());
+        }
         self
     }
 
@@ -598,6 +620,64 @@ impl PlayWorld {
             (Some(_), None) => false,
             (None, _) => (self.fire || latched) && self.fly.is_none(),
         }
+    }
+
+    /// Lane R3-AMMO hook: one step of the ammunition (`crate::ammo`): R (a new press, or the first tick of a script
+    /// segment named `reload`), then the trigger the gun may see. Without ammunition the trigger passes unchanged.
+    fn ammo_step(&mut self, trigger: bool, segment: Option<usize>, dt: f64, step: u64) -> bool {
+        let pressed = self.held.reloads > self.reloads_heard;
+        self.reloads_heard = self.held.reloads;
+        let scripted = match (segment, &self.script) {
+            (Some(s), Some(cursor)) if self.segment_started != Some(s) => {
+                self.segment_started = Some(s);
+                cursor.script().get(s).is_some_and(|seg| crate::ammo::segment_asks_reload(&seg.name))
+            }
+            _ => false,
+        };
+        match self.ammo.as_mut() {
+            Some(ammo) => ammo.step(trigger, pressed || scripted, dt, step),
+            None => trigger,
+        }
+    }
+
+    /// Lane R3-AMMO hook: after the gun's step: the shot spends ammunition, and the step's events are logged (printed
+    /// as they happen in an interactive run) and fed to the HUD.
+    fn ammo_after(&mut self, fired: bool, step: u64) {
+        let Some(ammo) = self.ammo.as_mut() else { return };
+        if fired {
+            let interval = self
+                .gun
+                .stats()
+                .as_ref()
+                .map_or(0.0, |s| ow_combat::firing::fire_interval(s.fire_interval, false, 1.0, 0.0));
+            ammo.on_shot(interval, step);
+        }
+        let events = ammo.take_events();
+        if events.is_empty() {
+            return;
+        }
+        let mut stats = self.stats.borrow_mut();
+        for e in &events {
+            let line = format!(
+                "ammo step {} t={}: {}; magazine {}/{}, reserve {}",
+                e.step,
+                ow_core::fmt::fmt_f(e.step as f64 * step_seconds(), 2),
+                ammo.event_text(&e.event),
+                e.magazine,
+                ammo.spec().clip_size,
+                e.reserve
+            );
+            if self.echo {
+                println!("{line}");
+            }
+            if stats.ammo_log.len() < AMMO_LOG_LIMIT {
+                stats.ammo_log.push(line);
+            } else {
+                stats.ammo_log_dropped = stats.ammo_log_dropped.saturating_add(1);
+            }
+        }
+        stats.ammo = Some(ammo.summary());
+        crate::hud::set_play_ammo(Some(ammo.hud()));
     }
 
     /// The label of brush `brush`'s placement.
@@ -806,7 +886,10 @@ impl Simulation for PlayWorld {
                 }
             }
             let held = self.trigger(segment);
-            if let Some(shot) = self.gun.step(&self.world, held, self.mover.eye(), self.mover.view, dt, step) {
+            let held = self.ammo_step(held, segment, dt, step); // Lane R3-AMMO hook
+            let fired = self.gun.step(&self.world, held, self.mover.eye(), self.mover.view, dt, step);
+            self.ammo_after(fired.is_some(), step); // Lane R3-AMMO hook
+            if let Some(shot) = fired {
                 let label = shot.hit.map_or_else(String::new, |h| self.label(h.brush));
                 let mut stats = self.stats.borrow_mut();
                 let end = shot.hit.map_or_else(|| add_v(shot.origin, shot.direction, shot.range), |h| h.point);
@@ -874,7 +957,9 @@ impl Simulation for PlayWorld {
             }),
             pawns: self.stats.borrow().world.as_ref().map(|w| w.last.pawns.clone()),
             arms: crate::sim::ArmsCues {
-                reloads: self.held.reloads,
+                // Lane R3-AMMO hook: reloads that started; R presses when the ammunition was not read.
+                reloads: self.ammo.as_ref().map_or(self.held.reloads, |a| a.counts.reloads_started()),
+                reload_seconds: self.ammo.as_ref().map(|a| Duration::from_secs_f64(a.spec().reload_time)),
                 crouched: self.held.crouch,
                 sprinting: self.held.fast && self.held.forward && !self.held.crouch,
                 airborne: self.fly.is_none() && matches!(self.mover.physics, ow_assets::movement::mover::Physics::Falling),
@@ -1002,6 +1087,16 @@ pub fn stats_text(s: &PlayStats) -> String {
         s.digest.0
     );
     let _ = writeln!(out, "play shots: {}, shot digest {:016x}", s.shots.len(), s.shot_digest.0);
+    // Lane R3-AMMO: the ammunition's events and summary, when the weapon's ammunition was read.
+    for line in &s.ammo_log {
+        let _ = writeln!(out, "play {line}");
+    }
+    if s.ammo_log_dropped > 0 {
+        let _ = writeln!(out, "play ammo: {} more event lines not kept", s.ammo_log_dropped);
+    }
+    if let Some(a) = &s.ammo {
+        let _ = writeln!(out, "play ammo: {a}");
+    }
     // BL2_MMO fork: the frame profiler's table for the whole run (empty in headless runs, where it is off).
     for line in crate::profile::report() {
         let _ = writeln!(out, "{line}");

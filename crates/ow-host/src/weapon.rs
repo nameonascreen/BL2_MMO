@@ -35,8 +35,9 @@
 //! - the damage: the weapon's `WeaponDamage` (the number its card shows), per projectile. Against what it hits it is
 //!   `NotYet`: the play mode has no pawns, and the hit chain and damage pipeline (`ow-combat` `hit`, `damage`) run
 //!   on a world's pawns.
-//! - Not applied, each open: spread, the firing pattern, accuracy, kick and recoil, one ray per pellet, ammunition
-//!   and reload, bullets in flight (most guns are Bullet, NATIVE_WEAPON_FIRING.md section 1.2), the burst. Their
+//! - Ammunition and reload: `crate::ammo` (lane R3-AMMO), which gates the trigger before [`Gun::step`].
+//! - Not applied, each open: spread, the firing pattern, accuracy, kick and recoil, one ray per pellet, bullets in
+//!   flight (most guns are Bullet, NATIVE_WEAPON_FIRING.md section 1.2), the burst. Their
 //!   rules are in `ow-combat::firing`; wiring them needs the weapon's firing mode and a `GameRng` stream.
 //! - **Two limits of the stepping** (review r1 of PR #366): at most one shot per simulation step, so a fire interval
 //!   under one step (1/60 s) is capped at one step; and every gun is treated as automatic (a held trigger keeps
@@ -122,11 +123,21 @@ pub struct WeaponStats {
     /// The weapon properties whose change notification the evaluation raised and nothing applied, by name in the order
     /// first raised (module documentation, "In which world").
     pub notifications_not_applied: Vec<String>,
+    /// Lane R3-AMMO hook: the weapon's ammunition (`crate::ammo::read_spec`), or why it was not read (then the gun
+    /// fires without ammunition, as before).
+    pub ammo: Result<crate::ammo::AmmoSpec, NotYet>,
 }
 
 impl WeaponStats {
     pub fn new(damage: f64, fire_interval: f64, projectiles: Option<f64>, range: Option<f64>) -> WeaponStats {
-        WeaponStats { damage, fire_interval, projectiles, range, notifications_not_applied: Vec::new() }
+        let ammo = Err(NotYet::not_read("the weapon's ammunition (not given)", crate::ammo::RECORD)); // Lane R3-AMMO
+        WeaponStats { damage, fire_interval, projectiles, range, notifications_not_applied: Vec::new(), ammo }
+    }
+
+    /// Lane R3-AMMO hook: the same numbers with `ammo` read.
+    pub fn with_ammo(mut self, ammo: crate::ammo::AmmoSpec) -> WeaponStats {
+        self.ammo = Ok(ammo);
+        self
     }
 
     /// The text the weapon line gives for [`WeaponStats::notifications_not_applied`].
@@ -201,6 +212,7 @@ pub fn evaluate(cooked: &Path, spec: &WeaponSpec) -> Result<WeaponStats, ItemErr
     };
     let damage = damage.ok_or_else(|| unresolved("WeaponDamage"))?;
     let interval = interval.filter(|i| i.is_finite() && *i > 0.0).ok_or_else(|| unresolved("WeaponFireInterval"))?;
+    let ammo = crate::ammo::read_spec(&mut world.vm, &sys, object, &spec.definition); // Lane R3-AMMO hook
     let space = world.vm.parts().space;
     let range = space.heap.get(object).ok().and_then(|o| space.prop(o.class, "WeaponRange")).and_then(|p| {
         match space.read(object, PropAddr::scalar(p)) {
@@ -218,7 +230,7 @@ pub fn evaluate(cooked: &Path, spec: &WeaponSpec) -> Result<WeaponStats, ItemErr
                 .map_or_else(|| format!("{p:?}"), |d| space.names.text(d.name).into_owned())
         })
         .collect();
-    Ok(WeaponStats { damage, fire_interval: interval, projectiles, range, notifications_not_applied })
+    Ok(WeaponStats { damage, fire_interval: interval, projectiles, range, notifications_not_applied, ammo })
 }
 
 /// Where a ray's length came from.

@@ -928,6 +928,7 @@ pub struct ViewModel {
     /// BL2_MMO fork: the gun mesh's clips (`ViewDefs::gun_anim_set`), and when the last reload started.
     gun_clips: Option<crate::anim::tree::ClipLibrary>,
     reload_at: Option<Duration>,
+    reload_seconds: Option<f64>, // Lane R3-AMMO: the reload's duration (`ArmsCues::reload_seconds`)
     gun_hidden: Vec<usize>,
     /// BL2_MMO fork (diagnosis): the right hand's bones at the last frame, for the census.
     diag_bones: Vec<String>,
@@ -1164,6 +1165,7 @@ impl ViewModel {
             gun_skeleton,
             gun_clips,
             reload_at: None,
+            reload_seconds: None, // Lane R3-AMMO
             gun_hidden,
             diag_bones: Vec::new(),
             last_eye: None,
@@ -1312,6 +1314,7 @@ impl ViewModel {
     pub fn cues(&mut self, c: crate::sim::ArmsCues) {
         self.posture = if c.crouched { 1 } else if c.sprinting { 2 } else { 0 };
         self.airborne = c.airborne;
+        self.reload_seconds = c.reload_seconds.map(|d| d.as_secs_f64()).filter(|d| *d > 0.0); // Lane R3-AMMO
         if c.reloads > self.reloads_seen {
             self.reloads_seen = c.reloads;
             if self.reload().is_none() {
@@ -1332,14 +1335,25 @@ impl ViewModel {
             let clip = self.defs.gun_reload.clone()?;
             self.arms.clips.find(&clip)?;
             let slot = self.defs.arms_slot.clone().unwrap_or_else(|| "CustomAnimSlot".to_string());
-            self.arms.pending.push((slot, crate::anim::tree::Play::once(clip.clone(), 0.2, 0.2)));
+            let mut play = crate::anim::tree::Play::once(clip.clone(), 0.2, 0.2);
+            if let Some(rate) = self.reload_rate(&clip) {
+                play.rate = rate; // Lane R3-AMMO
+            }
+            self.arms.pending.push((slot, play));
             return Some(clip);
         };
         let play = crate::anim::tree::Play::once(m.clip.clone(), m.blend_in, m.blend_out);
         let mut play = play;
-        play.rate = m.play_rate.max(1e-3);
+        play.rate = self.reload_rate(&m.clip).unwrap_or(m.play_rate.max(1e-3)); // Lane R3-AMMO: timed to the reload
         self.arms.pending.push((m.node.clone(), play));
         Some(m.clip)
+    }
+
+    /// Lane R3-AMMO: the rate that makes the arms clip `clip` last the reload (`PlayReloadAnim` passes `ReloadTime`
+    /// as the duration; the rate as length over duration is public UE3's, UNVERIFIED); `None` without both.
+    fn reload_rate(&self, clip: &str) -> Option<f32> {
+        let (len, d) = (self.arms.clips.clip_seconds(clip)?, self.reload_seconds?);
+        (len > 0.0).then(|| (len / d) as f32)
     }
 
     /// BL2_MMO fork: plays the hold set's `Draw` (or `Holster`) clip on the hands tree's `WeaponAction` node, as
@@ -1464,8 +1478,18 @@ impl ViewModel {
                     let len = self.gun_clips.as_ref()?.clip_seconds(name)?;
                     (t <= len).then(|| (name.clone(), t))
                 };
+                // Lane R3-AMMO: the gun's reload clip stretched to the reload's duration, when known.
+                let reload_pick = || -> Option<(String, f64)> {
+                    let (at, name) = (self.reload_at?, self.defs.gun_reload.as_ref()?);
+                    let t = now.saturating_sub(at).as_secs_f64();
+                    let len = self.gun_clips.as_ref()?.clip_seconds(name)?;
+                    match self.reload_seconds {
+                        Some(d) => (t <= d).then(|| (name.clone(), t * len / d)),
+                        None => (t <= len).then(|| (name.clone(), t)),
+                    }
+                };
                 let chosen = pick(self.shot_at, &self.defs.gun_fire)
-                    .or_else(|| pick(self.reload_at, &self.defs.gun_reload))
+                    .or_else(reload_pick)
                     .map(|(n, t)| (n, t, crate::anim::pose::Wrap::Clamp))
                     .or_else(|| self.defs.gun_idle.clone().map(|n| (n, now.as_secs_f64(), crate::anim::pose::Wrap::Loop)));
                 chosen
