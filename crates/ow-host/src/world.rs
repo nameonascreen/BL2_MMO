@@ -687,6 +687,11 @@ fn step(world: &mut World, frame: &mut WorldFrame, dt: f32) {
             if report_now {
                 frame.kismet.extend(world.isolation_lines());
             }
+            // Lane R3-MENUBG hook: the menu camera's view while the front end's Matinee plays (crate::menu::scene).
+            crate::menu::scene::world_tick(&mut world.vm);
+            if report_now && let Some(m) = world.vm.service::<crate::menu::scene::MenuScene>() && let Ok(m) = m.try_borrow() {
+                frame.kismet.extend(m.lines());
+            }
             // Lane V7-HUD hook: play's values to the game's HUD movie (crate::hud), before the movies advance.
             let t_hud = Instant::now();
             let pc = world.vm.service::<ow_world::actors::Actors>().and_then(|a| a.try_borrow().ok()?.local_players().first().copied());

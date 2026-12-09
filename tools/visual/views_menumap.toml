@@ -1,0 +1,18 @@
+# Lane R3-MENUBG: the front end's 3D background (Menumap), seen through the menu camera read from the packages.
+# `camera = "menu"` views take their eye, rotation and FOV from the menu Matinee's rig at `matinee_time` (seconds into
+# its 30 s Matinee): no position here is chosen by hand (crate::menu::scene::capture_view). The captures draw the scene
+# only; the movies are drawn by the play run (`--map Menumap --play`).
+map = "Menumap"
+width = 1280
+height = 720
+frames = 3
+
+[[view]]
+name = "menu_t0"
+camera = "menu"
+matinee_time = 0
+
+[[view]]
+name = "menu_t10"
+camera = "menu"
+matinee_time = 10

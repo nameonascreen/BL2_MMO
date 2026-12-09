@@ -675,6 +675,17 @@ fn play(
             }
         }
     }
+    // Lane R3-MENUBG hook: on the front end's map, the primary stand-in's figure, and the menu camera's rig checked
+    // against the packages' stored poses (ow_host::menu::scene).
+    if map.eq_ignore_ascii_case("Menumap") {
+        let (figure, lines) = ow_host::menu::scene::load_stand_in(&mut defs, &mut space, &mut scene, &window.world_pawns);
+        lines.iter().for_each(|l| println!("{l}"));
+        world_drawn.extend(figure);
+        match ow_host::menu::scene::capture_view(&mut defs, &mut space, &scene, 0.0) {
+            Ok((_, line)) => println!("{}", line.replacen("capture menu", "menu scene", 1)),
+            Err(e) => println!("menu scene (R3-MENUBG): the menu camera's rig did not read: {e}"),
+        }
+    }
     let mut pawns = if window.pawns.is_empty() && world_drawn.is_empty() && world_not_drawn.is_empty() {
         None
     } else {
