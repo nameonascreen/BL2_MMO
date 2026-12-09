@@ -228,6 +228,10 @@ pub struct HoldDef {
     pub fire: Option<FireMove>,
     /// The reload action's (`Action` 3) first ungated special move, from the hold or the default hold.
     pub reload: Option<FireMove>,
+    /// Lane R5-MELEE-GRENADE hook: the melee's and the throw's first ungated moves (`BWA_Melee`,
+    /// `BWA_ThrowGrenade`, codes read by name: `crate::melee::action_codes`), from the hold or the default hold.
+    pub melee: Option<FireMove>,
+    pub throw: Option<FireMove>,
 }
 
 /// BL2_MMO fork: a `SpecialMove_FirstPerson` the hold plays on fire.
@@ -399,7 +403,16 @@ impl Reader<'_> {
                 .collect();
             let fire = self.action_move(h, 1, ctx).or_else(|| default.and_then(|d| self.action_move(d, 1, ctx)));
             let reload = self.action_move(h, 3, ctx).or_else(|| default.and_then(|d| self.action_move(d, 3, ctx)));
-            return Some(HoldDef { name: name.to_string(), path: self.path(h), anim_sets, fire, reload });
+            // Lane R5-MELEE-GRENADE hook: the melee and throw moves.
+            let (mut melee, mut throw) = (None, None);
+            match crate::melee::action_codes(self.defs) {
+                Ok((m, t)) => {
+                    melee = self.action_move(h, m, ctx).or_else(|| default.and_then(|d| self.action_move(d, m, ctx)));
+                    throw = self.action_move(h, t, ctx).or_else(|| default.and_then(|d| self.action_move(d, t, ctx)));
+                }
+                Err(e) => self.notes.push(format!("the melee and throw action codes did not read: {e}")),
+            }
+            return Some(HoldDef { name: name.to_string(), path: self.path(h), anim_sets, fire, reload, melee, throw });
         }
         None
     }
@@ -945,6 +958,9 @@ pub struct ViewModel {
     pub airborne: bool,
     /// The reload count of the last cues seen.
     reloads_seen: u64,
+    /// Lane R5-MELEE-GRENADE hook: the melees and throws of the last cues seen.
+    melees_seen: u64,
+    throws_seen: u64,
     /// BL2_MMO fork: shots that started a recoil, and frames posed with a speed above zero, for the census.
     recoils: usize,
     moving_frames: usize,
@@ -1174,6 +1190,8 @@ impl ViewModel {
             posture: 0,
             airborne: false,
             reloads_seen: 0,
+            melees_seen: 0, // Lane R5-MELEE-GRENADE hook
+            throws_seen: 0,
             recoils: 0,
             moving_frames: 0,
             drawn,
@@ -1315,6 +1333,19 @@ impl ViewModel {
         self.posture = if c.crouched { 1 } else if c.sprinting { 2 } else { 0 };
         self.airborne = c.airborne;
         self.reload_seconds = c.reload_seconds.map(|d| d.as_secs_f64()).filter(|d| *d > 0.0); // Lane R3-AMMO
+        // Lane R5-MELEE-GRENADE hook: one melee or throw move per new count.
+        if c.melees > self.melees_seen {
+            self.melees_seen = c.melees;
+            if self.melee().is_none() {
+                eprintln!("ow-host: melee asked for, but the weapon hold names no melee move");
+            }
+        }
+        if c.throws > self.throws_seen {
+            self.throws_seen = c.throws;
+            if self.throw_grenade().is_none() {
+                eprintln!("ow-host: throw asked for, but the weapon hold names no throw move");
+            }
+        }
         if c.reloads > self.reloads_seen {
             self.reloads_seen = c.reloads;
             if self.reload().is_none() {
@@ -1347,6 +1378,34 @@ impl ViewModel {
         play.rate = self.reload_rate(&m.clip).unwrap_or(m.play_rate.max(1e-3)); // Lane R3-AMMO: timed to the reload
         self.arms.pending.push((m.node.clone(), play));
         Some(m.clip)
+    }
+
+    /// Lane R5-MELEE-GRENADE hook: plays the hold's melee move on its node at its `PlayRate` (the play length the
+    /// shared action lasts, `crate::melee`); `None` when the hold names none. The weapon type lists no weapon-mesh
+    /// melee animation, so the gun keeps its idle.
+    pub fn melee(&mut self) -> Option<String> {
+        let m = self.defs.hold.as_ref().and_then(|h| h.melee.clone())?;
+        self.play_action_move(&m)
+    }
+
+    /// Lane R5-MELEE-GRENADE hook: plays the hold's throw move (as [`Self::melee`]).
+    pub fn throw_grenade(&mut self) -> Option<String> {
+        let m = self.defs.hold.as_ref().and_then(|h| h.throw.clone())?;
+        self.play_action_move(&m)
+    }
+
+    fn play_action_move(&mut self, m: &FireMove) -> Option<String> {
+        self.arms.clips.find(&m.clip)?;
+        let mut play = crate::anim::tree::Play::once(m.clip.clone(), m.blend_in, m.blend_out);
+        play.rate = m.play_rate.max(1e-3);
+        self.arms.pending.push((m.node.clone(), play));
+        Some(m.clip.clone())
+    }
+
+    /// Lane R5-MELEE-GRENADE hook: the melees and throws already seen (a view model made the drawn one).
+    pub fn actions_seen(&mut self, melees: u64, throws: u64) {
+        self.melees_seen = melees;
+        self.throws_seen = throws;
     }
 
     /// Lane R3-AMMO: the rate that makes the arms clip `clip` last the reload (`PlayReloadAnim` passes `ReloadTime`

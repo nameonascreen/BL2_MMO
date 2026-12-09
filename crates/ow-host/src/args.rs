@@ -49,8 +49,8 @@ use std::path::PathBuf;
 pub const USAGE: &str = "usage: ow-host --game <Borderlands 2 install folder> [--window | --frames N [--time-limit S]] [--no-vsync]\n       \
                          [--map NAME [--size WxH] [--screenshot PATH]]\n       \
                          ow-host --game <Borderlands 2 install folder> --walk\n       \
-                         ow-host --game <Borderlands 2 install folder> --map NAME --play [--play-script FILE] [--weapon FILE]... [--loadout FILE] [--arms DIR] [--pawn NAME DIR X Y Z YAW]... [--world-pawns DIR]... [--no-world] [--size WxH] [--screenshot PATH] [--no-vsync]\n       \
-                         ow-host --game <Borderlands 2 install folder> --map NAME --play-script FILE [--weapon FILE]... [--loadout FILE] [--no-world]\n       \
+                         ow-host --game <Borderlands 2 install folder> --map NAME --play [--play-script FILE] [--weapon FILE]... [--loadout FILE] [--grenade FILE] [--arms DIR] [--pawn NAME DIR X Y Z YAW]... [--world-pawns DIR]... [--no-world] [--size WxH] [--screenshot PATH] [--no-vsync]\n       \
+                         ow-host --game <Borderlands 2 install folder> --map NAME --play-script FILE [--weapon FILE]... [--loadout FILE] [--grenade FILE] [--no-world]\n       \
                          ow-host --game <Borderlands 2 install folder> --capture VIEWS.toml [--map NAME] [--out DIR] [--view NAME]...\n       \
                          ow-host --game <Borderlands 2 install folder> --texture-census MAP [MAP]...\n       \
                          ow-host --game <Borderlands 2 install folder> --particles MAP [MAP]... [--system NAME]...\n       \
@@ -105,6 +105,8 @@ pub enum Command {
         /// a loadout file (`crate::loadout::parse_loadout`).
         weapon: Vec<PathBuf>,
         loadout: Option<PathBuf>,
+        /// Lane R5-MELEE-GRENADE: `--grenade FILE`, the grenade mod thrown (`crate::grenade`).
+        grenade: Option<PathBuf>,
         /// A UModel export folder to draw the first-person arms from (lane H6-SKIN).
         arms: Option<PathBuf>,
         /// Third-person pawns to draw (lane H-PAWNS), in the order given.
@@ -115,7 +117,15 @@ pub enum Command {
         world_pawns: Vec<PathBuf>,
     },
     /// The script through the play simulation with no window.
-    PlayHeadless { game: PathBuf, map: String, script: PathBuf, weapon: Vec<PathBuf>, loadout: Option<PathBuf>, world: bool },
+    PlayHeadless {
+        game: PathBuf,
+        map: String,
+        script: PathBuf,
+        weapon: Vec<PathBuf>,
+        loadout: Option<PathBuf>,
+        grenade: Option<PathBuf>, // Lane R5-MELEE-GRENADE
+        world: bool,
+    },
     /// BL2_MMO fork, lane V0-VIEWS: draw a views file's named viewpoints offscreen to PNGs (`crate::capture`).
     Capture(crate::capture::CaptureArgs),
     /// BL2_MMO fork, lane V0-TEXFMT: the texture census of each map (`crate::texture_census`).
@@ -219,6 +229,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
     let mut play_script: Option<PathBuf> = None;
     let mut weapon: Vec<PathBuf> = Vec::new(); // Lane R4-LOADOUT: repeatable
     let mut loadout: Option<PathBuf> = None;
+    let mut grenade: Option<PathBuf> = None; // Lane R5-MELEE-GRENADE
     let mut arms: Option<PathBuf> = None;
     let mut pawns: Vec<PawnArg> = Vec::new();
     let mut no_world = false;
@@ -286,6 +297,13 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
                     return Err("--loadout given twice".into());
                 }
             }
+            // Lane R5-MELEE-GRENADE: the grenade mod file.
+            "--grenade" => {
+                let path = it.next().ok_or("--grenade needs a file")?;
+                if grenade.replace(PathBuf::from(path)).is_some() {
+                    return Err("--grenade given twice".into());
+                }
+            }
             "--pawn" => {
                 let mut next = |what: &str| {
                     it.next()
@@ -323,8 +341,8 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
             other => return Err(format!("unknown argument {other}")),
         }
     }
-    if (!weapon.is_empty() || loadout.is_some()) && !(play || play_script.is_some()) {
-        return Err("--weapon and --loadout need --play or --play-script".into());
+    if (!weapon.is_empty() || loadout.is_some() || grenade.is_some()) && !(play || play_script.is_some()) {
+        return Err("--weapon, --loadout and --grenade need --play or --play-script".into());
     }
     if (arms.is_some() || !pawns.is_empty()) && !play {
         return Err("--arms and --pawn need --play".into());
@@ -375,6 +393,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
                 screenshot,
                 weapon,
                 loadout,
+                grenade,
                 arms,
                 pawns,
                 world: !no_world,
@@ -385,7 +404,7 @@ pub fn parse(args: &[OsString]) -> Result<Command, String> {
             return Err("--play-script without --play opens no window: no --no-vsync, --size or --screenshot".into());
         }
         let script = play_script.ok_or("--play-script needs a file")?;
-        return Ok(Command::PlayHeadless { game, map, script, weapon, loadout, world: !no_world });
+        return Ok(Command::PlayHeadless { game, map, script, weapon, loadout, grenade, world: !no_world });
     }
     if window && frames.is_some() {
         return Err("--window and --frames exclude each other".into());
@@ -514,6 +533,7 @@ mod tests {
                 screenshot: None,
                 weapon: Vec::new(),
                 loadout: None,
+                grenade: None,
                 arms: None,
                 pawns: Vec::new(),
                 world: true,
@@ -531,6 +551,7 @@ mod tests {
                 screenshot: Some("a.png".into()),
                 weapon: Vec::new(),
                 loadout: None,
+                grenade: None,
                 arms: None,
                 pawns: Vec::new(),
                 world: true,
@@ -548,6 +569,7 @@ mod tests {
                 screenshot: None,
                 weapon: Vec::new(),
                 loadout: None,
+                grenade: None,
                 arms: Some("exports".into()),
                 pawns: Vec::new(),
                 world: true,
@@ -556,7 +578,7 @@ mod tests {
         );
         assert_eq!(
             p(&["--game", "X", "--map", "S", "--play-script", "w.txt"]),
-            Ok(Command::PlayHeadless { game: "X".into(), map: "S".into(), script: "w.txt".into(), weapon: Vec::new(), loadout: None, world: true })
+            Ok(Command::PlayHeadless { game: "X".into(), map: "S".into(), script: "w.txt".into(), weapon: Vec::new(), loadout: None, grenade: None, world: true })
         );
         assert_eq!(
             p(&["--game", "X", "--map", "S", "--play-script", "w.txt", "--weapon", "gun.txt"]),
@@ -566,6 +588,7 @@ mod tests {
                 script: "w.txt".into(),
                 weapon: vec!["gun.txt".into()],
                 loadout: None,
+                grenade: None,
                 world: true,
             })
         );
@@ -603,6 +626,7 @@ mod tests {
                 screenshot: None,
                 weapon: Vec::new(),
                 loadout: None,
+                grenade: None,
                 arms: None,
                 pawns: vec![
                     PawnArg { kind: "bullymong".into(), dir: "d".into(), location: [1.0, -2.0, 3.5], yaw_degrees: 225.0 },

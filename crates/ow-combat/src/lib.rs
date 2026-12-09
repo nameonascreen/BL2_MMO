@@ -38,6 +38,7 @@ pub mod recent_damage;
 pub mod links1314;
 pub mod loot;
 pub mod maya9;
+pub mod melee_cone; // Lane R5-MELEE-GRENADE: the player melee cone and the grenade bounce
 pub mod pawn_interface;
 pub mod phaselock_target;
 pub mod reset_ai;

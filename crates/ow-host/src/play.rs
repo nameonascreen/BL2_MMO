@@ -314,6 +314,17 @@ impl InputCollector {
                         true
                     }
                     a if crate::settings::bindings::is_crouch_action(a) || a == "Duck" => (self.held.crouch = down, true).1,
+                    // Lane R5-MELEE-GRENADE hook: the melee and grenade actions' bound keys (crate::melee).
+                    crate::melee::MELEE_ACTION | crate::melee::GRENADE_ACTION => {
+                        if press {
+                            if action.as_str() == crate::melee::MELEE_ACTION {
+                                self.held.melees += 1;
+                            } else {
+                                self.held.grenades += 1;
+                            }
+                        }
+                        true
+                    }
                     // Lane R4-LOADOUT hook: the number keys' and the wheel's switch actions (crate::loadout).
                     a if crate::loadout::action_request(a).is_some() => {
                         if press {
@@ -358,6 +369,9 @@ impl InputCollector {
             KeyCode::ShiftLeft | KeyCode::ShiftRight => self.held.fast = down,
             KeyCode::KeyC | KeyCode::ControlLeft => self.held.crouch = down,
             KeyCode::KeyR if press => self.held.reloads += 1,
+            // Lane R5-MELEE-GRENADE hook: without the game's bindings, V melees and G throws.
+            KeyCode::KeyV if press => self.held.melees += 1,
+            KeyCode::KeyG if press => self.held.grenades += 1,
             KeyCode::Space if press => self.jump = true,
             // Lane R4-LOADOUT hook: without the game's bindings, 1 to 4 ask for the quick slots.
             KeyCode::Digit1 | KeyCode::Digit2 | KeyCode::Digit3 | KeyCode::Digit4 if press => {
@@ -425,7 +439,13 @@ impl InputCollector {
     pub fn focus_lost(&mut self) {
         // BL2_MMO fork: the reload count is a running total; a focus loss keeps it.
         // Lane R4-LOADOUT: the switch requests are running totals too.
-        self.held = PlayInput { reloads: self.held.reloads, weapon_switch: self.held.weapon_switch, ..PlayInput::default() };
+        self.held = PlayInput {
+            reloads: self.held.reloads,
+            weapon_switch: self.held.weapon_switch,
+            melees: self.held.melees,     // Lane R5-MELEE-GRENADE: running totals too
+            grenades: self.held.grenades, // Lane R5-MELEE-GRENADE
+            ..PlayInput::default()
+        };
         self.jump = false;
         self.want_grab = false;
         // Lane R2-UPSTREAM
@@ -528,6 +548,12 @@ pub struct PlayStats {
     pub loadout_log_dropped: u64,
     pub loadout: Option<String>,
     pub pools: Vec<String>,
+    /// Lane R5-MELEE-GRENADE: the melee and grenade lines (at most [`AMMO_LOG_LIMIT`], the rest counted), the summary
+    /// and what was read (`crate::melee`, `crate::grenade`).
+    pub actions_log: Vec<String>,
+    pub actions_log_dropped: u64,
+    pub actions: Option<String>,
+    pub actions_read: Vec<String>,
 }
 
 /// Lane R3-AMMO: the most ammunition event lines a run keeps.
@@ -613,6 +639,11 @@ pub struct PlayWorld {
     loadout: Option<crate::loadout::Loadout>,
     switches_heard: crate::loadout::SwitchRequests,
     loadout_segment: Option<usize>,
+    /// Lane R5-MELEE-GRENADE hook: melee and grenade (`crate::melee`), the presses heard so far and the segment whose
+    /// first tick was seen.
+    actions: Option<crate::melee::PlayActions>,
+    actions_heard: (u64, u64),
+    actions_segment: Option<usize>,
 }
 
 impl PlayWorld {
@@ -651,7 +682,79 @@ impl PlayWorld {
             loadout: None,         // Lane R4-LOADOUT
             switches_heard: crate::loadout::SwitchRequests::default(),
             loadout_segment: None,
+            actions: None, // Lane R5-MELEE-GRENADE
+            actions_heard: (0, 0),
+            actions_segment: None,
         }
+    }
+
+    /// Lane R5-MELEE-GRENADE hook: melee and grenade throwing (`crate::melee`), from what was read.
+    pub fn with_actions(mut self, read: crate::melee::ActionsRead) -> PlayWorld {
+        {
+            let mut stats = self.stats.borrow_mut();
+            stats.actions_read = read.lines.clone();
+        }
+        let a = crate::melee::PlayActions::new(read);
+        self.stats.borrow_mut().actions = Some(a.summary());
+        self.actions = Some(a);
+        self
+    }
+
+    /// Lane R5-MELEE-GRENADE hook: one step of melee and grenades: new presses (or a script segment named `melee` /
+    /// `grenade` on its first tick), the shared action, the grenades in flight. Returns the trigger the weapon may
+    /// see (none during an action). Without actions the trigger passes unchanged.
+    fn actions_step(&mut self, trigger: bool, segment: Option<usize>, dt: f64, step: u64) -> bool {
+        if self.actions.is_none() {
+            return trigger;
+        }
+        let (mut melee, mut grenade) = (self.held.melees > self.actions_heard.0, self.held.grenades > self.actions_heard.1);
+        self.actions_heard = (self.held.melees, self.held.grenades);
+        if let (Some(s), Some(cursor)) = (segment, &self.script)
+            && self.actions_segment != Some(s)
+        {
+            self.actions_segment = Some(s);
+            if let Some(seg) = cursor.script().get(s) {
+                melee |= crate::melee::segment_asks_melee(&seg.name);
+                grenade |= crate::grenade::segment_asks_grenade(&seg.name);
+            }
+        }
+        let pawns = self.stats.borrow().world.as_ref().map(|w| w.last.pawns.clone()).unwrap_or_default();
+        let inputs = crate::melee::StepInputs {
+            melee_pressed: melee,
+            grenade_pressed: grenade,
+            trigger,
+            eye: self.mover.eye(),
+            view: self.mover.view,
+            pawns: &pawns,
+            world: &self.world,
+            dt,
+            step,
+        };
+        let Some(actions) = self.actions.as_mut() else { return trigger };
+        let gate = actions.step(&inputs, &mut self.ammo, &mut self.loadout);
+        let lines = actions.take_log();
+        let summary = actions.summary();
+        let mut stats = self.stats.borrow_mut();
+        for line in lines {
+            if self.echo {
+                println!("{line}");
+            }
+            if stats.actions_log.len() < AMMO_LOG_LIMIT {
+                stats.actions_log.push(line);
+            } else {
+                stats.actions_log_dropped = stats.actions_log_dropped.saturating_add(1);
+            }
+        }
+        stats.actions = Some(summary);
+        drop(stats);
+        crate::hud::set_play_ammo(self.ammo.as_ref().map(crate::ammo::Ammo::hud));
+        self.loadout_log(step);
+        gate
+    }
+
+    /// Lane R5-MELEE-GRENADE hook: a shared weapon action is running.
+    fn action_busy(&self) -> bool {
+        self.actions.as_ref().is_some_and(crate::melee::PlayActions::busy)
     }
 
     /// The same play run on a loaded world (lane H-WORLD): `world` is ticked once per step, after the mover, and
@@ -714,6 +817,7 @@ impl PlayWorld {
     /// of a script segment named `switch ...`), the put-down and equip timers, then the trigger the ammunition may see
     /// (none while switching; `crate::loadout`, "Switching"). Without a loadout the trigger passes unchanged.
     fn loadout_step(&mut self, trigger: bool, segment: Option<usize>, dt: f64, step: u64) -> bool {
+        let busy = self.action_busy(); // Lane R5-MELEE-GRENADE hook
         let Some(loadout) = self.loadout.as_mut() else { return trigger };
         let mut requests = self.held.weapon_switch.since(&self.switches_heard);
         self.switches_heard = self.held.weapon_switch;
@@ -722,6 +826,15 @@ impl PlayWorld {
         {
             self.loadout_segment = Some(s);
             requests.extend(cursor.script().get(s).and_then(|seg| crate::loadout::segment_request(&seg.name)));
+        }
+        // Lane R5-MELEE-GRENADE hook: during a shared weapon action a switch is refused and the loadout waits.
+        if busy {
+            if let Some(a) = self.actions.as_mut() {
+                for _ in &requests {
+                    a.shared.refuse_other("weapon switch", step);
+                }
+            }
+            return false;
         }
         let slot_before = loadout.held_slot();
         for r in requests {
@@ -788,6 +901,15 @@ impl PlayWorld {
             }
             _ => false,
         };
+        // Lane R5-MELEE-GRENADE hook: during a shared weapon action R is refused and the ammunition waits.
+        if self.action_busy() {
+            if (pressed || scripted)
+                && let Some(a) = self.actions.as_mut()
+            {
+                a.shared.refuse_other("R", step);
+            }
+            return false;
+        }
         // Lane R4-LOADOUT hook: while the loadout switches, R goes to it and the ammunition is not stepped.
         if let Some(loadout) = self.loadout.as_mut().filter(|l| l.switching()) {
             if pressed || scripted {
@@ -1071,6 +1193,7 @@ impl Simulation for PlayWorld {
                 }
             }
             let held = self.trigger(segment);
+            let held = self.actions_step(held, segment, dt, step); // Lane R5-MELEE-GRENADE hook
             let held = self.loadout_step(held, segment, dt, step); // Lane R4-LOADOUT hook
             let held = self.ammo_step(held, segment, dt, step); // Lane R3-AMMO hook
             let fired = self.gun.step(&self.world, held, self.mover.eye(), self.mover.view, dt, step);
@@ -1156,8 +1279,13 @@ impl Simulation for PlayWorld {
                 put_down_seconds: self.loadout.as_ref().and_then(|l| l.last_put_down).map(Duration::from_secs_f64),
                 equips: self.loadout.as_ref().map_or(0, |l| l.counts.equips_started),
                 equip_seconds: self.loadout.as_ref().and_then(|l| l.last_equip).map(Duration::from_secs_f64),
+                // Lane R5-MELEE-GRENADE hook: the melees and throws started, and the last one's length.
+                melees: self.actions.as_ref().map_or(0, |a| a.shared.counts.melees),
+                throws: self.actions.as_ref().map_or(0, |a| a.shared.counts.throws),
+                action_seconds: self.actions.as_ref().and_then(|a| a.shared.last_seconds).map(Duration::from_secs_f64),
             },
             door_audio_cues: std::mem::take(&mut self.door_cues), // Lane R2-UPSTREAM
+            explosions: self.actions.as_mut().map_or_else(Vec::new, crate::melee::PlayActions::take_explosions), // Lane R5-MELEE-GRENADE
         })
     }
 }
@@ -1229,6 +1357,9 @@ fn drive_headless(
 ) -> Result<PlayStats, SimError> {
     if let Some((w, pawns)) = loaded {
         sim = sim.with_world(w, pawns);
+    }
+    if let Some(a) = crate::melee::take_pending() {
+        sim = sim.with_actions(a); // Lane R5-MELEE-GRENADE hook
     }
     let frames = if frames.is_empty() { &HEADLESS_FRAMES[..] } else { frames };
     // Ten million frames at the shortest pattern frame is hours of game time: a guard, not a limit anyone meets.
@@ -1341,6 +1472,16 @@ pub fn stats_text(s: &PlayStats) -> String {
     }
     for p in &s.pools {
         let _ = writeln!(out, "play loadout {p}");
+    }
+    // Lane R5-MELEE-GRENADE: what was read, the melee and grenade lines and the summary.
+    for line in s.actions_read.iter().chain(&s.actions_log) {
+        let _ = writeln!(out, "play {line}");
+    }
+    if s.actions_log_dropped > 0 {
+        let _ = writeln!(out, "play actions: {} more lines not kept", s.actions_log_dropped);
+    }
+    if let Some(a) = &s.actions {
+        let _ = writeln!(out, "play actions: {a}");
     }
     // BL2_MMO fork: the frame profiler's table for the whole run (empty in headless runs, where it is off).
     for line in crate::profile::report() {
@@ -1510,6 +1651,8 @@ pub struct PlayDrawer {
     /// Lane R4-LOADOUT hook: the other slots' view models, preloaded (by quick slot), the slot whose view model is
     /// drawn, and the put-downs and equips already played (`crate::loadout`).
     slot_views: Vec<(u8, Option<crate::weapon::view::ViewModel>)>,
+    /// Lane R5-MELEE-GRENADE hook: grenade explosions from the snapshots, waiting for the combat effects.
+    explosions: Vec<crate::particles::combat::CombatEvent>,
     view_slot: u8,
     put_downs_seen: u64,
     equips_seen: u64,
@@ -1586,6 +1729,7 @@ impl PlayDrawer {
                 self.slot_views[i].1 = old;
                 if let Some(vm) = &mut self.view_model {
                     vm.resume_at(snapshot.sim_time, c.reloads);
+                    vm.actions_seen(c.melees, c.throws); // Lane R5-MELEE-GRENADE hook
                 }
             }
             self.view_slot = c.held_slot;
@@ -1669,6 +1813,7 @@ impl PlayDrawer {
             view_model: None, // Lane V2-VIEWMODEL hook
             view_model_reported: false,
             slot_views: Vec::new(), // Lane R4-LOADOUT hook
+            explosions: Vec::new(), // Lane R5-MELEE-GRENADE hook
             view_slot: 0,
             put_downs_seen: 0,
             equips_seen: 0,
@@ -1880,6 +2025,9 @@ impl Drawer for PlayDrawer {
             arms.snapshot(snapshot.view, snapshot.sim_time);
         }
         self.switch_cues(snapshot); // Lane R4-LOADOUT hook
+        if self.combat.is_some() {
+            self.explosions.extend(snapshot.explosions.iter().cloned()); // Lane R5-MELEE-GRENADE hook
+        }
         if let Some(vm) = &mut self.view_model {
             vm.snapshot(snapshot.view, snapshot.sim_time); // Lane V2-VIEWMODEL hook
             vm.shot(snapshot.shot); // BL2_MMO fork: the recoil's start
@@ -1967,6 +2115,10 @@ impl Drawer for PlayDrawer {
                     }
                 }
                 *seen = stats.shots.len();
+                // Lane R5-MELEE-GRENADE hook: the grenade explosions since the last frame.
+                for event in self.explosions.drain(..) {
+                    fx.handle(&event, &mut particles.world, renderer.decals.as_mut().map(|d| &mut d.decals));
+                }
             }
         }
         // Lane V5-SCREENFX hook: the screen overlays from the player's vitals (crate::post::screen).

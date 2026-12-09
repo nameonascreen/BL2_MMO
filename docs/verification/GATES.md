@@ -60,6 +60,16 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**R5-MELEE-GRENADE (2026-12-09, BL2_MMO fork Linux runner, llvmpipe, on visual/r5-melee-grenade from kismet-runtime 257aea9b):**
+AI-assisted (Claude Code). `cargo test --workspace --release --no-fail-fast`: 5,400 passed / 4 failed / 83 ignored (the
+4 known Linux numeric-oracle failures: `ow-core` `num::tests` x3 and `ow-attr` `pow_forms`); the 16 new `melee` and
+`grenade` tests and the 7 `ow-combat` `melee_cone` tests pass. `tests/crate_edges_test.py`: 18 of 19,
+`test_banned_patterns_in_the_tree` failing on 220 hits, none in a file this lane added (the base fails it too).
+Headless `--play-script` Sanctuary_P with the world (`OW_SAVE_DIR` empty, `OW_GRENADE_COUNT=3`): world bring-up
+`failures 0`, 0 "world bring-up failure" lines, exit 0; 2 melees, 2 throws, 2 explosions 1.78 s after the first contact,
+refusals during a swing, a put-down and an empty pool. Next to a placed pawn (`OW_SPAWN_AT`): one melee hit, damage 22.6
+at level 1. Captures `start_street` with `OW_CAPTURE_HANDS` `M` (fnv1a64 `3281f9979acbc595`) and `G`
+(`21e0b188ef4e3fb2`). Decision `2026-12-09-01`.
 **R2-OPTIONS (2026-12-08, BL2_MMO fork Linux runner, llvmpipe, on visual/r2-options from kismet-runtime 46f49c36):**
 AI-assisted (Claude Code). `cargo test --workspace --release --no-fail-fast`: 5,302 passed / 4 failed / 79 ignored (the
 4 known Linux numeric-oracle failures: `ow-core` `num::tests` x3 and `ow-attr` `pow_forms`); the 10 new
