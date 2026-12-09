@@ -1672,6 +1672,23 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         "GFxUI.GFxMoviePlayer.SetViewScaleMode",
         "WillowGame.WillowGFxDialogBox.SetViewScaleMode",
         "WillowGame.WillowGFxDialogBox.SetAlignment",
+        // Lane R3-MENUBG: void GFxMoviePlayer natives the front end's title and main menu path now meets (public UE3
+        // declarations; not read): draw priority, timing, input capture and focus keys, 3D view, data-store
+        // bindings, split screen. Counted no-ops, UNVERIFIED; without them the title's `extContinue` stopped.
+        "GFxUI.GFxMoviePlayer.SetPriority",
+        "GFxUI.GFxMoviePlayer.SetTimingMode",
+        "GFxUI.GFxMoviePlayer.SetMovieCanReceiveInput",
+        "GFxUI.GFxMoviePlayer.AddCaptureKey",
+        "GFxUI.GFxMoviePlayer.ClearCaptureKeys",
+        "GFxUI.GFxMoviePlayer.AddFocusIgnoreKey",
+        "GFxUI.GFxMoviePlayer.ClearFocusIgnoreKeys",
+        "GFxUI.GFxMoviePlayer.FlushPlayerInput",
+        "GFxUI.GFxMoviePlayer.SetSceneDPG",
+        "GFxUI.GFxMoviePlayer.SetPerspective3D",
+        "GFxUI.GFxMoviePlayer.SetView3D",
+        "GFxUI.GFxMoviePlayer.RefreshDataStoreBindings",
+        "GFxUI.GFxMoviePlayer.PublishDataStoreValues",
+        "GFxUI.GFxMoviePlayer.UpdateSplitscreenLayout",
     ] {
         let what = format!("{} (not read; no-op)", name.rsplit('.').next().unwrap_or(name));
         bind_fn(vm, name, move |c| counted(c, &what))?;
@@ -1915,6 +1932,18 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         let w = wrap(c.vm, me, slot, class, format!("_level0.__ow.{name}"))?;
         Ok(Value::Object(Some(w)))
     })?;
+    // Lane R3-MENUBG: `GFxMoviePlayer.SetMovieCanReceiveFocus(bool)` (public UE3 declaration; native not read): the flag
+    // kept in the player object's `bCanReceiveFocus` when the class declares it, counted. Unbound, it stopped the
+    // title's `extContinue`, so the front end never reached the main menu. UNVERIFIED stand-in.
+    bind_fn(vm, "GFxUI.GFxMoviePlayer.SetMovieCanReceiveFocus", |c| {
+        let on = matches!(c.arg(0)?, Value::Bool(true));
+        let o = this(c)?;
+        let class = c.vm.space.heap.get(o)?.class;
+        if let Some(p) = c.vm.space.prop(class, "bCanReceiveFocus") {
+            c.vm.space.write(o, PropAddr::scalar(p), Value::Bool(on))?;
+        }
+        counted(c, "SetMovieCanReceiveFocus (not read; kept in bCanReceiveFocus)")
+    })?;
     bind_fn(vm, "GearboxFramework.GearboxGFxMovie.InitMoviePlayback", |c| counted(c, "InitMoviePlayback (not read; no-op)"))?;
     bind_fn(vm, "GearboxFramework.GearboxGFxMovie.ShutdownMoviePlayback", |c| {
         counted(c, "ShutdownMoviePlayback (not read; no-op)")
@@ -1950,7 +1979,7 @@ pub fn tick(vm: &mut Vm, dt: f64) -> Result<(), VmError> {
     // The window's mouse, to the topmost movie, in stage pixels (the overlay stretches the stage over the window).
     let mouse: Vec<(u8, f64, f64)> = WINDOW_MOUSE.lock().map(|mut m| m.drain(..).collect()).unwrap_or_default();
     if !mouse.is_empty() {
-        let top = svc.borrow().slots.last().map(|s| s.player.clone());
+        let top = input_target(vm, &svc).map(|(_, p)| p); // Lane R3-MENUBG: the focus movie
         if let Some(top) = top {
             use ruffle_core::events::{MouseButton, PlayerEvent};
             for (kind, fx, fy) in mouse {
@@ -2124,12 +2153,29 @@ fn movie_key(name: &str) -> Option<ruffle_core::events::KeyDescriptor> {
     Some(KeyDescriptor { physical_key: physical, logical_key: logical, key_location: KeyLocation::Standard })
 }
 
+/// Lane R3-MENUBG: the movie input goes to: the topmost playing movie whose player object takes input
+/// (`bCaptureInput` or `bAllowFocus`, the public UE3 `GFxMoviePlayer` flags), else the topmost. Before, the topmost
+/// alone took it, so a HUD or scope movie opened after the front end (the play pawn's HUD in Menumap) took the title's
+/// keys. UNVERIFIED: Scaleform's focus rules (`GetFocusMovie`, `bTakeFocus`, capture keys) are not read.
+fn input_target(vm: &Vm, svc: &Rc<RefCell<Movies>>) -> Option<(ObjRef, Arc<Mutex<Player>>)> {
+    let s = svc.borrow();
+    let takes = |o: ObjRef| {
+        ["bCaptureInput", "bAllowFocus"].iter().any(|f| matches!(read(vm, o, f), Some(Value::Bool(true))))
+    };
+    s.slots
+        .iter()
+        .rev()
+        .find(|x| takes(x.owner))
+        .or_else(|| s.slots.last())
+        .map(|x| (x.owner, x.player.clone()))
+}
+
 /// A key event for the topmost movie (module notes): `event` 0 pressed, 1 released. The movie's `OnInputKey`
 /// delegate sees it first; when there is none or it returns false, the movie itself gets it as a key event (Scaleform
 /// passes input the script does not take on to the movie; UNVERIFIED for which keys).
 pub fn key(vm: &mut Vm, name: &str, event: u8) -> Result<(), VmError> {
     let Some(svc) = vm.service::<Movies>() else { return Ok(()) };
-    let top = svc.borrow().slots.last().map(|s| (s.owner, s.player.clone()));
+    let top = input_target(vm, &svc); // Lane R3-MENUBG: the focus movie, not only the topmost
     let Some((owner, player)) = top else { return Ok(()) };
     let mut handled = false;
     if let Some(Value::Delegate(Some(d))) = read(vm, owner, "__OnInputKey__Delegate") {
@@ -2158,7 +2204,7 @@ pub fn key(vm: &mut Vm, name: &str, event: u8) -> Result<(), VmError> {
         }
     }
     // The handler may have closed or replaced the movie: the key goes to the one that is on top now.
-    let still_top = svc.borrow().slots.last().is_some_and(|s| s.owner == owner);
+    let still_top = input_target(vm, &svc).is_some_and(|(o, _)| o == owner); // Lane R3-MENUBG
     if !handled
         && still_top
         && let Some(k) = movie_key(name)

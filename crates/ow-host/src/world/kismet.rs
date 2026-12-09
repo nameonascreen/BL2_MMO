@@ -1652,6 +1652,10 @@ impl Kismet {
                             }
                         }
                     }
+                    // Lane R3-MENUBG: a curve with no keys leaves the property as it is (public UE3: an empty
+                    // `FInterpCurve` evaluates to the caller's default, the current value); before, it wrote 0
+                    // (the menu camera's empty FOVAngle track set its FOV to 0). UNVERIFIED for BL2.
+                    TrackKind::Prop { curve, .. } | TrackKind::MatParam { curve, .. } if curve.keys.is_empty() => {}
                     TrackKind::Prop { path, curve, kind } => {
                         if let Some(actor) = g.actor {
                             let v = curve.eval(new);

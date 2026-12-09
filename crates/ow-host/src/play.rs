@@ -93,6 +93,10 @@ pub const TRACE_EVERY: u64 = 15;
 
 /// The vertical field of view of [`DEFAULT_FOV_DEG`] at 16:9: `ToVFOV` of section 18, `2 atan(tan(h / 2) x 0.5625)`.
 pub fn vertical_fov_deg() -> f64 {
+    // Lane R3-MENUBG: the front end's menu camera's FOV while its view is current (crate::menu::scene).
+    if let Some(h) = crate::menu::scene::fov_override_h_deg() {
+        return crate::world::fov::to_vfov(h);
+    }
     // Lane V7-OPTIONS: the options menu's field of view once the host's settings were loaded (crate::settings).
     let half = crate::settings::loaded_fov_h_deg().unwrap_or(DEFAULT_FOV_DEG).to_radians() / 2.0;
     (2.0 * atan_f64(tan_f64(half) * 0.5625)).to_degrees()
@@ -787,6 +791,10 @@ impl PlayWorld {
     fn view(&self, alpha: f64) -> ViewPose {
         if let Some(fly) = &self.fly {
             return ViewPose { eye: fly.position, rotation: fly.rotation(), fly: true };
+        }
+        // Lane R3-MENUBG: the front end's menu camera while the menu Matinee plays (crate::menu::scene).
+        if let Some(v) = crate::menu::scene::current_view() {
+            return ViewPose { eye: v.eye, rotation: v.rotation, fly: false };
         }
         let eye = self.mover.eye();
         let a = alpha.clamp(0.0, 1.0);

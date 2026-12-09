@@ -75,6 +75,10 @@ pub struct View {
     pub position: [f32; 3],
     /// Pitch and yaw in rotator units, roll 0.
     pub rotation: Rotator,
+    /// Lane R3-MENUBG: `camera = "menu"` (with `matinee_time`, seconds, default 0): the view is the front end's menu
+    /// camera read from the packages at that Matinee time (`crate::menu::scene::capture_view`); `position` and the
+    /// rotation are then not given (both zero here).
+    pub menu: Option<f32>,
 }
 
 /// A views file.
@@ -258,6 +262,22 @@ pub fn parse_views(text: &str) -> Result<ViewSet, String> {
         if out.iter().any(|v| v.name == name) {
             return Err(format!("line {at}: view {name} given twice"));
         }
+        // Lane R3-MENUBG: a menu camera view takes its pose from the packages.
+        let menu = match (t.take("camera"), t.take("matinee_time")) {
+            (Some((Value::Str(c), _)), time) if c == "menu" => Some(match time {
+                Some((Value::Num(n), _)) => n as f32,
+                Some((_, line)) => return Err(format!("line {line}: matinee_time must be a number")),
+                None => 0.0,
+            }),
+            (Some((_, line)), _) => return Err(format!("line {line}: camera must be \"menu\"")),
+            (None, Some((_, line))) => return Err(format!("line {line}: matinee_time needs camera = \"menu\"")),
+            (None, None) => None,
+        };
+        if menu.is_some() {
+            t.finish(&format!("view {name}"))?;
+            out.push(View { name, position: [0.0; 3], rotation: Rotator::default(), menu });
+            continue;
+        }
         let position = match t.take("position") {
             Some((v, line)) => vec3(v, line, "position")?,
             None => return Err(format!("line {at}: view {name} needs a position")),
@@ -279,7 +299,7 @@ pub fn parse_views(text: &str) -> Result<ViewSet, String> {
             _ => return Err(format!("line {at}: view {name} needs look_at, or yaw (and pitch), not both")),
         };
         t.finish(&format!("view {name}"))?;
-        out.push(View { name, position, rotation });
+        out.push(View { name, position, rotation, menu: None });
     }
     if out.is_empty() {
         return Err("the file has no [[view]]".into());
@@ -677,6 +697,15 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
     let fx_hits = fx_spec.as_ref().map(|(_, only)| capture_fx_hits(set, args, only.as_deref(), &scene, &mut defs, &mut space));
     // Lane V2-PAWNS hook: the placed pawns, loaded before the library so their materials are read with the scene's.
     let mut pawns = capture_pawns(&mut defs, &mut space, &mut scene);
+    // Lane R3-MENUBG hook: the menu camera views' poses, read while the scene's store is here.
+    let mut menu_views: Vec<(String, crate::menu::scene::MenuView)> = Vec::new();
+    for v in set.views.iter().filter(|v| args.only.is_empty() || args.only.contains(&v.name)) {
+        if let Some(t) = v.menu {
+            let (view, line) = crate::menu::scene::capture_view(&mut defs, &mut space, &scene, t).map_err(|e| format!("view {}: {e}", v.name))?;
+            println!("{line}");
+            menu_views.push((v.name.clone(), view));
+        }
+    }
     // Lane V4-DECALS hook: the placed decals, read before the library so their materials are read with the scene's.
     let decals_read = crate::decals::SceneDecals::read(&mut defs, &mut space, &mut scene);
     let library = MaterialLibrary::read(&mut defs, &mut space, &scene);
@@ -1001,10 +1030,21 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
     println!("capture dof {}", plan.post.system.line()); // Lane V5-DOF hook
     let mut written = 0usize;
     for view in set.views.iter().filter(|v| args.only.is_empty() || args.only.contains(&v.name)) {
-        let camera = FlyCamera::at(view.position, view.rotation);
-        let view_proj = camera
-            .view_projection(width, height)
-            .ok_or_else(|| format!("view {}: the boundary refused its position", view.name))?;
+        // Lane R3-MENUBG hook: a menu view's eye, rotation and FOV from the packages.
+        let menu = menu_views.iter().find(|(n, _)| n == &view.name).map(|(_, m)| *m);
+        let camera = match menu {
+            Some(m) => FlyCamera::at(m.eye, m.rotation),
+            None => FlyCamera::at(view.position, view.rotation),
+        };
+        let view_proj = match menu {
+            Some(m) => {
+                let vfov = m.fov_h_deg.map_or(f64::from(crate::camera::FOV_DEG), |h| crate::world::fov::to_vfov(f64::from(h)));
+                crate::frame::perspective_reverse_z_infinite(vfov as f32, width as f32 / height.max(1) as f32, crate::camera::NEAR)
+                    .and_then(|p| Some(p.mul(&crate::frame::view_matrix(m.eye, m.rotation)?)))
+            }
+            None => camera.view_projection(width, height),
+        }
+        .ok_or_else(|| format!("view {}: the boundary refused its position", view.name))?;
         let eye = camera.position;
         // Lane V2-PAWNS hook: the pawns skinned before and drawn inside the scene pass, their clock at
         // `FRAME_SECONDS` per frame from 0 at each view's first frame (module documentation, "Frames").
@@ -1323,6 +1363,12 @@ pub(crate) fn capture_pawns(defs: &mut DefStore, space: &mut ow_object::heap::Ob
         }
     }
     println!("capture pawns: {} placed in the levels' packages (the capture runs no world, so none spawned)", placed.len());
+    // Lane R3-MENUBG hook: on the front end's map, the primary stand-in's figure.
+    if scene.map.eq_ignore_ascii_case("Menumap") {
+        let (figure, lines) = crate::menu::scene::load_stand_in(defs, space, scene, &[]);
+        lines.iter().for_each(|l| println!("{l}"));
+        loaded.extend(figure);
+    }
     let mut layer = pawns::PawnLayer::new(loaded);
     layer.not_drawn = not_drawn;
     layer

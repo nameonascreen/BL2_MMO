@@ -2,3 +2,4 @@
 //! themselves run through `crate::world::movies`.
 
 pub mod options;
+pub mod scene; // Lane R3-MENUBG: the front end's 3D background
