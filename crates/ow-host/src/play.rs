@@ -1511,6 +1511,11 @@ impl Drawer for PlayDrawer {
             };
             let mut frame = crate::audio::cues::AudioFrame::from_snapshot(snapshot, weapon.as_ref());
             frame.door_audio_cues.clone_from(&snapshot.door_audio_cues);
+            // BL2_MMO fork: the options menu's volumes, live (`settings::audio`; value / 10 as the script sets
+            // them). Every cue the router has is an effect or ambience, so master times effects scales them all;
+            // music and dialogue have no cues yet, and mute on focus loss is not applied (UNVERIFIED mapping).
+            let volumes = crate::settings::audio();
+            bridge.engine_mut().set_master_gain(volumes.master * volumes.sfx);
             bridge.sync_snapshot(&frame, dt);
             self.report.borrow_mut().audio = Some(bridge.stats());
         }

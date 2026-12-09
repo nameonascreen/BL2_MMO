@@ -563,6 +563,7 @@ fn play(
         parts: Vec::new(),
         shield: std::env::var("OW_COMBAT_SHIELD").ok(),
     };
+    let mut weapon_manufacturer: Option<String> = None; // BL2_MMO fork: the view model's hold gates
     let stats = match weapon {
         Some(path) => {
             let spec = match std::fs::read_to_string(path).map_err(|e| e.to_string()).and_then(|t| ow_host::weapon::parse_spec(&t)) {
@@ -577,6 +578,7 @@ fn play(
                 combat_sources.weapon = Some(spec.definition.clone()); // Lane V4-COMBATFX hook
                 combat_sources.parts = spec.parts.clone();
             }
+            weapon_manufacturer = spec.manufacturer.clone();
             match ow_host::weapon::evaluate(&install.cooked, &spec) {
                 Ok(stats) => {
                     println!(
@@ -787,6 +789,7 @@ fn play(
             weapon_type: Some(t.clone()),
             parts: combat_sources.parts.clone(),
             balance: None,
+            manufacturer: weapon_manufacturer.clone(),
         };
         let read = ow_host::weapon::view::ViewDefs::read(&mut defs, &mut space, &sources);
         let mut own = ow_host::scene::Scene::empty(&scene.map, scene.assets.clone());

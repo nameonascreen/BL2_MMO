@@ -625,6 +625,7 @@ fn capture_view_model(cooked: &std::path::Path, map: &str, assets: SceneAssets) 
         let spec = crate::weapon::parse_spec(&text).map_err(|e| format!("OW_CAPTURE_WEAPON {path}: {e}"))?;
         sources.weapon_type = Some(spec.definition);
         sources.parts = spec.parts;
+        sources.manufacturer = spec.manufacturer; // BL2_MMO fork: the hold gates
     }
     match std::env::var("OW_COMBAT_WEAPON") {
         Ok(t) => sources.weapon_type = Some(t),

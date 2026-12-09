@@ -204,6 +204,8 @@ pub struct ViewDefs {
     /// BL2_MMO fork: the type's `RecoilAnimScaleCurve` (in value, out value) points and `ZoomedRecoilAnimScale`.
     pub recoil_curve: Vec<(f32, f32)>,
     pub zoomed_recoil_scale: Option<f32>,
+    /// BL2_MMO fork: the manufacturer the gates were evaluated with (`ViewSources::manufacturer`).
+    pub manufacturer: Option<String>,
     /// BL2_MMO fork: the gun mesh's own clips: the type's `WeaponAnimSet` and the first ungated `AnimationName` of
     /// its `WeaponIdleAnimations`, `WeaponFireAnimations` and `WeaponReloadAnimations` (gated entries are not
     /// evaluated, UNVERIFIED). The type's `WeaponAnimTree` is not run: the clips are sampled directly.
@@ -248,12 +250,23 @@ pub struct ViewSources {
     pub parts: Vec<(String, String)>,
     /// A balance to take the type (when none is given) and stand-in parts (when none are given) from.
     pub balance: Option<String>,
+    /// BL2_MMO fork: the weapon's manufacturer (a weapon file's `manufacturer`), else the balance's first.
+    pub manufacturer: Option<String>,
 }
 
 struct Reader<'a> {
     defs: &'a mut DefStore,
     space: &'a mut ObjectSpace,
     notes: Vec<String>,
+}
+
+/// BL2_MMO fork: what a hold's gate expressions are evaluated against (see `Reader::gate`).
+#[derive(Debug, Clone, Default)]
+struct GateContext {
+    /// The manufacturer definition's object name (`Jakobs`, `Maliwan`, ...).
+    manufacturer: Option<String>,
+    /// The weapon type, for its `AnimThresholdValues` and `ReloadTime`.
+    weapon_type: Option<ObjRef>,
 }
 
 impl Reader<'_> {
@@ -360,7 +373,7 @@ impl Reader<'_> {
         None
     }
     /// BL2_MMO fork: the hold called `name` (see [`ViewDefs::hold`]).
-    fn hold(&mut self, body: ObjRef, name: &str) -> Option<HoldDef> {
+    fn hold(&mut self, body: ObjRef, name: &str, ctx: &GateContext) -> Option<HoldDef> {
         let class = self.hold_class(body)?;
         let holds: Vec<ObjRef> = self
             .array(class, "FirstPersonWeaponHoldDefs")
@@ -384,15 +397,15 @@ impl Reader<'_> {
                     _ => None,
                 })
                 .collect();
-            let fire = self.action_move(h, 1).or_else(|| default.and_then(|d| self.action_move(d, 1)));
-            let reload = self.action_move(h, 3).or_else(|| default.and_then(|d| self.action_move(d, 3)));
+            let fire = self.action_move(h, 1, ctx).or_else(|| default.and_then(|d| self.action_move(d, 1, ctx)));
+            let reload = self.action_move(h, 3, ctx).or_else(|| default.and_then(|d| self.action_move(d, 3, ctx)));
             return Some(HoldDef { name: name.to_string(), path: self.path(h), anim_sets, fire, reload });
         }
         None
     }
     /// BL2_MMO fork: the first ungated special move of the hold's action `code` (1 fire, 3 reload, as the holds'
     /// entries read) in its postures.
-    fn action_move(&mut self, hold: ObjRef, code: u8) -> Option<FireMove> {
+    fn action_move(&mut self, hold: ObjRef, code: u8, ctx: &GateContext) -> Option<FireMove> {
         let postures = self.array(hold, "WeaponActions");
         for posture in &postures {
             let Some(Value::Array(actions)) = self.field(posture, "Actions") else { continue };
@@ -402,15 +415,15 @@ impl Reader<'_> {
                     Some(Value::Int(i)) => i == i32::from(code),
                     _ => false,
                 };
-                if !is_it {
+                if !is_it || !self.gate_value(a, ctx) {
                     continue;
                 }
                 let Some(Value::Array(anims)) = self.field(a, "Animations") else { continue };
-                // Entries gated by an `Expression` (a manufacturer or part condition) are not evaluated: they are
-                // skipped, and a hold with only gated entries falls back to the default hold's (UNVERIFIED).
-                let ungated: Vec<Value> =
-                    anims.iter().filter(|e| matches!(self.field(e, "Expression"), None | Some(Value::Object(None)))).cloned().collect();
-                for anim in &ungated {
+                // The first entry whose `Expression` passes (or that has none), in order (`Reader::gate`); a hold with
+                // none passing falls back to the default hold's.
+                let anims: Vec<Value> = anims.to_vec();
+                let passing: Vec<Value> = anims.into_iter().filter(|e| self.gate_value(e, ctx)).collect();
+                for anim in &passing {
                     let Some(Value::Object(Some(m))) = self.field(anim, "SpecialMove") else { continue };
                     let Some(m) = self.loaded(m) else { continue };
                     let Some(clip) = self.name(m, "AnimName") else { continue };
@@ -424,6 +437,115 @@ impl Reader<'_> {
                     });
                 }
             }
+        }
+        None
+    }
+    /// BL2_MMO fork: whether the `Expression` field of struct value `v` passes (no expression passes).
+    fn gate_value(&mut self, v: &Value, ctx: &GateContext) -> bool {
+        match self.field(v, "Expression") {
+            None | Some(Value::Object(None)) => true,
+            Some(Value::Object(Some(e))) => self.gate(e, ctx, 0).unwrap_or(false),
+            _ => false,
+        }
+    }
+    /// BL2_MMO fork: a gate expression's truth, read from the packages: an `ExpressionTree` is its `RootChild`; a
+    /// `CompoundExpressionEvaluator` joins `Expression1` and `Expression2` by `Operator`
+    /// (`ECExpressionOperatorType`: 0 `CEOP_Or`, 1 `CEOP_And`, as the skill notes read the enum); an `AttributeExpressionEvaluator` compares `AttributeOperand1` with
+    /// `AttributeOperand2` or `ConstantOperand2` by `ComparisonOperator` (ow-attr's enum). `None` when an attribute
+    /// cannot be valued here (the entry then does not pass). UNVERIFIED in the running game.
+    fn gate(&mut self, e: ObjRef, ctx: &GateContext, depth: usize) -> Option<bool> {
+        if depth > 8 {
+            return None;
+        }
+        let e = self.loaded(e)?;
+        let class = self.space.heap.get(e).ok().map(|h| h.class)?;
+        let cname = self.space.classes.get_layout(class).map(|l| l.path().as_str().to_string()).unwrap_or_default();
+        if cname.ends_with("ExpressionTree") {
+            let c = self.object(e, "RootChild")?;
+            return self.gate(c, ctx, depth + 1);
+        }
+        if cname.ends_with("CompoundExpressionEvaluator") {
+            let a = self.object(e, "Expression1").and_then(|o| self.gate(o, ctx, depth + 1));
+            let b = self.object(e, "Expression2").and_then(|o| self.gate(o, ctx, depth + 1));
+            let op = match self.value(e, "Operator") {
+                Some(Value::Byte(b)) => b,
+                _ => 0,
+            };
+            return match op {
+                0 => Some(a.unwrap_or(false) || b.unwrap_or(false)),
+                1 => Some(a? && b?),
+                _ => None,
+            };
+        }
+        if cname.ends_with("AttributeExpressionEvaluator") {
+            let x = self.value(e, "Expression")?;
+            let attr1 = match self.field(&x, "AttributeOperand1") {
+                Some(Value::Object(Some(o))) => o,
+                _ => return None,
+            };
+            let lhs = self.attribute_value(attr1, ctx)?;
+            let constant = Reader::f32_of(self.field(&x, "ConstantOperand2")).unwrap_or(0.0);
+            let usage = matches!(self.field(&x, "Operand2Usage"), Some(Value::Byte(1)));
+            let rhs = match self.field(&x, "AttributeOperand2") {
+                Some(Value::Object(Some(o))) => {
+                    let v = self.attribute_value(o, ctx)?;
+                    if usage { v * constant } else { v }
+                }
+                _ => constant,
+            };
+            let cmp = match self.field(&x, "ComparisonOperator") {
+                Some(Value::Byte(b)) => ow_attr::api::Comparison::from_raw(i64::from(b))?,
+                _ => return None,
+            };
+            use ow_attr::api::Comparison as C;
+            return Some(match cmp {
+                C::EqualTo => lhs == rhs,
+                C::NotEqualTo => lhs != rhs,
+                C::LessThan => lhs < rhs,
+                C::LessThanOrEqual => lhs <= rhs,
+                C::GreaterThan => lhs > rhs,
+                C::GreaterThanOrEqual => lhs >= rhs,
+            });
+        }
+        None
+    }
+    /// BL2_MMO fork: the value of attribute `a` for the held weapon, where it can be read here: a
+    /// `ManufacturerAttributeValueResolver` gives its matching entry's `ValueIfMatched` base constant when an
+    /// `AssociatedManufacturerName` is the manufacturer's object name (else 0, UNVERIFIED); the type's
+    /// `AnimThresholdValues` give their base constants by attribute; `WeaponReloadSpeed` is the type's base
+    /// `ReloadTime` (the parts' modifiers are not applied, UNVERIFIED). Anything else is `None`.
+    fn attribute_value(&mut self, a: ObjRef, ctx: &GateContext) -> Option<f32> {
+        let a = self.loaded(a)?;
+        let path = self.path(a);
+        for v in self.array(a, "ValueResolverChain") {
+            let Value::Object(Some(r)) = v else { continue };
+            let Some(r) = self.loaded(r) else { continue };
+            let class = self.space.heap.get(r).ok().map(|h| h.class)?;
+            let cname = self.space.classes.get_layout(class).map(|l| l.path().as_str().to_string()).unwrap_or_default();
+            if cname.ends_with("ManufacturerAttributeValueResolver") {
+                let m = ctx.manufacturer.as_deref()?;
+                for entry in self.array(r, "Manufacturers") {
+                    let name = self.field(&entry, "AssociatedManufacturerName").and_then(|v| self.name_text(&v));
+                    if name.as_deref() == Some(m) {
+                        return self
+                            .field(&entry, "ValueIfMatched")
+                            .and_then(|b| Reader::f32_of(self.field(&b, "BaseValueConstant")))
+                            .or(Some(1.0));
+                    }
+                }
+                return Some(0.0);
+            }
+        }
+        let t = ctx.weapon_type?;
+        for entry in self.array(t, "AnimThresholdValues") {
+            if let Some(Value::Object(Some(o))) = self.field(&entry, "Attribute")
+                && self.path(o) == path
+            {
+                return self.field(&entry, "BaseValue").and_then(|b| Reader::f32_of(self.field(&b, "BaseValueConstant")));
+            }
+        }
+        if path.ends_with(".WeaponReloadSpeed") {
+            return Reader::f32_of(self.value(t, "ReloadTime"));
         }
         None
     }
@@ -613,8 +735,21 @@ impl ViewDefs {
             out.gun_fire = first_ungated(&r, "WeaponFireAnimations");
             out.gun_reload = first_ungated(&r, "WeaponReloadAnimations");
             out.arms_slot = r.name(t, "AnimNodeSlotName");
+            let manufacturer = sources
+                .manufacturer
+                .clone()
+                .or_else(|| {
+                    let b = r.find(sources.balance.as_deref()?)?;
+                    r.array(b, "Manufacturers").first().and_then(|m| match r.field(m, "Manufacturer") {
+                        Some(Value::Object(Some(o))) => Some(r.path(o)),
+                        _ => None,
+                    })
+                })
+                .map(|p| p.rsplit('.').next().unwrap_or(&p).to_string());
+            out.manufacturer = manufacturer.clone();
+            let ctx = GateContext { manufacturer, weapon_type: Some(t) };
             if let (Some(hold_name), Some(body)) = (r.name(t, "BodyWeaponHoldName"), r.find(&sources.body_class)) {
-                out.hold = r.hold(body, &hold_name);
+                out.hold = r.hold(body, &hold_name, &ctx);
                 if out.hold.is_none() {
                     r.notes.push(format!("no first-person weapon hold named {hold_name}"));
                 }
@@ -1544,7 +1679,8 @@ impl ViewModel {
                     .join(", ")
             ),
             format!(
-                "view model weapon hold (BL2_MMO fork): {}; recoil curve {:?} (scale {} at the first shot, UNVERIFIED input), zoomed scale {:?}",
+                "view model weapon hold (BL2_MMO fork; gates read with manufacturer {:?}): {}; recoil curve {:?} (scale {} at the first shot, UNVERIFIED input), zoomed scale {:?}",
+                self.defs.manufacturer,
                 self.defs.hold.as_ref().map_or_else(
                     || "none read (the pistol set and ADD_Fire_Recoil stand in)".to_string(),
                     |h| format!(
