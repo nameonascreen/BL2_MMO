@@ -1090,6 +1090,21 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
                 );
             }
         }
+        // Lane R5-PHASELOCK hook: `OW_CAPTURE_PHASELOCK=view:hit|miss;...` starts the action skill's first-person cast
+        // move (read from the packages, crate::action_skill) at this view's pose clock start; combine with
+        // OW_CAPTURE_HANDS's pose clock to pose it part way.
+        if let (Ok(spec), Some(vm)) = (std::env::var("OW_CAPTURE_PHASELOCK"), view_model.as_mut())
+            && let Some(kind) = spec.split(';').find_map(|i| i.split_once(':').filter(|(v, _)| v.trim() == view.name).map(|(_, k)| k.trim().to_string()))
+        {
+            if crate::action_skill::first_person_move(true).is_none() {
+                match crate::action_skill::read(&install.cooked, &[]) {
+                    Ok((Some(d), _)) => crate::action_skill::set_shared(&d),
+                    Ok((None, lines)) => lines.iter().for_each(|l| println!("capture {l}")),
+                    Err(e) => println!("capture phaselock: the store did not open ({e})"),
+                }
+            }
+            println!("capture view {}: phaselock cast move ({kind}) {:?}", view.name, vm.cast_move(kind == "hit"));
+        }
         // Lane V4-PSYSSIM hook: every system from its spawn state, warmed up, then one FRAME_SECONDS a frame.
         if let Some(p) = &mut renderer.particles {
             p.world.reset();

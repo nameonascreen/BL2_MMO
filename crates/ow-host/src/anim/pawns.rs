@@ -425,6 +425,8 @@ pub struct Pawn {
     /// Lane R4-MENUFIX: extra tree inputs by name (`Inputs::select`), on top of [`inputs`]: the front end's stand-in
     /// sets `menu` 1 (`WillowAnimNodeBlendThirdPersonMenu.bMakeThirdPerson`, set by `PlayerStandIn.Initialize`).
     pub select: Vec<(String, usize)>,
+    /// Lane R5-PHASELOCK hook: special moves to start on the next pose (node name, play), as the arms' `pending`.
+    pub pending: Vec<(String, crate::anim::tree::Play)>,
 }
 
 /// The driver's inputs for a pawn (module notes).
@@ -592,6 +594,7 @@ fn load_def(
         tangents,      // Lane V1-CHARMAT hook
         tangent_check, // Lane V1-CHARMAT hook
         select: Vec::new(), // Lane R4-MENUFIX
+        pending: Vec::new(), // Lane R5-PHASELOCK
     };
     // Evaluate once at load, so a broken set-up shows here and not on the first frame; a tree that fails to evaluate
     // leaves the pawn in its bind pose (the reason kept).
@@ -657,6 +660,12 @@ impl Pawn {
         }
         .map_err(|e| e.to_string())?;
         d.unsupported = Unsupported::PassFirstChild;
+        // Lane R5-PHASELOCK hook: start the special moves asked for (a missing node or clip is logged, not fatal).
+        for (node, play) in std::mem::take(&mut self.pending) {
+            if let Err(e) = d.play(&node, play) {
+                eprintln!("ow-host: pawn special move on {node} not started: {e}");
+            }
+        }
         for _ in 0..steps {
             d.tick(step).map_err(|e| e.to_string())?;
         }
@@ -895,6 +904,31 @@ impl PawnLayer {
             })
             .map(|(i, _)| i)
             .collect()
+    }
+
+    /// Lane R5-PHASELOCK hook: asks the world pawn `world_path` to play `play` on node `node` (empty: its tree's first
+    /// special-move node) at its next pose. `Err` when the pawn, its tree, the node or the clip is missing.
+    pub fn play_world(&mut self, world_path: &str, node: &str, play: crate::anim::tree::Play) -> Result<String, String> {
+        let slot = self.pawns.iter_mut().find(|s| s.pawn.world_path.as_deref() == Some(world_path)).ok_or("the pawn is not drawn")?;
+        let pawn = &mut slot.pawn;
+        let tree = pawn.tree.as_ref().ok_or("the pawn has no AnimTree (bind pose)")?;
+        pawn.clips.find(&play.clip).ok_or_else(|| format!("its AnimSets hold no {}", play.clip))?;
+        let node = if node.is_empty() {
+            tree.nodes
+                .values()
+                .find(|n| matches!(n.kind, crate::anim::tree::data::Kind::SpecialMove))
+                .map(|n| if n.name.is_empty() { n.path.rsplit('.').next().unwrap_or(&n.path).to_string() } else { n.name.clone() })
+                .ok_or("its AnimTree has no special-move node")?
+        } else {
+            node.to_string()
+        };
+        pawn.pending.push((node.clone(), play));
+        Ok(node)
+    }
+
+    /// Lane R5-PHASELOCK hook: the length of clip `clip` in the world pawn `world_path`'s AnimSets, seconds.
+    pub fn clip_seconds_world(&self, world_path: &str, clip: &str) -> Option<f64> {
+        self.pawns.iter().find(|s| s.pawn.world_path.as_deref() == Some(world_path))?.pawn.clips.clip_seconds(clip)
     }
 
     /// Lane V1-CHARMAT hook: the pawn whose actor location is nearest `at`, within `radius` uu.

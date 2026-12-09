@@ -646,14 +646,18 @@ fn play(
         eprintln!("world: not loaded (--no-world): the play mode runs on the scene alone");
         None
     };
+    // Lane R5-PHASELOCK hook: Maya's action skill, read from the packages with the world's pawn archetypes.
+    let action_skill = {
+        let archetypes: Vec<String> = world.as_ref().map(|(_, p)| p.iter().filter_map(|a| a.archetype.clone()).collect()).unwrap_or_default();
+        let (skill, lines) = ow_host::action_skill::build(&install.cooked, &archetypes);
+        lines.iter().for_each(|l| println!("{l}"));
+        skill
+    };
     let Some(window) = window else {
         let Some(script) = script else { return ExitCode::from(2) };
         let started = Instant::now();
-        // Lane R4-LOADOUT hook: with a loadout, its held weapon is the gun.
-        let run = match loadout {
-            Some(l) => play::run_headless_loadout(collision.world, mover, script, &play::HEADLESS_FRAMES, l, labels, world),
-            None => play::run_headless_on(collision.world, mover, script, &play::HEADLESS_FRAMES, gun, labels, world),
-        };
+        // Lane R4-LOADOUT hook: with a loadout, its held weapon is the gun. Lane R5-PHASELOCK: with the action skill.
+        let run = play::run_headless_skill(collision.world, mover, script, &play::HEADLESS_FRAMES, gun, loadout, labels, world, action_skill);
         return match run {
             Ok(stats) => {
                 print!("{}", play::stats_text(&stats));
@@ -981,6 +985,7 @@ fn play(
         Some(l) => sim.with_loadout(l, labels, !scripted), // Lane R4-LOADOUT hook
         None => sim.with_gun(gun, labels, !scripted),
     };
+    sim = sim.with_action_skill(action_skill); // Lane R5-PHASELOCK hook
     if let Some((mut link, pawns)) = world {
         // BL2_MMO fork: the window's world ticks pipelined (the world thread ticks while this thread draws; frames
         // are one tick behind). Headless runs keep the strict request/reply.
