@@ -41,6 +41,11 @@ were copied or translated; the C++ here is an independent implementation of
 the serialization order those files document. If UE Viewer code is ever
 copied in, its MIT notice must be added alongside lzokay's.
 
+BL2_MMO fork: the animation key placement in `crates/ow-assets/src/anim_sequence.rs` (constant-key tracks: key `k`
+at frame `k * NumFrames / n`, last key held) was checked against UE Viewer's animation track sampler,
+read locally as a format reference in the same way. No functions were copied or translated.
+Approved by the fork's maintainer (nameonascreen) on 2026-12-09; the evidence is decision 2026-12-08-18.
+
 Audiokinetic's public Wwise SDK documentation (Audiokinetic Inc., the Wwise
 documentation library reached from https://www.audiokinetic.com/) is a format
 reference for the audio work, approved by the maintainer on 2026-11-12. It is
@@ -368,7 +373,8 @@ for the fork; it does not speak for upstream ReBased.
 ## Audio playback and Wwise Vorbis decoding crates: cpal, lewton, ww2ogg (maintainer approval 2026-12-08)
 
 BL2_MMO fork, lane R2-UPSTREAM: this section is copied as it is from upstream BL2_ReBased (commit 17926883), where
-upstream's maintainer approved the crates. The fork's maintainer has not yet approved them for this fork. The
+upstream's maintainer approved the crates. The fork's maintainer (nameonascreen) approved the same three crates, under
+the same limits (direct dependencies of `ow-host` only), for this fork on 2026-12-09. The
 closure counts below are upstream's (its Ruffle pin differs from the fork's); the fork's own count is in the R2-UPSTREAM
 decision file.
 
