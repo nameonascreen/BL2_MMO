@@ -95,8 +95,11 @@ pub fn package_library(
             let one = library(defs, space, mesh, &[path], roots).map_err(|e| e.to_string())?;
             if std::env::var_os("OW_DIAG_CLIPCMP").is_some() {
                 let mut scratch = ClipCensus::default();
-                if let Ok(ours) = package_set(defs, space, mesh, path, &mut scratch) {
+                if let Ok((ours, formats)) = package_set(defs, space, mesh, path, &mut scratch) {
                     diag_compare(mesh, &one, &ours);
+                    // Lane R2-ANIMORACLE hook: the per-set summary too.
+                    let psa: Vec<&ClipInfo> = ours.iter().filter_map(|c| one.find(&c.clip.name).map(|(_, p)| p)).collect();
+                    eprintln!("{}", oracle::summary(path, "", &formats, &ours, &psa));
                 }
             }
             lib.append(one);
@@ -104,27 +107,29 @@ pub fn package_library(
             continue;
         }
         match package_set(defs, space, mesh, path, &mut census) {
-            Ok(clips) => {
+            Ok((clips, formats)) => {
+                oracle::compare_set(defs, space, mesh, path, &formats, &clips); // Lane R2-ANIMORACLE hook
                 lib.add_set(short, clips);
                 census.package_sets += 1;
             }
             Err(e) => census.sets_left_out.push(format!("{path}: {e}")),
         }
     }
+    oracle::compare_extra(defs, space, mesh, sets); // Lane R2-ANIMORACLE hook
     if census.package_sets + census.psa_sets == 0 {
         return Err(format!("no AnimSet gave a clip ({})", census.line()));
     }
     Ok((lib, census))
 }
 
-/// One set from its package, bound to `mesh`.
+/// One set from its package, bound to `mesh`, with each clip's key format (the census's key, lane R2-ANIMORACLE).
 fn package_set(
     defs: &mut DefStore,
     space: &mut ObjectSpace,
     mesh: &SkeletalMesh,
     path: &str,
     census: &mut ClipCensus,
-) -> Result<Vec<ClipInfo>, String> {
+) -> Result<(Vec<ClipInfo>, Vec<String>), String> {
     let p = ObjectPath::parse(path).map_err(|_| format!("{path} is not an object path"))?;
     let handle = defs.find(space, &p).map_err(|e| e.to_string())?.ok_or("no package holds it")?;
     let (package, index) = match space.heap.get(handle).map_err(|e| e.to_string())?.origin {
@@ -153,6 +158,7 @@ fn package_set(
     }
     let tags = set_tags(defs, space, path).map_err(|e| e.to_string())?;
     let mut clips = Vec::with_capacity(bound.len());
+    let mut formats = Vec::with_capacity(bound.len());
     for (clip, seq) in bound.into_iter().zip(&read.decoded) {
         census.decoded += 1;
         // Lane V2-ANIMPERTRACK hook: per-track sequences name their formats per part, so they count by encoding.
@@ -163,12 +169,16 @@ fn package_set(
         } else {
             format!("{}/{}", seq.translation_format, seq.rotation_format)
         };
-        *census.by_format.entry(key).or_insert(0) += 1;
+        *census.by_format.entry(key.clone()).or_insert(0) += 1;
+        formats.push(if seq.additive { format!("{key} additive") } else { key });
         let notifies = tags.notifies.get(&clip.name).cloned().unwrap_or_default();
         clips.push(ClipInfo::new(clip, seq.rate_scale, notifies));
     }
-    Ok(clips)
+    Ok((clips, formats))
 }
+
+/// Lane R2-ANIMORACLE: the UModel comparison for every library (`OW_DIAG_CLIPCMP_ROOT`; see [`oracle`]).
+mod oracle;
 
 /// A refusal's reason without its numbers, so like refusals count together.
 fn reason(e: &ow_assets::anim_sequence::AnimSeqError) -> String {

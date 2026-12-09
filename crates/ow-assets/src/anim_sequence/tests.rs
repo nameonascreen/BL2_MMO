@@ -163,9 +163,10 @@ fn keys_are_spread_evenly_over_the_frames() {
     let seq = PackageSequence { tags, tracks };
     let keys = seq.frame_keys();
     assert_eq!(keys.len(), 5 * 2);
-    // Track 1's 3 keys land on frames 0, 2, 4; frames 1 and 3 lie halfway.
+    // Lane R2-ANIMORACLE: track 1's 3 keys land on frames 0, 5/3 and 10/3 (key k at k * frames / keys); frame 4,
+    // past the last key, holds it.
     let x: Vec<f32> = (0..5).map(|f| keys[f * 2 + 1].translation[0]).collect();
-    assert!(close(&x, &[0.0, 0.5, 1.0, 1.5, 2.0], 5e-3), "{x:?}");
+    assert!(close(&x, &[0.0, 0.6, 1.2, 1.8, 2.0], 5e-3), "{x:?}");
     assert_eq!(keys[4].translation, [1.0, 2.0, 3.0]);
     assert_eq!(seq.frame_rate(), 5.0);
     let a = seq.to_anim_sequence();
@@ -446,5 +447,90 @@ fn installed_package_census() {
         if let (Some(m), Some(p)) = (v.get(v.len() / 2), v.get(v.len() * 99 / 100)) {
             println!("{enc}: frame-to-frame rotation step median {m:.3} deg, p99 {p:.3} deg over {} steps", v.len());
         }
+    }
+}
+
+/// Lane R2-ANIMORACLE: the UModel comparison without the host (needs the game and UModel exports; `#[ignore]`d).
+/// `OW_ANIMCMP` lists `<cooked package file>=<AnimSet name>=<.psa file>` entries separated by `;`. Each set is read
+/// from its package with [`read_set`] and its raw keys (as stored, one per frame) compared with the export's, track by
+/// track name and frame by frame: per set, clips compared, clips over 0.5 degrees or 0.05 uu, and the worst rotation
+/// and translation differences; `OW_ANIMCMP_VERBOSE` adds one line per clip over the bar.
+#[test]
+#[ignore]
+fn installed_sets_against_umodel_exports() {
+    let list = std::env::var("OW_ANIMCMP").expect("set OW_ANIMCMP");
+    let verbose = std::env::var_os("OW_ANIMCMP_VERBOSE").is_some();
+    for entry in list.split(';').filter(|e| !e.trim().is_empty()) {
+        let parts: Vec<&str> = entry.trim().split('=').collect();
+        let [pkg_path, set_name, psa_path] = parts[..] else { panic!("bad entry {entry}") };
+        let pkg = Package::load(std::path::Path::new(pkg_path)).unwrap();
+        let theirs = crate::animation::read_psa_file(std::path::Path::new(psa_path)).unwrap();
+        // Several sets of one name can share a package and UModel writes them all to one file, the last winning: the
+        // candidate whose clips match the export's by name and frame count is the one compared.
+        let candidates: Vec<i32> = (1..=i32::try_from(pkg.exports.len()).unwrap())
+            .filter(|&i| {
+                crate::texture::class_name(&pkg, i).ok().as_deref() == Some("AnimSet")
+                    && pkg.path_of(i).is_ok_and(|p| p.rsplit('.').next() == Some(set_name))
+            })
+            .collect();
+        let score = |r: &ReadSet| {
+            r.set.sequences.iter().filter(|s| theirs.sequences.iter().any(|t| t.name == s.name && t.frame_count == s.frame_count)).count()
+        };
+        let (index, ours) = candidates
+            .iter()
+            .map(|&i| (i, read_set(&pkg, i, 4).unwrap()))
+            .max_by_key(|(_, r)| score(r))
+            .unwrap_or_else(|| panic!("{set_name} not in {pkg_path}"));
+        let set_name = format!("{} (1 of {} of the name)", pkg.path_of(index).unwrap(), candidates.len());
+        let map: Vec<Option<usize>> = ours.set.track_bones.iter().map(|b| theirs.track_bones.iter().position(|t| t == b)).collect();
+        let (mut compared, mut off, mut worst_r, mut worst_t) = (0, 0, (0f32, String::new()), (0f32, String::new()));
+        let mut formats = std::collections::BTreeMap::<String, usize>::new();
+        for (s, tags) in ours.set.sequences.iter().zip(&ours.decoded) {
+            let enc = tags.key_encoding.trim_start_matches("AKF_");
+            let key = format!("{enc} {}/{}{}", tags.translation_format, tags.rotation_format, if tags.additive { " additive" } else { "" });
+            *formats.entry(key.clone()).or_insert(0) += 1;
+            let Some(t) = theirs.sequences.iter().find(|t| t.name == s.name) else { continue };
+            compared += 1;
+            let (no, nt) = (ours.set.track_bones.len(), theirs.track_bones.len());
+            let mut clip_r = (0f32, 0usize, 0usize);
+            let mut clip_t = (0f32, 0usize, 0usize);
+            for f in 0..s.frame_count.min(t.frame_count) {
+                for (b, m) in map.iter().enumerate() {
+                    let Some(m) = *m else { continue };
+                    let (x, y) = (&s.keys[f * no + b], &t.keys[f * nt + m]);
+                    let d: f32 = (0..4).map(|k| x.rotation[k] * y.rotation[k]).sum::<f32>().abs().min(1.0);
+                    let r = 2.0 * d.acos().to_degrees();
+                    let tr = (0..3).map(|k| (x.translation[k] - y.translation[k]).powi(2)).sum::<f32>().sqrt();
+                    if r > clip_r.0 {
+                        clip_r = (r, b, f);
+                    }
+                    if tr > clip_t.0 {
+                        clip_t = (tr, b, f);
+                    }
+                }
+            }
+            let over = clip_r.0 > 0.5 || clip_t.0 > 0.05;
+            off += usize::from(over);
+            if verbose && over {
+                println!(
+                    "  {} [{key}; frames {} vs {}, rate {:.3} vs {:.3}]: rot {:.3}deg {} f{}, trans {:.4}uu {} f{}",
+                    s.name, s.frame_count, t.frame_count, s.frame_rate, t.frame_rate, clip_r.0,
+                    ours.set.track_bones[clip_r.1], clip_r.2, clip_t.0, ours.set.track_bones[clip_t.1], clip_t.2
+                );
+            }
+            if clip_r.0 > worst_r.0 {
+                worst_r = (clip_r.0, format!("{} {}", s.name, ours.set.track_bones[clip_r.1]));
+            }
+            if clip_t.0 > worst_t.0 {
+                worst_t = (clip_t.0, format!("{} {}", s.name, ours.set.track_bones[clip_t.1]));
+            }
+        }
+        println!(
+            "SET {set_name} [{}]: {compared} of {} clips compared ({} refused), {off} over 0.5deg/0.05uu; worst rotation {:.3}deg ({}), worst translation {:.4}uu ({}); formats {formats:?}",
+            pkg_path.rsplit('/').next().unwrap_or(pkg_path),
+            ours.set.sequences.len(),
+            ours.refused.len(),
+            worst_r.0, worst_r.1, worst_t.0, worst_t.1
+        );
     }
 }

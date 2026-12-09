@@ -60,6 +60,16 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**R2-ANIMORACLE (2026-12-08, BL2_MMO fork Linux runner, llvmpipe, on visual/r2-animoracle from kismet-runtime 46f49c36):**
+AI-assisted (Claude Code). `cargo test --workspace --release --no-fail-fast`: 5,292 passed / 4 failed / 80 ignored (the
+4 known Linux numeric-oracle failures: `ow-core` `num::tests` x3 and `ow-attr` `pow_forms`). UModel oracle (20 sets,
+513 clips, the Sanctuary_P pawns' sets and Maya's first-person arms sets): after the key-placement fix every
+translation agrees to 0.0004 uu and every rotation to 4.3 degrees, 23 clips over 0.5 degrees, all from interpolation
+(with a slerp swapped in, not committed, every set is within 0.112 degrees). `ow-host --capture` (10 Sanctuary views):
+5 pixel-identical to before, the rest differ by at most 11 pixels. Headless `--play` Sanctuary_P: world bring-up
+`failures 0`, 0 "world bring-up failure" lines (then killed for memory, exit 137, the known limit here). Decision
+`2026-12-08-14`.
+
 **V5-AA (2026-12-08, BL2_MMO fork Linux runner, llvmpipe, on visual/v5-aa from kismet-runtime bfca07b8):**
 AI-assisted (Claude Code). `cargo test --workspace --release --no-fail-fast`: 5,230 passed / 5 failed / 78 ignored: the
 4 known Linux numeric-oracle failures and `ow-cli` `off_url_and_config_have_no_readers_in_source`, which flagged an
