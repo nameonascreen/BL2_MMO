@@ -293,9 +293,27 @@ pub struct StartupTeleporter(pub bool);
 pub struct RestartAfterLogin(pub std::collections::BTreeMap<i32, bool>);
 
 impl Default for RestartAfterLogin {
+    /// Lane R4-MENUFIX: empty; an unset player 0 answers by the map (`ShouldRestartPlayerAfterLogin`'s binding).
     fn default() -> Self {
-        RestartAfterLogin(std::collections::BTreeMap::from([(0, true)]))
+        RestartAfterLogin(std::collections::BTreeMap::new())
     }
+}
+
+/// The front end's map (`WorldInfo.IsMenuLevel`).
+pub const MENU_MAP: &str = "Menumap";
+
+/// Lane R4-MENUFIX: the current map's name: the map this process loaded (`travel::LoadedMap`), else the first part of
+/// the world info's object path. Before, only the object path was used, whose first part is the level
+/// (`PersistentLevel`), not the map, so `IsMenuLevel` answered false on Menumap too.
+pub fn current_map(vm: &Vm) -> String {
+    if let Some(m) = vm.service::<super::travel::LoadedMap>()
+        && let Ok(m) = m.try_borrow()
+        && !m.0.is_empty()
+    {
+        return m.0.clone();
+    }
+    let info = vm.service::<ow_world::actors::Actors>().and_then(|a| a.try_borrow().ok().and_then(|a| a.world_info()));
+    info.map(|w| ow_attr::eval::object_path(&vm.space, w)).unwrap_or_default().split('.').next().unwrap_or_default().to_string()
 }
 
 /// One-argument `PrimitiveComponent` setters and the field each writes (module notes).
@@ -1318,7 +1336,11 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     bind_fn(vm, "WillowGame.WillowGameInfo.ShouldRestartPlayerAfterLogin", |c| {
         let i = ow_combat::hit::arg_number(c, 0)? as i32;
         let flags = c.vm.service::<RestartAfterLogin>();
-        Ok(Value::Bool(flags.and_then(|f| f.try_borrow().ok().and_then(|f| f.0.get(&i).copied())).unwrap_or(false)))
+        let set = flags.and_then(|f| f.try_borrow().ok().and_then(|f| f.0.get(&i).copied()));
+        // Lane R4-MENUFIX: the host's launch stands for the front end's open of a play level, so player 0 starts set,
+        // except on the front end's own map, which the game boots into with no such open: there the controller goes
+        // to its lobby state with no pawn (`PlayerWaiting.WaitForGRI`), as the game's front end does.
+        Ok(Value::Bool(set.unwrap_or(i == 0 && !current_map(c.vm).eq_ignore_ascii_case(MENU_MAP))))
     })?;
     bind_fn(vm, "WillowGame.WillowGameInfo.SetRestartPlayerAfterLogin", |c| {
         let i = ow_combat::hit::arg_number(c, 0)? as i32;
@@ -1350,13 +1372,8 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
             Value::Str(s) => s.to_string(),
             _ => String::new(),
         };
-        let name = if given.is_empty() {
-            let info = c.vm.service::<ow_world::actors::Actors>().and_then(|a| a.try_borrow().ok().and_then(|a| a.world_info()));
-            info.map(|w| ow_attr::eval::object_path(&c.vm.space, w)).unwrap_or_default().split('.').next().unwrap_or_default().to_string()
-        } else {
-            given
-        };
-        Ok(Value::Bool(name.eq_ignore_ascii_case("Menumap")))
+        let name = if given.is_empty() { current_map(c.vm) } else { given };
+        Ok(Value::Bool(name.eq_ignore_ascii_case(MENU_MAP)))
     })?;
     bind_fn(vm, "WillowGame.MissionTracker.IsDataValid", |c| {
         let me = c.this.ok_or_else(|| VmError::Script { function: "MissionTracker.IsDataValid".into(), message: "no tracker".into() })?;

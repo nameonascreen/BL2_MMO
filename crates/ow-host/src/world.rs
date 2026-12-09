@@ -688,7 +688,7 @@ fn step(world: &mut World, frame: &mut WorldFrame, dt: f32) {
                 frame.kismet.extend(world.isolation_lines());
             }
             // Lane R3-MENUBG hook: the menu camera's view while the front end's Matinee plays (crate::menu::scene).
-            crate::menu::scene::world_tick(&mut world.vm);
+            crate::menu::scene::world_tick(&mut world.vm, if dt_dilated.is_finite() { dt_dilated } else { 0.0 }); // R4-MENUFIX: dt
             if report_now && let Some(m) = world.vm.service::<crate::menu::scene::MenuScene>() && let Ok(m) = m.try_borrow() {
                 frame.kismet.extend(m.lines());
             }

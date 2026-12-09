@@ -503,6 +503,20 @@ pub fn load_stand_in(
     match crate::anim::pawns::load_archetype(defs, space, scene, &s.path, &s.archetype, roots, placement) {
         Ok(mut pawn) => {
             pawn.world_path = None; // a fixed figure: the world places no actor of this path
+            // Lane R4-MENUFIX: `PlayerStandIn.Initialize` sets `bMakeThirdPerson` on the tree's menu blend: its menu child.
+            pawn.select.push(("menu".to_string(), 1));
+            let menu_nodes: Vec<String> = pawn
+                .tree
+                .as_ref()
+                .map(|t| {
+                    t.nodes
+                        .values()
+                        .filter(|n| matches!(&n.kind, crate::anim::tree::Kind::List { selector: crate::anim::tree::data::Selector::Menu, .. }))
+                        .map(|n| format!("{} (children {:?})", n.path, n.children.iter().map(|c| c.name.as_str()).collect::<Vec<_>>()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            lines.push(format!("menu scene (R4-MENUFIX): the figure's tree has {} menu blend node(s), child 1 selected: {menu_nodes:?}", menu_nodes.len()));
             (Some(pawn), lines)
         }
         Err(e) => {
@@ -556,6 +570,8 @@ pub struct MenuScene {
     op: Option<Option<ObjRef>>,
     last: Option<Result<MenuView, String>>,
     pub counts: std::collections::BTreeMap<String, usize>,
+    /// Lane R4-MENUFIX: seconds the menu Matinee has played with no menu input (the host sends none to it).
+    idle: f32,
 }
 
 impl MenuScene {
@@ -615,9 +631,19 @@ fn feeders(vm: &mut ow_vm::api::Vm, op: ObjRef) -> Vec<(String, String, i32)> {
     out
 }
 
+/// Lane R4-MENUFIX: the menu Matinee's play rate after `idle` seconds with no menu input: 0 (the camera holds its
+/// start, the view the level's camera was placed at) until the op's `IdleTime`, then its `AutoPlayRate`. A stand-in for
+/// the op's native update (not read), from its property names only: UNVERIFIED. Mouse input (`InputAxis`,
+/// `ManualPlayRate`, the sensitivity scales) is not modelled. `None` when the op holds none of these.
+pub fn menu_rate(space: &ObjectSpace, op: ObjRef, idle: f32) -> Option<f32> {
+    let wait = float(space, op, "IdleTime")?;
+    let auto = float(space, op, "AutoPlayRate")?;
+    Some(if idle < wait { 0.0 } else { auto })
+}
+
 /// Once per world tick, after Kismet (module notes): publishes the menu camera's view while the menu Matinee plays.
 /// Nothing happens on a map without one.
-pub fn world_tick(vm: &mut ow_vm::api::Vm) {
+pub fn world_tick(vm: &mut ow_vm::api::Vm, dt: f32) {
     if vm.service::<MenuScene>().is_none() {
         let _ = vm.add_service(MenuScene::default());
     }
@@ -649,6 +675,18 @@ pub fn world_tick(vm: &mut ow_vm::api::Vm) {
         publish(None);
         *svc.borrow_mut().counts.entry("ticks with the menu Matinee not playing (no menu view)".into()).or_default() += 1;
         return;
+    }
+    // Lane R4-MENUFIX: the menu Matinee's rate (`menu_rate`), written where the fork's Kismet reads it.
+    let idle = {
+        let mut s = svc.borrow_mut();
+        s.idle += dt.max(0.0);
+        s.idle
+    };
+    if let Some(rate) = menu_rate(&vm.space, op, idle) {
+        let class = vm.space.heap.get(op).map(|x| x.class).ok();
+        if let Some(p) = class.and_then(|c| vm.space.prop(c, "PlayRate")) {
+            let _ = vm.space.write(op, PropAddr::scalar(p), Value::Float(rate));
+        }
     }
     let position = float(&vm.space, op, "Position").unwrap_or(0.0);
     let ow_vm::api::Vm { defs, space, .. } = vm;

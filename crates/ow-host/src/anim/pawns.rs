@@ -422,6 +422,9 @@ pub struct Pawn {
     /// Lane V1-CHARMAT hook: each vertex's packed tangent and the fit's check (`crate::anim::materials::tangents_of`).
     pub tangents: Vec<[f32; 4]>,
     pub tangent_check: crate::anim::materials::TangentCheck,
+    /// Lane R4-MENUFIX: extra tree inputs by name (`Inputs::select`), on top of [`inputs`]: the front end's stand-in
+    /// sets `menu` 1 (`WillowAnimNodeBlendThirdPersonMenu.bMakeThirdPerson`, set by `PlayerStandIn.Initialize`).
+    pub select: Vec<(String, usize)>,
 }
 
 /// The driver's inputs for a pawn (module notes).
@@ -588,6 +591,7 @@ fn load_def(
         extras_skipped,
         tangents,      // Lane V1-CHARMAT hook
         tangent_check, // Lane V1-CHARMAT hook
+        select: Vec::new(), // Lane R4-MENUFIX
     };
     // Evaluate once at load, so a broken set-up shows here and not on the first frame; a tree that fails to evaluate
     // leaves the pawn in its bind pose (the reason kept).
@@ -627,6 +631,15 @@ fn section_list(mesh: &SkeletalMesh, materials: &[Option<String>]) -> Vec<(Optio
 }
 
 impl Pawn {
+    /// Lane R4-MENUFIX: [`inputs`] with this pawn's own [`Pawn::select`] entries.
+    fn inputs(&self) -> Inputs {
+        let mut i = inputs();
+        for (k, v) in &self.select {
+            i.select.insert(k.clone(), *v);
+        }
+        i
+    }
+
     /// Ticks the tree `steps` times by `step` seconds and returns the pose (the bind pose without a tree).
     pub fn advance_steps(&mut self, steps: u32, step: f64) -> Result<Pose, String> {
         let Some(tree) = &self.tree else {
@@ -639,8 +652,8 @@ impl Pawn {
             return Ok(pose.clone());
         }
         let mut d = match self.state.take() {
-            Some(s) => Driver::resume(tree, &self.clips, &self.skeleton, inputs(), s),
-            None => Driver::new(tree, &self.clips, &self.skeleton, inputs()),
+            Some(s) => Driver::resume(tree, &self.clips, &self.skeleton, self.inputs(), s),
+            None => Driver::new(tree, &self.clips, &self.skeleton, self.inputs()),
         }
         .map_err(|e| e.to_string())?;
         d.unsupported = Unsupported::PassFirstChild;
