@@ -569,6 +569,11 @@ pub struct PlayStats {
     pub actions_log_dropped: u64,
     pub actions: Option<String>,
     pub actions_read: Vec<String>,
+    /// Lane R6-DAMAGE: the hits sent to the world's pawns and what each did there (at most [`AMMO_LOG_LIMIT`], the
+    /// rest counted), and the counts (`crate::world::damage`).
+    pub damage_log: Vec<String>,
+    pub damage_log_dropped: u64,
+    pub damage: crate::world::damage::DamageCounts,
 }
 
 /// Lane R3-AMMO: the most ammunition event lines a run keeps.
@@ -664,6 +669,10 @@ pub struct PlayWorld {
     actions: Option<crate::melee::PlayActions>,
     actions_heard: (u64, u64),
     actions_segment: Option<usize>,
+    /// Lane R6-DAMAGE hook: hits on world pawns made this step, sent with the next world tick.
+    pawn_hits: Vec<crate::world::damage::PawnHit>,
+    /// Lane R6-DAMAGE hook: the pawn the last Phaselock lifted, for its release line.
+    phaselock_target: Option<String>,
 }
 
 impl PlayWorld {
@@ -708,6 +717,8 @@ impl PlayWorld {
             actions: None, // Lane R5-MELEE-GRENADE
             actions_heard: (0, 0),
             actions_segment: None,
+            pawn_hits: Vec::new(), // Lane R6-DAMAGE
+            phaselock_target: None,
         }
     }
 
@@ -755,6 +766,7 @@ impl PlayWorld {
         };
         let Some(actions) = self.actions.as_mut() else { return trigger };
         let gate = actions.step(&inputs, &mut self.ammo, &mut self.loadout);
+        self.pawn_hits.extend(actions.take_pawn_hits()); // Lane R6-DAMAGE hook
         let lines = actions.take_log();
         let summary = actions.summary();
         let mut stats = self.stats.borrow_mut();
@@ -775,6 +787,95 @@ impl PlayWorld {
         gate
     }
 
+    /// Lane R6-DAMAGE hook: the shot against the last world frame's pawns (`crate::world::damage::gun_hit`): the
+    /// nearest pawn shape the line meets before the level does is queued as a hit for the next world tick.
+    fn gun_pawn_hit(&mut self, shot: &Shot) {
+        let weapon = self.loadout.as_ref().and_then(|l| l.weapons.get(l.held())).map(|w| w.label.clone());
+        let pawns = self.stats.borrow().world.as_ref().map(|w| w.last.pawns.clone()).unwrap_or_default();
+        let length = shot.hit.map_or(shot.range, |h| h.distance);
+        let found = crate::world::damage::gun_hit(shot.step, shot.origin, shot.direction, length, &pawns, weapon);
+        let mut stats = self.stats.borrow_mut();
+        match found {
+            Some(hit) => {
+                stats.damage.shots_on_pawns += 1;
+                self.pawn_hits.push(hit);
+            }
+            None => stats.damage.shots_missed += 1,
+        }
+    }
+
+    /// Lane R6-DAMAGE hook: Phaselock and the target's health. The base skill lifts without damage, and a blocked target's
+    /// `Phaselock_Impact` damage amount comes from a behaviour variable that is not decoded (PHASELOCK_STOCK_DATA.md),
+    /// so no hit is sent; the target's health as the world holds it is logged at the cast and at the release.
+    fn phaselock_damage_lines(&mut self, events: &[(u64, f64, crate::action_skill::Event)]) {
+        use crate::action_skill::{Event, Outcome};
+        for (at, _, e) in events {
+            let (path, why) = match e {
+                Event::Pressed(Outcome::Lifted { target, .. }) => {
+                    self.phaselock_target = Some(target.clone());
+                    (target.clone(), "lifted: the base skill sends no damage")
+                }
+                Event::Pressed(Outcome::Blocked { target }) => (
+                    target.clone(),
+                    "blocked: its Phaselock_Impact damage is not sent (the amount is not recovered, PHASELOCK_STOCK_DATA.md)",
+                ),
+                Event::Released | Event::Ended => match self.phaselock_target.take() {
+                    Some(t) => (t, "released"),
+                    None => continue,
+                },
+                _ => continue,
+            };
+            let health = self.stats.borrow().world.as_ref().and_then(|w| {
+                w.last.pawns.iter().find(|p| p.path == path).map(|p| (p.vitals.health, p.vitals.state.clone()))
+            });
+            let health = match health {
+                Some((Some((c, m)), state)) => format!("health {} of {}, state {}", c, m, state.as_deref().unwrap_or("none")),
+                Some((None, _)) => "health not read".into(),
+                None => "not in the world frame".into(),
+            };
+            let line = format!("damage (phaselock) step {at}: {path}: {why}; {health}");
+            if self.echo {
+                println!("{line}");
+            }
+            let mut stats = self.stats.borrow_mut();
+            if stats.damage_log.len() < AMMO_LOG_LIMIT {
+                stats.damage_log.push(line);
+            }
+        }
+    }
+
+    /// Lane R6-DAMAGE hook: the world's damage notes (the test enemy) into the run's log.
+    fn damage_notes(&mut self, notes: &[String]) {
+        for n in notes {
+            let line = format!("damage: {n}");
+            if self.echo {
+                println!("{line}");
+            }
+            self.stats.borrow_mut().damage_log.push(line);
+        }
+    }
+
+    /// Lane R6-DAMAGE hook: the world's answers to the hits, into the run's log (printed as they come in an
+    /// interactive run) and counts.
+    fn damage_outcomes(&mut self, outcomes: &[crate::world::damage::HitOutcome]) {
+        if outcomes.is_empty() {
+            return;
+        }
+        let mut stats = self.stats.borrow_mut();
+        for o in outcomes {
+            stats.damage.count(o);
+            let line = o.text();
+            if self.echo {
+                println!("{line}");
+            }
+            if stats.damage_log.len() < AMMO_LOG_LIMIT {
+                stats.damage_log.push(line);
+            } else {
+                stats.damage_log_dropped = stats.damage_log_dropped.saturating_add(1);
+            }
+        }
+    }
+
     /// Lane R5-MELEE-GRENADE hook: a shared weapon action is running.
     fn action_busy(&self) -> bool {
         self.actions.as_ref().is_some_and(crate::melee::PlayActions::busy)
@@ -783,6 +884,7 @@ impl PlayWorld {
     /// The same play run on a loaded world (lane H-WORLD): `world` is ticked once per step, after the mover, and
     /// `pawns` (the world as loaded) go out in the snapshots until the first tick.
     pub fn with_world(mut self, world: Box<dyn WorldTick>, pawns: Vec<crate::world::PawnActor>) -> PlayWorld {
+        crate::world::damage::set_level_collision(&self.world); // Lane R6-DAMAGE hook: the AI's line of sight
         self.loaded = Some(world);
         let last = WorldFrame { pawns, ..WorldFrame::default() };
         self.stats.borrow_mut().world = Some(WorldStats { last, ..WorldStats::default() });
@@ -994,6 +1096,7 @@ impl PlayWorld {
             }
             stats.phaselock = Some(skill.summary());
         }
+        self.phaselock_damage_lines(&events); // Lane R6-DAMAGE hook
         trigger && out.weapons_free
     }
 
@@ -1255,10 +1358,14 @@ impl Simulation for PlayWorld {
                         pitch: self.mover.view.pitch,
                     });
                 }
+                // Lane R6-DAMAGE hook: last step's hits on world pawns go with this tick.
+                world.queue_hits(std::mem::take(&mut self.pawn_hits));
                 let frame = {
                     let _p = crate::profile::scope("sim: world tick (VM, actors)");
                     world.tick(DEFAULT_STEP_SECONDS)
                 };
+                self.damage_notes(&frame.damage_notes); // Lane R6-DAMAGE hook
+                self.damage_outcomes(&frame.hit_outcomes); // Lane R6-DAMAGE hook
                 for (name, took) in &frame.timings {
                     crate::profile::add(name, *took); // BL2_MMO fork: the world thread's stages
                 }
@@ -1318,6 +1425,9 @@ impl Simulation for PlayWorld {
             let held = self.action_skill_step(held, segment, dt, step); // Lane R5-PHASELOCK hook
             let fired = self.gun.step(&self.world, held, self.mover.eye(), self.mover.view, dt, step);
             self.ammo_after(fired.is_some(), step); // Lane R3-AMMO hook
+            if let Some(shot) = &fired {
+                self.gun_pawn_hit(shot); // Lane R6-DAMAGE hook: the shot against the world pawns' shapes
+            }
             if let Some(shot) = fired {
                 let label = shot.hit.map_or_else(String::new, |h| self.label(h.brush));
                 let mut stats = self.stats.borrow_mut();
@@ -1545,7 +1655,8 @@ pub fn shot_text(n: usize, shot: &Shot, label: &str) -> String {
     let damage = match &shot.damage {
         Ok(d) => {
             let pellets = shot.projectiles.map_or_else(String::new, |p| format!(" x{} projectiles", f(p)));
-            format!("damage {} per projectile{pellets} (WeaponDamage); against the target: {}", f(*d), crate::weapon::target_damage())
+            // Lane R6-DAMAGE: a shot that meets a world pawn is applied there (the `play damage` lines).
+            format!("damage {} per projectile{pellets} (WeaponDamage)", f(*d))
         }
         Err(e) => format!("damage: {e}"),
     };
@@ -1632,6 +1743,14 @@ pub fn stats_text(s: &PlayStats) -> String {
     if let Some(p) = &s.phaselock {
         let _ = writeln!(out, "play {p}");
     }
+    // Lane R6-DAMAGE: the hits on world pawns and what each did.
+    for line in &s.damage_log {
+        let _ = writeln!(out, "play {line}");
+    }
+    if s.damage_log_dropped > 0 {
+        let _ = writeln!(out, "play damage: {} more lines not kept", s.damage_log_dropped);
+    }
+    let _ = writeln!(out, "play damage: {}", s.damage.text());
     // Lane R5-MELEE-GRENADE: what was read, the melee and grenade lines and the summary.
     for line in s.actions_read.iter().chain(&s.actions_log) {
         let _ = writeln!(out, "play {line}");

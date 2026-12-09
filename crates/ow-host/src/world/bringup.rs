@@ -131,6 +131,20 @@ pub fn register_packs(world: &mut World) -> Result<(), VmError> {
         world.vm.add_service(ow_world::fork_spawn::BuiltBodies::default())?;
     }
     ow_combat::hit::Pack.register(&mut world.vm)?;
+    // Lane R6-DAMAGE: the host's reading of WillowCoopGameInfo.IsFriendlyFire's four unnamed parts (logged harness
+    // input, UNVERIFIED; `ow_combat::link34::CoopFriendlyFireReading`), so play's hits on world pawns get past the
+    // friendly-fire test of `Pawn.TakeDamage`.
+    if world.vm.service::<ow_combat::link34::CoopFriendlyFireReading>().is_none() {
+        ow_combat::link34::enable_coop_friendly_fire_reading(&mut world.vm)?;
+    }
+    super::damage::register(&mut world.vm)?; // Lane R6-DAMAGE: the knockback body getter (a reading)
+    // Lane R6-DAMAGE: a kill's XP presentation and telemetry hooks answer by the hub-ruled headless stand-in
+    // (decision 2026-12-04-26, `ow_combat::xp`), as upstream's combat run enables it.
+    ow_combat::xp::enable_headless_xp_presentation_no_op(&mut world.vm)?;
+    // Lane R6-DAMAGE: the host keeps no damage statistics (`ow_combat::links1314::DamageStatsNotKept`, counted).
+    if world.vm.service::<ow_combat::links1314::DamageStatsNotKept>().is_none() {
+        ow_combat::links1314::enable_damage_stats_not_kept(&mut world.vm)?;
+    }
     ow_skills::action_skill::manager::Pack.register(&mut world.vm)?;
     // Upstream's skill natives (IsSkillActive, the grade test, modifier values, skill state): a save load reaches them.
     if let Err(e) = ow_skills::action_skill::Pack.register(&mut world.vm) {
@@ -184,6 +198,7 @@ fn set_up_globals(world: &mut World) -> Result<(), VmError> {
     vm.space.write(globals, PropAddr::scalar(p), Value::Object(Some(definition)))?;
     world.query().try_borrow_mut().map_err(|_| VmError::ServiceBorrowed("WorldQuery"))?.set_globals(globals);
     ow_world::world::pawn_data::set_up(&mut world.vm, globals)?;
+    super::damage::install_awareness(&mut world.vm, definition)?; // Lane R6-DAMAGE: the AI's senses for the hit chain
     Ok(())
 }
 

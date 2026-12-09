@@ -171,9 +171,146 @@ pub fn is_friendly_fire(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         other => return Err(bad(WHAT, format!("InstigatingTargetable holds {}, not an interface", other.kind_name()))),
     }
     if is_a(c.vm, game, "WillowGame.WillowCoopGameInfo")? {
+        // Lane R6-DAMAGE: with the host's reading set (`CoopFriendlyFireReading`), the outline with its four unnamed
+        // parts read as the reading says; otherwise the NotRead, as before.
+        if c.vm.service::<CoopFriendlyFireReading>().is_some() {
+            let victim = match c.arg(0)? {
+                Value::Object(v) => *v,
+                _ => None,
+            };
+            let targetable = match c.arg(1)? {
+                Value::Interface(t) | Value::Object(t) => *t,
+                _ => None,
+            };
+            return coop_friendly_fire_read(c.vm, game, victim, targetable).map(Value::Bool);
+        }
         return Err(NotYet::not_read(COOP_FRIENDLY_FIRE, RECORD).into());
     }
     Ok(Value::Bool(false))
+}
+
+/// Lane R6-DAMAGE: a host harness setting (Off only, logged when turned on) under which `WillowCoopGameInfo`'s
+/// `IsFriendlyFire` answers NATIVE_LINK34_AFTER_MIND.md section 4.1's outline with its four unnamed parts read as
+/// follows, **a reading, not a recovered rule (UNVERIFIED)**:
+/// - `T`'s `GetTargetableActor()` (a native not read) is `T` itself, and the actor query of that actor gives it when
+///   it is a `Pawn`, else no pawn;
+/// - `T`'s own query K is false (so with no instigating controller, the victim is not friendly by allegiance);
+/// - `V`'s pawn query is "`V` is a `Pawn`";
+/// - the allegiance test is not reached (K false);
+/// - the game info's `IsHumanControlled(V)` (a native not read) is not called: the answer is worked out for both
+///   values, and when they differ the answer stays `NotRead`.
+///
+/// The bl-sdk reads the note asks for (section 9) would settle the parts; neither bl-sdk nor the executable is on the
+/// machine this was written on.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CoopFriendlyFireReading;
+
+/// The log line the setting writes when turned on.
+pub const COOP_FRIENDLY_FIRE_READING: &str = "harness input: WillowCoopGameInfo.IsFriendlyFire answers NATIVE_LINK34_AFTER_MIND.md 4.1 with its four unnamed parts read by the host (T's targetable actor: T; the actor query: the actor as a pawn; K false; V's pawn query: V is a Pawn; IsHumanControlled not called, an answer that depends on it stays NotRead), UNVERIFIED";
+
+/// Turns [`CoopFriendlyFireReading`] on (Off only; twice is a registration refusal).
+pub fn enable_coop_friendly_fire_reading(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(VmError::Registration {
+            key: "CoopFriendlyFireReading".to_string(),
+            reason: "the coop friendly-fire reading is an Off harness setting; Reference binds nothing",
+        });
+    }
+    vm.add_service(CoopFriendlyFireReading)?;
+    vm.log.push(COOP_FRIENDLY_FIRE_READING.to_string());
+    Ok(())
+}
+
+/// The outline of section 4.1 under [`CoopFriendlyFireReading`]. Reads only, apart from the read-only calls it makes
+/// (`IsFriendly`, through the installed function).
+pub fn coop_friendly_fire_read(vm: &mut Vm, game: ObjRef, victim: Option<ObjRef>, targetable: Option<ObjRef>) -> Result<bool, VmError> {
+    const WHAT: &str = "WillowCoopGameInfo.IsFriendlyFire";
+    let call_object = |vm: &mut Vm, o: ObjRef, name: &str, args: Vec<Value>| -> Result<Option<Value>, VmError> {
+        crate::hit::call_method(vm, o, name, args)
+    };
+    // 1. The instigating controller C, from T's targetable actor (the actor query read as "the actor as a pawn").
+    // `GetTargetableActor()` is a native nothing has read: T itself is taken as its targetable actor (the reading).
+    let actor = targetable;
+    let actor_pawn = match actor {
+        Some(a) if is_a(vm, a, "Engine.Pawn")? => Some(a),
+        _ => None,
+    };
+    let controller = match actor_pawn {
+        Some(p) => match object(vm, p, "Controller", WHAT)? {
+            Some(c) => Some(c),
+            None => match object(vm, p, "DrivenVehicle", WHAT)? {
+                Some(v) => object(vm, v, "Controller", WHAT)?,
+                None => None,
+            },
+        },
+        None => None,
+    };
+    let c_pawn = match controller {
+        Some(c) => object(vm, c, "Pawn", WHAT)?,
+        None => None,
+    };
+    // 2. Another's hit (O).
+    let other = match controller {
+        Some(_) => c_pawn.is_some() && c_pawn != victim,
+        None => victim.is_some(),
+    };
+    // 3. Friendly (F): C's pawn's IsFriendly(V); K read false.
+    let friendly = match c_pawn {
+        Some(p) => matches!(call_object(vm, p, "IsFriendly", vec![Value::Object(victim)])?, Some(Value::Bool(true))),
+        None => false,
+    };
+    // 4. H, the game info's `IsHumanControlled(V)`, is a native nothing has read: the answer is worked out for both
+    // values, and only an answer they agree on is given (else NotRead).
+    let victim_is_pawn = match victim {
+        Some(v) => is_a(vm, v, "Engine.Pawn")?,
+        None => false,
+    };
+    let ignore_ff = boolean(vm, game, "bIgnoreFriendlyFire", WHAT)?;
+    let ignore_npc_ff = boolean(vm, game, "bIgnoreNPCFriendlyFire", WHAT)?;
+    // `CharacterClass` and its `CanHarmSelf` matter only for a self hit (C's pawn is V).
+    let self_hit = c_pawn.is_some() && c_pawn == victim;
+    let can_harm_self = match controller.filter(|_| self_hit) {
+        Some(c) => match object(vm, c, "CharacterClass", WHAT)? {
+            Some(k) => {
+                let declared = vm.space.prop(vm.space.heap.get(k)?.class, "CanHarmSelf").is_some();
+                declared && boolean(vm, k, "CanHarmSelf", WHAT)?
+            }
+            None => false,
+        },
+        None => false,
+    };
+    let answer = |human: bool| -> bool {
+        // 5. The gate flag.
+        let gate = if human {
+            if victim_is_pawn && c_pawn.is_some() && c_pawn == victim {
+                return true;
+            }
+            ignore_ff
+        } else {
+            ignore_npc_ff
+        };
+        if !gate {
+            return false;
+        }
+        // 6.
+        if other && friendly {
+            return true;
+        }
+        if !human && let (Some(_), Some(p)) = (controller, c_pawn) {
+            return if Some(p) != victim { friendly } else { !can_harm_self };
+        }
+        false
+    };
+    let (if_human, if_not) = (answer(true), answer(false));
+    if if_human == if_not {
+        Ok(if_human)
+    } else {
+        Err(NotYet::not_read(
+            "WillowCoopGameInfo.IsFriendlyFire: the answer depends on IsHumanControlled(Victim), a native not read",
+            RECORD,
+        )
+        .into())
+    }
 }
 
 // --- InGodMode ------------------------------------------------------------------------------------------------------

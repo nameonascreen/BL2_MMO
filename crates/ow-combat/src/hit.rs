@@ -1130,6 +1130,56 @@ pub fn hit_with(
     source: Option<ClassId>,
     parts: ShotParts,
 ) -> Result<HitReport, VmError> {
+    hit_placed(vm, victim, instigator, damage, damage_type, source, parts, &HitPlace::default())
+}
+
+/// Lane R6-DAMAGE: where a hit lands, for the `TakeDamage` arguments a plain hit leaves at their zero value. `location`
+/// fills `HitLocation` (else the zero vector, which `Pawn.TakeDamage` replaces by the pawn's `Location`), `momentum`
+/// fills `Momentum`, and `bone` fills `HitInfo.BoneName`, which `GetHitRegionForTakenDamage` matches against the body
+/// class's hit regions ([`hit_region`]: a critical region is a crit). `Default` is a plain hit.
+#[non_exhaustive]
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct HitPlace {
+    pub location: Option<[f64; 3]>,
+    pub momentum: [f64; 3],
+    pub bone: Option<String>,
+}
+
+impl HitPlace {
+    pub fn new(location: Option<[f64; 3]>, momentum: [f64; 3], bone: Option<String>) -> HitPlace {
+        HitPlace { location, momentum, bone }
+    }
+}
+
+/// Lane R6-DAMAGE: the `TakeDamage` argument a [`HitPlace`] gives for the parameter `name` of kind `kind`, or `None`
+/// (the parameter keeps its zero value). A struct whose layout lacks the field is left at zero.
+fn place_arg(vm: &mut Vm, name: &str, kind: &ow_object::layout::PropKind, place: &HitPlace) -> Option<Value> {
+    let zero = vm.space.classes.zero_value(kind);
+    match name {
+        "hitlocation" => place.location.map(|l| ow_world::fork_pose::with_vector(&zero, l)),
+        "momentum" if place.momentum != [0.0; 3] => Some(ow_world::fork_pose::with_vector(&zero, place.momentum)),
+        "hitinfo" => {
+            let bone = place.bone.as_deref().filter(|b| !b.is_empty())?;
+            let id = vm.space.names.intern(bone);
+            let mut v = zero;
+            access::set_field(vm, &mut v, "BoneName", Value::Name(id)).then_some(v)
+        }
+        _ => None,
+    }
+}
+
+/// Lane R6-DAMAGE: [`hit_with`] with where the hit lands ([`HitPlace`]).
+#[allow(clippy::too_many_arguments)]
+pub fn hit_placed(
+    vm: &mut Vm,
+    victim: ObjRef,
+    instigator: Option<ObjRef>,
+    damage: f64,
+    damage_type: Option<ObjRef>,
+    source: Option<ClassId>,
+    parts: ShotParts,
+    place: &HitPlace,
+) -> Result<HitReport, VmError> {
     let mut report = HitReport::default();
     let mark = with_state(vm, |s| s.events.len())?;
     let type_path = path_of(vm, damage_type);
@@ -1166,7 +1216,11 @@ pub fn hit_with(
             "damagetype" => Value::Class(source),
             "pipeline" => Value::Object(Some(pipeline)),
             "damagecauser" if parts.causer.is_some() => causer_arg(vm, &p.kind, parts.causer),
-            _ => vm.space.classes.zero_value(&p.kind),
+            // Lane R6-DAMAGE: the hit's place, when given.
+            other => match place_arg(vm, other, &p.kind, place) {
+                Some(v) => v,
+                None => vm.space.classes.zero_value(&p.kind),
+            },
         });
     }
     let source_name = match source {

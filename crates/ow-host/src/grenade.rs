@@ -59,8 +59,8 @@
 //!   mod's own attributes (its `GrenadeDamage`) are not applied: the item's attributes are not evaluated here (named).
 //!   The pawns within the radius of the explosion (centre distance, as the live session measured) are its victims,
 //!   with the momentum `MomentumFormula`'s value times the radius scale along the line from the explosion
-//!   (WEAPON_PROJECTILES.md section 3); what the damage does to them is `crate::weapon::target_damage()`, as for the
-//!   gun. The explosion's particles go to the combat effects as a `CombatEvent::Explosion` of the definition's
+//!   (WEAPON_PROJECTILES.md section 3); what the damage does to them is their own `TakeDamage` on the world (lane
+//!   R6-DAMAGE, `crate::world::damage`), as for the gun. The explosion's particles go to the combat effects as a `CombatEvent::Explosion` of the definition's
 //!   element (`crate::particles::combat`), drawn where the table holds that element's explosion.
 
 use std::cell::RefCell;
@@ -276,6 +276,9 @@ pub struct ExplosionSpec {
     pub momentum: f64,
     pub definition: Option<String>,
     pub element: crate::particles::combat::Element,
+    /// Lane R6-DAMAGE hook: the explosion definition's `DamageTypeDef` and `DamageSource` class (paths), when read.
+    pub damage_type: Option<String>,
+    pub damage_source: Option<String>,
 }
 
 /// The grenade as read ([`read_grenade`]).
@@ -573,7 +576,21 @@ fn read_spec(r: &mut ReadWorld, file: &GrenadeFile) -> Result<GrenadeSpec, Strin
                     falloff.min_damage_percent = v;
                 }
             }
-            ExplosionSpec { radius, full_damage: r.flag(x, "bDisableRadiusDamageFalloff"), falloff, damage, momentum, definition, element }
+            // Lane R6-DAMAGE hook: what the hit on a victim carries.
+            let def = r.object(x, "Definition");
+            let damage_type = def.and_then(|d| r.object(d, "DamageTypeDef")).map(|t| r.path(t));
+            let damage_source = def.and_then(|d| r.class_value(r.value(d, "DamageSource")));
+            ExplosionSpec {
+                radius,
+                full_damage: r.flag(x, "bDisableRadiusDamageFalloff"),
+                falloff,
+                damage,
+                momentum,
+                definition,
+                element,
+                damage_type,
+                damage_source,
+            }
         }
         None => return Err("the projectile's graph holds no Behavior_Explode".into()),
     };
@@ -838,7 +855,7 @@ pub fn event_text(e: &GrenadeEvent) -> String {
                 s.push_str(&format!("; {} at {} uu: damage {d}, momentum {}", v.path, f(v.distance), p(&v.momentum)));
             }
             if !victims.is_empty() {
-                s.push_str(&format!("; {}", crate::weapon::target_damage()));
+                s.push_str("; sent to the world"); // Lane R6-DAMAGE
             }
             if *player_inside {
                 s.push_str("; the player stood inside (self damage not applied in play)");

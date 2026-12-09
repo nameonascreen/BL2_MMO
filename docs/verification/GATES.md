@@ -60,6 +60,17 @@ A lane adds its row directly under the next line, above the newest row, in the f
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
 
+**R6-DAMAGE (2026-12-09, BL2_MMO fork Linux runner, llvmpipe, on visual/r6-damage from kismet-runtime d4fe4355):**
+AI-assisted (Claude Code). `cargo test --workspace --release --no-fail-fast`: 5,431 passed / 4 failed / 84 ignored (the 4 known Linux numeric-oracle
+failures: `ow-core` `num::tests` x3 and `ow-attr` `pow_forms`); the new `pawn_shape` (8), `world::damage` (6), `link34`
+coop-reading (1) and `hit` placed-hit (1) tests pass. `tests/crate_edges_test.py`: 18 of 19,
+`test_banned_patterns_in_the_tree` failing on 220 hits, the base's count, none in a file this lane added. Headless
+`--play-script` Sanctuary_P with the world: `idle20` bring-up `failures 0`, 0 "world bring-up failure" lines. With a
+test enemy (`OW_SPAWN_ENEMY=adult`, level 5, health 614.08): melee 22.60 arriving, 15.82 applied, 614.08 -> 598.26;
+grenade 63.28 -> 44.30 applied, 598.26 -> 553.97, both chains to their end. A kill (`baby@1`, the save's level 40):
+2655.63 applied, 29.10 -> 0, state `Dying` through `Died`, `PlayDying`, `PlayDeathAnim`, body kept. The gun on a placed
+pawn (cylinder stand-in): friendly fire, stopped at the unbound `ConvertDamageToHealing`, health 100 unchanged.
+Capture `start_street` before and after: fnv1a64 `d0d1c6b46148636a` both. Decision `2026-12-09-03`.
 **R5-MELEE-GRENADE (2026-12-09, BL2_MMO fork Linux runner, llvmpipe, on visual/r5-melee-grenade from kismet-runtime 257aea9b):**
 AI-assisted (Claude Code). `cargo test --workspace --release --no-fail-fast`: 5,400 passed / 4 failed / 83 ignored (the
 4 known Linux numeric-oracle failures: `ow-core` `num::tests` x3 and `ow-attr` `pow_forms`); the 16 new `melee` and

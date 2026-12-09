@@ -40,6 +40,7 @@ pub mod loot;
 pub mod maya9;
 pub mod melee_cone; // Lane R5-MELEE-GRENADE: the player melee cone and the grenade bounce
 pub mod pawn_interface;
+pub mod pawn_shape; // Lane R6-DAMAGE: the line test of a pawn's collision cylinder
 pub mod phaselock_target;
 pub mod reset_ai;
 pub mod run;

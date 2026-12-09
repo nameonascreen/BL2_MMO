@@ -60,7 +60,7 @@
 //!   formula's `PlayerExperienceLevel` reads that property; the rest of the player's state, skills and gear, is not
 //!   there, so their buffs are not in it: UNVERIFIED); the momentum the note's knockback rule. The hit goes through the play mode's combat path
 //!   as the gun's shots do: the victim, the number and the momentum are logged, and what the number does to the
-//!   pawn is `crate::weapon::target_damage()` (the hit chain runs on a world's pawns, not in play). The definition's
+//!   pawn is the world pawn's own `TakeDamage` (lane R6-DAMAGE, `crate::world::damage`). The definition's
 //!   `OnHitEnemy` behaviours (sound, view shake) and the camera animation are named, not run.
 //! - The arms play the first-person move on its node; the weapon type lists no weapon-mesh melee animation (it has
 //!   equip, fire, idle, put-down and reload lists only), so the gun keeps its idle (reported).
@@ -840,10 +840,11 @@ impl MeleeHit {
         let d = self.damage.as_ref().map_or_else(|e| format!("not evaluated ({e})"), |d| ow_core::fmt::fmt_f(*d, 4));
         match &self.target {
             Some((p, at)) => format!(
-                "melee hit {p} at ({}, {}, {}): damage {d}, momentum ({}, {}, {}); {}; of {} pawns (rejected: far {}, \
-                 outside the cone {}, blocked {})",
+                // Lane R6-DAMAGE: the hit goes to the world pawn's TakeDamage (the `play damage` lines).
+                "melee hit {p} at ({}, {}, {}): damage {d}, momentum ({}, {}, {}); sent to the world; of {} pawns \
+                 (rejected: far {}, outside the cone {}, blocked {})",
                 f(at[0]), f(at[1]), f(at[2]), f(self.momentum[0]), f(self.momentum[1]), f(self.momentum[2]),
-                crate::weapon::target_damage(), self.candidates, self.rejected[0], self.rejected[1], self.rejected[2]
+                self.candidates, self.rejected[0], self.rejected[1], self.rejected[2]
             ),
             None => format!(
                 "melee swing hit nothing: of {} pawns (rejected: far {}, outside the cone {}, blocked {})",
@@ -978,6 +979,8 @@ pub struct PlayActions {
     /// Explosions since the last [`Self::take_explosions`], for the combat effects.
     explosions: Vec<crate::particles::combat::CombatEvent>,
     pub out_of_grenades: u64,
+    /// Lane R6-DAMAGE hook: hits on world pawns since the last [`Self::take_pawn_hits`].
+    pawn_hits: Vec<crate::world::damage::PawnHit>,
 }
 
 impl PlayActions {
@@ -991,6 +994,7 @@ impl PlayActions {
             log: Vec::new(),
             explosions: Vec::new(),
             out_of_grenades: 0,
+            pawn_hits: Vec::new(), // Lane R6-DAMAGE
         }
     }
 
@@ -1054,6 +1058,22 @@ impl PlayActions {
                 Notify::MeleeHit => {
                     if let Some(spec) = &self.melee {
                         let hit = melee_hit(spec, i.eye, i.view, i.pawns, i.world, step);
+                        if let (Some((path, at)), Ok(damage)) = (&hit.target, &hit.damage) {
+                            // Lane R6-DAMAGE hook: the melee hit goes to the world pawn.
+                            self.pawn_hits.push(crate::world::damage::PawnHit {
+                                kind: crate::world::damage::HitKind::Melee,
+                                step,
+                                path: path.clone(),
+                                damage: Some(*damage),
+                                damage_type: spec.damage_type.clone(),
+                                source: spec.damage_source.clone(),
+                                weapon: None,
+                                location: Some(*at),
+                                momentum: hit.momentum,
+                                bone: None,
+                                shape: "melee cone".into(),
+                            });
+                        }
                         if hit.target.is_some() {
                             self.shared.counts.melee_hits += 1;
                         } else {
@@ -1099,6 +1119,25 @@ impl PlayActions {
             let player = i.eye;
             g.step(i.world, i.pawns, player, i.dt, step);
             for (at, e) in g.take_events() {
+                // Lane R6-DAMAGE hook: each victim of the explosion is a hit on that world pawn.
+                if let crate::grenade::GrenadeEvent::Exploded { at: p, victims, .. } = &e {
+                    for v in victims {
+                        let Ok(damage) = v.damage else { continue };
+                        self.pawn_hits.push(crate::world::damage::PawnHit {
+                            kind: crate::world::damage::HitKind::Grenade,
+                            step: at,
+                            path: v.path.clone(),
+                            damage: Some(damage),
+                            damage_type: g.spec.explosion.damage_type.clone(),
+                            source: g.spec.explosion.damage_source.clone(),
+                            weapon: None,
+                            location: Some(*p),
+                            momentum: v.momentum,
+                            bone: None,
+                            shape: "explosion radius".into(),
+                        });
+                    }
+                }
                 if let crate::grenade::GrenadeEvent::Exploded { at: p, normal, .. } = &e {
                     self.explosions.push(crate::particles::combat::CombatEvent::Explosion {
                         at: p.map(|c| c as f32),
@@ -1119,6 +1158,11 @@ impl PlayActions {
 
     pub fn take_log(&mut self) -> Vec<String> {
         std::mem::take(&mut self.log)
+    }
+
+    /// Lane R6-DAMAGE hook: the hits on world pawns since the last call.
+    pub fn take_pawn_hits(&mut self) -> Vec<crate::world::damage::PawnHit> {
+        std::mem::take(&mut self.pawn_hits)
     }
 
     pub fn take_explosions(&mut self) -> Vec<crate::particles::combat::CombatEvent> {

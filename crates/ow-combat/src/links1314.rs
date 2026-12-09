@@ -176,9 +176,37 @@ fn update_stats(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let by = arg_object(c, 1, WHAT)?;
     let class = arg_object(c, 2, WHAT)?;
     if credited_player(c.vm, by, class)?.is_some() {
+        // Lane R6-DAMAGE: a host that keeps no damage statistics ([`DamageStatsNotKept`]) counts the update instead.
+        if let Some(kept) = c.vm.service::<DamageStatsNotKept>() {
+            kept.try_borrow_mut().map_err(|_| VmError::ServiceBorrowed("DamageStatsNotKept"))?.0 += 1;
+            return Ok(Value::None);
+        }
         return Err(NotYet::not_read(PLAYER_STATS, RECORD).into());
     }
     Ok(Value::None)
+}
+
+/// Lane R6-DAMAGE: an Off harness setting under which `UpdateTookDamageFromEnemyStats`' step 4 (the credited player's
+/// statistics writes, not read) and `NotifyKilledEnemy`'s player-stats kill bookkeeping (`crate::links34_tail`, not
+/// read) are skipped and counted, logged once when turned on: the host keeps no player statistics, which the
+/// statistics screens and challenges read. UNVERIFIED that nothing else reads them.
+#[derive(Debug, Default)]
+pub struct DamageStatsNotKept(pub u64);
+
+/// The log line the setting writes when turned on.
+pub const DAMAGE_STATS_NOT_KEPT: &str = "harness input: UpdateTookDamageFromEnemyStats' player statistics writes (step 4, not read) and NotifyKilledEnemy's player-stats kill bookkeeping (not read) are skipped and counted: the host keeps no player statistics (UNVERIFIED)";
+
+/// Turns [`DamageStatsNotKept`] on (Off only; twice is a registration refusal).
+pub fn enable_damage_stats_not_kept(vm: &mut Vm) -> Result<(), VmError> {
+    if vm.parity != ParityMode::Off {
+        return Err(VmError::Registration {
+            key: "DamageStatsNotKept".to_string(),
+            reason: "skipping the damage statistics is an Off harness setting; Reference binds nothing",
+        });
+    }
+    vm.add_service(DamageStatsNotKept::default())?;
+    vm.log.push(DAMAGE_STATS_NOT_KEPT.to_string());
+    Ok(())
 }
 
 // --- GetAmmoTheftAmounts --------------------------------------------------------------------------------------------

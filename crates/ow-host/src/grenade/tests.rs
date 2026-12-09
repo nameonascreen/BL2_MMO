@@ -65,13 +65,15 @@ fn spec() -> GrenadeSpec {
             momentum: 1000.0,
             definition: None,
             element: crate::particles::combat::Element::Explosive,
+            damage_type: Some("Toy.DamageType".into()),
+            damage_source: Some("Toy.DmgSource_Grenade".into()),
         },
         not_applied: Vec::new(),
     }
 }
 
 fn pawn(path: &str, at: [f32; 3]) -> PawnActor {
-    PawnActor { path: path.into(), class: "Toy.Pawn".into(), archetype: None, location: at, rotation: Rotator::new(0, 0, 0) }
+    PawnActor { path: path.into(), class: "Toy.Pawn".into(), archetype: None, location: at, rotation: Rotator::new(0, 0, 0), vitals: Default::default() }
 }
 
 #[test]

@@ -7,7 +7,7 @@ use crate::world::PawnActor;
 const DT: f64 = 0.1;
 
 fn pawn(path: &str, class: &str, at: [f32; 3]) -> PawnActor {
-    PawnActor { path: path.into(), class: class.into(), archetype: None, location: at, rotation: Rotator::new(0, 0, 0) }
+    PawnActor { path: path.into(), class: class.into(), archetype: None, location: at, rotation: Rotator::new(0, 0, 0), vitals: Default::default() }
 }
 
 /// A made-up melee: a 1 s action with its hit at 0.3 s, a 200 uu cone of 30 degrees, damage 50.

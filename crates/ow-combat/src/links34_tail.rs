@@ -229,6 +229,11 @@ pub fn notify_killed_enemy(vm: &Vm, controller: ObjRef) -> Result<(), VmError> {
         }
         Some(d) => resident(vm, d)?,
     }
+    // Lane R6-DAMAGE: a host that keeps no player statistics (`crate::links1314::DamageStatsNotKept`) counts it instead.
+    if let Some(kept) = vm.service::<crate::links1314::DamageStatsNotKept>() {
+        kept.try_borrow_mut().map_err(|_| VmError::ServiceBorrowed("DamageStatsNotKept"))?.0 += 1;
+        return Ok(());
+    }
     Err(NotYet::not_read(KILL_BOOKKEEPING, RECORD).into())
 }
 
