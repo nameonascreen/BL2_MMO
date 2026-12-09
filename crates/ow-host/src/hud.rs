@@ -98,6 +98,9 @@ pub struct HudInputs {
     /// Lane R2-OPTIONS hook: the HUD scale options as the movie's (horizontal, vertical) scale
     /// (`crate::settings::HudScale::movie_scale`); `None` writes nothing.
     pub scale: Option<(f32, f32)>,
+    /// Lane R5-PHASELOCK hook: the action skill's cooldown icon frame and lock bar (`crate::action_skill`); `None`
+    /// writes nothing.
+    pub action_skill: Option<crate::action_skill::ActionSkillHud>,
 }
 
 /// The held weapon's ammunition.
@@ -272,6 +275,19 @@ pub fn plan(i: &HudInputs) -> Vec<Call> {
         out.push(Call::goto(&format!("{P1}.crosshairs.outer.weapon"), Ext::Number(spread)));
         out.push(Call::goto(&format!("{bullets}.bullet_icon"), Ext::Number(icon)));
     }
+    // Lane R5-PHASELOCK hook: the action skill icon `p1.character.cooldown` on the pool's frame (2 to 100), and the
+    // Siren emblem `p1.activeAbility` on its frame 3 with its `bar` on `floor(1 + 99 v)` while a target is held, frame
+    // 1 otherwise (ACTION_SKILL_HUD.md: frames read live 2026-10-22; the native is not read, UNVERIFIED).
+    if let Some(a) = i.action_skill {
+        out.push(Call::goto(&format!("{P1}.character.cooldown"), Ext::Number(a.cooldown_frame)));
+        match a.bar {
+            Some(v) => {
+                out.push(Call::goto(&format!("{P1}.activeAbility"), Ext::Number(3.0)));
+                out.push(Call::goto(&format!("{P1}.activeAbility.bar"), Ext::Number((1.0 + 99.0 * v.clamp(0.0, 1.0)).floor())));
+            }
+            None => out.push(Call::goto(&format!("{P1}.activeAbility"), Ext::Number(1.0))),
+        }
+    }
     for clip in HIDDEN_WITHOUT_INPUT {
         out.push(Call::set(&format!("{P1}.{clip}"), "_visible", Ext::Bool(false)));
     }
@@ -400,6 +416,7 @@ pub fn inputs(vm: &Vm, controller: ObjRef, pawn: Option<ObjRef>, vitals: Option<
         weapon_type: None,
         view_yaw,
         scale: Some(crate::settings::hud_scale().movie_scale()), // Lane R2-OPTIONS hook
+        action_skill: crate::action_skill::hud_state(),            // Lane R5-PHASELOCK hook
     }
 }
 

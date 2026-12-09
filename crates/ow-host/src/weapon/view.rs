@@ -945,6 +945,8 @@ pub struct ViewModel {
     pub airborne: bool,
     /// The reload count of the last cues seen.
     reloads_seen: u64,
+    /// Lane R5-PHASELOCK hook: the action skill casts already played.
+    casts_seen: u64,
     /// BL2_MMO fork: shots that started a recoil, and frames posed with a speed above zero, for the census.
     recoils: usize,
     moving_frames: usize,
@@ -1174,6 +1176,7 @@ impl ViewModel {
             posture: 0,
             airborne: false,
             reloads_seen: 0,
+            casts_seen: 0, // Lane R5-PHASELOCK
             recoils: 0,
             moving_frames: 0,
             drawn,
@@ -1321,6 +1324,25 @@ impl ViewModel {
                 eprintln!("ow-host: reload asked for, but the weapon hold names no reload move");
             }
         }
+        // Lane R5-PHASELOCK hook: one cast move per new action skill cast.
+        if c.action_skill_casts > self.casts_seen {
+            self.casts_seen = c.action_skill_casts;
+            if self.cast_move(c.action_skill_hit).is_none() {
+                eprintln!("ow-host: an action skill cast, but its first-person move was not read or its clip is not in the arms sets");
+            }
+        }
+    }
+
+    /// Lane R5-PHASELOCK hook: plays the action skill's first-person special move (`crate::action_skill`: the hit or
+    /// miss move's `FirstPersonSM`, its clip, node, rate and blends read from the packages) on the hands tree. Returns
+    /// the clip, or `None` when the move was not read or the arms sets do not hold its clip.
+    pub fn cast_move(&mut self, hit: bool) -> Option<String> {
+        let m = crate::action_skill::first_person_move(hit)?;
+        self.arms.clips.find(&m.clip)?;
+        let mut play = crate::anim::tree::Play::once(m.clip.clone(), m.blend_in, m.blend_out);
+        play.rate = m.rate.max(1e-3);
+        self.arms.pending.push((m.node.clone(), play));
+        Some(m.clip)
     }
 
     /// BL2_MMO fork: plays the weapon hold's reload special move on its node (the hold's first ungated reload

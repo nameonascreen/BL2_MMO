@@ -314,6 +314,13 @@ impl InputCollector {
                         true
                     }
                     a if crate::settings::bindings::is_crouch_action(a) || a == "Duck" => (self.held.crouch = down, true).1,
+                    // Lane R5-PHASELOCK hook: the action skill's input action (its name read from the data).
+                    a if crate::action_skill::is_action_skill_action(a) => {
+                        if press {
+                            self.held.action_skill += 1;
+                        }
+                        true
+                    }
                     // Lane R4-LOADOUT hook: the number keys' and the wheel's switch actions (crate::loadout).
                     a if crate::loadout::action_request(a).is_some() => {
                         if press {
@@ -358,6 +365,9 @@ impl InputCollector {
             KeyCode::ShiftLeft | KeyCode::ShiftRight => self.held.fast = down,
             KeyCode::KeyC | KeyCode::ControlLeft => self.held.crouch = down,
             KeyCode::KeyR if press => self.held.reloads += 1,
+            // Lane R5-PHASELOCK hook: without the game's bindings, F casts the action skill (F is the PC devices'
+            // keyboard default for `ActionSkill`, read in a world run; once read, the binding above decides).
+            KeyCode::KeyF if press => self.held.action_skill += 1,
             KeyCode::Space if press => self.jump = true,
             // Lane R4-LOADOUT hook: without the game's bindings, 1 to 4 ask for the quick slots.
             KeyCode::Digit1 | KeyCode::Digit2 | KeyCode::Digit3 | KeyCode::Digit4 if press => {
@@ -425,7 +435,7 @@ impl InputCollector {
     pub fn focus_lost(&mut self) {
         // BL2_MMO fork: the reload count is a running total; a focus loss keeps it.
         // Lane R4-LOADOUT: the switch requests are running totals too.
-        self.held = PlayInput { reloads: self.held.reloads, weapon_switch: self.held.weapon_switch, ..PlayInput::default() };
+        self.held = PlayInput { reloads: self.held.reloads, weapon_switch: self.held.weapon_switch, action_skill: self.held.action_skill, ..PlayInput::default() }; // R5-PHASELOCK: action_skill
         self.jump = false;
         self.want_grab = false;
         // Lane R2-UPSTREAM
@@ -522,6 +532,10 @@ pub struct PlayStats {
     pub ammo: Option<String>,
     /// R3-MOVE: each change of the mover's stance: (step, crouched, sprinting, eye height above the centre).
     pub stances: Vec<(u64, bool, bool, f64)>,
+    /// Lane R5-PHASELOCK: the action skill's event lines (at most [`AMMO_LOG_LIMIT`]) and its summary
+    /// (`crate::action_skill`).
+    pub phaselock_log: Vec<String>,
+    pub phaselock: Option<String>,
     /// Lane R4-LOADOUT: the loadout's switch events (at most [`AMMO_LOG_LIMIT`], the rest counted), its summary and its
     /// pools' lines, when a loadout runs (`crate::loadout`).
     pub loadout_log: Vec<String>,
@@ -613,6 +627,11 @@ pub struct PlayWorld {
     loadout: Option<crate::loadout::Loadout>,
     switches_heard: crate::loadout::SwitchRequests,
     loadout_segment: Option<usize>,
+    /// Lane R5-PHASELOCK hook: the action skill (`crate::action_skill`), the key presses heard so far and the script
+    /// segment whose first tick was seen.
+    action_skill: Option<crate::action_skill::ActionSkill>,
+    action_skill_heard: u64,
+    action_skill_segment: Option<usize>,
 }
 
 impl PlayWorld {
@@ -651,6 +670,9 @@ impl PlayWorld {
             loadout: None,         // Lane R4-LOADOUT
             switches_heard: crate::loadout::SwitchRequests::default(),
             loadout_segment: None,
+            action_skill: None, // Lane R5-PHASELOCK
+            action_skill_heard: 0,
+            action_skill_segment: None,
         }
     }
 
@@ -763,6 +785,102 @@ impl PlayWorld {
         stats.loadout = Some(loadout.summary());
         stats.pools = loadout.pools.iter().map(|p| p.borrow().text()).collect();
         stats.ammo = self.ammo.as_ref().map(crate::ammo::Ammo::summary);
+    }
+
+    /// Lane R5-PHASELOCK hook: the action skill (`crate::action_skill`); its summary goes into the run's stats.
+    pub fn with_action_skill(mut self, skill: Option<crate::action_skill::ActionSkill>) -> PlayWorld {
+        if let Some(s) = &skill {
+            self.stats.borrow_mut().phaselock = Some(s.summary());
+            crate::action_skill::set_hud(Some(s.hud(0.0)));
+        }
+        self.action_skill = skill;
+        self
+    }
+
+    /// Lane R5-PHASELOCK hook: one step of the action skill: a press (a new key press, or the first tick of a script
+    /// segment named `phaselock`), the cast, lift and cooldown, then the trigger the weapon may see (none while the
+    /// cast move holds the weapons). Without the skill the trigger passes unchanged.
+    fn action_skill_step(&mut self, trigger: bool, segment: Option<usize>, dt: f64, step: u64) -> bool {
+        if self.action_skill.is_none() {
+            return trigger;
+        }
+        let mut pressed = self.held.action_skill > self.action_skill_heard;
+        self.action_skill_heard = self.held.action_skill;
+        if let (Some(s), Some(cursor)) = (segment, &self.script)
+            && self.action_skill_segment != Some(s)
+        {
+            self.action_skill_segment = Some(s);
+            pressed |= cursor.script().get(s).is_some_and(|seg| crate::action_skill::segment_asks_cast(&seg.name));
+        }
+        pressed &= self.fly.is_none();
+        let (pawns, healthy) = {
+            let stats = self.stats.borrow();
+            let last = stats.world.as_ref().map(|w| &w.last);
+            let pawns: Vec<crate::action_skill::Seen> = last
+                .map(|f| {
+                    f.pawns
+                        .iter()
+                        .map(|p| crate::action_skill::Seen {
+                            path: p.path.clone(),
+                            archetype: p.archetype.clone(),
+                            location: [f64::from(p.location[0]), f64::from(p.location[1]), f64::from(p.location[2])],
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let healthy = last.and_then(|f| f.vitals.as_ref()).map(|v| !v.injured && v.health.is_none_or(|(c, _)| c > 0.0));
+            (pawns, healthy)
+        };
+        let view = self.view(1.0);
+        let eye = self.mover.eye();
+        let now = step as f64 * dt;
+        let input = crate::action_skill::StepIn {
+            pressed,
+            now,
+            dt,
+            step,
+            eye,
+            view: view.rotation,
+            tan_half_fov: tan_f64((vertical_fov_deg() * 0.5).to_radians()),
+            pawns: &pawns,
+            world: Some(&self.world),
+            // CanPerformWeaponAction: false while the weapon is put down (`crate::loadout`).
+            weapon_action_available: self.loadout.as_ref().is_none_or(|l| !matches!(l.phase(), crate::loadout::Phase::PuttingDown { .. })),
+            healthy,
+            on_ladder: false,
+            in_vehicle: false,
+        };
+        let Some(skill) = self.action_skill.as_mut() else { return trigger };
+        let out = skill.step(&input);
+        let mut events = skill.take_events();
+        if let Some(line) = skill.key_line() {
+            if self.echo {
+                println!("{line}");
+            }
+            self.stats.borrow_mut().phaselock_log.push(line);
+        }
+        if out.abort_reload
+            && let Some(a) = self.ammo.as_mut()
+            && a.reloading()
+        {
+            a.stop_reloading(step);
+            events.push((step, now, crate::action_skill::Event::ReloadAborted));
+        }
+        crate::action_skill::set_hud(Some(skill.hud(now)));
+        if !events.is_empty() {
+            let mut stats = self.stats.borrow_mut();
+            for (at, t, e) in &events {
+                let line = format!("phaselock step {at} t={}: {}", ow_core::fmt::fmt_f(*t, 2), skill.event_text(e));
+                if self.echo {
+                    println!("{line}");
+                }
+                if stats.phaselock_log.len() < AMMO_LOG_LIMIT {
+                    stats.phaselock_log.push(line);
+                }
+            }
+            stats.phaselock = Some(skill.summary());
+        }
+        trigger && out.weapons_free
     }
 
     /// One step's trigger: the script segment's, else the player's, held or latched since the last step (never while
@@ -1073,6 +1191,7 @@ impl Simulation for PlayWorld {
             let held = self.trigger(segment);
             let held = self.loadout_step(held, segment, dt, step); // Lane R4-LOADOUT hook
             let held = self.ammo_step(held, segment, dt, step); // Lane R3-AMMO hook
+            let held = self.action_skill_step(held, segment, dt, step); // Lane R5-PHASELOCK hook
             let fired = self.gun.step(&self.world, held, self.mover.eye(), self.mover.view, dt, step);
             self.ammo_after(fired.is_some(), step); // Lane R3-AMMO hook
             if let Some(shot) = fired {
@@ -1141,7 +1260,13 @@ impl Simulation for PlayWorld {
                 this_frame: self.stats.borrow().shots.len() > shots_before,
                 damage_known,
             }),
-            pawns: self.stats.borrow().world.as_ref().map(|w| w.last.pawns.clone()),
+            pawns: self.stats.borrow().world.as_ref().map(|w| {
+                let mut p = w.last.pawns.clone();
+                if let Some(s) = &self.action_skill {
+                    s.lift_pawns(&mut p); // Lane R5-PHASELOCK hook: the held pawn where the lift puts it
+                }
+                p
+            }),
             arms: crate::sim::ArmsCues {
                 // Lane R3-AMMO hook: reloads that started; R presses when the ammunition was not read.
                 reloads: self.ammo.as_ref().map_or(self.held.reloads, |a| a.counts.reloads_started()),
@@ -1156,8 +1281,12 @@ impl Simulation for PlayWorld {
                 put_down_seconds: self.loadout.as_ref().and_then(|l| l.last_put_down).map(Duration::from_secs_f64),
                 equips: self.loadout.as_ref().map_or(0, |l| l.counts.equips_started),
                 equip_seconds: self.loadout.as_ref().and_then(|l| l.last_equip).map(Duration::from_secs_f64),
+                // Lane R5-PHASELOCK hook: the casts and which move the last played.
+                action_skill_casts: self.action_skill.as_ref().map_or(0, |s| s.counts.moves),
+                action_skill_hit: self.action_skill.as_ref().is_some_and(|s| s.last_cast_hit),
             },
             door_audio_cues: std::mem::take(&mut self.door_cues), // Lane R2-UPSTREAM
+            lifted: self.action_skill.as_ref().and_then(crate::action_skill::ActionSkill::lift_view), // Lane R5-PHASELOCK
         })
     }
 }
@@ -1218,6 +1347,28 @@ pub fn run_headless_loadout(
     let stats = Rc::new(RefCell::new(PlayStats::default()));
     let sim = PlayWorld::new(world, mover, Some(script), Rc::clone(&stats)).with_loadout(loadout, labels, false);
     drive_headless(sim, stats, frames, loaded)
+}
+
+/// Lane R5-PHASELOCK hook: [`run_headless_on`] or [`run_headless_loadout`] (with `loadout`), with the action skill.
+#[allow(clippy::too_many_arguments)]
+pub fn run_headless_skill(
+    world: CollisionWorld,
+    mover: Mover,
+    script: Vec<Segment>,
+    frames: &[Duration],
+    gun: Gun,
+    loadout: Option<crate::loadout::Loadout>,
+    labels: Vec<String>,
+    loaded: Option<LoadedWorld>,
+    skill: Option<crate::action_skill::ActionSkill>,
+) -> Result<PlayStats, SimError> {
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let sim = PlayWorld::new(world, mover, Some(script), Rc::clone(&stats));
+    let sim = match loadout {
+        Some(l) => sim.with_loadout(l, labels, false),
+        None => sim.with_gun(gun, labels, false),
+    };
+    drive_headless(sim.with_action_skill(skill), stats, frames, loaded)
 }
 
 /// The headless loop of [`run_headless_on`] (lane R4-LOADOUT: shared with [`run_headless_loadout`]).
@@ -1341,6 +1492,13 @@ pub fn stats_text(s: &PlayStats) -> String {
     }
     for p in &s.pools {
         let _ = writeln!(out, "play loadout {p}");
+    }
+    // Lane R5-PHASELOCK: the action skill's events and summary.
+    for line in &s.phaselock_log {
+        let _ = writeln!(out, "play {line}");
+    }
+    if let Some(p) = &s.phaselock {
+        let _ = writeln!(out, "play {p}");
     }
     // BL2_MMO fork: the frame profiler's table for the whole run (empty in headless runs, where it is off).
     for line in crate::profile::report() {
@@ -1503,6 +1661,8 @@ pub struct PlayDrawer {
     decals: Option<crate::decals::DecalLayer>,
     /// Lane V4-COMBATFX hook: the combat effects, the run's stats whose shots drive them, and the shots handled.
     combat: Option<(crate::particles::combat::CombatFx, Rc<RefCell<PlayStats>>, usize)>,
+    /// Lane R5-PHASELOCK hook: the lifted pawn's special moves (`crate::action_skill::TargetAnimator`).
+    target_anim: crate::action_skill::TargetAnimator,
     /// Lane V2-VIEWMODEL hook: the first-person arms and weapon from the packages (`crate::weapon::view`), and whether
     /// its census was printed.
     view_model: Option<crate::weapon::view::ViewModel>,
@@ -1666,6 +1826,7 @@ impl PlayDrawer {
             shadows: None, // Lane V3-SHADOWS hook
             decals: None, // Lane V4-DECALS hook
             combat: None, // Lane V4-COMBATFX hook
+            target_anim: Default::default(), // Lane R5-PHASELOCK hook
             view_model: None, // Lane V2-VIEWMODEL hook
             view_model_reported: false,
             slot_views: Vec::new(), // Lane R4-LOADOUT hook
@@ -1889,6 +2050,11 @@ impl Drawer for PlayDrawer {
             pawns.snapshot(snapshot.sim_time);
             if let Some(actors) = &snapshot.pawns {
                 pawns.place_world(actors);
+            }
+            // Lane R5-PHASELOCK hook: the held pawn's lift, loop and drop moves.
+            self.target_anim.update(snapshot.lifted.as_ref(), snapshot.sim_time.as_secs_f64(), pawns);
+            for l in self.target_anim.lines.drain(..) {
+                println!("{l}");
             }
         }
         self.finished = snapshot.finished;

@@ -56,6 +56,8 @@ pub struct PlayInput {
     pub reloads: u64,
     /// Lane R4-LOADOUT hook: weapon switch requests so far (number keys, wheel), running counts (`crate::loadout`).
     pub weapon_switch: crate::loadout::SwitchRequests,
+    /// Lane R5-PHASELOCK hook: action skill key presses so far, a running count (`crate::action_skill`).
+    pub action_skill: u64,
 }
 
 /// Where the view is: an eye position in uu (Z-up) and a rotation, for the renderer to build its matrices from
@@ -96,6 +98,8 @@ pub struct Snapshot {
     pub arms: ArmsCues,
     /// Lane R2-UPSTREAM: doors whose collision switched during this frame's steps (`crate::doors`), for the audio.
     pub door_audio_cues: Vec<crate::doors::DoorAudioCue>,
+    /// Lane R5-PHASELOCK hook: the pawn Phaselock holds, for its special moves (`crate::action_skill`).
+    pub lifted: Option<crate::action_skill::LiftView>,
 }
 
 /// BL2_MMO fork: the play mode's cues for the first-person arms' animation tree.
@@ -119,6 +123,10 @@ pub struct ArmsCues {
     pub put_down_seconds: Option<Duration>,
     pub equips: u64,
     pub equip_seconds: Option<Duration>,
+    /// Lane R5-PHASELOCK hook: action skill cast moves played so far (casts with a target) and whether the last was the
+    /// hit move (`crate::action_skill`).
+    pub action_skill_casts: u64,
+    pub action_skill_hit: bool,
 }
 
 /// The last shot, as the overlay draws it: where it hit and how long ago.
@@ -193,6 +201,7 @@ impl Simulation for StubWorld {
             pawns: None,
             arms: ArmsCues::default(),
             door_audio_cues: Vec::new(), // Lane R2-UPSTREAM
+            lifted: None,                // Lane R5-PHASELOCK
         })
     }
 }
