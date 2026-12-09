@@ -1363,6 +1363,34 @@ impl ViewModel {
         self.arms.pending.push(("WeaponAction".to_string(), crate::anim::tree::Play::once(clip, 0.0, 0.1)));
     }
 
+    /// Lane R4-LOADOUT hook: [`Self::draw`] stretched to `seconds` (the put-down or equip time the script passes to
+    /// `PlayFirstPersonBodyAnimation` as the duration; the rate as clip length over duration is public UE3's,
+    /// UNVERIFIED); the clip's own rate without it.
+    pub fn draw_timed(&mut self, holster: bool, seconds: Option<f64>) {
+        self.draw(holster);
+        let clip = if holster { "Holster" } else { "Draw" };
+        if let (Some(len), Some(d)) = (self.arms.clips.clip_seconds(clip), seconds.filter(|d| *d > 0.0))
+            && len > 0.0
+            && let Some((_, play)) = self.arms.pending.last_mut()
+        {
+            play.rate = (len / d) as f32;
+        }
+    }
+
+    /// Lane R4-LOADOUT hook: this view model becomes the drawn one at `sim_time` (a weapon switch): its clock goes on
+    /// from there with no catch-up, no move, reload or shot left from before, and `reloads` as the reloads already
+    /// seen.
+    pub fn resume_at(&mut self, sim_time: Duration, reloads: u64) {
+        self.sim_time = sim_time;
+        self.drawn_at = sim_time;
+        self.carry = 0.0;
+        self.last_eye = None;
+        self.reload_at = None;
+        self.shot_at = None;
+        self.arms.pending.clear();
+        self.reloads_seen = reloads;
+    }
+
     /// BL2_MMO fork: a shot fired on this frame's steps starts the recoil (`age_steps` steps before `sim_time`).
     pub fn shot(&mut self, shot: Option<crate::sim::ShotView>) {
         if let Some(s) = shot

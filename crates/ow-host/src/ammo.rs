@@ -123,8 +123,9 @@ impl AmmoSpec {
     pub fn text(&self) -> String {
         let f = |x: f64| ow_core::fmt::fmt_f(x, 4);
         format!(
-            "ammo: clip {}, shot cost {}, starting {}, max stored {} (no player pool in play: the weapon's own StoredAmmo; \
-             the pool for {} is not ported), reload {} s, refill at {} of it ({} s)",
+            // Lane R4-LOADOUT: with a loadout the rounds are in the player's pool for the resource (crate::loadout).
+            "ammo: clip {}, shot cost {}, starting {}, max stored {} (the rounds: the player's pool for {} when the \
+             loadout made one, else the weapon's own StoredAmmo), reload {} s, refill at {} of it ({} s)",
             self.clip_size,
             self.shot_cost,
             self.starting_ammo,
@@ -274,6 +275,12 @@ pub struct Ammo {
     pub counts: AmmoCounts,
     /// Events since the last [`Ammo::take_events`].
     events: Vec<AmmoLogEntry>,
+    /// Lane R4-LOADOUT hook: the player's ammo pool for the type's `AmmoResource`, shared by every weapon of that
+    /// resource (`crate::loadout`); `None`: the no-pool path above. `LastReloadCnt` and `LastClipSize` (put-down and
+    /// bring-up).
+    pool: Option<crate::loadout::SharedPool>,
+    last_reload_cnt: i32,
+    last_clip_size: i32,
 }
 
 impl Ammo {
@@ -289,11 +296,77 @@ impl Ammo {
             trigger_before: false,
             counts: AmmoCounts::default(),
             events: Vec::new(),
+            pool: None,          // Lane R4-LOADOUT
+            last_reload_cnt: 0,  // Lane R4-LOADOUT
+            last_clip_size: 0,   // Lane R4-LOADOUT
         };
         a.add_ammo(a.spec.starting_ammo);
-        a.magazine = a.spec.clip_size.min(a.ammo_count());
-        a.not_in_clip = a.ammo_count() - a.magazine;
+        a.ready_from_rounds();
         a
+    }
+
+    /// `GivenTo` for a readied weapon: the magazine from the rounds, and the put-down memory set from it.
+    fn ready_from_rounds(&mut self) {
+        self.magazine = self.spec.clip_size.min(self.ammo_count());
+        self.not_in_clip = self.ammo_count() - self.magazine;
+        self.last_reload_cnt = self.magazine; // Lane R4-LOADOUT
+        self.last_clip_size = self.spec.clip_size; // Lane R4-LOADOUT
+    }
+
+    /// Lane R4-LOADOUT hook: the weapon given with the player's pool `pool` (`crate::loadout`, "Ammo pools"): its own
+    /// `StoredAmmo` from `StartingAmmoCount` (capped by `MaxStoredAmmo`, the no-pool `AddAmmo`) when `add_starting`,
+    /// else 0 (a save's weapon), added to the pool (`AssociateAmmoPool`), then readied (`GivenTo`).
+    pub fn with_pool(spec: AmmoSpec, pool: crate::loadout::SharedPool, add_starting: bool) -> Ammo {
+        let mut a = Ammo::new(AmmoSpec { starting_ammo: 0, ..spec.clone() });
+        a.spec = spec;
+        if add_starting {
+            a.add_ammo(a.spec.starting_ammo);
+        }
+        let stored = std::mem::take(&mut a.stored);
+        if stored > 0 {
+            pool.borrow_mut().impulse(f64::from(stored));
+        }
+        a.pool = Some(pool);
+        a.ready_from_rounds();
+        a
+    }
+
+    /// Lane R4-LOADOUT hook: `TryPutDown` (`crate::loadout`, "Switching"): a reload stops, firing ends
+    /// (`ForceEndFire`, with `WeaponFiring.EndState`'s dry fire), the magazine is remembered (`TryPutDownEx`) and the
+    /// clip size with it (`WeaponPuttingDown.BeginState`).
+    pub fn put_down(&mut self, step: u64) {
+        self.stop_reloading(step);
+        self.leave_firing(WeaponState::Active, step);
+        self.cooldown = 0.0;
+        self.trigger_before = false;
+        self.last_reload_cnt = self.magazine;
+        self.last_clip_size = self.spec.clip_size;
+    }
+
+    /// Lane R4-LOADOUT hook: `InitializeAmmoAfterBringUp`: a magazine that was full when put down is the clip size
+    /// again, else the remembered count capped by the clip size; then capped by the rounds; `AmmoNotInClip` after it.
+    pub fn bring_up(&mut self) {
+        self.last_reload_cnt = if self.last_clip_size == self.last_reload_cnt {
+            self.spec.clip_size
+        } else {
+            self.last_reload_cnt.min(self.spec.clip_size)
+        };
+        self.magazine = self.last_reload_cnt.min(self.ammo_count());
+        self.not_in_clip = self.ammo_count() - self.magazine;
+    }
+
+    /// Lane R4-LOADOUT hook: `WeaponEquipped`: with an empty magazine and spare rounds a reload starts (`StartReload`,
+    /// whose `BeginReload` tests what R's does).
+    pub fn equipped(&mut self, step: u64) {
+        self.state = WeaponState::Active;
+        if !self.has_active_ammo() && self.has_spare_ammo() && self.may_reload() {
+            self.start_reload(ReloadKind::Automatic, step);
+        }
+    }
+
+    /// Lane R4-LOADOUT hook: the pool this weapon's rounds are in, when it has one.
+    pub fn pool(&self) -> Option<&crate::loadout::SharedPool> {
+        self.pool.as_ref()
     }
 
     pub fn spec(&self) -> &AmmoSpec {
@@ -313,9 +386,12 @@ impl Ammo {
         self.not_in_clip
     }
 
-    /// `GetAmmoCount()`: with no pool, `StoredAmmo`.
+    /// `GetAmmoCount()`: the pool's value as an integer (lane R4-LOADOUT), with no pool `StoredAmmo`.
     pub fn ammo_count(&self) -> i32 {
-        self.stored
+        match &self.pool {
+            Some(p) => p.borrow().count(), // Lane R4-LOADOUT hook
+            None => self.stored,
+        }
     }
 
     /// The HUD's ammo input.
@@ -334,6 +410,10 @@ impl Ammo {
 
     /// `AddAmmo` with no pool and no overheat: `StoredAmmo` clamped to `0 ..= MaxStoredAmmo`.
     fn add_ammo(&mut self, amount: i32) {
+        if let Some(p) = &self.pool {
+            p.borrow_mut().impulse(f64::from(amount)); // Lane R4-LOADOUT hook: `AddCurrentValueImpulse`
+            return;
+        }
         let max = self.spec.max_stored_ammo.max(0);
         self.stored = self.stored.saturating_add(amount).clamp(0, max);
     }

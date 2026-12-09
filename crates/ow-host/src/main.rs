@@ -66,21 +66,21 @@ fn main() -> ExitCode {
             ),
             Err(code) => code,
         },
-        Command::Play { game, map, script, vsync, size, screenshot, weapon, arms, pawns, world, world_pawns } => {
+        Command::Play { game, map, script, vsync, size, screenshot, weapon, loadout, arms, pawns, world, world_pawns } => {
             match check(&game) {
                 Ok(()) => play(
                     &game,
                     &map,
                     script.as_deref(),
-                    weapon.as_deref(),
+                    (&weapon, loadout.as_deref()), // Lane R4-LOADOUT
                     world,
                     Some(PlayWindow { vsync, size, screenshot, arms, pawns, world_pawns }),
                 ),
                 Err(code) => code,
             }
         }
-        Command::PlayHeadless { game, map, script, weapon, world } => match check(&game) {
-            Ok(()) => play(&game, &map, Some(&script), weapon.as_deref(), world, None),
+        Command::PlayHeadless { game, map, script, weapon, loadout, world } => match check(&game) {
+            Ok(()) => play(&game, &map, Some(&script), (&weapon, loadout.as_deref()), world, None), // Lane R4-LOADOUT
             Err(code) => code,
         },
         Command::Window { game, frames, vsync, time_limit } => match check(&game) {
@@ -499,7 +499,7 @@ fn play(
     game: &Path,
     map: &str,
     script: Option<&Path>,
-    weapon: Option<&Path>,
+    weapons: (&[PathBuf], Option<&Path>), // Lane R4-LOADOUT: the `--weapon` files and the loadout file
     on_world: bool,
     window: Option<PlayWindow>,
 ) -> ExitCode {
@@ -574,54 +574,46 @@ fn play(
         shield: std::env::var("OW_COMBAT_SHIELD").ok(),
     };
     let mut weapon_manufacturer: Option<String> = None; // BL2_MMO fork: the view model's hold gates
-    let stats = match weapon {
-        Some(path) => {
-            let spec = match std::fs::read_to_string(path).map_err(|e| e.to_string()).and_then(|t| ow_host::weapon::parse_spec(&t)) {
-                Ok(spec) => spec,
-                Err(e) => {
-                    eprintln!("ow-host: the weapon file {}: {e}", path.display());
-                    return ExitCode::from(2);
-                }
-            };
-            let started = Instant::now();
-            if combat_sources.weapon.is_none() {
-                combat_sources.weapon = Some(spec.definition.clone()); // Lane V4-COMBATFX hook
-                combat_sources.parts = spec.parts.clone();
-            }
-            weapon_manufacturer = spec.manufacturer.clone();
-            match ow_host::weapon::evaluate(&install.cooked, &spec) {
-                Ok(stats) => {
-                    println!(
-                        "weapon {} (level {}): damage {}, fire interval {} s, projectiles {}, range {}; {} (evaluated in {} ms)",
-                        spec.definition,
-                        spec.level,
-                        ow_core::fmt::fmt_f(stats.damage, 2),
-                        ow_core::fmt::fmt_f(stats.fire_interval, 4),
-                        stats.projectiles.map_or_else(|| "unresolved".to_string(), |p| ow_core::fmt::fmt_f(p, 0)),
-                        stats.range.map_or_else(|| "none".to_string(), |r| format!("{} uu", ow_core::fmt::fmt_f(r, 0))),
-                        stats.notifications_text(),
-                        millis(started.elapsed())
-                    );
-                    // Lane R3-AMMO hook: the ammunition read with it, or why not (then the gun fires without it).
-                    match &stats.ammo {
-                        Ok(a) => println!("weapon {}", a.text()),
-                        Err(e) => println!("weapon ammo: {e}; the gun fires without ammunition"),
-                    }
-                    Ok(stats)
-                }
-                Err(e) => {
-                    eprintln!("ow-host: the weapon {}: {e}", spec.definition);
-                    return ExitCode::from(1);
-                }
-            }
-        }
-        None => {
-            let not_yet = ow_host::weapon::equipped_weapon();
-            println!("weapon: {not_yet}");
-            Err(not_yet)
+    // Lane R4-LOADOUT hook: the weapons (each `--weapon` file, then the loadout file's) go into quick slots, each
+    // evaluated as the single weapon was, with the player's ammo pools (ow_host::loadout). The held one's parts feed
+    // the combat effects and its view model is drawn; the other slots' view models are preloaded below.
+    let entries = match ow_host::loadout::entries(weapons.0, weapons.1) {
+        Ok(e) => e,
+        Err(e) => {
+            eprintln!("ow-host: {e}");
+            return ExitCode::from(2);
         }
     };
-    let gun = ow_host::weapon::Gun::new(stats);
+    let built = if entries.is_empty() {
+        let not_yet = ow_host::weapon::equipped_weapon();
+        println!("weapon: {not_yet}");
+        None
+    } else {
+        let started = Instant::now();
+        match ow_host::loadout::build(&install.cooked, &entries) {
+            Ok(b) => {
+                b.lines.iter().for_each(|l| println!("{l}"));
+                println!("loadout built in {} ms", millis(started.elapsed()));
+                Some(b)
+            }
+            Err(e) => {
+                eprintln!("ow-host: the loadout: {e}");
+                return ExitCode::from(1);
+            }
+        }
+    };
+    if let Some(spec) = built.as_ref().and_then(|b| b.held_spec()) {
+        if combat_sources.weapon.is_none() {
+            combat_sources.weapon = Some(spec.definition.clone()); // Lane V4-COMBATFX hook
+            combat_sources.parts = spec.parts.clone();
+        }
+        weapon_manufacturer = spec.manufacturer.clone();
+    }
+    let (loadout, slot_specs) = match built {
+        Some(b) => (b.loadout, b.specs),
+        None => (None, Vec::new()),
+    };
+    let gun = ow_host::weapon::Gun::new(Err(ow_host::weapon::equipped_weapon()));
     // Each brush's placement, by `Brush::source` (the placement's ordinal), for the shot log.
     let labels: Vec<String> = loaded
         .scene
@@ -657,7 +649,12 @@ fn play(
     let Some(window) = window else {
         let Some(script) = script else { return ExitCode::from(2) };
         let started = Instant::now();
-        return match play::run_headless_on(collision.world, mover, script, &play::HEADLESS_FRAMES, gun, labels, world) {
+        // Lane R4-LOADOUT hook: with a loadout, its held weapon is the gun.
+        let run = match loadout {
+            Some(l) => play::run_headless_loadout(collision.world, mover, script, &play::HEADLESS_FRAMES, l, labels, world),
+            None => play::run_headless_on(collision.world, mover, script, &play::HEADLESS_FRAMES, gun, labels, world),
+        };
+        return match run {
             Ok(stats) => {
                 print!("{}", play::stats_text(&stats));
                 println!("headless play in {} ms", millis(started.elapsed()));
@@ -828,6 +825,34 @@ fn play(
             }
         }
     });
+    // Lane R4-LOADOUT hook: the other slots' view models, preloaded now so a switch loads nothing.
+    let held_slot = loadout.as_ref().map_or(0, |l| l.held_slot());
+    let slot_views: Vec<(u8, Option<ow_host::weapon::view::ViewModel>)> = slot_specs
+        .iter()
+        .filter(|(slot, _)| *slot != held_slot && view_model.is_some())
+        .map(|(slot, spec)| {
+            let sources = ow_host::weapon::view::ViewSources {
+                body_class: ow_host::weapon::view::BODY_CLASS.to_string(),
+                weapon_type: Some(spec.definition.clone()),
+                parts: spec.parts.clone(),
+                balance: None,
+                manufacturer: spec.manufacturer.clone(),
+            };
+            let read = ow_host::weapon::view::ViewDefs::read(&mut defs, &mut space, &sources);
+            let mut own = ow_host::scene::Scene::empty(&scene.map, scene.assets.clone());
+            let roots: Vec<std::path::PathBuf> = window.arms.iter().cloned().collect();
+            match ow_host::weapon::view::ViewModel::load(&mut defs, &mut space, &mut own, read, &roots) {
+                Ok(vm) => {
+                    println!("view model slot {slot} ({}): loaded", spec.definition);
+                    (*slot, Some(vm))
+                }
+                Err(e) => {
+                    println!("view model slot {slot} ({}): not drawn: {e}", spec.definition);
+                    (*slot, None)
+                }
+            }
+        })
+        .collect();
     // The arms load through the scene's store and object space, before the store moves into the texture source.
     let arms = match window.arms.as_ref().filter(|_| view_model.is_none()) {
         Some(dir) => match ow_host::anim::arms::load(&mut defs, &mut space, std::slice::from_ref(dir)) {
@@ -932,6 +957,7 @@ fn play(
     .with_combat(combat, Rc::clone(&stats)) // Lane V4-COMBATFX hook
     .with_screen(Some(screen), Rc::clone(&stats)) // Lane V5-SCREENFX hook
     .with_view_model(view_model) // Lane V2-VIEWMODEL hook
+    .with_slot_views(held_slot, slot_views) // Lane R4-LOADOUT hook
     .with_timed_shots(window.screenshot.as_deref()); // BL2_MMO fork: OW_PLAY_SHOTS
     // Lane R2-UPSTREAM (upstream A3): the Wwise audio router; headless (no output device opened) for a scripted run.
     let audio = if scripted {
@@ -950,7 +976,11 @@ fn play(
         audio_weapon.as_ref().map_or("pistol (default)", |w| w.weapon_family.label()),
     );
     let drawer = drawer.with_audio(audio, audio_weapon);
-    let mut sim = PlayWorld::new(collision.world, mover, script, Rc::clone(&stats)).with_gun(gun, labels, !scripted);
+    let mut sim = PlayWorld::new(collision.world, mover, script, Rc::clone(&stats));
+    sim = match loadout {
+        Some(l) => sim.with_loadout(l, labels, !scripted), // Lane R4-LOADOUT hook
+        None => sim.with_gun(gun, labels, !scripted),
+    };
     if let Some((mut link, pawns)) = world {
         // BL2_MMO fork: the window's world ticks pipelined (the world thread ticks while this thread draws; frames
         // are one tick behind). Headless runs keep the strict request/reply.

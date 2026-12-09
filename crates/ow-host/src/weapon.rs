@@ -126,12 +126,24 @@ pub struct WeaponStats {
     /// Lane R3-AMMO hook: the weapon's ammunition (`crate::ammo::read_spec`), or why it was not read (then the gun
     /// fires without ammunition, as before).
     pub ammo: Result<crate::ammo::AmmoSpec, NotYet>,
+    /// Lane R4-LOADOUT hook: the instance's `PutDownTime` and `EquipTime` (their bases are the type's, copied by
+    /// `CalculateWeaponBaseValues`) and the type's `GrabEquipTime`, seconds (`crate::loadout`), or why not read.
+    pub switch_times: Result<SwitchTimes, NotYet>,
+}
+
+/// Lane R4-LOADOUT: a weapon's switch times, seconds, before the pawn's `WeaponSwapTimeMultiplier`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SwitchTimes {
+    pub put_down: f64,
+    pub equip: f64,
+    pub grab_equip: Option<f64>,
 }
 
 impl WeaponStats {
     pub fn new(damage: f64, fire_interval: f64, projectiles: Option<f64>, range: Option<f64>) -> WeaponStats {
         let ammo = Err(NotYet::not_read("the weapon's ammunition (not given)", crate::ammo::RECORD)); // Lane R3-AMMO
-        WeaponStats { damage, fire_interval, projectiles, range, notifications_not_applied: Vec::new(), ammo }
+        let switch_times = Err(NotYet::not_read("the weapon's switch times (not given)", crate::loadout::RECORD)); // Lane R4-LOADOUT
+        WeaponStats { damage, fire_interval, projectiles, range, notifications_not_applied: Vec::new(), ammo, switch_times }
     }
 
     /// Lane R3-AMMO hook: the same numbers with `ammo` read.
@@ -163,7 +175,7 @@ pub fn record_notification(seen: &RefCell<Vec<PropId>>, prop: PropId) {
 
 /// The balance state an offline evaluation runs in: the weapon's level as game stage and experience level, the
 /// rest the defaults `ow-package --item-stats` uses.
-fn snapshot(level: i32) -> Result<BalanceSnapshot, ItemError> {
+pub(crate) fn snapshot(level: i32) -> Result<BalanceSnapshot, ItemError> { // Lane R4-LOADOUT: shared with crate::loadout
     Ok(BalanceSnapshot::new(
         Playthrough::NORMAL,
         OpLevel::new(0)?,
@@ -213,6 +225,7 @@ pub fn evaluate(cooked: &Path, spec: &WeaponSpec) -> Result<WeaponStats, ItemErr
     let damage = damage.ok_or_else(|| unresolved("WeaponDamage"))?;
     let interval = interval.filter(|i| i.is_finite() && *i > 0.0).ok_or_else(|| unresolved("WeaponFireInterval"))?;
     let ammo = crate::ammo::read_spec(&mut world.vm, &sys, object, &spec.definition); // Lane R3-AMMO hook
+    let switch_times = read_switch_times(&mut world.vm, object, &spec.definition); // Lane R4-LOADOUT hook
     let space = world.vm.parts().space;
     let range = space.heap.get(object).ok().and_then(|o| space.prop(o.class, "WeaponRange")).and_then(|p| {
         match space.read(object, PropAddr::scalar(p)) {
@@ -230,7 +243,34 @@ pub fn evaluate(cooked: &Path, spec: &WeaponSpec) -> Result<WeaponStats, ItemErr
                 .map_or_else(|| format!("{p:?}"), |d| space.names.text(d.name).into_owned())
         })
         .collect();
-    Ok(WeaponStats { damage, fire_interval: interval, projectiles, range, notifications_not_applied, ammo })
+    Ok(WeaponStats { damage, fire_interval: interval, projectiles, range, notifications_not_applied, ammo, switch_times })
+}
+
+/// Lane R4-LOADOUT hook: the instance's `PutDownTime` and `EquipTime` properties (as `WeaponRange` is read) and the
+/// type's `GrabEquipTime`.
+fn read_switch_times(vm: &mut Vm, object: ow_object::ids::ObjRef, weapon_type: &str) -> Result<SwitchTimes, NotYet> {
+    let bad = |what: String| NotYet::not_read(format!("the weapon's switch times: {what}"), crate::loadout::RECORD);
+    let grab = {
+        let mut cx = EvalCx::new(vm);
+        ow_items::stats::find(&mut cx, &DetMap::new(), weapon_type)
+            .ok()
+            .and_then(|ty| ow_attr::eval::property(&mut cx, ty, "GrabEquipTime").ok().flatten())
+            .and_then(|v| match v {
+                Value::Float(f) if f.is_finite() => Some(f64::from(f)),
+                _ => None,
+            })
+    };
+    let space = vm.parts().space;
+    let class = space.heap.get(object).map_err(|e| bad(e.to_string()))?.class;
+    let float = |name: &str| -> Result<f64, NotYet> {
+        let p = space.prop(class, name).ok_or_else(|| bad(format!("the weapon has no {name}")))?;
+        match space.read(object, PropAddr::scalar(p)) {
+            Ok(Value::Float(f)) if f.is_finite() => Ok(f64::from(*f)),
+            Ok(v) => Err(bad(format!("{name} holds a {}", v.kind_name()))),
+            Err(e) => Err(bad(format!("{name}: {e}"))),
+        }
+    };
+    Ok(SwitchTimes { put_down: float("PutDownTime")?, equip: float("EquipTime")?, grab_equip: grab })
 }
 
 /// Where a ray's length came from.

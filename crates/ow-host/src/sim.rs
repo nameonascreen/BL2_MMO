@@ -54,6 +54,8 @@ pub struct PlayInput {
     /// BL2_MMO fork: crouch held, and reloads asked for so far (a count, so a press shorter than a frame counts).
     pub crouch: bool,
     pub reloads: u64,
+    /// Lane R4-LOADOUT hook: weapon switch requests so far (number keys, wheel), running counts (`crate::loadout`).
+    pub weapon_switch: crate::loadout::SwitchRequests,
 }
 
 /// Where the view is: an eye position in uu (Z-up) and a rotation, for the renderer to build its matrices from
@@ -109,6 +111,14 @@ pub struct ArmsCues {
     pub crouched: bool,
     pub sprinting: bool,
     pub airborne: bool,
+    /// Lane R4-LOADOUT hook (`crate::loadout`): the quick slot of the weapon in hand (0: no loadout), and the put-downs
+    /// and equips started so far with the last one's length; the drawer holsters on a new put-down, changes the view
+    /// model when the slot changes and draws on a new equip.
+    pub held_slot: u8,
+    pub put_downs: u64,
+    pub put_down_seconds: Option<Duration>,
+    pub equips: u64,
+    pub equip_seconds: Option<Duration>,
 }
 
 /// The last shot, as the overlay draws it: where it hit and how long ago.

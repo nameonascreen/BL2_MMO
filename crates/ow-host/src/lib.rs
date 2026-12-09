@@ -9,6 +9,7 @@
 //! nothing from them. Only `--headless-probe`, a GPU diagnostic that opens no window and runs nothing, skips it.
 
 pub mod ammo; // Lane R3-AMMO: the held weapon's magazine, reserve and reload
+pub mod loadout; // Lane R4-LOADOUT: the weapon loadout, switching and shared ammo pools
 pub mod app;
 pub mod args;
 pub mod audio; // lane R2-UPSTREAM: upstream A1/A2/F3 (Wwise reader, engine, cue router)
