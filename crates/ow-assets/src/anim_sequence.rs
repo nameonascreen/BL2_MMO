@@ -4,8 +4,9 @@
 //! form [`crate::animation::AnimSet`] already holds (the `.psa` reader's form), so binding and posing are unchanged.
 //!
 //! AI-assisted (Claude Code). Decision: `docs/decisions/2026-12/2026-12-06-*-animation-clips-read-from-the-packages*`.
-//! No listing, no decompiler output and no third-party code was used (UModel was not consulted: no copy of its source
-//! is on this machine). The public UE3 notions relied on (compression format names, the one-key full-precision rule,
+//! No listing, no decompiler output and no third-party code was used (UModel was not consulted for the first fit; since
+//! 2026-12-08 its public MIT source has been read as a format reference for the polar keys and the key placement,
+//! nothing copied or translated: decisions 2026-12-08-13 and lane R2-ANIMORACLE's). The public UE3 notions relied on (compression format names, the one-key full-precision rule,
 //! constant-key spacing, 4-byte padding with `0x55`) are named where they are used; everything specific to 832/46 and
 //! BL2 was fitted against the installed packages with the structural oracles below. **All of it is UNVERIFIED**
 //! against the running game.
@@ -59,10 +60,13 @@
 //! keys too, so [`crate::animation::AnimSet::bind`] (which conjugates every non-root key) binds them unchanged.
 //!
 //! **Frames** ([`PackageSequence::frame_keys`]). With constant-key encoding a track's `n` keys are spread evenly over
-//! the sequence's frames: key `k` at frame `k * (NumFrames - 1) / (n - 1)` (in the census a 71-frame idle has 36 keys
-//! and a 41-frame clip 21: every second frame). Each frame takes the keys around it, translation linearly and
-//! rotation by a normalised lerp along the shorter arc. The rate is `NumFrames / SequenceLength * RateScale`, as the
-//! `.psa` export gives it. Whether the game spaces and interpolates keys this way is UNVERIFIED.
+//! the sequence's frames: key `k` at frame `k * NumFrames / n`, the last key held past its frame (lane R2-ANIMORACLE,
+//! 2026-12-08: UE3's public looping rule, which UE Viewer's export samples by; the earlier `k * (NumFrames - 1) /
+//! (n - 1)` put every pawn clip up to 40 degrees off UE Viewer's export near its end). Each frame takes the keys
+//! around it, translation linearly and rotation by a normalised lerp along the shorter arc (UE3's public runtime
+//! interpolation; UE Viewer slerps, which differs by up to 1.8 degrees between keys far apart). The rate is
+//! `NumFrames / SequenceLength * RateScale`, as the `.psa` export gives it. Whether the game spaces and interpolates
+//! keys this way is UNVERIFIED.
 
 use std::fmt;
 
@@ -592,8 +596,10 @@ fn sample<T: Copy>(keys: &[T], f: usize, frames: usize, lerp: impl Fn(T, T, f32)
     if n == 1 || frames <= 1 {
         return keys[0];
     }
-    // usize to f64 is exact for these bounded counts (MAX_FRAMES); the floor is in 0..n, so the cast is exact.
-    let pos = f as f64 * (n - 1) as f64 / (frames - 1) as f64;
+    // Lane R2-ANIMORACLE: key `k` sits at frame `k * frames / n` (UE3's public looping rule, as UE Viewer samples;
+    // the earlier `k * (frames - 1) / (n - 1)` stretched the keys over the last frame). Past the last key's frame
+    // the last key holds. usize to f64 is exact for these bounded counts (MAX_FRAMES); the floor is in 0..n.
+    let pos = f as f64 * n as f64 / frames as f64;
     let k = (pos.floor() as usize).min(n - 1);
     if k + 1 >= n {
         return keys[n - 1];
