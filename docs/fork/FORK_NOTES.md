@@ -416,3 +416,15 @@ Merged 229 upstream commits (decision `2026-12-06-07`). Upstream's ports replace
 default-physics archetype and tree-tick rules. The fork's Off delegate reading is now behind the
 `ForkDelegateReading` service, and the fork's `SetCollision` rule is re-applied on upstream's new collision planner.
 Bring-up failures match the pre-merge baseline on all eight test maps (Ice still 1).
+
+## 2026-12-09: travel stays in the window, behind a loading screen
+
+AI-assisted (Claude Code). BL2_MMO fork. Decision `2026-12-09-03`.
+
+A level change no longer closes the window and starts a new process (the sections above that say so are history).
+The old level is dropped, the destination loads on a level thread while the window shows a loading screen, and the
+player arrives in the same process with the same weapons, ammunition and save (`crates/ow-host/src/level_load.rs`).
+The game's own loading movie is a native Bink movie (or a loose `Generic.swf`) that the host cannot play, so the
+loading screen is a host stand-in: black with the install's "LOADING" text. The loader map is not modelled; the host
+goes straight to the destination. Restarting the process is kept only as the fallback when the in-process load
+fails. Every rule here is UNVERIFIED in the running game.

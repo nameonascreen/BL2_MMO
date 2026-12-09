@@ -664,6 +664,13 @@ pub struct PlayWorld {
     actions: Option<crate::melee::PlayActions>,
     actions_heard: (u64, u64),
     actions_segment: Option<usize>,
+    /// Lane R6-TRAVEL hook: whether a travel is carried out in this process (`crate::level_load`) instead of by
+    /// [`crate::world::travel::relaunch`], the travel asked for and not yet taken, the map this level is, and the script
+    /// segment whose first tick was seen (a segment named `travel <map>` asks for one).
+    in_process_travel: bool,
+    pending_travel: Option<crate::world::travel::TravelTo>,
+    level_map: String,
+    travel_segment: Option<usize>,
 }
 
 impl PlayWorld {
@@ -708,7 +715,118 @@ impl PlayWorld {
             actions: None, // Lane R5-MELEE-GRENADE
             actions_heard: (0, 0),
             actions_segment: None,
+            in_process_travel: false, // Lane R6-TRAVEL
+            pending_travel: None,
+            level_map: String::new(),
+            travel_segment: None,
         }
+    }
+
+    /// Lane R6-TRAVEL hook: travels are carried out in this process (`crate::level_load`), the level being `map`; the
+    /// run takes them with [`Self::take_travel`].
+    pub fn with_in_process_travel(mut self, map: &str) -> PlayWorld {
+        self.in_process_travel = true;
+        self.level_map = map.to_string();
+        self
+    }
+
+    /// Lane R6-TRAVEL hook: the travel asked for (by the game, or a `travel <map>` script segment), once.
+    pub fn take_travel(&mut self) -> Option<crate::world::travel::TravelTo> {
+        self.pending_travel.take()
+    }
+
+    /// Lane R6-TRAVEL hook: whether the game's player pawn has been found in the loaded world (the mover was moved to
+    /// it); true at once without a world.
+    pub fn player_placed(&self) -> bool {
+        self.player_synced || self.loaded.is_none()
+    }
+
+    /// Lane R6-TRAVEL hook: drops this level's parts (the world and its thread, the collision, the doors and level
+    /// collision, the action skill and the brush labels), so they are freed before the next level loads. What the
+    /// player carries stays: the script and where it is, the weapons and their ammunition, melee and grenades, the
+    /// simulated time and the run's stats.
+    pub fn leave_level(&mut self) {
+        self.loaded = None;
+        self.world = CollisionWorld::new(Vec::new());
+        self.doors = None;
+        self.door_cues.clear();
+        self.level_collision = None;
+        self.action_skill = None;
+        crate::action_skill::set_hud(None);
+        self.labels = Vec::new();
+        self.player_synced = false;
+        self.last_shot = None;
+        self.pending_travel = None;
+    }
+
+    /// Lane R6-TRAVEL hook: enters the next level's parts after [`Self::leave_level`]. `stats` is the new level's stats
+    /// (its drawer reads them); the run's stats so far move into it, and its world record starts again with `world`
+    /// (ticked pipelined when `pipelined`, as the window's first world is).
+    #[allow(clippy::too_many_arguments)]
+    pub fn enter_level(
+        &mut self,
+        map: &str,
+        world: CollisionWorld,
+        mover: Mover,
+        labels: Vec<String>,
+        stats: Rc<RefCell<PlayStats>>,
+        loaded: Option<LoadedWorld>,
+        doors: Option<crate::doors::MoverCollision>,
+        level_collision: Option<crate::doors::LevelCollision>,
+        skill: Option<crate::action_skill::ActionSkill>,
+        pipelined: bool,
+    ) {
+        let carried = std::mem::take(&mut *self.stats.borrow_mut());
+        *stats.borrow_mut() = carried;
+        self.stats = stats;
+        {
+            let mut s = self.stats.borrow_mut();
+            s.world = None;
+            s.doors = None;
+            s.level_collision = None;
+            s.player_moved_to = None;
+            s.end = mover.location;
+        }
+        self.level_map = map.to_string();
+        self.world = world;
+        self.prev_eye = mover.eye();
+        self.mover = mover;
+        self.labels = labels;
+        self.accumulator = self.accumulator.min(step_seconds());
+        if let Some((w, pawns)) = loaded {
+            let mut w = w;
+            w.set_pipelined(pipelined);
+            self.loaded = Some(w);
+            let last = WorldFrame { pawns, ..WorldFrame::default() };
+            self.stats.borrow_mut().world = Some(WorldStats { last, ..WorldStats::default() });
+        }
+        if let Some(d) = doors {
+            self.stats.borrow_mut().doors = Some(d.summary());
+            self.doors = Some(d);
+        }
+        if let Some(l) = level_collision {
+            self.stats.borrow_mut().level_collision = Some(l.summary());
+            self.level_collision = Some(l);
+        }
+        if let Some(s) = &skill {
+            self.stats.borrow_mut().phaselock = Some(s.summary());
+            crate::action_skill::set_hud(Some(s.hud(0.0)));
+        }
+        self.action_skill = skill;
+    }
+
+    /// Lane R6-TRAVEL hook: a script segment named `travel <map>` asks, on its first tick, for a travel to `<map>`
+    /// (a host test convention, not the game's: the game's own requests come from the world).
+    fn travel_segment_step(&mut self, segment: Option<usize>) {
+        let (Some(s), Some(cursor)) = (segment, &self.script) else { return };
+        if self.travel_segment == Some(s) {
+            return;
+        }
+        self.travel_segment = Some(s);
+        let Some(map) = cursor.script().get(s).and_then(|seg| segment_asks_travel(&seg.name)) else { return };
+        println!("travel: the play script asks for {map}");
+        let from = (!self.level_map.is_empty()).then(|| self.level_map.clone());
+        self.pending_travel = Some(crate::world::travel::TravelTo { map, character: None, save: None, from });
     }
 
     /// Lane R5-MELEE-GRENADE hook: melee and grenade throwing (`crate::melee`), from what was read.
@@ -1209,6 +1327,9 @@ impl Simulation for PlayWorld {
         let stepping_since = Instant::now();
         let mut over_budget = false;
         while self.accumulator >= dt && taken < MAX_STEPS_PER_FRAME && !self.finished() {
+            if self.pending_travel.is_some() {
+                break; // Lane R6-TRAVEL hook: this level steps no more once a travel is asked for
+            }
             if self.echo && taken > 0 && stepping_since.elapsed() >= STEP_BUDGET {
                 over_budget = true;
                 break;
@@ -1221,6 +1342,9 @@ impl Simulation for PlayWorld {
             // Segments the cursor passed without a tick end where the previous one did.
             if let Some(segment) = segment {
                 self.report_segments_before(segment);
+            }
+            if self.in_process_travel {
+                self.travel_segment_step(segment); // Lane R6-TRAVEL hook
             }
             self.prev_eye = self.mover.eye();
             {
@@ -1265,9 +1389,17 @@ impl Simulation for PlayWorld {
                 for line in &frame.profile_lines {
                     println!("{line}"); // BL2_MMO fork: the world's class profile (`crate::world::PROFILE_EVERY`)
                 }
-                // The fork's map travel (`crate::world::travel`): an interactive run starts itself again on the
-                // destination and exits; a headless run only reports it.
-                if self.echo
+                // The fork's map travel (`crate::world::travel`). Lane R6-TRAVEL: with in-process travel the request
+                // is kept for the run to take (`crate::level_load`); otherwise an interactive run starts itself again
+                // on the destination and exits, and a headless run only reports it.
+                if self.in_process_travel
+                    && self.pending_travel.is_none()
+                    && let Some(t) = &frame.travel
+                {
+                    println!("travel: the game asked for {}", t.map);
+                    self.pending_travel = Some(t.clone());
+                } else if self.echo
+                    && !self.in_process_travel
                     && let Some(t) = &frame.travel
                 {
                     println!("travel: the game asked for {}; starting again there", t.map);
@@ -1418,6 +1550,12 @@ impl Simulation for PlayWorld {
             explosions: self.actions.as_mut().map_or_else(Vec::new, crate::melee::PlayActions::take_explosions), // Lane R5-MELEE-GRENADE
         })
     }
+}
+
+/// Lane R6-TRAVEL hook: the map a script segment named `travel <map>` asks for, if the name is one.
+pub fn segment_asks_travel(name: &str) -> Option<String> {
+    let mut words = name.split_whitespace();
+    (words.next() == Some("travel")).then(|| words.next().map(str::to_string)).flatten()
 }
 
 /// R3-MOVE: the crouch toggle option (profile 134) as of the options' last close; off (hold) when the settings file
@@ -1832,6 +1970,20 @@ impl PlayDrawer {
         self.report.borrow_mut().audio = Some(audio.stats());
         self.audio = Some((audio, weapon, None));
         self
+    }
+
+    /// Lane R6-TRAVEL hook: the audio router (and the held weapon's audio key), taken out to be kept across a level
+    /// change, so the output device stays open.
+    pub fn take_audio(&mut self) -> Option<(crate::audio::cues::PlayAudioBridge, Option<crate::audio::cues::WeaponAudioHud>)> {
+        self.audio.take().map(|(a, w, _)| (a, w))
+    }
+
+    /// Lane R6-TRAVEL hook: drops the texture source (and with it the level's definition store and scene, which only
+    /// the upload in [`Drawer::attach`] reads) once the drawer is attached. Before attaching it changes nothing.
+    pub fn release_textures(&mut self) {
+        if self.renderer.is_some() {
+            self.textures = Box::new(|path: &str| Err(format!("{path}: the texture source was released after the upload")));
+        }
     }
 
     /// Lane V5-SCREENFX hook: draws the screen overlays from the player's vitals in `stats`' world frames.

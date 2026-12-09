@@ -96,7 +96,24 @@ static WINDOW_GPU: Mutex<Option<MovieGpu>> = Mutex::new(None);
 
 /// The window's device and output texture for the movies of the world it is about to start.
 pub fn set_window_gpu(gpu: MovieGpu) {
+    if let Ok(mut k) = KEPT_WINDOW_GPU.lock() {
+        *k = Some(gpu.clone()); // Lane R6-TRAVEL hook: kept for the next level's world
+    }
     if let Ok(mut g) = WINDOW_GPU.lock() {
+        *g = Some(gpu);
+    }
+}
+
+/// Lane R6-TRAVEL hook: the window's movie device as last set, for the world of the next level in this process.
+static KEPT_WINDOW_GPU: Mutex<Option<MovieGpu>> = Mutex::new(None);
+
+/// Lane R6-TRAVEL hook: after the old level's world has stopped, no movie is shown or takes input any more, and the
+/// window's movie device is handed again to the next level's world ([`run_gpu`] takes it).
+pub fn travel_reset() {
+    VISIBLE.store(false, std::sync::atomic::Ordering::Relaxed);
+    CAPTURES_INPUT.store(false, std::sync::atomic::Ordering::Relaxed);
+    let kept = KEPT_WINDOW_GPU.lock().ok().and_then(|k| k.clone());
+    if let (Some(gpu), Ok(mut g)) = (kept, WINDOW_GPU.lock()) {
         *g = Some(gpu);
     }
 }

@@ -151,10 +151,17 @@ pub struct Overlay {
     pipeline: wgpu::RenderPipeline,
     vertices: wgpu::Buffer,
     srgb_target: bool,
+    /// How many rectangles one frame may draw ([`MAX_RECTS`] unless [`Overlay::with_capacity`] says).
+    max_rects: usize,
 }
 
 impl Overlay {
     pub fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Overlay {
+        Overlay::with_capacity(device, format, MAX_RECTS)
+    }
+
+    /// Lane R6-TRAVEL hook: an overlay that may draw `max_rects` rectangles a frame (the loading screen's text).
+    pub fn with_capacity(device: &wgpu::Device, format: wgpu::TextureFormat, max_rects: usize) -> Overlay {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("overlay shader"),
             source: wgpu::ShaderSource::Wgsl(SHADER.into()),
@@ -199,11 +206,11 @@ impl Overlay {
         });
         let vertices = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("overlay vertices"),
-            size: (MAX_RECTS as u64) * 6 * VERTEX,
+            size: (max_rects as u64) * 6 * VERTEX,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        Overlay { pipeline, vertices, srgb_target: format.is_srgb() }
+        Overlay { pipeline, vertices, srgb_target: format.is_srgb(), max_rects }
     }
 
     /// Draws `rects` over `target` (`size` pixels), keeping what is there.
@@ -219,8 +226,8 @@ impl Overlay {
         if size.0 == 0 || size.1 == 0 || rects.is_empty() {
             return;
         }
-        let mut bytes = Vec::with_capacity(rects.len().min(MAX_RECTS) * 6 * VERTEX as usize);
-        for r in rects.iter().take(MAX_RECTS) {
+        let mut bytes = Vec::with_capacity(rects.len().min(self.max_rects) * 6 * VERTEX as usize);
+        for r in rects.iter().take(self.max_rects) {
             let colour = r.srgb.map(|b| if self.srgb_target { linear(b) } else { f32::from(b) / 255.0 });
             let (x0, x1) = (r.x0 / w * 2.0 - 1.0, r.x1 / w * 2.0 - 1.0);
             let (y0, y1) = (1.0 - r.y0 / h * 2.0, 1.0 - r.y1 / h * 2.0);

@@ -25,8 +25,8 @@ use ow_defs::identity::IdentityPolicy;
 use ow_host::camera::FlyCamera;
 use ow_host::draw::DrawPlan;
 use ow_host::lighting::SceneLights;
-use ow_host::lightmap::{self, SceneLighting};
-use ow_host::material::{Blend, MaterialLibrary, decode_texture};
+use ow_host::lightmap::SceneLighting;
+use ow_host::material::{Blend, MaterialLibrary};
 use ow_host::render::{DrawReport, Lighting, SceneDrawer};
 use ow_host::scene::{Scene, SceneAssets};
 
@@ -399,7 +399,7 @@ fn scene_window(
         None => println!("no player start: camera at the origin"),
     }
     // The texture source owns the scene and the store, and decodes one texture at a time while the renderer uploads.
-    let source = Box::new(move |path: &str| texture_or_lighting(&defs, &scene, &library, &baked, path));
+    let source = Box::new(move |path: &str| ow_host::level_load::texture_or_lighting(&defs, &scene, &library, &baked, path));
     let report = Rc::new(RefCell::new(DrawReport::default()));
     let drawer = SceneDrawer::new(
         plan,
@@ -469,21 +469,6 @@ fn scene_window(
     if shot_failed { ExitCode::from(1) } else { code }
 }
 
-/// A renderer texture: a lighting texture by its key ([`lightmap::KEY_PREFIX`]), else a material's.
-fn texture_or_lighting(
-    defs: &ow_defs::DefStore,
-    scene: &ow_host::scene::Scene,
-    library: &MaterialLibrary,
-    baked: &SceneLighting,
-    path: &str,
-) -> Result<ow_assets::texture::TextureAsset, String> {
-    if path.starts_with(lightmap::KEY_PREFIX) {
-        baked.decode(defs, scene, path)
-    } else {
-        decode_texture(defs, scene, library, path)
-    }
-}
-
 /// The window part of a `--play` run.
 struct PlayWindow {
     vsync: bool,
@@ -498,7 +483,8 @@ struct PlayWindow {
 }
 
 /// `--play` (with `window`) or a headless `--play-script` (lane H4-PLAY), on the map loaded as a world unless
-/// `on_world` is off (lane H-WORLD).
+/// `on_world` is off (lane H-WORLD). Lane R6-TRAVEL: the level itself loads through `ow_host::level_load` (shared with
+/// a travel's); what the player carries (the weapons, melee and grenades, the script) is built here once.
 fn play(
     game: &Path,
     map: &str,
@@ -507,8 +493,8 @@ fn play(
     on_world: bool,
     window: Option<PlayWindow>,
 ) -> ExitCode {
-    use ow_host::movement::sanctuary;
-    use ow_host::play::{self, InputCollector, PlayDrawReport, PlayDrawer, PlayStats, PlayWorld};
+    use ow_host::level_load::{self, LevelHost, LevelSpec, WeaponSetup, WindowParts};
+    use ow_host::play::{self, InputCollector, PlayWorld};
     let Ok(install) = ow_host::find_install(game) else {
         return ExitCode::from(1);
     };
@@ -532,55 +518,20 @@ fn play(
         },
         None => None,
     };
-    let (map, map_file) = match sanctuary::resolve_map(&install.cooked, map) {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("ow-host: {e}");
-            return ExitCode::from(1);
-        }
-    };
-    // Lane V4-PSYSSIM hook: the placed particle systems, read (their store dropped) before the scene's store opens;
-    // drawn only with a window.
-    let mut particles = window.as_ref().map(|_| ow_host::particles::PlacedParticles::read(&install.cooked, &map));
-    let mut loaded = match sanctuary::load_at(&install.cooked, &map, map_file.as_deref()) {
-        Ok(loaded) => loaded,
-        Err(e) => {
-            eprintln!("ow-host: loading {map}: {e}");
-            return ExitCode::from(1);
-        }
-    };
-    print!("{}", loaded.text);
-    // Lane R3-MOVE: the player's movement numbers (sprint, crouch, jump and the rest) read from the packages.
-    let movement = ow_host::movement::pawn_data::read_player(
-        &mut loaded.defs,
-        &mut loaded.space,
-        ow_host::movement::pawn_data::MAYA_CLASS,
-        ow_host::movement::MovementParams::maya(),
-    );
-    for line in &movement.lines {
-        println!("{line}");
-    }
-    let mut spawn_text = String::new();
-    let mover = match sanctuary::spawn_with(&loaded.scene, &loaded.collision.world, movement.params, &mut spawn_text) {
-        Ok(mover) => mover,
-        Err(e) => {
-            eprintln!("ow-host: {e}");
-            return ExitCode::from(1);
-        }
-    };
-    print!("{spawn_text}");
     // The held weapon (lane H4-WEAPON): the file's, evaluated through ow-items, or the equipped one (NotYet).
     // Lane V4-COMBATFX hook: what the combat effects read (the weapon file's definition and parts, or
     // `OW_COMBAT_WEAPON`; a shield from `OW_COMBAT_SHIELD`).
-    let mut combat_sources = ow_host::particles::combat::Sources {
-        weapon: std::env::var("OW_COMBAT_WEAPON").ok(),
-        parts: Vec::new(),
-        shield: std::env::var("OW_COMBAT_SHIELD").ok(),
+    let mut setup = WeaponSetup {
+        combat: ow_host::particles::combat::Sources {
+            weapon: std::env::var("OW_COMBAT_WEAPON").ok(),
+            parts: Vec::new(),
+            shield: std::env::var("OW_COMBAT_SHIELD").ok(),
+        },
+        ..WeaponSetup::default()
     };
-    let mut weapon_manufacturer: Option<String> = None; // BL2_MMO fork: the view model's hold gates
     // Lane R4-LOADOUT hook: the weapons (each `--weapon` file, then the loadout file's) go into quick slots, each
     // evaluated as the single weapon was, with the player's ammo pools (ow_host::loadout). The held one's parts feed
-    // the combat effects and its view model is drawn; the other slots' view models are preloaded below.
+    // the combat effects and its view model is drawn; the other slots' view models are preloaded with the level.
     let entries = match ow_host::loadout::entries(weapons.0, weapons.1) {
         Ok(e) => e,
         Err(e) => {
@@ -607,73 +558,67 @@ fn play(
         }
     };
     if let Some(spec) = built.as_ref().and_then(|b| b.held_spec()) {
-        if combat_sources.weapon.is_none() {
-            combat_sources.weapon = Some(spec.definition.clone()); // Lane V4-COMBATFX hook
-            combat_sources.parts = spec.parts.clone();
+        if setup.combat.weapon.is_none() {
+            setup.combat.weapon = Some(spec.definition.clone()); // Lane V4-COMBATFX hook
+            setup.combat.parts = spec.parts.clone();
         }
-        weapon_manufacturer = spec.manufacturer.clone();
+        setup.manufacturer = spec.manufacturer.clone();
     }
-    let (loadout, slot_specs) = match built {
-        Some(b) => (b.loadout, b.specs),
-        None => (None, Vec::new()),
+    let loadout = match built {
+        Some(b) => {
+            setup.slot_specs = b.specs;
+            b.loadout
+        }
+        None => None,
     };
+    setup.held_slot = loadout.as_ref().map_or(0, |l| l.held_slot());
     // Lane R5-MELEE-GRENADE hook: melee for the held weapon's hold, and the grenade (`--grenade`, else the stock mod).
-    let mut actions_read = {
+    let actions_read = {
         let started = Instant::now();
         let grenade_file = ow_host::grenade::file();
-        let read = ow_host::melee::read_actions(&install.cooked, combat_sources.weapon.as_deref(), grenade_file.as_deref());
+        let read = ow_host::melee::read_actions(&install.cooked, setup.combat.weapon.as_deref(), grenade_file.as_deref());
         read.lines.iter().for_each(|l| println!("{l}"));
         println!("actions read in {} ms", millis(started.elapsed()));
-        Some(read)
+        read
     };
     let gun = ow_host::weapon::Gun::new(Err(ow_host::weapon::equipped_weapon()));
-    // Each brush's placement, by `Brush::source` (the placement's ordinal), for the shot log.
-    let labels: Vec<String> = loaded
-        .scene
-        .placements
-        .values()
-        .map(|p| format!("{} ({})", p.path, p.mesh))
-        .collect();
-    // Lane V2-PAWNS: the scene is mutable, so the pawns' materials are read into it before the library.
-    let sanctuary::Loaded { mut scene, mut defs, mut space, mut collision, .. } = loaded; // R2-UPSTREAM: mut collision
-    // Lane R2-UPSTREAM: the movers' collision toggle (ow_host::doors), read while the scene's placements are as the
-    // collision was built from them.
-    let doors = on_world.then(|| ow_host::doors::MoverCollision::from_scene(&scene, &collision.world));
-    // The map as a world (lane H-WORLD), on its own thread, in Off: the slice gate counts only there.
-    let world = if on_world {
-        let (cooked, name) = (install.cooked.clone(), map.clone());
-        let build: ow_host::world::Builder =
-            Box::new(move || ow_host::world::build_installed(cooked, name, ow_core::ParityMode::Off));
-        match ow_host::world::WorldLink::spawn(build) {
-            Ok((link, summary)) => {
-                print!("{}", summary.text());
-                let pawns = summary.pawns.clone();
-                Some((Box::new(link) as Box<dyn ow_host::world::WorldTick>, pawns))
-            }
-            Err(e) => {
-                eprintln!("ow-host: loading {map} as a world: {e}");
-                return ExitCode::from(1);
-            }
+    let parts = window.as_ref().map(|w| WindowParts {
+        size: w.size,
+        screenshot: w.screenshot.clone(),
+        arms: w.arms.clone(),
+        pawns: w.pawns.clone(),
+        world_pawns: w.world_pawns.clone(),
+    });
+    let spec = LevelSpec { cooked: install.cooked.clone(), map: map.to_string(), on_world, window: parts, weapons: setup, arrival: false };
+    let level = match level_load::load(&spec) {
+        Ok((parts, textures)) => level_load::assemble(parts, textures),
+        Err(e) => {
+            eprintln!("ow-host: {}", e.message);
+            return ExitCode::from(e.code);
         }
-    } else {
-        eprintln!("world: not loaded (--no-world): the play mode runs on the scene alone");
-        None
-    };
-    // Lane R5-PHASELOCK hook: Maya's action skill, read from the packages with the world's pawn archetypes.
-    let action_skill = {
-        let archetypes: Vec<String> = world.as_ref().map(|(_, p)| p.iter().filter_map(|a| a.archetype.clone()).collect()).unwrap_or_default();
-        let (skill, lines) = ow_host::action_skill::build(&install.cooked, &archetypes);
-        lines.iter().for_each(|l| println!("{l}"));
-        skill
     };
     let Some(window) = window else {
         let Some(script) = script else { return ExitCode::from(2) };
         let started = Instant::now();
-        if let Some(a) = actions_read.take() {
-            ow_host::melee::set_pending(a); // Lane R5-MELEE-GRENADE hook
-        }
-        // Lane R4-LOADOUT hook: with a loadout, its held weapon is the gun. Lane R5-PHASELOCK: with the action skill.
-        let run = play::run_headless_skill(collision.world, mover, script, &play::HEADLESS_FRAMES, gun, loadout, labels, world, action_skill);
+        // Lane R6-TRAVEL: with `OW_TRAVEL_HEADLESS=1` a travel loads the destination in this process.
+        let run = if level_load::headless_travel() {
+            let stats = std::rc::Rc::clone(&level.stats);
+            let mut sim = PlayWorld::new(level.collision, level.mover, Some(script), std::rc::Rc::clone(&stats));
+            sim = match loadout {
+                Some(l) => sim.with_loadout(l, level.labels, false),
+                None => sim.with_gun(gun, level.labels, false),
+            };
+            sim = sim.with_action_skill(level.action_skill).with_actions(actions_read).with_in_process_travel(&level.map);
+            if let Some((w, pawns)) = level.world {
+                sim = sim.with_world(w, pawns);
+            }
+            level_load::run_headless(sim, stats, &spec).map_err(|e| e.to_string())
+        } else {
+            ow_host::melee::set_pending(actions_read); // Lane R5-MELEE-GRENADE hook
+            // Lane R4-LOADOUT hook: with a loadout, its held weapon is the gun. Lane R5-PHASELOCK: with the action skill.
+            play::run_headless_skill(level.collision, level.mover, script, &play::HEADLESS_FRAMES, gun, loadout, level.labels, level.world, level.action_skill)
+                .map_err(|e| e.to_string())
+        };
         return match run {
             Ok(stats) => {
                 print!("{}", play::stats_text(&stats));
@@ -687,306 +632,16 @@ fn play(
         };
     };
     let scripted = script.is_some();
-    // Third-person pawns, through the same store and object space (lane H-PAWNS), and the loaded world's placed
-    // pawns from their archetypes (lane H-WORLD): the look is read through the scene's store, never the world's.
-    // Lane V2-PAWNS: every placed pawn is loaded (meshes from the packages); `--world-pawns` folders only add the
-    // AnimSets' clips. Loaded before the material library, so the pawns' materials are read with the scene's.
-    let mut world_drawn = Vec::new();
-    let mut world_not_drawn = Vec::new();
-    if let Some((_, placed)) = &world {
-        for actor in placed {
-            let Some(archetype) = &actor.archetype else {
-                world_not_drawn.push(format!("{}: its export names no archetype", actor.path));
-                continue;
-            };
-            let Some(at) = ow_host::anim::pawns::world_placement(actor.location, actor.rotation) else {
-                world_not_drawn.push(format!("{}: its location is not finite", actor.path));
-                continue;
-            };
-            match ow_host::anim::pawns::load_archetype(&mut defs, &mut space, &mut scene, &actor.path, archetype, &window.world_pawns, at) {
-                Ok(pawn) => world_drawn.push(pawn),
-                Err(e) => world_not_drawn.push(format!("{}: {e}", actor.path)),
-            }
-        }
-    }
-    // Lane R3-MENUBG hook: on the front end's map, the primary stand-in's figure, and the menu camera's rig checked
-    // against the packages' stored poses (ow_host::menu::scene).
-    if map.eq_ignore_ascii_case("Menumap") {
-        let (figure, lines) = ow_host::menu::scene::load_stand_in(&mut defs, &mut space, &mut scene, &window.world_pawns);
-        lines.iter().for_each(|l| println!("{l}"));
-        world_drawn.extend(figure);
-        match ow_host::menu::scene::capture_view(&mut defs, &mut space, &scene, 0.0) {
-            Ok((_, line)) => println!("{}", line.replacen("capture menu", "menu scene", 1)),
-            Err(e) => println!("menu scene (R3-MENUBG): the menu camera's rig did not read: {e}"),
-        }
-    }
-    let mut pawns = if window.pawns.is_empty() && world_drawn.is_empty() && world_not_drawn.is_empty() {
-        None
-    } else {
-        let mut loaded = world_drawn;
-        for arg in &window.pawns {
-            let Some(kind) = ow_host::anim::pawns::kind(&arg.kind) else {
-                eprintln!("ow-host: --pawn {}: not a known pawn (bullymong, maya)", arg.kind);
-                return ExitCode::from(2);
-            };
-            let Some(actor) = ow_host::anim::pawns::actor_placement(arg.location, arg.yaw_degrees) else {
-                eprintln!("ow-host: --pawn {}: the placement is not finite", arg.kind);
-                return ExitCode::from(2);
-            };
-            match ow_host::anim::pawns::load(&mut defs, &mut space, &mut scene, kind, std::slice::from_ref(&arg.dir), actor) {
-                Ok(pawn) => loaded.push(pawn),
-                Err(e) => {
-                    eprintln!("ow-host: loading pawn {} from {}: {e}", arg.kind, arg.dir.display());
-                    return ExitCode::from(1);
-                }
-            }
-        }
-        let mut layer = ow_host::anim::pawns::PawnLayer::new(loaded);
-        layer.not_drawn = world_not_drawn;
-        for line in layer.summary() {
-            println!("{line}");
-        }
-        // Lane V3-LIGHTENV hook: the pawns' light environment settings; visibility rays against the collision.
-        for line in layer.environment_settings() {
-            println!("{line}");
-        }
-        layer.env.world = Some(std::sync::Arc::new(collision.world.clone()));
-        Some(layer)
-    };
-    // Drawn with the materials and lights as `scene_window` draws them (lane H8); drawing never feeds the simulation.
-    let read_started = Instant::now();
-    // Lane V4-DECALS hook: the placed decals, read before the library so their materials are read with the scene's.
-    let decals_read = ow_host::decals::SceneDecals::read(&mut defs, &mut space, &mut scene);
-    // Lane V4-COMBATFX hook: the combat effects' table, read when a weapon is named; its decal materials read into
-    // the scene before the library.
-    let combat_read = combat_sources.weapon.is_some().then(|| {
-        let table = ow_host::particles::combat::CombatDefs::read(
-            &mut defs,
-            &mut space,
-            &ow_host::particles::combat::placement_materials(&scene),
-            &combat_sources,
-        );
-        let decal_materials = ow_host::particles::combat::read_decal_materials(&table, &mut defs, &mut space, &mut scene);
-        (table, decal_materials)
-    });
-    if combat_read.is_none() {
-        println!("combat fx: not read (no weapon: --weapon or OW_COMBAT_WEAPON)");
-    }
-    let library = MaterialLibrary::read(&mut defs, &mut space, &scene);
-    // Lane V4-PSYSSIM hook: the emitters' material looks, read through a scene and library of their own.
-    if let Some(p) = &mut particles {
-        p.choose_looks(&mut defs, &mut space, &scene);
-    }
-    // Lane V4-COMBATFX hook: the systems the table names, read by a store of their own, and their looks.
-    let (combat, combat_decals) = match combat_read {
-        Some((table, decal_materials)) => {
-            let (templates, refused) = ow_host::particles::combat::read_templates(&install.cooked, &table.templates());
-            if let Some(p) = &mut particles {
-                ow_host::particles::combat::choose_looks(&templates, &mut p.looks, &mut defs, &mut space, &scene);
-            }
-            (Some(ow_host::particles::combat::CombatFx::new(table, templates, refused)), decal_materials)
-        }
-        None => (None, Vec::new()),
-    };
-    // Lane V5-SCREENFX hook: the screen overlays' definitions, their particle systems and looks; the census printed.
-    let screen = ow_host::post::screen::load(&install.cooked, &mut defs, &mut space, &scene, particles.as_mut().map(|p| &mut p.looks), ow_host::post::screen::Scan::Loaded);
-    screen.census().iter().for_each(|l| println!("{l}"));
-    let lights = SceneLights::read(&mut defs, &mut space, &scene);
-    let mut lighting = Lighting::from_scene(&lights);
-    // Lane V3-FOG hook: the levels' fog (ow_host::fog), its census printed.
-    let fog = ow_host::fog::SceneFog::read(&mut defs, &mut space, &scene);
-    for line in fog.census() {
-        println!("{line}");
-    }
-    lighting.fog = fog.uniform().0;
-    // Lane V3-DYNLIGHTS hook: the lights, which run at run time, the light and fog tracks (ow_host::lighting::dynamic).
-    let dynamic_lights = ow_host::lighting::dynamic::DynamicLights::read(&mut defs, &mut space, &scene, &lights, &fog);
-    for line in dynamic_lights.census().iter().take(8) {
-        println!("{line}");
-    }
-    // Lane V4-FLARES hook: the lens flares and light shafts (ow_host::flares); the census's first lines.
-    let flares = ow_host::flares::SceneFlares::read(&mut defs, &mut space, &scene, &lights, &dynamic_lights);
-    for line in flares.census().iter().take(6) {
-        println!("{line}");
-    }
-    let baked = SceneLighting::read(&defs, &scene, lights.sun.as_ref().and_then(|s| s.light_guid));
-    println!(
-        "materials and lights read in {} ms: {} materials; exposure {}; {} components with baked lighting",
-        millis(read_started.elapsed()),
-        library.materials.len(),
-        lighting.exposure,
-        baked.components.len()
-    );
-    // Lane V2-PAWNS: each pawn section's diffuse, decoded while the store and the scene are still here.
-    if let Some(layer) = &mut pawns {
-        layer.choose_looks(&scene, &library, &mut |p| ow_host::material::decode_texture(&defs, &scene, &library, p));
-        for line in layer.report() {
-            println!("{line}");
-        }
-    }
-    // Lane V2-VIEWMODEL hook: with a weapon type named, the first-person view model from the packages (arms and gun,
-    // ow_host::weapon::view); its arms replace the `--arms` layer (whose folder then only overrides clips).
-    let view_model = combat_sources.weapon.as_ref().and_then(|t| {
-        let sources = ow_host::weapon::view::ViewSources {
-            body_class: ow_host::weapon::view::BODY_CLASS.to_string(),
-            weapon_type: Some(t.clone()),
-            parts: combat_sources.parts.clone(),
-            balance: None,
-            manufacturer: weapon_manufacturer.clone(),
-        };
-        let read = ow_host::weapon::view::ViewDefs::read(&mut defs, &mut space, &sources);
-        let mut own = ow_host::scene::Scene::empty(&scene.map, scene.assets.clone());
-        let roots: Vec<std::path::PathBuf> = window.arms.iter().cloned().collect();
-        match ow_host::weapon::view::ViewModel::load(&mut defs, &mut space, &mut own, read, &roots) {
-            Ok(vm) => Some(vm),
-            Err(e) => {
-                println!("view model: not drawn: {e}");
-                None
-            }
-        }
-    });
-    // Lane R4-LOADOUT hook: the other slots' view models, preloaded now so a switch loads nothing.
-    let held_slot = loadout.as_ref().map_or(0, |l| l.held_slot());
-    let slot_views: Vec<(u8, Option<ow_host::weapon::view::ViewModel>)> = slot_specs
-        .iter()
-        .filter(|(slot, _)| *slot != held_slot && view_model.is_some())
-        .map(|(slot, spec)| {
-            let sources = ow_host::weapon::view::ViewSources {
-                body_class: ow_host::weapon::view::BODY_CLASS.to_string(),
-                weapon_type: Some(spec.definition.clone()),
-                parts: spec.parts.clone(),
-                balance: None,
-                manufacturer: spec.manufacturer.clone(),
-            };
-            let read = ow_host::weapon::view::ViewDefs::read(&mut defs, &mut space, &sources);
-            let mut own = ow_host::scene::Scene::empty(&scene.map, scene.assets.clone());
-            let roots: Vec<std::path::PathBuf> = window.arms.iter().cloned().collect();
-            match ow_host::weapon::view::ViewModel::load(&mut defs, &mut space, &mut own, read, &roots) {
-                Ok(vm) => {
-                    println!("view model slot {slot} ({}): loaded", spec.definition);
-                    (*slot, Some(vm))
-                }
-                Err(e) => {
-                    println!("view model slot {slot} ({}): not drawn: {e}", spec.definition);
-                    (*slot, None)
-                }
-            }
-        })
-        .collect();
-    // The arms load through the scene's store and object space, before the store moves into the texture source.
-    let arms = match window.arms.as_ref().filter(|_| view_model.is_none()) {
-        Some(dir) => match ow_host::anim::arms::load(&mut defs, &mut space, std::slice::from_ref(dir)) {
-            Ok(arms) => {
-                println!(
-                    "arms: {} bones, {} vertices, {} triangles, posed by {}",
-                    arms.skeleton.bone_count(),
-                    arms.mesh.vertices.len(),
-                    arms.mesh.triangle_count(),
-                    ow_host::anim::tree::report::HANDS_TREE
-                );
-                Some(ow_host::anim::arms::ArmsLayer::new(arms))
-            }
-            Err(e) => {
-                eprintln!("ow-host: loading the arms from {}: {e}", dir.display());
-                return ExitCode::from(1);
-            }
-        },
-        None => None,
-    };
-    // Lane V2-MOVERS hook: the start visibility, and the movers kept for the world to move.
-    let start = ow_host::draw::movers::read_start_visibility(&install.cooked, &scene);
-    let visibility = ow_host::draw::movers::Visibility::new(start, world.is_some());
-    let plan = DrawPlan::build_visible(&scene, Some(&library), Some(&baked), Some(&visibility));
-    for line in plan.movers.lines.iter().chain([&plan.movers.summary()]) {
-        println!("{line}");
-    }
-    // Lane V4-PSYSSIM hook: the systems that start active and shown, spawned and warmed up; their census.
-    let particles = particles.map(|p| {
-        let mut layer = p.spawn(Some(&visibility.start), &scene);
-        layer.world.warm_up(ow_host::particles::WARMUP_SECONDS, ow_host::capture::FRAME_SECONDS);
-        for line in &layer.census {
-            println!("{line}");
-        }
-        layer
-    });
-    // Lane V4-DECALS hook: the decals drawn at the start visibility, their looks, and the census.
-    let mut decals = ow_host::decals::DecalLayer::new(&decals_read, Some(&visibility.start), &scene, &library, &mut |p| {
-        ow_host::material::decode_texture(&defs, &scene, &library, p)
-    });
-    // Lane V4-COMBATFX hook: looks for the combat decals, and the combat census.
-    decals.prepare(&combat_decals, &scene, &library, &mut |p| ow_host::material::decode_texture(&defs, &scene, &library, p));
-    if let Some(fx) = &combat {
-        fx.census_lines().iter().for_each(|l| println!("{l}"));
-    }
-    for line in &decals.census {
-        println!("{line}");
-    }
-    println!(
-        "draw plan: {} drawn, {} batches, {} section instances; eye {} uu above the pawn's centre, vertical FOV {} \
-         degrees, step {} s, at most {} steps a frame",
-        plan.stats.drawn,
-        plan.batches.len(),
-        plan.stats.instances,
-        ow_core::fmt::fmt_f(mover.params.base_eye_height, 0),
-        ow_core::fmt::fmt_f(play::vertical_fov_deg(), 2),
-        ow_core::fmt::fmt_f(play::step_seconds(), 6),
-        play::MAX_STEPS_PER_FRAME
-    );
-    // Lane R2-UPSTREAM (upstream F1, in part): the levels hidden at start lose their placements' collision; with a
-    // world, dynamic ones follow streaming in play.
-    let level_collision = ow_host::doors::LevelCollision::new(
-        &scene,
-        &mut collision.world,
-        &visibility.start.hidden_levels,
-        world.is_some().then_some(&plan.movers.levels.streaming),
-    );
-    println!("{}", level_collision.summary());
-    // Lane V3-SHADOWS hook: the dynamic shadow settings, the casters and their census (ow_host::lighting::shadows).
-    let archetypes: Vec<String> =
-        pawns.as_ref().map(|p| p.archetypes().iter().map(|a| a.to_string()).collect()).unwrap_or_default();
-    let archetypes: Vec<&str> = archetypes.iter().map(String::as_str).collect();
-    let scene_shadows =
-        ow_host::lighting::shadows::SceneShadows::read(&mut defs, &mut space, &scene, &lights, &plan, &archetypes);
-    for line in &scene_shadows.census {
-        println!("{line}");
-    }
-    let source = Box::new(move |path: &str| texture_or_lighting(&defs, &scene, &library, &baked, path));
-    let stats = Rc::new(RefCell::new(PlayStats::default()));
-    let draw = Rc::new(RefCell::new(PlayDrawReport::default()));
-    let end_shot = window.screenshot.as_ref().map(|p| {
-        let stem = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-        p.with_file_name(format!("{stem}_end.png"))
-    });
-    let drawer = PlayDrawer::new(
-        plan,
-        lighting,
-        source,
-        window.size.or_else(|| ow_host::settings::loaded_window_size()), // V7-OPTIONS
-        window.screenshot.clone().map(|p| (u64::from(args::SCREENSHOT_FRAME), p)),
-        end_shot,
-        Rc::clone(&draw),
-    )
-    .with_arms(arms)
-    .with_pawns(pawns)
-    .with_movers(Rc::clone(&stats)) // Lane V2-MOVERS hook
-    .with_particles(particles) // Lane V4-PSYSSIM hook
-    .with_dynamic_lights(dynamic_lights) // Lane V3-DYNLIGHTS hook
-    .with_shafts(flares.source.clone()) // Lane V4-FLARES hook
-    .with_shadows(scene_shadows) // Lane V3-SHADOWS hook
-    .with_decals(Some(decals)) // Lane V4-DECALS hook
-    .with_combat(combat, Rc::clone(&stats)) // Lane V4-COMBATFX hook
-    .with_screen(Some(screen), Rc::clone(&stats)) // Lane V5-SCREENFX hook
-    .with_view_model(view_model) // Lane V2-VIEWMODEL hook
-    .with_slot_views(held_slot, slot_views) // Lane R4-LOADOUT hook
-    .with_timed_shots(window.screenshot.as_deref()); // BL2_MMO fork: OW_PLAY_SHOTS
+    let level_load::Level { map: loaded_map, collision, mover, labels, world, doors, level_collision, action_skill, drawer, stats, draw } = level;
+    let Some(drawer) = drawer else { return ExitCode::from(1) };
     // Lane R2-UPSTREAM (upstream A3): the Wwise audio router; headless (no output device opened) for a scripted run.
     let audio = if scripted {
-        ow_host::audio::cues::PlayAudioBridge::new_headless(Some(&install.cooked), 48_000, &map)
+        ow_host::audio::cues::PlayAudioBridge::new_headless(Some(&install.cooked), 48_000, &loaded_map)
     } else {
-        ow_host::audio::cues::PlayAudioBridge::new(&install.cooked, &map)
+        ow_host::audio::cues::PlayAudioBridge::new(&install.cooked, &loaded_map)
     };
     let audio_stats = audio.stats();
-    let audio_weapon = combat_sources.weapon.as_deref().and_then(ow_host::audio::cues::WeaponAudioHud::from_definition);
+    let audio_weapon = spec.weapons.combat.weapon.as_deref().and_then(ow_host::audio::cues::WeaponAudioHud::from_definition);
     println!(
         "audio: {} ({} cues resolved, {} clips prewarmed, ambience {}, weapon routing {})",
         if scripted { "headless (scripted)" } else if audio_stats.has_output_device { "live output" } else { "silent (no output device)" },
@@ -996,15 +651,13 @@ fn play(
         audio_weapon.as_ref().map_or("pistol (default)", |w| w.weapon_family.label()),
     );
     let drawer = drawer.with_audio(audio, audio_weapon);
-    let mut sim = PlayWorld::new(collision.world, mover, script, Rc::clone(&stats));
+    let mut sim = PlayWorld::new(collision, mover, script, std::rc::Rc::clone(&stats));
     sim = match loadout {
         Some(l) => sim.with_loadout(l, labels, !scripted), // Lane R4-LOADOUT hook
         None => sim.with_gun(gun, labels, !scripted),
     };
     sim = sim.with_action_skill(action_skill); // Lane R5-PHASELOCK hook
-    if let Some(a) = actions_read.take() {
-        sim = sim.with_actions(a); // Lane R5-MELEE-GRENADE hook
-    }
+    sim = sim.with_actions(actions_read); // Lane R5-MELEE-GRENADE hook
     if let Some((mut link, pawns)) = world {
         // BL2_MMO fork: the window's world ticks pipelined (the world thread ticks while this thread draws; frames
         // are one tick behind). Headless runs keep the strict request/reply.
@@ -1015,15 +668,25 @@ fn play(
         println!("{}", doors.summary()); // Lane R2-UPSTREAM
         sim = sim.with_doors(doors);
     }
-    sim = sim.with_level_collision(level_collision); // Lane R2-UPSTREAM
+    if let Some(levels) = level_collision {
+        sim = sim.with_level_collision(levels); // Lane R2-UPSTREAM
+    }
+    // Lane R6-TRAVEL: a travel changes level in this window (ow_host::level_load::LevelHost).
+    sim = sim.with_in_process_travel(&loaded_map);
+    let host = LevelHost::new(sim, drawer, stats, draw, spec.clone());
     let options = RunOptions { frames: None, vsync: window.vsync && ow_host::settings::loaded_vsync(), time_limit: None }; // V7-OPTIONS
-    let code = match app::run_play(options, sim, Some(Box::new(drawer)), InputCollector::new(!scripted)) {
+    let code = match app::run_play(options, host.simulation(), Some(Box::new(host.drawer())), InputCollector::new(!scripted)) {
         Ok(report) => print_run(&report, options),
         Err(e) => {
             eprintln!("ow-host: {e}");
             ExitCode::from(1)
         }
     };
+    // After a travel these are the destination level's.
+    let (stats, draw, travels) = host.current();
+    if travels > 0 {
+        println!("travels in this process: {travels} (pid {})", std::process::id());
+    }
     let d = draw.borrow();
     let u = d.draw.upload;
     println!(
