@@ -256,6 +256,7 @@ impl InputCollector {
                 self.right_button(*state == ElementState::Pressed); // Lane R2-UPSTREAM
             }
             WindowEvent::Focused(false) => self.focus_lost(),
+            WindowEvent::MouseWheel { delta, .. } => self.wheel(delta), // Lane R4-LOADOUT hook
             _ => {}
         }
     }
@@ -313,6 +314,13 @@ impl InputCollector {
                         true
                     }
                     a if crate::settings::bindings::is_crouch_action(a) || a == "Duck" => (self.held.crouch = down, true).1,
+                    // Lane R4-LOADOUT hook: the number keys' and the wheel's switch actions (crate::loadout).
+                    a if crate::loadout::action_request(a).is_some() => {
+                        if press {
+                            self.held.weapon_switch.hear(a);
+                        }
+                        true
+                    }
                     _ => false,
                 };
             }
@@ -351,6 +359,16 @@ impl InputCollector {
             KeyCode::KeyC | KeyCode::ControlLeft => self.held.crouch = down,
             KeyCode::KeyR if press => self.held.reloads += 1,
             KeyCode::Space if press => self.jump = true,
+            // Lane R4-LOADOUT hook: without the game's bindings, 1 to 4 ask for the quick slots.
+            KeyCode::Digit1 | KeyCode::Digit2 | KeyCode::Digit3 | KeyCode::Digit4 if press => {
+                let n = match code {
+                    KeyCode::Digit1 => 0,
+                    KeyCode::Digit2 => 1,
+                    KeyCode::Digit3 => 2,
+                    _ => 3,
+                };
+                self.held.weapon_switch.slots[n] += 1;
+            }
             // Lane R2-UPSTREAM (upstream 82a2c6ab): the arrow keys look (left, right, up, down); a release always
             // counts, a press only while no UI movie has the keys.
             KeyCode::ArrowLeft | KeyCode::ArrowRight | KeyCode::ArrowUp | KeyCode::ArrowDown => {
@@ -363,6 +381,24 @@ impl InputCollector {
                 self.arrows[i] = down && !crate::world::movies::captures_input();
             }
             _ => {}
+        }
+    }
+
+    /// Lane R4-LOADOUT hook: the mouse wheel, by the actions the game binds to `MouseScrollUp` / `MouseScrollDown`
+    /// (crate::settings::bindings); without the bindings, [`crate::loadout::wheel_fallback`]. Only while the view
+    /// turns (the cursor is the game's) and no UI movie has the input.
+    fn wheel(&mut self, delta: &winit::event::MouseScrollDelta) {
+        let y = match delta {
+            winit::event::MouseScrollDelta::LineDelta(_, y) => f64::from(*y),
+            winit::event::MouseScrollDelta::PixelDelta(p) => p.y,
+        };
+        if !self.interactive || !self.look || y == 0.0 || !y.is_finite() || crate::world::movies::captures_input() {
+            return;
+        }
+        let key = if y > 0.0 { "MouseScrollUp" } else { "MouseScrollDown" };
+        let actions = crate::settings::bindings::actions_for_key(key);
+        if !actions.iter().any(|a| self.held.weapon_switch.hear(a)) && !crate::settings::bindings::have_bindings() {
+            self.held.weapon_switch.hear(crate::loadout::wheel_fallback(y > 0.0));
         }
     }
 
@@ -388,7 +424,8 @@ impl InputCollector {
     /// The window lost focus: every key counts as released, a pending jump is dropped, the cursor is let go.
     pub fn focus_lost(&mut self) {
         // BL2_MMO fork: the reload count is a running total; a focus loss keeps it.
-        self.held = PlayInput { reloads: self.held.reloads, ..PlayInput::default() };
+        // Lane R4-LOADOUT: the switch requests are running totals too.
+        self.held = PlayInput { reloads: self.held.reloads, weapon_switch: self.held.weapon_switch, ..PlayInput::default() };
         self.jump = false;
         self.want_grab = false;
         // Lane R2-UPSTREAM
@@ -485,6 +522,12 @@ pub struct PlayStats {
     pub ammo: Option<String>,
     /// R3-MOVE: each change of the mover's stance: (step, crouched, sprinting, eye height above the centre).
     pub stances: Vec<(u64, bool, bool, f64)>,
+    /// Lane R4-LOADOUT: the loadout's switch events (at most [`AMMO_LOG_LIMIT`], the rest counted), its summary and its
+    /// pools' lines, when a loadout runs (`crate::loadout`).
+    pub loadout_log: Vec<String>,
+    pub loadout_log_dropped: u64,
+    pub loadout: Option<String>,
+    pub pools: Vec<String>,
 }
 
 /// Lane R3-AMMO: the most ammunition event lines a run keeps.
@@ -565,6 +608,11 @@ pub struct PlayWorld {
     ammo: Option<crate::ammo::Ammo>,
     reloads_heard: u64,
     segment_started: Option<usize>,
+    /// Lane R4-LOADOUT hook: the weapon loadout (`crate::loadout`), the switch requests heard so far and the script
+    /// segment whose first tick was seen.
+    loadout: Option<crate::loadout::Loadout>,
+    switches_heard: crate::loadout::SwitchRequests,
+    loadout_segment: Option<usize>,
 }
 
 impl PlayWorld {
@@ -600,6 +648,9 @@ impl PlayWorld {
             ammo: None,          // Lane R3-AMMO
             reloads_heard: 0,    // Lane R3-AMMO
             segment_started: None, // Lane R3-AMMO
+            loadout: None,         // Lane R4-LOADOUT
+            switches_heard: crate::loadout::SwitchRequests::default(),
+            loadout_segment: None,
         }
     }
 
@@ -642,6 +693,78 @@ impl PlayWorld {
         self
     }
 
+    /// Lane R4-LOADOUT hook: the weapon loadout. Its held weapon's gun and ammunition become this world's (as
+    /// [`Self::with_gun`] sets them); the other slots stay in the loadout until switched to.
+    pub fn with_loadout(mut self, mut loadout: crate::loadout::Loadout, labels: Vec<String>, echo: bool) -> PlayWorld {
+        let (gun, ammo) = loadout.take_held().unwrap_or_else(|| (Gun::new(Err(crate::weapon::equipped_weapon())), None));
+        self = self.with_gun(gun, labels, echo);
+        self.ammo = ammo;
+        crate::hud::set_play_ammo(self.ammo.as_ref().map(crate::ammo::Ammo::hud));
+        {
+            let mut stats = self.stats.borrow_mut();
+            stats.ammo = self.ammo.as_ref().map(crate::ammo::Ammo::summary);
+            stats.loadout = Some(loadout.summary());
+            stats.pools = loadout.pools.iter().map(|p| p.borrow().text()).collect();
+        }
+        self.loadout = Some(loadout);
+        self
+    }
+
+    /// Lane R4-LOADOUT hook: one step of the loadout: the switch requests (new number keys or wheel, or the first tick
+    /// of a script segment named `switch ...`), the put-down and equip timers, then the trigger the ammunition may see
+    /// (none while switching; `crate::loadout`, "Switching"). Without a loadout the trigger passes unchanged.
+    fn loadout_step(&mut self, trigger: bool, segment: Option<usize>, dt: f64, step: u64) -> bool {
+        let Some(loadout) = self.loadout.as_mut() else { return trigger };
+        let mut requests = self.held.weapon_switch.since(&self.switches_heard);
+        self.switches_heard = self.held.weapon_switch;
+        if let (Some(s), Some(cursor)) = (segment, &self.script)
+            && self.loadout_segment != Some(s)
+        {
+            self.loadout_segment = Some(s);
+            requests.extend(cursor.script().get(s).and_then(|seg| crate::loadout::segment_request(&seg.name)));
+        }
+        let slot_before = loadout.held_slot();
+        for r in requests {
+            loadout.request(r, (&mut self.gun, &mut self.ammo), trigger, step);
+        }
+        let gate = loadout.step((&mut self.gun, &mut self.ammo), trigger, dt, step);
+        if loadout.held_slot() != slot_before {
+            crate::hud::set_play_ammo(self.ammo.as_ref().map(crate::ammo::Ammo::hud));
+        }
+        self.loadout_log(step);
+        gate
+    }
+
+    /// Lane R4-LOADOUT hook: the loadout's events since the last call into the run's log (printed as they happen in an
+    /// interactive run), its summary and its pools.
+    fn loadout_log(&mut self, step: u64) {
+        let Some(loadout) = self.loadout.as_mut() else { return };
+        let events = loadout.take_events();
+        if events.is_empty() {
+            return;
+        }
+        let mut stats = self.stats.borrow_mut();
+        for (at, e) in &events {
+            let line = format!(
+                "loadout step {at} t={}: {}",
+                ow_core::fmt::fmt_f(*at as f64 * step_seconds(), 2),
+                loadout.event_text(e)
+            );
+            if self.echo {
+                println!("{line}");
+            }
+            if stats.loadout_log.len() < AMMO_LOG_LIMIT {
+                stats.loadout_log.push(line);
+            } else {
+                stats.loadout_log_dropped = stats.loadout_log_dropped.saturating_add(1);
+            }
+        }
+        let _ = step;
+        stats.loadout = Some(loadout.summary());
+        stats.pools = loadout.pools.iter().map(|p| p.borrow().text()).collect();
+        stats.ammo = self.ammo.as_ref().map(crate::ammo::Ammo::summary);
+    }
+
     /// One step's trigger: the script segment's, else the player's, held or latched since the last step (never while
     /// the fly camera is on). The latch is used up by the step either way.
     fn trigger(&mut self, segment: Option<usize>) -> bool {
@@ -665,6 +788,17 @@ impl PlayWorld {
             }
             _ => false,
         };
+        // Lane R4-LOADOUT hook: while the loadout switches, R goes to it and the ammunition is not stepped.
+        if let Some(loadout) = self.loadout.as_mut().filter(|l| l.switching()) {
+            if pressed || scripted {
+                loadout.reload_while_switching(&mut self.ammo, step);
+                self.loadout_log(step);
+            }
+            if self.loadout.as_ref().is_some_and(|l| l.switching()) {
+                return false;
+            }
+            return self.ammo.as_mut().map_or(trigger, |a| a.step(trigger, false, dt, step));
+        }
         match self.ammo.as_mut() {
             Some(ammo) => ammo.step(trigger, pressed || scripted, dt, step),
             None => trigger,
@@ -709,6 +843,9 @@ impl PlayWorld {
         }
         stats.ammo = Some(ammo.summary());
         crate::hud::set_play_ammo(Some(ammo.hud()));
+        if let Some(l) = &self.loadout {
+            stats.pools = l.pools.iter().map(|p| p.borrow().text()).collect(); // Lane R4-LOADOUT hook
+        }
     }
 
     /// The label of brush `brush`'s placement.
@@ -934,6 +1071,7 @@ impl Simulation for PlayWorld {
                 }
             }
             let held = self.trigger(segment);
+            let held = self.loadout_step(held, segment, dt, step); // Lane R4-LOADOUT hook
             let held = self.ammo_step(held, segment, dt, step); // Lane R3-AMMO hook
             let fired = self.gun.step(&self.world, held, self.mover.eye(), self.mover.view, dt, step);
             self.ammo_after(fired.is_some(), step); // Lane R3-AMMO hook
@@ -1012,6 +1150,12 @@ impl Simulation for PlayWorld {
                 crouched: self.fly.is_none() && self.mover.crouched,
                 sprinting: self.fly.is_none() && self.mover.sprinting,
                 airborne: self.fly.is_none() && matches!(self.mover.physics, ow_assets::movement::mover::Physics::Falling),
+                // Lane R4-LOADOUT hook: the slot in hand and the put-downs and equips started.
+                held_slot: self.loadout.as_ref().map_or(0, crate::loadout::Loadout::held_slot),
+                put_downs: self.loadout.as_ref().map_or(0, |l| l.counts.put_downs),
+                put_down_seconds: self.loadout.as_ref().and_then(|l| l.last_put_down).map(Duration::from_secs_f64),
+                equips: self.loadout.as_ref().map_or(0, |l| l.counts.equips_started),
+                equip_seconds: self.loadout.as_ref().and_then(|l| l.last_equip).map(Duration::from_secs_f64),
             },
             door_audio_cues: std::mem::take(&mut self.door_cues), // Lane R2-UPSTREAM
         })
@@ -1057,7 +1201,32 @@ pub fn run_headless_on(
     loaded: Option<LoadedWorld>,
 ) -> Result<PlayStats, SimError> {
     let stats = Rc::new(RefCell::new(PlayStats::default()));
-    let mut sim = PlayWorld::new(world, mover, Some(script), Rc::clone(&stats)).with_gun(gun, labels, false);
+    let sim = PlayWorld::new(world, mover, Some(script), Rc::clone(&stats)).with_gun(gun, labels, false);
+    drive_headless(sim, stats, frames, loaded)
+}
+
+/// Lane R4-LOADOUT hook: [`run_headless_on`] with a weapon loadout (`crate::loadout`) in place of one gun.
+pub fn run_headless_loadout(
+    world: CollisionWorld,
+    mover: Mover,
+    script: Vec<Segment>,
+    frames: &[Duration],
+    loadout: crate::loadout::Loadout,
+    labels: Vec<String>,
+    loaded: Option<LoadedWorld>,
+) -> Result<PlayStats, SimError> {
+    let stats = Rc::new(RefCell::new(PlayStats::default()));
+    let sim = PlayWorld::new(world, mover, Some(script), Rc::clone(&stats)).with_loadout(loadout, labels, false);
+    drive_headless(sim, stats, frames, loaded)
+}
+
+/// The headless loop of [`run_headless_on`] (lane R4-LOADOUT: shared with [`run_headless_loadout`]).
+fn drive_headless(
+    mut sim: PlayWorld,
+    stats: Rc<RefCell<PlayStats>>,
+    frames: &[Duration],
+    loaded: Option<LoadedWorld>,
+) -> Result<PlayStats, SimError> {
     if let Some((w, pawns)) = loaded {
         sim = sim.with_world(w, pawns);
     }
@@ -1159,6 +1328,19 @@ pub fn stats_text(s: &PlayStats) -> String {
     }
     if let Some(a) = &s.ammo {
         let _ = writeln!(out, "play ammo: {a}");
+    }
+    // Lane R4-LOADOUT: the loadout's switch events, summary and pools.
+    for line in &s.loadout_log {
+        let _ = writeln!(out, "play {line}");
+    }
+    if s.loadout_log_dropped > 0 {
+        let _ = writeln!(out, "play loadout: {} more event lines not kept", s.loadout_log_dropped);
+    }
+    if let Some(l) = &s.loadout {
+        let _ = writeln!(out, "play loadout: {l}");
+    }
+    for p in &s.pools {
+        let _ = writeln!(out, "play loadout {p}");
     }
     // BL2_MMO fork: the frame profiler's table for the whole run (empty in headless runs, where it is off).
     for line in crate::profile::report() {
@@ -1325,6 +1507,12 @@ pub struct PlayDrawer {
     /// its census was printed.
     view_model: Option<crate::weapon::view::ViewModel>,
     view_model_reported: bool,
+    /// Lane R4-LOADOUT hook: the other slots' view models, preloaded (by quick slot), the slot whose view model is
+    /// drawn, and the put-downs and equips already played (`crate::loadout`).
+    slot_views: Vec<(u8, Option<crate::weapon::view::ViewModel>)>,
+    view_slot: u8,
+    put_downs_seen: u64,
+    equips_seen: u64,
     /// Lane V5-SCREENFX hook: the screen overlays (`crate::post::screen`), the run's stats whose world frames carry
     /// the player's vitals, and whether the census was printed.
     screen: Option<(crate::post::screen::ScreenFx, Rc<RefCell<PlayStats>>, bool)>,
@@ -1369,6 +1557,45 @@ impl PlayDrawer {
     pub fn with_view_model(mut self, vm: Option<crate::weapon::view::ViewModel>) -> PlayDrawer {
         self.view_model = vm;
         self
+    }
+
+    /// Lane R4-LOADOUT hook: the loadout's other slots' view models (by quick slot, preloaded so a switch loads
+    /// nothing), with `held` the slot of the one [`Self::with_view_model`] gave.
+    pub fn with_slot_views(mut self, held: u8, views: Vec<(u8, Option<crate::weapon::view::ViewModel>)>) -> PlayDrawer {
+        self.view_slot = held;
+        self.slot_views = views;
+        self
+    }
+
+    /// Lane R4-LOADOUT hook: a snapshot's switch cues: a new put-down holsters the drawn view model; a new slot in hand
+    /// makes its view model the drawn one (from where its clock stands now); a new equip draws.
+    fn switch_cues(&mut self, snapshot: &Snapshot) {
+        let c = snapshot.arms;
+        let secs = |d: Option<Duration>| d.map(|d| d.as_secs_f64());
+        if c.put_downs > self.put_downs_seen {
+            self.put_downs_seen = c.put_downs;
+            if let Some(vm) = &mut self.view_model {
+                vm.draw_timed(true, secs(c.put_down_seconds));
+            }
+        }
+        if c.held_slot != 0 && c.held_slot != self.view_slot {
+            if let Some(i) = self.slot_views.iter().position(|(s, _)| *s == c.held_slot) {
+                let next = self.slot_views[i].1.take();
+                let old = std::mem::replace(&mut self.view_model, next);
+                self.slot_views[i].0 = self.view_slot;
+                self.slot_views[i].1 = old;
+                if let Some(vm) = &mut self.view_model {
+                    vm.resume_at(snapshot.sim_time, c.reloads);
+                }
+            }
+            self.view_slot = c.held_slot;
+        }
+        if c.equips > self.equips_seen {
+            self.equips_seen = c.equips;
+            if let Some(vm) = &mut self.view_model {
+                vm.draw_timed(false, secs(c.equip_seconds));
+            }
+        }
     }
 
     /// Lane V4-COMBATFX hook: spawns the combat effects of every shot `stats` records (`crate::particles::combat`).
@@ -1441,6 +1668,10 @@ impl PlayDrawer {
             combat: None, // Lane V4-COMBATFX hook
             view_model: None, // Lane V2-VIEWMODEL hook
             view_model_reported: false,
+            slot_views: Vec::new(), // Lane R4-LOADOUT hook
+            view_slot: 0,
+            put_downs_seen: 0,
+            equips_seen: 0,
             screen: None, // Lane V5-SCREENFX hook
         }
     }
@@ -1612,6 +1843,9 @@ impl Drawer for PlayDrawer {
         if let Some(vm) = &mut self.view_model {
             vm.attach(device, queue, renderer.scene_format())?; // Lane V2-VIEWMODEL hook: drawn on the HDR image
         }
+        for vm in self.slot_views.iter_mut().filter_map(|(_, v)| v.as_mut()) {
+            vm.attach(device, queue, renderer.scene_format())?; // Lane R4-LOADOUT hook: every slot uploaded at start
+        }
         if let Some(pawns) = &mut self.pawns {
             // lane V2-PAWNS: textures upload through the queue; lane V5-CHAIN: drawn in the HDR scene pass.
             pawns.attach(device, queue, renderer.scene_format())?;
@@ -1645,6 +1879,7 @@ impl Drawer for PlayDrawer {
         if let Some(arms) = &mut self.arms {
             arms.snapshot(snapshot.view, snapshot.sim_time);
         }
+        self.switch_cues(snapshot); // Lane R4-LOADOUT hook
         if let Some(vm) = &mut self.view_model {
             vm.snapshot(snapshot.view, snapshot.sim_time); // Lane V2-VIEWMODEL hook
             vm.shot(snapshot.shot); // BL2_MMO fork: the recoil's start
