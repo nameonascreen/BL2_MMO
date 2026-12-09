@@ -1076,3 +1076,20 @@ fn adopt_rejected_component_binding_does_not_leave_orphan_controller() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// Lane R6-DAMAGE: a placed hit on a toy pawn whose `TakeDamage` declares the place parameters as floats (no vector,
+/// no hit info struct) leaves them at their zero value and does what the plain hit does.
+#[test]
+fn a_placed_hit_on_parameters_that_are_not_structs_is_the_plain_hit() {
+    let (mut run, _dir) = fresh(ParityMode::Reference);
+    run.apply("spawn:ToyPawns/Pawn_Toy:4");
+    run.apply("player:8");
+    let (pawn, controller) = (run.enemy(0).unwrap().pawn, run.player(0).unwrap().controller);
+    let vm = &mut run.world().vm;
+    let bullet = vm.find_class("WillowGame.WillowDmgSource_Bullet").unwrap();
+    let place = HitPlace::new(Some([1.0, 2.0, 3.0]), [4.0, 5.0, 6.0], Some("Head".into()));
+    let r = hit_placed(vm, pawn, Some(controller), 10.0, None, Some(bullet), ShotParts::default(), &place).unwrap();
+    assert_eq!((r.health_before, r.health_after, r.arriving), (40.5, 0.0, 10.0));
+    assert_eq!(r.order[0], "WillowGame.WillowAIPawn.TakeDamage");
+    assert_eq!(pipeline_counts(vm).unwrap().1, 0);
+}

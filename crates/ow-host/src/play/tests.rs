@@ -436,6 +436,7 @@ fn placed_pawn() -> crate::world::PawnActor {
         archetype: None,
         location: [100.0, 0.0, 50.0],
         rotation: Rotator::new(0, 16384, 0),
+        vitals: Default::default(),
     }
 }
 

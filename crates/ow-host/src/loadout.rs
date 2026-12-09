@@ -799,6 +799,7 @@ pub fn build(cooked: &Path, entries: &[LoadoutEntry]) -> Result<Built, String> {
                 None => Ammo::new(a),
             }
         });
+        crate::world::damage::register_weapon(&spec.definition, &spec); // Lane R6-DAMAGE hook: the world builds it again
         weapons.push(SlotWeapon::new(slot, spec.definition.clone(), put_down, equip, Gun::new(Ok(stats)), ammo));
         specs.push((slot, spec));
     }

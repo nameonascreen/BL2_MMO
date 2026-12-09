@@ -78,6 +78,8 @@ pub struct PawnActor {
     pub location: [f32; 3],
     /// `Rotation`.
     pub rotation: Rotator,
+    /// Lane R6-DAMAGE hook: its collision cylinder, hit shape, health, shield and state (`world::damage`).
+    pub vitals: damage::PawnVitals,
 }
 
 /// What a tick left: the world clock as the `WorldInfo` holds it, the pawns, and why the world stopped if it did.
@@ -118,6 +120,10 @@ pub struct WorldFrame {
     /// Lane V5-SCREENFX hook: the local player's health, shield, down state and status effects after the tick
     /// (`crate::post::screen::read_vitals`).
     pub vitals: Option<crate::post::screen::Vitals>,
+    /// Lane R6-DAMAGE hook: what play's hits did on the world this tick (`world::damage`), in the order sent.
+    pub hit_outcomes: Vec<damage::HitOutcome>,
+    /// Lane R6-DAMAGE hook: the damage side's report lines this tick (the test enemy's spawn).
+    pub damage_notes: Vec<String>,
 }
 
 /// BL2_MMO fork: a player pawn's pose in the game's units (uu, Z-up; rotator units).
@@ -263,19 +269,24 @@ pub trait WorldTick {
     /// BL2_MMO fork: pipelined ticks ([`WorldLink::tick`]): each tick is sent and the previous one's frame returned,
     /// so the world's tick runs while the host draws. The default ignores it (a test world ticks in place).
     fn set_pipelined(&mut self, _on: bool) {}
+    /// Lane R6-DAMAGE hook: play's hits on world pawns, applied on the world VM before the next tick
+    /// (`world::damage`). The default drops them (a test world has no VM).
+    fn queue_hits(&mut self, _hits: Vec<damage::PawnHit>) {}
 }
 
 /// What builds the world on its thread: the world with its map loaded, and the load's summary.
 pub type Builder = Box<dyn FnOnce() -> Result<(World, LoadSummary), String> + Send>;
 
 enum Request {
-    Tick(f32, Option<PlayerPose>),
+    Tick(f32, Option<PlayerPose>, Vec<damage::PawnHit>), // Lane R6-DAMAGE: the hits
 }
 
 /// The world on its own thread (module notes).
 pub struct WorldLink {
     /// The host player's pose for the next tick (the fork's bridge).
     pose: Option<PlayerPose>,
+    /// Lane R6-DAMAGE hook: hits queued for the next tick.
+    hits: Vec<damage::PawnHit>,
     requests: Option<Sender<Request>>,
     replies: Receiver<WorldFrame>,
     thread: Option<JoinHandle<()>>,
@@ -325,6 +336,7 @@ impl WorldLink {
         Ok((
             WorldLink {
                 pose: None,
+                hits: Vec::new(), // Lane R6-DAMAGE
                 requests: Some(request_tx),
                 replies: reply_rx,
                 thread: Some(thread),
@@ -346,6 +358,10 @@ impl WorldTick for WorldLink {
         self.pipelined = on;
     }
 
+    fn queue_hits(&mut self, hits: Vec<damage::PawnHit>) {
+        self.hits.extend(hits); // Lane R6-DAMAGE
+    }
+
     fn tick(&mut self, dt: f32) -> WorldFrame {
         if self.last.halted.is_some() {
             return self.last.clone();
@@ -363,7 +379,8 @@ impl WorldTick for WorldLink {
             }
         }
         let pose = self.pose.take();
-        let sent = self.requests.as_ref().is_some_and(|tx| tx.send(Request::Tick(dt, pose)).is_ok());
+        let hits = std::mem::take(&mut self.hits); // Lane R6-DAMAGE
+        let sent = self.requests.as_ref().is_some_and(|tx| tx.send(Request::Tick(dt, pose, hits)).is_ok());
         if self.pipelined && sent {
             self.in_flight = true;
             return self.last.clone();
@@ -484,13 +501,30 @@ fn serve(
     }
     let mut mover_reader = crate::draw::movers::MoverReader::default(); // Lane V2-MOVERS hook
     let mut emitter_reader = crate::particles::placed::EmitterReader::default(); // Lane V4-MAPFX hook
-    while let Ok(Request::Tick(dt, pose)) = requests.recv() {
+    let mut damage_world = damage::DamageWorld::default(); // Lane R6-DAMAGE hook
+    let mut test_enemy = damage::TestEnemy::from_env(); // Lane R6-DAMAGE hook: `OW_SPAWN_ENEMY`
+    while let Ok(Request::Tick(dt, pose, hits)) = requests.recv() {
         frame.timings.clear();
         frame.profile_lines.clear();
         if let Some(pose) = pose {
             apply_player_pose(&mut world.vm, pose);
         }
+        // Lane R6-DAMAGE hook: the test enemy, once the player's pawn exists (a halted world spawns none).
+        frame.damage_notes = if frame.halted.is_none() { test_enemy.step(&mut world.vm) } else { Vec::new() };
+        if let Some(p) = test_enemy.pawn.filter(|p| !damage_world.extra.contains(p)) {
+            damage_world.extra.push(p);
+        }
+        // Lane R6-DAMAGE hook: play's hits run the pawns' own TakeDamage before the tick (a halted world takes none).
+        frame.hit_outcomes = if frame.halted.is_none() && !hits.is_empty() {
+            let t = Instant::now();
+            let out = damage_world.apply(&mut world.vm, hits);
+            frame.timings.push(("world: play's hits (TakeDamage)", t.elapsed()));
+            out
+        } else {
+            Vec::new()
+        };
         step(&mut world, &mut frame, dt);
+        damage_world.append_extra_pawns(&world.vm, &mut frame.pawns); // Lane R6-DAMAGE hook: the test enemy
         let t = Instant::now();
         frame.movers = mover_reader.read(&world.vm); // Lane V2-MOVERS hook
         frame.movers_changed = mover_reader.changed(&frame.movers);
@@ -946,7 +980,8 @@ fn pawns(vm: &mut Vm) -> Result<(Vec<PawnActor>, Vec<String>), VmError> {
                     .and_then(|a| pkg.path_of(a).ok());
                 (path, archetype)
             }
-            _ => (String::new(), None),
+            // Lane R6-DAMAGE hook: a spawned actor by its object path, so play can name it in a hit.
+            _ => (damage::actor_path(vm, o).unwrap_or_default(), None),
         };
         let (location, rotation) = match transform(&vm.space, o) {
             Ok(t) => t,
@@ -961,6 +996,7 @@ fn pawns(vm: &mut Vm) -> Result<(Vec<PawnActor>, Vec<String>), VmError> {
             archetype,
             location,
             rotation,
+            vitals: damage::pawn_vitals(vm, o), // Lane R6-DAMAGE hook
         });
     }
     Ok((out, unplaced))
@@ -1566,6 +1602,7 @@ pub fn build_installed(cooked: PathBuf, map: String, mode: ParityMode) -> Result
 pub mod bringup;
 pub mod character;
 pub mod controller;
+pub mod damage; // Lane R6-DAMAGE: play's hits on the world's pawns
 pub mod fov;
 pub mod host_noops;
 pub mod kismet;

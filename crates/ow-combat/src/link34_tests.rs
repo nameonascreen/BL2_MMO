@@ -54,6 +54,11 @@ fn engine() -> Vec<u8> {
     let victim = Param { type_ref: object, ..Param::new("Object", "Victim") };
     let instigator = Param { type_ref: object, ..Param::new("Interface", "InstigatingTargetable") };
     native(&mut t, game, "IsFriendlyFire", &[victim, instigator], Some(("Bool", 0)), NATIVE);
+    // Lane R6-DAMAGE: the two gate flags and the pawn's IsFriendly, which the coop reading reads.
+    for f in ["bIgnoreFriendlyFire", "bIgnoreNPCFriendlyFire"] {
+        t.prop("Bool", game, f, 0, 0);
+    }
+    native(&mut t, pawn, "IsFriendly", &[Param { type_ref: object, ..Param::new("Object", "Other") }], Some(("Bool", 0)), NATIVE);
     let damage = t.class("DamageTypeDefinition", object);
     native(&mut t, damage, "IsHealingDamageType", &[], Some(("Bool", 0)), NATIVE);
     // The init data (a toy struct of the attribute evaluator's fields).
@@ -279,6 +284,44 @@ fn not_read(r: Result<Value, VmError>) -> String {
         }
         other => panic!("{other:?}"),
     }
+}
+
+/// Lane R6-DAMAGE: the coop rule under the host's reading, with an invented `IsFriendly`.
+#[test]
+fn the_coop_reading_answers_where_its_unread_parts_agree() {
+    let mut x = fx();
+    let coop = x.make("WillowGame.WillowCoopGameInfo");
+    let victim = x.make("Engine.Pawn");
+    let shooter = x.make("Engine.Pawn");
+    let controller = x.make("Engine.Controller");
+    x.set(shooter, "Controller", Value::Object(Some(controller)));
+    x.set(controller, "Pawn", Value::Object(Some(shooter)));
+    enable_coop_friendly_fire_reading(x.vm()).unwrap();
+    assert!(x.vm().log.iter().any(|l| l == COOP_FRIENDLY_FIRE_READING));
+    let friendly = std::rc::Rc::new(std::cell::Cell::new(false));
+    let f = friendly.clone();
+    // The hit pack binds the generic opinion rule here; the toy pawn has no opinion data, so an invented answer
+    // replaces it for this test.
+    let id = x.vm().find_function("Engine.Pawn.IsFriendly").unwrap();
+    x.vm().replace_native_for(id, Rc::new(move |_| Ok(Value::Bool(f.get())))).unwrap();
+    let path = "WillowGame.WillowCoopGameInfo.IsFriendlyFire";
+    let by = |t: Option<ObjRef>| vec![Value::Object(Some(victim)), Value::Interface(t)];
+    for flag in ["bIgnoreFriendlyFire", "bIgnoreNPCFriendlyFire"] {
+        x.set(coop, flag, Value::Bool(true));
+    }
+    // No instigator: no controller, nothing friendly: false whatever IsHumanControlled says.
+    assert_eq!(x.call(path, Some(coop), by(None)).unwrap(), Value::Bool(false));
+    // Another's hit, not friendly: false; friendly: true (both gate flags set, so H does not matter).
+    assert_eq!(x.call(path, Some(coop), by(Some(shooter))).unwrap(), Value::Bool(false));
+    friendly.set(true);
+    assert_eq!(x.call(path, Some(coop), by(Some(shooter))).unwrap(), Value::Bool(true));
+    // The flags differ: the answer depends on IsHumanControlled, which is not read.
+    x.set(coop, "bIgnoreFriendlyFire", Value::Bool(false));
+    let e = not_read(x.call(path, Some(coop), by(Some(shooter))));
+    assert!(e.contains("IsHumanControlled"), "{e}");
+    // Both flags clear: false.
+    x.set(coop, "bIgnoreNPCFriendlyFire", Value::Bool(false));
+    assert_eq!(x.call(path, Some(coop), by(Some(shooter))).unwrap(), Value::Bool(false));
 }
 
 // Test 3.
