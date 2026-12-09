@@ -26,7 +26,7 @@
 //!
 //! **The view.** The eye is the pawn's centre plus `BaseEyeHeight` 70 (read live, `MovementParams::maya`, the same as
 //! `--walk`'s [`Mover::eye`]); the game's eye-height easing and bob (`NATIVE_PLAYER_MOVEMENT.md` section 15) are not
-//! applied. The field of view is the record's default (section 19): 70 degrees horizontal at 16:9, which the game
+//! applied (lane R3-MOVE: the eye height eases after a crouch or a stand-up, `Mover::eye`). The field of view is the record's default (section 19): 70 degrees horizontal at 16:9, which the game
 //! stores as the vertical angle `2 atan(tan(35 deg) x 0.5625)`, 42.996 degrees ([`vertical_fov_deg`]); kept
 //! vertical at other aspects. UNVERIFIED in the running game, as is everything about the pawn's movement.
 //!
@@ -308,7 +308,7 @@ impl InputCollector {
                         }
                         true
                     }
-                    "Duck" | "Crouch" => (self.held.crouch = down, true).1,
+                    a if crate::settings::bindings::is_crouch_action(a) || a == "Duck" => (self.held.crouch = down, true).1,
                     _ => false,
                 };
             }
@@ -342,9 +342,8 @@ impl InputCollector {
                 }
             }
             KeyCode::KeyQ => self.held.down = down,
+            // R3-MOVE: Shift is the fly camera's fast key and, walking, the sprint key; C and left Ctrl crouch.
             KeyCode::ShiftLeft | KeyCode::ShiftRight => self.held.fast = down,
-            // BL2_MMO fork: crouch (held) and reload, for the first-person arms (`crate::sim::ArmsCues`); crouch
-            // does not change the movement yet.
             KeyCode::KeyC | KeyCode::ControlLeft => self.held.crouch = down,
             KeyCode::KeyR if press => self.held.reloads += 1,
             KeyCode::Space if press => self.jump = true,
@@ -480,6 +479,8 @@ pub struct PlayStats {
     pub ammo_log: Vec<String>,
     pub ammo_log_dropped: u64,
     pub ammo: Option<String>,
+    /// R3-MOVE: each change of the mover's stance: (step, crouched, sprinting, eye height above the centre).
+    pub stances: Vec<(u64, bool, bool, f64)>,
 }
 
 /// Lane R3-AMMO: the most ammunition event lines a run keeps.
@@ -751,7 +752,10 @@ impl PlayWorld {
                 std::mem::take(&mut self.jump),
                 yaw,
                 pitch,
-            ),
+            )
+            // R3-MOVE: walking, the fast key (Shift, or the key bound to Sprint) is the sprint key; firing is the
+            // trigger with a weapon in hand.
+            .with_keys(self.held.fast, self.held.crouch, (self.fire || self.fire_latched) && self.gun.stats().is_ok()),
         ))
     }
 
@@ -823,7 +827,11 @@ impl Simulation for PlayWorld {
                 over_budget = true;
                 break;
             }
-            let Some((segment, input)) = self.next_input() else { break };
+            let Some((segment, mut input)) = self.next_input() else { break };
+            // R3-MOVE: a script's trigger counts as firing only with a weapon in hand; the crouch toggle option
+            // (profile 134, applied on the options' close as `SetSettingsFromProfile` does) is followed live.
+            input.firing &= self.gun.stats().is_ok();
+            self.mover.params.crouch_toggle = crouch_toggle_now();
             // Segments the cursor passed without a tick end where the previous one did.
             if let Some(segment) = segment {
                 self.report_segments_before(segment);
@@ -842,6 +850,12 @@ impl Simulation for PlayWorld {
             if stats.steps.is_multiple_of(TRACE_EVERY) {
                 let step = stats.steps;
                 stats.trace.push((step, self.mover.location));
+            }
+            // R3-MOVE: the stance changes, for the report.
+            let stance = (self.mover.crouched, self.mover.sprinting);
+            if stats.stances.last().map_or(stance != (false, false), |l| (l.1, l.2) != stance) {
+                let step = stats.steps;
+                stats.stances.push((step, stance.0, stance.1, self.mover.eye_height));
             }
             let step = stats.steps;
             drop(stats);
@@ -986,13 +1000,20 @@ impl Simulation for PlayWorld {
                 // Lane R3-AMMO hook: reloads that started; R presses when the ammunition was not read.
                 reloads: self.ammo.as_ref().map_or(self.held.reloads, |a| a.counts.reloads_started()),
                 reload_seconds: self.ammo.as_ref().map(|a| Duration::from_secs_f64(a.spec().reload_time)),
-                crouched: self.held.crouch,
-                sprinting: self.held.fast && self.held.forward && !self.held.crouch,
+                // R3-MOVE: the mover's state, not the raw keys.
+                crouched: self.fly.is_none() && self.mover.crouched,
+                sprinting: self.fly.is_none() && self.mover.sprinting,
                 airborne: self.fly.is_none() && matches!(self.mover.physics, ow_assets::movement::mover::Physics::Falling),
             },
             door_audio_cues: std::mem::take(&mut self.door_cues), // Lane R2-UPSTREAM
         })
     }
+}
+
+/// R3-MOVE: the crouch toggle option (profile 134) as of the options' last close; off (hold) when the settings file
+/// was not loaded, as in scripted runs.
+fn crouch_toggle_now() -> bool {
+    crate::settings::with_live(|l| l.loaded && l.closed.profile_int(134) == Some(1))
 }
 
 /// Runs `script` from `mover` in `world` through [`PlayWorld`] with no window, the frame times cycling through
@@ -1098,6 +1119,14 @@ pub fn stats_text(s: &PlayStats) -> String {
     }
     for (i, name, steps, digest) in &s.segments {
         let _ = writeln!(out, "play segment {i} {name}: steps {steps}, digest {:016x}", digest.0);
+    }
+    for (step, crouched, sprinting, eye) in &s.stances {
+        let _ = writeln!(
+            out,
+            "play stance t={}: crouched {crouched}, sprinting {sprinting}, eye height {}",
+            ow_core::fmt::fmt_f(*step as f64 * step_seconds(), 2),
+            ow_core::fmt::fmt_f(*eye, 2)
+        ); // R3-MOVE
     }
     let _ = writeln!(
         out,

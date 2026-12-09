@@ -120,6 +120,12 @@ pub fn load_at(cooked: &Path, map: &str, file: Option<&Path>) -> Result<Loaded, 
 /// Maya at the scene's first player start, facing its yaw, lifted out of solid when she starts in it (a host
 /// stand-in, [`Mover::lift_out_of_solid`]); the spawn lines go to `out`.
 pub fn spawn(scene: &Scene, world: &CollisionWorld, out: &mut String) -> Result<Mover, String> {
+    spawn_with(scene, world, MovementParams::maya(), out)
+}
+
+/// Lane R3-MOVE: [`spawn`] with movement numbers `params` (the play mode's, read from the packages by
+/// [`super::pawn_data::read_player`]; `--walk` keeps [`MovementParams::maya`]).
+pub fn spawn_with(scene: &Scene, world: &CollisionWorld, params: MovementParams, out: &mut String) -> Result<Mover, String> {
     let arrival;
     let start = match scene.player_starts.values().next() {
         Some(s) => s,
@@ -145,7 +151,7 @@ pub fn spawn(scene: &Scene, world: &CollisionWorld, out: &mut String) -> Result<
         view.yaw,
         scene.player_starts.len()
     );
-    let mut mover = Mover::spawn(MovementParams::maya(), location, view);
+    let mut mover = Mover::spawn(params, location, view);
     match mover.lift_out_of_solid(world) {
         Some(lift) => {
             let _ = writeln!(out, "spawn: lifted {} uu out of solid (host stand-in)", fmt_f(lift, 0));

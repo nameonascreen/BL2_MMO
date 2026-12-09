@@ -29,6 +29,7 @@ pub mod collide;
 pub mod geom;
 pub mod level;
 pub mod mover;
+pub mod pawn_data; // Lane R3-MOVE: the movement numbers read from the packages
 pub mod sanctuary;
 pub mod walk;
 
@@ -37,3 +38,5 @@ pub use mover::{MoveInput, MovementParams, Mover, Physics};
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod stance_tests; // Lane R3-MOVE

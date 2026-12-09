@@ -55,7 +55,8 @@ fn hold(world: &CollisionWorld, m: &mut Mover, input: MoveInput, seconds: f64) {
     }
 }
 
-const FORWARD: MoveInput = MoveInput { forward: 1.0, strafe: 0.0, jump: false, yaw: 0, pitch: 0 };
+const FORWARD: MoveInput =
+    MoveInput { forward: 1.0, strafe: 0.0, jump: false, yaw: 0, pitch: 0, sprint: false, crouch: false, firing: false };
 
 fn close(a: f64, b: f64, tolerance: f64) -> bool {
     (a - b).abs() <= tolerance
