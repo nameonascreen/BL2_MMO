@@ -2028,7 +2028,16 @@ pub fn tick(vm: &mut Vm, dt: f64) -> Result<(), VmError> {
     // Lane V7-HUD: every playing movie is drawn, in start order (the HUD under the menus and the scope), not only the
     // top one; each is rasterised only when Ruffle says it needs it (a frame ran, the viewport changed) or the set of
     // movies changed, and the layers are laid into the window's texture only then (`crate::hud::Layers`).
-    let all: Vec<(usize, Arc<Mutex<Player>>)> = svc.borrow().slots.iter().map(|s| (s.id, s.player.clone())).collect();
+    // Lane R4-MENUFIX: a movie whose player object has `GearboxGFxMovie.bRenderingDisabled` set is not drawn (the
+    // scope movie sets it when it closes, `WeaponScopeGFxMovie.CloseScope` / `WillowHUD.CloseHUDMovie`; the flag's
+    // native reader is not read, UNVERIFIED that the engine skips the whole movie).
+    let all: Vec<(usize, Arc<Mutex<Player>>)> = svc
+        .borrow()
+        .slots
+        .iter()
+        .filter(|s| !matches!(read(vm, s.owner, "bRenderingDisabled"), Some(Value::Bool(true))))
+        .map(|s| (s.id, s.player.clone()))
+        .collect();
     // BL2_MMO fork: the window's keys, cursor and clicks go to the movies only while one that captures input plays
     // (see `passive` below). Since V7-HUD the HUD movie always plays, and it does not
     // capture input: counting it took every click (so the cursor was never grabbed and the player could not look,

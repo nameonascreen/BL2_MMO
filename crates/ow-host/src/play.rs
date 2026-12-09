@@ -1493,7 +1493,8 @@ impl PlayDrawer {
             _ => renderer.capture(device, queue, size, &vp, eye)?,
         };
         // The capture draws the scene (with the pawns and the arms) only: the overlay is painted onto it.
-        let mut rects = crate::overlay::rects(size.0, size.1, self.shot.as_ref(), &vp);
+        // Lane R4-MENUFIX: no first-person placeholder (crosshair, weapon block) while the menu camera is the view.
+        let mut rects = if crate::menu::scene::current_view().is_some() { Vec::new() } else { crate::overlay::rects(size.0, size.1, self.shot.as_ref(), &vp) };
         rects.extend(crate::overlay::use_prompt(size.0, size.1, crate::world::touch::usable_nearby()));
         crate::overlay::paint(&mut rgba, size.0, size.1, &rects);
         crate::hud::composite_window_movie(&mut rgba, size.0, size.1); // Lane V7-HUD: the HUD movie, as the window shows it
@@ -1761,7 +1762,8 @@ impl Drawer for PlayDrawer {
         let vm = self.view_model.as_mut().zip(view_frame); // Lane V2-VIEWMODEL hook
         draw_world(device, queue, encoder, target, size, &vp, view.eye, &lighting, renderer, &mut self.arms, &mut self.pawns, vm)?;
         if let Some(overlay) = &self.overlay {
-            let mut rects = crate::overlay::rects(size.0, size.1, self.shot.as_ref(), &vp);
+            // Lane R4-MENUFIX: no first-person placeholder (crosshair, weapon block) while the menu camera is the view.
+            let mut rects = if crate::menu::scene::current_view().is_some() { Vec::new() } else { crate::overlay::rects(size.0, size.1, self.shot.as_ref(), &vp) };
             rects.extend(crate::overlay::use_prompt(size.0, size.1, crate::world::touch::usable_nearby()));
             overlay.encode(queue, encoder, target, size, &rects);
         }
