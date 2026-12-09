@@ -172,7 +172,7 @@ impl InputCollector {
 
     /// BL2_MMO fork: while a UI movie is shown the cursor is the menu's, so it is not grabbed.
     pub fn wants_grab(&self) -> bool {
-        self.want_grab && !crate::world::movies::visible()
+        self.want_grab && !crate::world::movies::captures_input()
     }
 
     /// The window's inner size, for the cursor's place over the UI movies (BL2_MMO fork).
@@ -217,7 +217,7 @@ impl InputCollector {
                     self.turn = [0.0; 2];
                 }
             }
-        } else if self.interactive && !self.look && !crate::world::movies::visible() {
+        } else if self.interactive && !self.look && !crate::world::movies::captures_input() {
             self.drag_look = true;
         }
     }
@@ -235,12 +235,12 @@ impl InputCollector {
             // BL2_MMO fork: while a UI movie is shown, the cursor and the left button are the menu's.
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = (position.x, position.y);
-                if crate::world::movies::visible() {
+                if crate::world::movies::captures_input() {
                     let (fx, fy) = self.cursor_fraction();
                     crate::world::movies::push_window_mouse(0, fx, fy);
                 }
             }
-            WindowEvent::MouseInput { state, button: MouseButton::Left, .. } if crate::world::movies::visible() => {
+            WindowEvent::MouseInput { state, button: MouseButton::Left, .. } if crate::world::movies::captures_input() => {
                 let (fx, fy) = self.cursor_fraction();
                 crate::world::movies::push_window_mouse(if *state == ElementState::Pressed { 1 } else { 2 }, fx, fy);
                 self.held.fire = false;
@@ -267,7 +267,7 @@ impl InputCollector {
         }
         let press = down && !repeat;
         // BL2_MMO fork: while a UI movie plays, keys also go to it by the engine's key names (`world::movies`).
-        if !repeat && crate::world::movies::visible()
+        if !repeat && crate::world::movies::captures_input()
             && let Some(name) = engine_key_name(code)
         {
             crate::world::movies::push_window_key(name, if down { 0 } else { 1 });
@@ -281,24 +281,50 @@ impl InputCollector {
             let actions = crate::settings::bindings::key_name(code)
                 .map(crate::settings::bindings::actions_for_key)
                 .unwrap_or_default();
+            let mut handled = false;
             for action in &actions {
-                match action.as_str() {
-                    "MoveForward" => self.held.forward = down,
-                    "MoveBackward" => self.held.back = down,
-                    "StrafeLeft" => self.held.left = down,
-                    "StrafeRight" => self.held.right = down,
-                    "Sprint" => self.held.fast = down,
-                    "Jump" if press => self.jump = true,
-                    "Use" if press => crate::world::touch::request_use(),
+                handled |= match action.as_str() {
+                    "MoveForward" => (self.held.forward = down, true).1,
+                    "MoveBackward" => (self.held.back = down, true).1,
+                    "StrafeLeft" => (self.held.left = down, true).1,
+                    "StrafeRight" => (self.held.right = down, true).1,
+                    "Sprint" => (self.held.fast = down, true).1,
+                    "Jump" => {
+                        if press {
+                            self.jump = true;
+                        }
+                        true
+                    }
+                    "Use" => {
+                        if press {
+                            crate::world::touch::request_use();
+                        }
+                        true
+                    }
+                    // BL2_MMO fork: reload and crouch by their bound keys too.
+                    "Reload" => {
+                        if press {
+                            self.held.reloads += 1;
+                        }
+                        true
+                    }
+                    "Duck" | "Crouch" => (self.held.crouch = down, true).1,
+                    _ => false,
+                };
+            }
+            // BL2_MMO fork: a key whose bound actions the host does not act on keeps the host's own default below
+            // (so the walk keys still walk when the bindings' names are not the ones listed here), unless the
+            // options moved its default action to another key.
+            let moved_away = crate::settings::bindings::key_name(code)
+                .is_some_and(|k| !crate::settings::bindings::actions_for_default_key_moved(k).is_empty());
+            if handled || moved_away {
+                match code {
+                    KeyCode::KeyE => self.held.up = down,
+                    KeyCode::KeyQ => self.held.down = down,
                     _ => {}
                 }
+                return;
             }
-            match code {
-                KeyCode::KeyE => self.held.up = down,
-                KeyCode::KeyQ => self.held.down = down,
-                _ => {}
-            }
-            return;
         }
         match code {
             KeyCode::Escape if press => self.want_grab = false,
@@ -331,7 +357,7 @@ impl InputCollector {
                     KeyCode::ArrowUp => 2,
                     _ => 3,
                 };
-                self.arrows[i] = down && !crate::world::movies::visible();
+                self.arrows[i] = down && !crate::world::movies::captures_input();
             }
             _ => {}
         }

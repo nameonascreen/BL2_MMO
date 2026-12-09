@@ -111,6 +111,15 @@ pub fn visible() -> bool {
     VISIBLE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// BL2_MMO fork: whether a playing movie takes the window's keys, cursor and clicks (a menu; not the HUD or the
+/// scope, see the store in the tick).
+static CAPTURES_INPUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// BL2_MMO fork: see [`CAPTURES_INPUT`].
+pub fn captures_input() -> bool {
+    CAPTURES_INPUT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Mouse events from the window for the topmost movie: kind (0 move, 1 left down, 2 left up) and the cursor as a
 /// fraction of the window (the overlay stretches the stage over the whole window).
 static WINDOW_MOUSE: Mutex<Vec<(u8, f64, f64)>> = Mutex::new(Vec::new());
@@ -1991,7 +2000,31 @@ pub fn tick(vm: &mut Vm, dt: f64) -> Result<(), VmError> {
     // top one; each is rasterised only when Ruffle says it needs it (a frame ran, the viewport changed) or the set of
     // movies changed, and the layers are laid into the window's texture only then (`crate::hud::Layers`).
     let all: Vec<(usize, Arc<Mutex<Player>>)> = svc.borrow().slots.iter().map(|s| (s.id, s.player.clone())).collect();
+    // BL2_MMO fork: the window's keys, cursor and clicks go to the movies only while one that captures input plays
+    // (see `passive` below). Since V7-HUD the HUD movie always plays, and it does not
+    // capture input: counting it took every click (so the cursor was never grabbed and the player could not look,
+    // fire or, with the cursor free, steer).
+    // A movie of the HUD or the weapon scope (by class: `WillowHUDGFxMovie`, `WeaponScopeGFxMovie`) never takes
+    // the window's input unless its own `bCaptureInput` is set; any other playing movie does, as before.
+    let owners: Vec<ObjRef> = svc.borrow().slots.iter().filter(|s| !s.paused).map(|s| s.owner).collect();
+    let passive = |o: ObjRef| -> bool {
+        let mut class = vm.space.heap.get(o).ok().map(|h| h.class);
+        for _ in 0..16 {
+            let Some(c) = class else { break };
+            let Some(layout) = vm.space.classes.get_layout(c) else { break };
+            let path = layout.path().as_str().to_string();
+            if path.ends_with(".WillowHUDGFxMovie") || path.ends_with(".WeaponScopeGFxMovie") {
+                return true;
+            }
+            class = layout.super_class();
+        }
+        false
+    };
+    let capturing = owners
+        .iter()
+        .any(|o| matches!(read(vm, *o, "bCaptureInput"), Some(Value::Bool(true))) || !passive(*o));
     VISIBLE.store(!all.is_empty(), std::sync::atomic::Ordering::Relaxed);
+    CAPTURES_INPUT.store(capturing, std::sync::atomic::Ordering::Relaxed);
     let key = all.iter().fold(all.len(), |k, (id, _)| k.wrapping_mul(31).wrapping_add(id + 1));
     let changed_set = LAST_SET.swap(key, std::sync::atomic::Ordering::Relaxed) != key;
     let mut textures = Vec::new();

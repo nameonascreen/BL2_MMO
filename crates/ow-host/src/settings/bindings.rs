@@ -187,6 +187,19 @@ pub fn actions_for_key(key: &str) -> Vec<String> {
     with(|b| b.as_ref().map(|b| b.actions_for_key(key).into_iter().map(str::to_string).collect()).unwrap_or_default())
 }
 
+/// BL2_MMO fork: the actions whose default key is `key` (engine name) and that the rebinding moved elsewhere.
+pub fn actions_for_default_key_moved(key: &str) -> Vec<String> {
+    with(|b| {
+        b.as_ref().map_or_else(Vec::new, |b| {
+            b.defaults
+                .iter()
+                .filter(|d| d.key.eq_ignore_ascii_case(key) && !b.current_key(&d.key).eq_ignore_ascii_case(key))
+                .map(|d| d.action.clone())
+                .collect()
+        })
+    })
+}
+
 /// A copy of the bindings (report lines and tests).
 pub fn bindings() -> Option<Bindings> {
     with(|b| b.clone())

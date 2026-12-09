@@ -599,6 +599,12 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
             };
             settings::bindings::set_defaults(defaults, &text);
             count(vm, format!("key bindings: {n} action defaults read, rebinding of {} pairs applied", settings::bindings::parse_rebinding(&text).len()));
+            // BL2_MMO fork (diagnosis): what the play keys are bound to.
+            let sample: Vec<String> = ["W", "A", "S", "D", "SpaceBar", "LeftShift", "R", "C", "LeftControl", "E"]
+                .iter()
+                .map(|k| format!("{k}={:?}", settings::bindings::actions_for_key(k)))
+                .collect();
+            count(vm, format!("key bindings, play keys: {}", sample.join(" ")));
         }
         Err(e) => count(vm, format!("key bindings not read: {e}")),
     }
