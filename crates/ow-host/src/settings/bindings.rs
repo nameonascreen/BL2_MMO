@@ -147,6 +147,15 @@ pub fn key_name(code: winit::keyboard::KeyCode) -> Option<&'static str> {
     })
 }
 
+/// Lane R3-MOVE: the action names the game's devices give the crouch key (read from the input actions'
+/// `ActionName`s, decision R3-MOVE); play crouches on a key bound to any of them.
+pub const CROUCH_ACTIONS: [&str; 1] = ["Crouch"];
+
+/// Lane R3-MOVE: whether `action` is a crouch action ([`CROUCH_ACTIONS`]).
+pub fn is_crouch_action(action: &str) -> bool {
+    CROUCH_ACTIONS.iter().any(|a| a.eq_ignore_ascii_case(action))
+}
+
 static BINDINGS: Mutex<Option<Bindings>> = Mutex::new(None);
 
 fn with<R>(f: impl FnOnce(&mut Option<Bindings>) -> R) -> R {

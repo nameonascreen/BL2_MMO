@@ -538,7 +538,7 @@ fn play(
     // Lane V4-PSYSSIM hook: the placed particle systems, read (their store dropped) before the scene's store opens;
     // drawn only with a window.
     let mut particles = window.as_ref().map(|_| ow_host::particles::PlacedParticles::read(&install.cooked, &map));
-    let loaded = match sanctuary::load_at(&install.cooked, &map, map_file.as_deref()) {
+    let mut loaded = match sanctuary::load_at(&install.cooked, &map, map_file.as_deref()) {
         Ok(loaded) => loaded,
         Err(e) => {
             eprintln!("ow-host: loading {map}: {e}");
@@ -546,8 +546,18 @@ fn play(
         }
     };
     print!("{}", loaded.text);
+    // Lane R3-MOVE: the player's movement numbers (sprint, crouch, jump and the rest) read from the packages.
+    let movement = ow_host::movement::pawn_data::read_player(
+        &mut loaded.defs,
+        &mut loaded.space,
+        ow_host::movement::pawn_data::MAYA_CLASS,
+        ow_host::movement::MovementParams::maya(),
+    );
+    for line in &movement.lines {
+        println!("{line}");
+    }
     let mut spawn_text = String::new();
-    let mover = match sanctuary::spawn(&loaded.scene, &loaded.collision.world, &mut spawn_text) {
+    let mover = match sanctuary::spawn_with(&loaded.scene, &loaded.collision.world, movement.params, &mut spawn_text) {
         Ok(mover) => mover,
         Err(e) => {
             eprintln!("ow-host: {e}");

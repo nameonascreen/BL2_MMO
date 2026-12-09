@@ -21,6 +21,8 @@
 //! **Script text** ([`parse_script`], [`script_text`]): one segment per line, `seconds forward strafe actions yaw
 //! name...` (actions `0`, `1` or `j` for a jump on the first tick, `f` for the trigger held, `jf` for both; yaw in
 //! rotator units per tick; the name the rest of the line); empty lines and lines starting with `#` are skipped.
+//! Lane R3-MOVE: the actions may also hold `s` (the sprint key held through the segment) and `c` (the crouch key
+//! held through the segment), in any order with `j` and `f` (`js`, `sf`, `c`, ...).
 
 use std::borrow::Cow;
 
@@ -45,16 +47,41 @@ pub struct Segment {
     /// The trigger is held through the segment (the play mode's weapon, lane H4-WEAPON; `--walk` has no weapon and
     /// ignores it, and firing moves nothing, so the path is the same).
     pub fire: bool,
+    /// Lane R3-MOVE: the sprint key and the crouch key are held through the segment.
+    pub sprint: bool,
+    pub crouch: bool,
 }
 
 impl Segment {
     pub const fn new(name: &'static str, seconds: f64, forward: f64, strafe: f64, jump: bool, yaw_per_tick: i32) -> Segment {
-        Segment { name: Cow::Borrowed(name), seconds, forward, strafe, jump, yaw_per_tick, fire: false }
+        Segment {
+            name: Cow::Borrowed(name),
+            seconds,
+            forward,
+            strafe,
+            jump,
+            yaw_per_tick,
+            fire: false,
+            sprint: false,
+            crouch: false,
+        }
     }
 
     /// The same segment with the trigger held.
     pub const fn firing(mut self) -> Segment {
         self.fire = true;
+        self
+    }
+
+    /// Lane R3-MOVE: the same segment with the sprint key held.
+    pub const fn sprinting(mut self) -> Segment {
+        self.sprint = true;
+        self
+    }
+
+    /// Lane R3-MOVE: the same segment with the crouch key held.
+    pub const fn crouching(mut self) -> Segment {
+        self.crouch = true;
         self
     }
 
@@ -84,7 +111,9 @@ pub fn segment_ticks(s: &Segment, dt: f64) -> u64 {
 
 /// The input of tick `t` (from 0) of segment `s`: its held move, its turn, and a jump on its first tick only.
 pub fn segment_input(s: &Segment, t: u64) -> MoveInput {
-    MoveInput::new(s.forward, s.strafe, s.jump && t == 0, s.yaw_per_tick, 0)
+    // Lane R3-MOVE: the held sprint and crouch keys; the trigger counts as firing (the play mode keeps it only with
+    // a weapon in hand).
+    MoveInput::new(s.forward, s.strafe, s.jump && t == 0, s.yaw_per_tick, 0).with_keys(s.sprint, s.crouch, s.fire)
 }
 
 /// FNV-1a (64 bits) over the bits of every location folded in: two paths with the same digest at the same tick count
@@ -185,14 +214,25 @@ pub fn parse_script(text: &str) -> Result<Vec<Segment>, String> {
         if !(seconds >= 0.0) || !(-1.0..=1.0).contains(&forward) || !(-1.0..=1.0).contains(&strafe) {
             return Err(bad("seconds must be 0 or more, forward and strafe within -1..1"));
         }
-        // The actions: 0 none, 1 or j jump on the first tick, f the trigger held, jf both.
-        let (jump, fire) = match words.next() {
-            Some("0") => (false, false),
-            Some("1" | "j") => (true, false),
-            Some("f") => (false, true),
-            Some("jf" | "fj" | "1f") => (true, true),
-            _ => return Err(bad("the actions must be 0, 1 (or j), f or jf")),
-        };
+        // The actions: 0 none, else letters: 1 or j jump on the first tick, f the trigger held, and (lane R3-MOVE)
+        // s the sprint key held, c the crouch key held.
+        let (mut jump, mut fire, mut sprint, mut crouch) = (false, false, false, false);
+        match words.next() {
+            Some("0") => {}
+            Some(w) if !w.is_empty() => {
+                for ch in w.chars() {
+                    let flag = match ch {
+                        '1' | 'j' => &mut jump,
+                        'f' => &mut fire,
+                        's' => &mut sprint,
+                        'c' => &mut crouch,
+                        _ => return Err(bad("the actions must be 0 or letters of 1 (or j), f, s and c")),
+                    };
+                    *flag = true;
+                }
+            }
+            _ => return Err(bad("the actions must be 0 or letters of 1 (or j), f, s and c")),
+        }
         let yaw = words
             .next()
             .and_then(|w| w.parse::<i32>().ok())
@@ -206,6 +246,8 @@ pub fn parse_script(text: &str) -> Result<Vec<Segment>, String> {
             jump,
             yaw_per_tick: yaw,
             fire,
+            sprint,
+            crouch,
         });
     }
     Ok(out)
@@ -221,17 +263,27 @@ pub fn script_text(script: &[Segment]) -> String {
             ow_core::fmt::fmt_py_repr(s.seconds),
             ow_core::fmt::fmt_py_repr(s.forward),
             ow_core::fmt::fmt_py_repr(s.strafe),
-            match (s.jump, s.fire) {
-                (false, false) => "0",
-                (true, false) => "1",
-                (false, true) => "f",
-                (true, true) => "jf",
-            },
+            actions_text(s),
             s.yaw_per_tick,
             s.name
         ));
     }
     out
+}
+
+/// A segment's actions word: `0`, `1` (jump only), else its letters `j`, `f`, `s`, `c` (lane R3-MOVE).
+fn actions_text(s: &Segment) -> String {
+    let mut out = String::new();
+    for (on, letter) in [(s.jump, 'j'), (s.fire, 'f'), (s.sprint, 's'), (s.crouch, 'c')] {
+        if on {
+            out.push(letter);
+        }
+    }
+    match out.as_str() {
+        "" => "0".to_string(),
+        "j" => "1".to_string(),
+        _ => out,
+    }
 }
 
 /// What stopped a stalled segment: the brush a short move along its input runs into.
