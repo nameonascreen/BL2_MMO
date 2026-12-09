@@ -58,6 +58,9 @@ pub struct PlayInput {
     pub weapon_switch: crate::loadout::SwitchRequests,
     /// Lane R5-PHASELOCK hook: action skill key presses so far, a running count (`crate::action_skill`).
     pub action_skill: u64,
+    /// Lane R5-MELEE-GRENADE hook: melee and throw presses so far, running counts (`crate::melee`, `crate::grenade`).
+    pub melees: u64,
+    pub grenades: u64,
 }
 
 /// Where the view is: an eye position in uu (Z-up) and a rotation, for the renderer to build its matrices from
@@ -100,6 +103,8 @@ pub struct Snapshot {
     pub door_audio_cues: Vec<crate::doors::DoorAudioCue>,
     /// Lane R5-PHASELOCK hook: the pawn Phaselock holds, for its special moves (`crate::action_skill`).
     pub lifted: Option<crate::action_skill::LiftView>,
+    /// Lane R5-MELEE-GRENADE hook: grenade explosions during this frame's steps, for the combat effects.
+    pub explosions: Vec<crate::particles::combat::CombatEvent>,
 }
 
 /// BL2_MMO fork: the play mode's cues for the first-person arms' animation tree.
@@ -127,6 +132,11 @@ pub struct ArmsCues {
     /// hit move (`crate::action_skill`).
     pub action_skill_casts: u64,
     pub action_skill_hit: bool,
+    /// Lane R5-MELEE-GRENADE hook: melees and throws started so far and the last one's length; the drawer plays the
+    /// hold's melee or throw move per new count.
+    pub melees: u64,
+    pub throws: u64,
+    pub action_seconds: Option<Duration>,
 }
 
 /// The last shot, as the overlay draws it: where it hit and how long ago.
@@ -202,6 +212,7 @@ impl Simulation for StubWorld {
             arms: ArmsCues::default(),
             door_audio_cues: Vec::new(), // Lane R2-UPSTREAM
             lifted: None,                // Lane R5-PHASELOCK
+            explosions: Vec::new(), // Lane R5-MELEE-GRENADE
         })
     }
 }

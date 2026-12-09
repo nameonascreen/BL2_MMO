@@ -57,8 +57,8 @@
 //!   read; only a `ReloadCompletePercent` of 1 or more meets it).
 //! - Cancelling (`StopReloading`, [`Ammo::stop_reloading`]): both timers are stopped (the note reads `SetTimer` with
 //!   rate 0 as a cancel, UNVERIFIED), so a reload stopped before `AmmoReloaded` leaves the magazine as it was. The game
-//!   calls it from a melee or grenade action, the start of an action skill and a weapon put-down; play has none of
-//!   those inputs yet, so nothing in play calls it (the rule is in place and tested).
+//!   calls it from a melee or grenade action, the start of an action skill and a weapon put-down (lane R5-MELEE-GRENADE:
+//!   play's melee and throw now call it through [`Ammo::begin_busy`], `crate::melee`).
 //!
 //! **Not modelled, each named in the report:** the player's ammo pool and its cap (above); overheat weapons
 //! (`bUseOverheatBehavior`: [`read_spec`] answers `NotYet`, and the gun then fires without ammunition as before);
@@ -549,6 +549,30 @@ impl Ammo {
             self.counts.reloads_stopped += 1;
             self.event(step, AmmoEvent::ReloadStopped { refilled });
         }
+    }
+
+    /// Lane R5-MELEE-GRENADE hook: a shared weapon action starts (`crate::melee`): the reload stops
+    /// (`StopReloading`) and the weapon leaves the firing state for `WeaponBusy` (`WeaponFiring.EndState`'s dry fire
+    /// included); the refire time already counting goes on, as the gun's does.
+    pub fn begin_busy(&mut self, step: u64) {
+        self.stop_reloading(step);
+        self.leave_firing(WeaponState::Active, step);
+        self.trigger_before = false;
+    }
+
+    /// Lane R5-MELEE-GRENADE hook: `WeaponActionComplete`'s `CheckReload`: with an empty magazine (`NeedToReload`)
+    /// `PerformReload(True)` starts a reload when `BeginReload`'s test passes. Returns whether one started.
+    pub fn check_reload(&mut self, step: u64) -> bool {
+        if self.state == WeaponState::Active && !self.has_active_ammo() && self.may_reload() {
+            self.start_reload(ReloadKind::Automatic, step);
+            return true;
+        }
+        false
+    }
+
+    /// Lane R5-MELEE-GRENADE hook: whether the weapon is in its firing state.
+    pub fn firing(&self) -> bool {
+        self.state == WeaponState::WeaponFiring
     }
 
     /// One event's log text.

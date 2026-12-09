@@ -66,7 +66,8 @@ fn main() -> ExitCode {
             ),
             Err(code) => code,
         },
-        Command::Play { game, map, script, vsync, size, screenshot, weapon, loadout, arms, pawns, world, world_pawns } => {
+        Command::Play { game, map, script, vsync, size, screenshot, weapon, loadout, grenade, arms, pawns, world, world_pawns } => {
+            ow_host::grenade::set_file(grenade); // Lane R5-MELEE-GRENADE hook
             match check(&game) {
                 Ok(()) => play(
                     &game,
@@ -79,8 +80,11 @@ fn main() -> ExitCode {
                 Err(code) => code,
             }
         }
-        Command::PlayHeadless { game, map, script, weapon, loadout, world } => match check(&game) {
-            Ok(()) => play(&game, &map, Some(&script), (&weapon, loadout.as_deref()), world, None), // Lane R4-LOADOUT
+        Command::PlayHeadless { game, map, script, weapon, loadout, grenade, world } => match check(&game) {
+            Ok(()) => {
+                ow_host::grenade::set_file(grenade); // Lane R5-MELEE-GRENADE hook
+                play(&game, &map, Some(&script), (&weapon, loadout.as_deref()), world, None) // Lane R4-LOADOUT
+            }
             Err(code) => code,
         },
         Command::Window { game, frames, vsync, time_limit } => match check(&game) {
@@ -613,6 +617,15 @@ fn play(
         Some(b) => (b.loadout, b.specs),
         None => (None, Vec::new()),
     };
+    // Lane R5-MELEE-GRENADE hook: melee for the held weapon's hold, and the grenade (`--grenade`, else the stock mod).
+    let mut actions_read = {
+        let started = Instant::now();
+        let grenade_file = ow_host::grenade::file();
+        let read = ow_host::melee::read_actions(&install.cooked, combat_sources.weapon.as_deref(), grenade_file.as_deref());
+        read.lines.iter().for_each(|l| println!("{l}"));
+        println!("actions read in {} ms", millis(started.elapsed()));
+        Some(read)
+    };
     let gun = ow_host::weapon::Gun::new(Err(ow_host::weapon::equipped_weapon()));
     // Each brush's placement, by `Brush::source` (the placement's ordinal), for the shot log.
     let labels: Vec<String> = loaded
@@ -656,6 +669,9 @@ fn play(
     let Some(window) = window else {
         let Some(script) = script else { return ExitCode::from(2) };
         let started = Instant::now();
+        if let Some(a) = actions_read.take() {
+            ow_host::melee::set_pending(a); // Lane R5-MELEE-GRENADE hook
+        }
         // Lane R4-LOADOUT hook: with a loadout, its held weapon is the gun. Lane R5-PHASELOCK: with the action skill.
         let run = play::run_headless_skill(collision.world, mover, script, &play::HEADLESS_FRAMES, gun, loadout, labels, world, action_skill);
         return match run {
@@ -986,6 +1002,9 @@ fn play(
         None => sim.with_gun(gun, labels, !scripted),
     };
     sim = sim.with_action_skill(action_skill); // Lane R5-PHASELOCK hook
+    if let Some(a) = actions_read.take() {
+        sim = sim.with_actions(a); // Lane R5-MELEE-GRENADE hook
+    }
     if let Some((mut link, pawns)) = world {
         // BL2_MMO fork: the window's world ticks pipelined (the world thread ticks while this thread draws; frames
         // are one tick behind). Headless runs keep the strict request/reply.

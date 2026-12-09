@@ -29,8 +29,8 @@
 //!   whose `QuickSelectSlot` is the slot becomes current (`SetCurrentWeapon`). The wheel (`NextWeapon`,
 //!   `PrevWeapon`): from the current weapon's slot, or the pending weapon's while one is pending, the next (or
 //!   previous) filled slot of 1..4, cyclic, at most four steps (`FillWeaponSwitchSlots`). The controller's own
-//!   checks pass in play: no shared weapon action (melee, grenade) is running, no interaction icon shows, the game is
-//!   not paused. A dual-wield action skill is not modelled.
+//!   checks: a request during a shared weapon action (melee, grenade; lane R5-MELEE-GRENADE, `crate::melee`) is
+//!   refused there; no interaction icon shows and the game is not paused in play. A dual-wield action skill is not modelled.
 //! - `SetCurrentWeapon` (`InternalSetCurrentWeapon`): the current weapon again does nothing, unless it is putting down
 //!   (then it is made current again at once and equips anew: `ChangedWeapon`, `Activate`). Otherwise the weapon is
 //!   pending (`SetPendingWeapon`) and the current one is put down (`TryPutDown`). A second request during a put-down
@@ -561,7 +561,8 @@ pub fn read_swap_multiplier(vm: &mut Vm) -> Result<(f64, String), String> {
     Err("WeaponSwapTimeMultiplier not read".into())
 }
 
-fn find(vm: &mut Vm, path: &str) -> Result<ObjRef, String> {
+// Lane R5-MELEE-GRENADE hook: shared with crate::melee's reads.
+pub(crate) fn find(vm: &mut Vm, path: &str) -> Result<ObjRef, String> {
     let parsed = ow_core::ObjectPath::parse(path).map_err(|e| format!("{path}: {e:?}"))?;
     let found = vm.defs.find(&mut vm.space, &parsed);
     vm.log.extend(vm.defs.take_log());
@@ -572,7 +573,7 @@ fn find(vm: &mut Vm, path: &str) -> Result<ObjRef, String> {
 
 /// An object's full path: the VM's path name (an object referenced but not loaded yet may lack its outers in the
 /// object space), else the outer chain.
-fn full_path(vm: &Vm, o: ObjRef) -> String {
+pub(crate) fn full_path(vm: &Vm, o: ObjRef) -> String { // Lane R5-MELEE-GRENADE hook
     ow_vm::path_name::path_name(vm, o).unwrap_or_else(|_| path_of(&vm.space, o))
 }
 
@@ -601,7 +602,7 @@ const GLOBALS_DEFINITION: &str = "GD_Globals.General.Globals";
 /// globals: what the pools' upgrade attributes resolve their context through (the same set-up as the host's world
 /// bring-up, `crate::world::bringup`, and `ow-package`'s map route; its pawn data step is left out, as nothing here
 /// reads it).
-fn set_up_globals(world: &mut ow_world::world::World) -> Result<(), String> {
+pub(crate) fn set_up_globals(world: &mut ow_world::world::World) -> Result<(), String> { // Lane R5-MELEE-GRENADE hook
     let vm = &mut world.vm;
     let class = vm.find_class("WillowGame.WillowGlobals").map_err(|e| e.to_string())?;
     let globals = ow_vm::interp::instantiate_from_defaults(vm, class).map_err(|e| e.to_string())?;
@@ -1132,6 +1133,29 @@ impl Loadout {
             }
             Phase::Ready => {}
         }
+    }
+
+    /// Lane R5-MELEE-GRENADE hook: a shared weapon action (`crate::melee`) ended that had interrupted the equip:
+    /// `WeaponBusy.FinishedWeaponAction` enters `WeaponEquipping` again, whose equip runs from its full time (UNVERIFIED
+    /// that its timer restarts in `BeginState`).
+    pub fn restart_equip(&mut self, step: u64) {
+        if let Phase::Equipping { .. } = self.phase {
+            let seconds = self.weapons[self.held].equip_seconds();
+            self.phase = Phase::Equipping { elapsed: 0.0, duration: seconds };
+            self.counts.equips_started += 1;
+            self.last_equip = Some(seconds);
+            self.event(step, SwitchEvent::EquipStarted { weapon: self.held, seconds });
+        }
+    }
+
+    /// Lane R5-MELEE-GRENADE hook: putting down (a shared weapon action may not start: `CanPerformAction` is false).
+    pub fn putting_down(&self) -> bool {
+        matches!(self.phase, Phase::PuttingDown { .. })
+    }
+
+    /// Lane R5-MELEE-GRENADE hook: equipping.
+    pub fn equipping(&self) -> bool {
+        matches!(self.phase, Phase::Equipping { .. })
     }
 
     /// The label of weapon `i` (slot and type).

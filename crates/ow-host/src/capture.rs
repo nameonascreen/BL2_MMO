@@ -1059,26 +1059,30 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
             spec.split(';').find_map(|item| {
                 let f: Vec<&str> = item.split(':').map(str::trim).collect();
                 // Optional sixth and seventh fields: the posture (0 standing, 1 crouched, 2 sprinting) and `R` to
-                // start a reload at the pose clock's start.
+                // start a reload at the pose clock's start (lane R5-MELEE-GRENADE: `M` a melee, `G` a grenade throw).
                 ((5..=7).contains(&f.len()) && f[0] == view.name).then(|| {
                     let n = |i: usize| f[i].parse::<f64>().ok().filter(|v| v.is_finite()).unwrap_or(0.0);
                     let posture = f.get(5).and_then(|p| p.parse::<usize>().ok()).unwrap_or(0);
-                    let reload = f.get(6).is_some_and(|r| r.eq_ignore_ascii_case("r"));
+                    let reload = f.get(6).map(|r| r.to_ascii_uppercase()).filter(|r| matches!(r.as_str(), "R" | "M" | "G"));
                     (n(1) as f32, n(2).to_radians() as f32, n(3), n(4).max(0.0), posture, reload)
                 })
             })
         });
-        let hands_t0 = hands.map_or(0.0, |h| h.3);
+        let hands_t0 = hands.as_ref().map_or(0.0, |h| h.3);
         if let Some(vm) = &mut view_model {
             vm.reset_clock(); // Lane V2-VIEWMODEL hook
-            vm.forced_inputs = hands.map(|h| (h.0, h.1));
+            vm.forced_inputs = hands.as_ref().map(|h| (h.0, h.1));
             if let Some(h) = hands {
                 if h.2 >= 0.0 {
                     vm.force_shot_at(std::time::Duration::from_secs_f64(h.2));
                 }
                 vm.posture = h.4;
-                if h.5 {
-                    println!("capture view {}: reload move {:?}", view.name, vm.reload());
+                match h.5.as_deref() {
+                    Some("R") => println!("capture view {}: reload move {:?}", view.name, vm.reload()),
+                    // Lane R5-MELEE-GRENADE hook: the hold's melee or throw move from the pose clock's start.
+                    Some("M") => println!("capture view {}: melee move {:?}", view.name, vm.melee()),
+                    Some("G") => println!("capture view {}: throw move {:?}", view.name, vm.throw_grenade()),
+                    _ => {}
                 }
                 println!(
                     "capture view {}: hands forced (BL2_MMO fork stand-in): speed {} uu/s, direction {:.0} deg, shot {}, pose clock from {} s",
