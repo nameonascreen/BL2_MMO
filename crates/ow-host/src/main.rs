@@ -550,6 +550,9 @@ fn play(
             Ok(b) => {
                 b.lines.iter().for_each(|l| println!("{l}"));
                 println!("loadout built in {} ms", millis(started.elapsed()));
+                let inventory = b.inventory(); // Lane R8-UPINV hook: the inventory's items
+                inventory.lines().iter().for_each(|l| println!("{l}"));
+                ow_host::inventory::model::publish(inventory);
                 Some(b)
             }
             Err(e) => {

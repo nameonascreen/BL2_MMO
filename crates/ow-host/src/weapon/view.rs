@@ -1739,6 +1739,67 @@ impl ViewModel {
         Ok(())
     }
 
+    /// Lane R8-UPINV hook (crate::inventory::thumbs): the bind-pose bounds (min, max, uu, the gun's own frame) of the
+    /// vertices its drawn fragments use (the gestalt mesh holds every part's fragments; only the drawn ones count);
+    /// `None` without a gun or a drawn triangle.
+    pub fn gun_bounds(&self) -> Option<([f32; 3], [f32; 3])> {
+        let g = self.gun.as_ref()?;
+        let mut lo = [f32::INFINITY; 3];
+        let mut hi = [f32::NEG_INFINITY; 3];
+        for c in g.sections.iter().filter(|c| c.index_count > 0) {
+            let (a, n) = (c.first_index as usize, c.index_count as usize);
+            for &i in g.mesh.indices.get(a..a.saturating_add(n)).unwrap_or(&[]) {
+                let Some(v) = g.mesh.vertices.get(i as usize) else { continue };
+                for k in 0..3 {
+                    lo[k] = lo[k].min(v.position[k]);
+                    hi[k] = hi[k].max(v.position[k]);
+                }
+            }
+        }
+        (lo[0] <= hi[0]).then_some((lo, hi))
+    }
+
+    /// Lane R8-UPINV hook (crate::inventory::thumbs): the gun alone, in its bind pose at the identity placement (its
+    /// hidden bones hidden), drawn into `target` (the scene's HDR format) and `depth` with `view_proj`, in an encoder
+    /// the caller submits on its own (the gun's uniforms are rewritten here). False without an attached gun.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_gun_alone(
+        &mut self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        depth: &wgpu::TextureView,
+        view_proj: &Mat4,
+        lighting: &Lighting,
+    ) -> Result<bool, String> {
+        let (Some((_, Some(gpu))), Some(skeleton)) = (self.gpu.as_ref(), self.gun_skeleton.as_ref()) else { return Ok(false) };
+        let mut model = skeleton.bind_pose();
+        hide_bones(&mut model.model, &skeleton.parents, &self.gun_hidden);
+        let palette: Vec<Mat4> = skin_matrices(skeleton, &model).iter().map(Affine::to_engine).collect();
+        gpu.skin(queue, encoder, &palette, &Mat4::IDENTITY)?;
+        gpu.set_view(queue, view_proj, lighting);
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("inventory thumbnail gun"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth,
+                depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        gpu.draw_in(&mut pass);
+        if let Some(look) = &self.gun_look {
+            look.draw_in(&mut pass, gpu);
+        }
+        Ok(true)
+    }
+
     /// The census: what was read, drawn and skipped, one line each.
     pub fn census_lines(&self) -> Vec<String> {
         let attach = self.defs.attach_socket.as_deref().and_then(|n| self.arms_piece.sockets.iter().find(|s| s.name == n));

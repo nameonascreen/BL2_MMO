@@ -770,6 +770,11 @@ fn step(world: &mut World, frame: &mut WorldFrame, dt: f32) {
                 frame.kismet.extend(h.lines());
             }
             frame.timings.push(("world: hud (V7-HUD)", t_hud.elapsed()));
+            // Lane R8-UPINV hook: the inventory's open requests run the game's script; the open StatusMenu is fed.
+            crate::inventory::status_menu::tick(&mut world.vm, pc);
+            if report_now && let Some(s) = world.vm.service::<crate::inventory::status_menu::StatusMenu>() && let Ok(s) = s.try_borrow() {
+                frame.kismet.extend(s.lines());
+            }
             let t_movies = Instant::now();
             // The fork's UI movies: advanced on the real delta, then their report.
             if let Err(e) = movies::tick(&mut world.vm, if dt.is_finite() { f64::from(dt) } else { 0.0 }) {

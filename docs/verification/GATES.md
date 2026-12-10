@@ -59,6 +59,17 @@ moved out (2026-11-26). A newer row below wins. Whoever moves rows out brings ev
 A lane adds its row directly under the next line, above the newest row, in the form of the rows below.
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
+**R8-UPINV (2026-12-10, BL2_MMO fork Linux runner, llvmpipe, on visual/r8-upinv from kismet-runtime f1c10401):**
+AI-assisted (Claude Code). `cargo test --workspace --release --no-fail-fast`: 5,460 passed / 5 failed / 84 ignored: the 4 known
+Linux numeric-oracle failures (`ow-core` `num::tests` x3, `ow-attr` `pow_forms`) and this lane's
+`inventory::thumbs::tests::downsampling_averages_alpha_and_keeps_premultiplied_colour` (its expected byte was off by the
+rounding of 127.5; fixed after); the rerun of `ow-host --lib`: 674 passed / 0 failed / 43 ignored. Headless
+`--play-script` Sanctuary_P with the world and `local/weapons/r4/loadout.txt`: bring-up `failures 0`; the script's
+`ShowStatusMenu_Inventory` opened the game's StatusMenu (`myHUD.StatusMenuExMovie` first seen at tick 369), card and
+cells written (31 calls, 0 failed). Window run (xvfb): the StatusMenu's inventory screen with the slot-1 card and 3D
+thumbnails in slots 1 and 2 (5,318 and 5,944 px covered of 256 x 112). World census: 86 `WillowInteractiveObject`, no
+vending machine or loot chest spawned. Decision `2026-12-09-10`.
+
 **R7-ENEMY (2026-12-09, BL2_MMO fork Linux runner, llvmpipe, on visual/r7-enemy from kismet-runtime a984dfcf):**
 AI-assisted (Claude Code). `cargo test --workspace --release --no-fail-fast`: 5,438 passed / 5 failed / 84 ignored: the 4 known Linux numeric-oracle failures
 (`ow-core` `num::tests` x3, `ow-attr` `pow_forms`) and this lane's `pawn_providers::preflight_seven_takes_the_first_definition_that_refuses`,

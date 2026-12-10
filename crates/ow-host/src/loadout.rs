@@ -630,9 +630,43 @@ pub struct Built {
     pub loadout: Option<Loadout>,
     pub specs: Vec<(u8, crate::weapon::WeaponSpec)>,
     pub lines: Vec<String>,
+    /// Lane R8-UPINV hook: the weapons not readied (no slot left), each evaluated when it evaluates: the inventory's
+    /// backpack.
+    pub backpack: Vec<(crate::weapon::WeaponSpec, Option<crate::weapon::WeaponStats>)>,
 }
 
 impl Built {
+    /// Lane R8-UPINV hook: the loadout as the inventory's items (crate::inventory::model): each slotted weapon with
+    /// its evaluated numbers, then the backpack's. Call before the held weapon is taken out of its slot.
+    pub fn inventory(&self) -> crate::inventory::model::Inventory {
+        let numbers = |st: &crate::weapon::WeaponStats| crate::inventory::model::CardNumbers {
+            damage: st.damage,
+            projectiles: st.projectiles,
+            fire_interval: st.fire_interval,
+            clip_size: st.ammo.as_ref().ok().map(|a| a.clip_size),
+            reload_time: st.ammo.as_ref().ok().map(|a| a.reload_time),
+        };
+        let item = |slot: Option<u8>, spec: &crate::weapon::WeaponSpec, st: Option<&crate::weapon::WeaponStats>| crate::inventory::model::Item {
+            slot,
+            definition: spec.definition.clone(),
+            balance: spec.balance.clone(),
+            manufacturer: spec.manufacturer.clone(),
+            parts: spec.parts.clone(),
+            level: spec.level,
+            numbers: st.map(numbers),
+        };
+        let mut items: Vec<crate::inventory::model::Item> = self
+            .specs
+            .iter()
+            .map(|(slot, spec)| {
+                let st = self.loadout.as_ref().and_then(|l| l.weapons.iter().find(|w| w.slot == *slot)).and_then(SlotWeapon::stats);
+                item(Some(*slot), spec, st)
+            })
+            .collect();
+        items.extend(self.backpack.iter().map(|(spec, st)| item(None, spec, st.as_ref())));
+        crate::inventory::model::Inventory { items }
+    }
+
     /// The held weapon's file.
     pub fn held_spec(&self) -> Option<&crate::weapon::WeaponSpec> {
         let slot = self.loadout.as_ref()?.held_slot();
@@ -705,11 +739,17 @@ pub fn build(cooked: &Path, entries: &[LoadoutEntry]) -> Result<Built, String> {
     let placements = assign_slots(&named, ready_max);
     // Each slotted weapon evaluated as the single weapon is.
     let mut evaluated = Vec::new();
+    let mut backpack = Vec::new(); // Lane R8-UPINV hook
     for (e, place) in entries.iter().zip(&placements) {
         let slot = match place {
             Placement::Slot(s) => *s,
             Placement::Backpack(why) => {
                 lines.push(format!("loadout: {} not readied: {why}", e.file.display()));
+                // Lane R8-UPINV hook: a weapon not readied is the inventory's backpack (crate::inventory::model).
+                if let Ok(spec) = std::fs::read_to_string(&e.file).map_err(|e| e.to_string()).and_then(|t| crate::weapon::parse_spec(&t).map_err(|e| e.to_string())) {
+                    let stats = crate::weapon::evaluate(cooked, &spec).ok();
+                    backpack.push((spec, stats));
+                }
                 continue;
             }
         };
@@ -810,7 +850,7 @@ pub fn build(cooked: &Path, entries: &[LoadoutEntry]) -> Result<Built, String> {
     if let Some(l) = &loadout {
         lines.push(format!("loadout: {} weapons readied, holding {}", l.weapons.len(), l.label(l.held())));
     }
-    Ok(Built { loadout, specs, lines })
+    Ok(Built { loadout, specs, lines, backpack })
 }
 
 /// Lane R4-LOADOUT: the wheel's request when the game's bindings were not read (a run without the world): up asks
@@ -839,6 +879,11 @@ pub struct SlotWeapon {
 impl SlotWeapon {
     pub fn new(slot: u8, label: String, put_down: Option<f64>, equip: Option<f64>, gun: Gun, ammo: Option<Ammo>) -> SlotWeapon {
         SlotWeapon { slot, label, put_down, equip, stash: Some((gun, ammo)) }
+    }
+
+    /// Lane R8-UPINV hook: the evaluated stats while the gun is in its slot (not the held one once taken).
+    pub fn stats(&self) -> Option<&crate::weapon::WeaponStats> {
+        self.stash.as_ref().and_then(|(g, _)| g.stats().as_ref().ok())
     }
 
     fn put_down_seconds(&self) -> f64 {
