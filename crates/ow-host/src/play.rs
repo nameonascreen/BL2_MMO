@@ -1095,6 +1095,15 @@ impl PlayWorld {
             self.loadout_segment = Some(s);
             requests.extend(cursor.script().get(s).and_then(|seg| crate::loadout::segment_request(&seg.name)));
         }
+        // Lane R9-INVENTORY hook: the world's inventory (the StatusMenu's equip, swap, drop) moves the loadout's weapons
+        // and asks for the weapon the world's pawn holds (crate::inventory::sync).
+        if let Some(a) = crate::inventory::sync::apply(loadout) {
+            a.moved.iter().for_each(|m| println!("inventory (R9-INVENTORY) step {step}: world moved {m}"));
+            if let Some(r) = a.request {
+                println!("inventory (R9-INVENTORY) step {step}: the world holds another weapon: {r:?}");
+                requests.push(r);
+            }
+        }
         // Lane R5-MELEE-GRENADE hook: during a shared weapon action a switch is refused and the loadout waits.
         if busy {
             if let Some(a) = self.actions.as_mut() {
@@ -1167,6 +1176,10 @@ impl PlayWorld {
             self.inventory_segment = Some(s);
             if cursor.script().get(s).is_some_and(|seg| seg.name.split_whitespace().next() == Some("inventory")) {
                 crate::inventory::status_menu::request_open();
+            }
+            // Lane R9-INVENTORY hook: `inv key <Name>` segments press a key into the open menu (crate::inventory::actions).
+            if let Some(seg) = cursor.script().get(s) {
+                crate::inventory::actions::segment(&seg.name);
             }
         }
         if self.action_skill.is_none() {
@@ -1680,7 +1693,7 @@ impl Simulation for PlayWorld {
                 sprinting: self.fly.is_none() && self.mover.sprinting,
                 airborne: self.fly.is_none() && matches!(self.mover.physics, ow_assets::movement::mover::Physics::Falling),
                 // Lane R4-LOADOUT hook: the slot in hand and the put-downs and equips started.
-                held_slot: self.loadout.as_ref().map_or(0, crate::loadout::Loadout::held_slot),
+                held_slot: self.loadout.as_ref().map_or(0, crate::loadout::Loadout::held_id), // R9-INVENTORY: the view model's id
                 put_downs: self.loadout.as_ref().map_or(0, |l| l.counts.put_downs),
                 put_down_seconds: self.loadout.as_ref().and_then(|l| l.last_put_down).map(Duration::from_secs_f64),
                 equips: self.loadout.as_ref().map_or(0, |l| l.counts.equips_started),

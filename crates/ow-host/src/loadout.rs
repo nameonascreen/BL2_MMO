@@ -667,6 +667,15 @@ impl Built {
         crate::inventory::model::Inventory { items }
     }
 
+    /// Lane R9-INVENTORY: every loadout weapon's file by its stable id ([`SlotWeapon::id`]): the slotted ones by slot,
+    /// the backpack's from 5, for the view models (`crate::level_load`).
+    pub fn view_specs(&self) -> Vec<(u8, crate::weapon::WeaponSpec)> {
+        let mut out = self.specs.clone();
+        let with_stats = self.backpack.iter().filter(|(_, st)| st.is_some());
+        out.extend(with_stats.enumerate().map(|(n, (spec, _))| (5 + u8::try_from(n).unwrap_or(0), spec.clone())));
+        out
+    }
+
     /// The held weapon's file.
     pub fn held_spec(&self) -> Option<&crate::weapon::WeaponSpec> {
         let slot = self.loadout.as_ref()?.held_slot();
@@ -840,8 +849,34 @@ pub fn build(cooked: &Path, entries: &[LoadoutEntry]) -> Result<Built, String> {
             }
         });
         crate::world::damage::register_weapon(&spec.definition, &spec); // Lane R6-DAMAGE hook: the world builds it again
-        weapons.push(SlotWeapon::new(slot, spec.definition.clone(), put_down, equip, Gun::new(Ok(stats)), ammo));
+        let mut w = SlotWeapon::new(slot, spec.definition.clone(), put_down, equip, Gun::new(Ok(stats)), ammo);
+        w.key = crate::inventory::sync::key_of_spec(&spec); // Lane R9-INVENTORY
+        weapons.push(w);
         specs.push((slot, spec));
+    }
+    // Lane R9-INVENTORY: the backpack's weapons become loadout weapons too (slot 0, ids from 5), so equipping one in the
+    // inventory can put it in the player's hands (`crate::inventory::sync`). Their ammunition joins a pool only when a
+    // readied weapon made one for the same resource; otherwise each keeps its own (`Ammo::new`).
+    for (n, (spec, stats)) in backpack.iter().filter_map(|(sp, st)| st.clone().map(|st| (sp, st))).enumerate() {
+        let stats = stats;
+        let scaled = |t: f64| swap.map_or(t, |m| t * m);
+        let (put_down, equip) = match &stats.switch_times {
+            Ok(t) => (Some(scaled(t.put_down)), Some(scaled(t.equip))),
+            Err(_) => (None, None),
+        };
+        let ammo = stats.ammo.as_ref().ok().cloned().map(|a| {
+            let pool = a.ammo_resource.as_ref().and_then(|r| pools.iter().find(|(p, _)| p.borrow().def.resource.eq_ignore_ascii_case(r)));
+            match pool {
+                Some((p, _)) => Ammo::with_pool(a, Rc::clone(p), false),
+                None => Ammo::new(a),
+            }
+        });
+        crate::world::damage::register_weapon(&spec.definition, spec);
+        let spec: &crate::weapon::WeaponSpec = spec;
+        let mut w = SlotWeapon::new(0, spec.definition.clone(), put_down, equip, Gun::new(Ok(stats)), ammo);
+        w.id = 5 + u8::try_from(n).unwrap_or(0);
+        w.key = crate::inventory::sync::key_of_spec(spec);
+        weapons.push(w);
     }
     for (p, _) in &pools {
         lines.push(format!("loadout {} (after the weapons were given)", p.borrow().text()));
@@ -874,11 +909,16 @@ pub struct SlotWeapon {
     pub equip: Option<f64>,
     /// The gun and its ammunition while another weapon is held (the held one's are the play world's).
     stash: Option<(Gun, Option<Ammo>)>,
+    /// Lane R9-INVENTORY: a stable identity for the view models and thumbnails (the slot it was built in, or 5 and up
+    /// for a backpack weapon), and the weapon's definition-data key (`crate::inventory::world_items::key_of_item`), by
+    /// which the world's inventory is matched (`crate::inventory::sync`). `slot` 0 is a weapon in the backpack.
+    pub id: u8,
+    pub key: String,
 }
 
 impl SlotWeapon {
     pub fn new(slot: u8, label: String, put_down: Option<f64>, equip: Option<f64>, gun: Gun, ammo: Option<Ammo>) -> SlotWeapon {
-        SlotWeapon { slot, label, put_down, equip, stash: Some((gun, ammo)) }
+        SlotWeapon { slot, label, put_down, equip, stash: Some((gun, ammo)), id: slot, key: String::new() }
     }
 
     /// Lane R8-UPINV hook: the evaluated stats while the gun is in its slot (not the held one once taken).
@@ -965,12 +1005,11 @@ impl Loadout {
     /// ammunition are taken out of its slot: the caller holds them ([`Loadout::take_held`]).
     pub fn new(mut weapons: Vec<SlotWeapon>, pools: Vec<SharedPool>) -> Option<Loadout> {
         weapons.sort_by_key(|w| w.slot);
-        if weapons.is_empty() {
-            return None;
-        }
+        // Lane R9-INVENTORY: backpack weapons (slot 0) are kept but never held at the start.
+        let held = weapons.iter().position(|w| w.slot > 0)?;
         Some(Loadout {
             weapons,
-            held: 0,
+            held,
             pending: None,
             phase: Phase::Ready,
             trigger_masked: false,
@@ -993,6 +1032,11 @@ impl Loadout {
 
     pub fn held_slot(&self) -> u8 {
         self.weapons.get(self.held).map_or(0, |w| w.slot)
+    }
+
+    /// Lane R9-INVENTORY: the held weapon's stable identity (its view model's key, [`SlotWeapon::id`]).
+    pub fn held_id(&self) -> u8 {
+        self.weapons.get(self.held).map_or(0, |w| w.id)
     }
 
     pub fn pending(&self) -> Option<usize> {
@@ -1206,7 +1250,7 @@ impl Loadout {
 
     /// The label of weapon `i` (slot and type).
     pub fn label(&self, i: usize) -> String {
-        self.weapons.get(i).map_or_else(|| format!("weapon {i}"), |w| format!("slot {} ({})", w.slot, w.label))
+        self.weapons.get(i).map_or_else(|| format!("weapon {i}"), |w| if w.slot == 0 { format!("backpack ({})", w.label) } else { format!("slot {} ({})", w.slot, w.label) })
     }
 
     /// One event's log text.

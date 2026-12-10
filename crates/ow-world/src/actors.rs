@@ -1832,7 +1832,8 @@ pub fn after_writes(e: VmError) -> VmError {
 /// item 1); no frame, a lookup that would need a load, no function, or any other body is no lift.
 pub(crate) fn bare_end_state(vm: &Vm, actor: ObjRef) -> Result<bool, VmError> {
     Ok(match ow_vm::states::find_loaded_event(vm, actor, "EndState")? {
-        Some(Some(f)) => vm.script_is_bare_return(f) == Some(true),
+        // Lane R9-INVENTORY: a body that only calls the root's empty `Object.EndState` counts as bare too.
+        Some(Some(f)) => vm.script_is_bare_return(f) == Some(true) || vm.script_only_calls_root_end_state(f) == Some(true),
         _ => false,
     })
 }

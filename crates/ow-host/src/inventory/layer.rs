@@ -29,13 +29,15 @@ fn publish(image: Option<Arc<Vec<u8>>>) {
 /// The play drawer's thumbnails.
 #[derive(Debug, Default)]
 pub struct Thumbs {
-    /// By quick slot.
+    /// By view-model id (the quick slot it was built in; backpack weapons from 5).
     pub made: Vec<(u8, Thumb)>,
     /// Whether the slots were tried (once per run).
     pub tried: bool,
     pub notes: Vec<String>,
     /// The cell rectangles the stage image was laid out for.
     laid_for: Vec<(u8, [f32; 4])>,
+    /// Lane R9-INVENTORY: the slot table's generation it was laid out for (`crate::inventory::sync`).
+    laid_generation: u64,
 }
 
 /// Where a `tw` x `th` thumbnail goes inside `cell` (x, y, w, h): fitted whole, centred, inset.
@@ -102,8 +104,10 @@ impl Thumbs {
             self.notes.iter().for_each(|n| println!("inventory (R8-UPINV) thumbnail {n}"));
         }
         let rects = super::feed::cell_rects();
-        if rects != self.laid_for {
+        let generation = super::sync::generation(); // Lane R9-INVENTORY: re-laid when the slots moved
+        if rects != self.laid_for || generation != self.laid_generation {
             self.laid_for = rects;
+            self.laid_generation = generation;
             publish(Some(Arc::new(self.stage_image())));
         }
     }
@@ -113,7 +117,9 @@ impl Thumbs {
         let (w, h) = STAGE;
         let mut img = vec![0u8; (w * h * 4) as usize];
         for (slot, rect) in &self.laid_for {
-            let Some((_, t)) = self.made.iter().find(|(s, _)| s == slot) else { continue };
+            // Lane R9-INVENTORY: the thumbnail of the weapon now in the cell's slot (its view-model id).
+            let id = super::sync::id_in_slot(*slot);
+            let Some((_, t)) = self.made.iter().find(|(s, _)| *s == id) else { continue };
             if let Some((x, y, fw, fh)) = fit(*rect, t.width, t.height) {
                 thumbs::blit(&mut img, w, h, t, x, y, fw, fh);
             }

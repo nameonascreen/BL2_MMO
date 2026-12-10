@@ -1,0 +1,421 @@
+//! Lane R9-INVENTORY (BL2_MMO fork, AI-assisted, Claude Code). The world's inventory manager holds the loadout's
+//! weapons as real `WillowWeapon` objects, made by the game's own script from each weapon's definition data.
+//! Decision: [`crate::inventory::RECORD_R9`].
+//!
+//! **Tools.** bl-sdk live reads and REA are not installed on this machine and there is no Ghidra here: nothing was
+//! read from the running game or from native code. The script was read with `research/script_disasm.py` (listings
+//! under ignored `local/analysis/r9-inventory/`, none reproduced). **Every rule here is UNVERIFIED in the running
+//! game.**
+//!
+//! **The construction path** (the installed script, `WillowInventoryManager`):
+//! - a weapon for a quick slot: `ServerReadyWeaponFromBackpack(DefinitionData, WeaponSlot, Mark)`, the function the
+//!   game runs when a backpack weapon is readied: it spawns a `WillowWeapon`, runs its
+//!   `InitializeFromDefinitionData(DefinitionData, Instigator)` (balance, parts, attribute bases, the card), sets
+//!   the manager's `PendingQuickSlot` to the slot and gives the weapon with `AddInventory(Weapon, true, true)`;
+//! - a weapon for the backpack: `AddBackpackWeaponFromDefinitionData(DefinitionData)`, which builds it the same way
+//!   and moves it to the backpack (`ClientAddWeaponToBackpack`: spawn, `InitializeFromDefinitionData`,
+//!   `AdjustWeaponForBeingInBackpack`, `AddInventoryToBackpack`).
+//!
+//! **The definition data** is the loadout file's (`crate::loadout`, the save's serials are not decoded): the weapon
+//! type, balance, manufacturer and parts by object path, `GameStage` and `ManufacturerGradeIndex` at the weapon's
+//! level (the harness inputs `ow-package --equip-run` uses for the same fields; UNVERIFIED that the game sets the
+//! grade index to the level), `UniqueId` left at the class default.
+//!
+//! **When.** Once, on the first world tick where the local player's pawn holds a `WillowInventoryManager` in
+//! `InvManager` and the loadout is published (`crate::inventory::model`). Each call's outcome (ran, or the text where
+//! the script stopped) is counted in the run's report, and the manager is read back after
+//! ([`manager_lines`]): its weapon chain and backpack, each weapon's slot, readied flag and balance.
+
+use std::sync::Mutex;
+
+use ow_core::DetMap;
+use ow_object::ids::{ObjRef, PropAddr};
+use ow_object::layout::PropKind;
+use ow_object::value::Value;
+use ow_vm::api::Vm;
+
+use super::model::{Inventory, Item};
+
+/// The manager's function that readies a weapon from its definition data into a quick slot.
+pub const READY_FUNCTION: &str = "WillowGame.WillowInventoryManager.ServerReadyWeaponFromBackpack";
+/// The manager's function that builds a backpack weapon from its definition data.
+pub const BACKPACK_FUNCTION: &str = "WillowGame.WillowInventoryManager.AddBackpackWeaponFromDefinitionData";
+/// The weapon class whose default `DefinitionData` is the struct the definitions are written into.
+pub const WEAPON_CLASS: &str = "WillowGame.WillowWeapon";
+
+/// What the world items did (a VM service), for the run's report.
+#[derive(Debug, Default)]
+pub struct WorldItems {
+    pub counts: DetMap<String, u64>,
+    /// Whether the loadout was given (once).
+    pub given: bool,
+}
+
+impl WorldItems {
+    pub fn count(&mut self, key: impl Into<String>) {
+        *self.counts.entry(key.into()).or_default() += 1;
+    }
+
+    pub fn lines(&self) -> Vec<String> {
+        self.counts.iter().map(|(k, n)| format!("inventory (R9-INVENTORY) {k} x{n}")).collect()
+    }
+}
+
+// ------------------------------------------------------------------------------------------------- reads
+
+pub(crate) fn read(vm: &Vm, o: ObjRef, name: &str) -> Option<Value> {
+    let class = vm.space.heap.get(o).ok()?.class;
+    let p = vm.space.prop(class, name)?;
+    vm.space.read(o, PropAddr::scalar(p)).ok().cloned()
+}
+
+pub(crate) fn object(vm: &Vm, o: ObjRef, name: &str) -> Option<ObjRef> {
+    match read(vm, o, name)? {
+        Value::Object(Some(x)) => Some(x),
+        _ => None,
+    }
+}
+
+pub(crate) fn write(vm: &mut Vm, o: ObjRef, name: &str, v: Value) -> Result<(), String> {
+    let class = vm.space.heap.get(o).map_err(|e| e.to_string())?.class;
+    let p = vm.space.prop(class, name).ok_or_else(|| format!("no {name}"))?;
+    vm.space.write(o, PropAddr::scalar(p), v).map(|_| ()).map_err(|e| e.to_string())
+}
+
+/// A struct value's field by name.
+pub(crate) fn field(vm: &Vm, v: &Value, name: &str) -> Option<Value> {
+    let Value::Struct(s) = v else { return None };
+    let layout = vm.space.classes.struct_layout(s.ty)?;
+    let (i, _) = layout.fields().find(|(_, d)| vm.space.names.text(d.name).eq_ignore_ascii_case(name))?;
+    s.fields.get(i as usize).cloned()
+}
+
+/// Writes field `name` of the struct value `data`.
+fn set_field(vm: &Vm, data: &mut Value, name: &str, v: Value) -> Result<(), String> {
+    let Value::Struct(s) = data else { return Err("DefinitionData is not a struct".into()) };
+    let layout = vm.space.classes.struct_layout(s.ty).ok_or("the definition data struct has no layout")?;
+    let (at, _) = layout
+        .fields()
+        .find(|(_, d)| vm.space.names.text(d.name).eq_ignore_ascii_case(name))
+        .ok_or_else(|| format!("the definition data has no field {name}"))?;
+    let fields = &mut std::rc::Rc::make_mut(s).fields;
+    *fields.get_mut(at as usize).ok_or("a field past the struct")? = v;
+    Ok(())
+}
+
+pub(crate) fn path_of(vm: &Vm, o: Option<ObjRef>) -> String {
+    o.and_then(|o| ow_vm::path_name::path_name(vm, o).ok()).unwrap_or_else(|| "None".into())
+}
+
+fn find(vm: &mut Vm, path: &str) -> Result<ObjRef, String> {
+    let p = ow_core::ObjectPath::parse(path).map_err(|e| format!("{path}: {e}"))?;
+    let found = vm.defs.find(&mut vm.space, &p);
+    vm.log.extend(vm.defs.take_log());
+    found.map_err(|e| format!("{path}: {e}"))?.ok_or_else(|| format!("{path}: no package holds it"))
+}
+
+/// The weapon file's part slot name (`Body`, `Prefix`, ...) as its `WeaponDefinitionData` field.
+pub fn part_field(slot: &str) -> String {
+    format!("{slot}PartDefinition")
+}
+
+/// `item`'s `WeaponDefinitionData` (module documentation), from `WillowWeapon`'s class default struct.
+pub fn definition_data(vm: &mut Vm, item: &Item) -> Result<Value, String> {
+    let defaults = vm.defs.class_default(&mut vm.space, WEAPON_CLASS);
+    vm.log.extend(vm.defs.take_log());
+    let defaults = defaults.map_err(|e| e.to_string())?;
+    let mut data = read(vm, defaults, "DefinitionData").ok_or("WillowWeapon has no DefinitionData")?;
+    let weapon_type = find(vm, &item.definition)?;
+    set_field(vm, &mut data, "WeaponTypeDefinition", Value::Object(Some(weapon_type)))?;
+    if let Some(b) = &item.balance {
+        let o = find(vm, b)?;
+        set_field(vm, &mut data, "BalanceDefinition", Value::Object(Some(o)))?;
+    }
+    if let Some(m) = &item.manufacturer {
+        let o = find(vm, m)?;
+        set_field(vm, &mut data, "ManufacturerDefinition", Value::Object(Some(o)))?;
+        set_field(vm, &mut data, "ManufacturerGradeIndex", Value::Int(item.level))?;
+    }
+    set_field(vm, &mut data, "GameStage", Value::Int(item.level))?;
+    for (slot, part) in &item.parts {
+        let o = find(vm, part)?;
+        set_field(vm, &mut data, &part_field(slot), Value::Object(Some(o)))?;
+    }
+    Ok(data)
+}
+
+/// An integer argument shaped for the declared parameter (a byte or an int).
+fn int_arg(kind: Option<&PropKind>, n: i32) -> Value {
+    match kind {
+        Some(PropKind::Byte { .. }) => Value::Byte(u8::try_from(n).unwrap_or(0)),
+        _ => Value::Int(n),
+    }
+}
+
+/// Calls `function` on `on` with `args`, the integers among them shaped by the declaration; the first error line.
+pub(crate) fn call(vm: &mut Vm, function: &str, on: ObjRef, args: Vec<Arg>) -> Result<Value, String> {
+    let f = vm.find_function(function).map_err(|e| e.to_string())?;
+    let params: Vec<Option<PropKind>> = vm.function(f).map(|d| d.params.iter().map(|p| Some(p.kind.clone())).collect()).unwrap_or_default();
+    let values = args
+        .into_iter()
+        .enumerate()
+        .map(|(i, a)| match a {
+            Arg::V(v) => v,
+            Arg::I(n) => int_arg(params.get(i).and_then(Option::as_ref), n),
+        })
+        .collect();
+    // `OW_INVENTORY_TRACE=1`: a stopped call prints the last script calls before the stop on stderr (a debugging aid).
+    let tracing = std::env::var_os("OW_INVENTORY_TRACE").is_some();
+    let kept = if tracing { vm.trace.replace(Vec::new()) } else { None };
+    let r = vm.call(f, Some(on), values);
+    let trace = if tracing { std::mem::replace(&mut vm.trace, kept) } else { None };
+    match r {
+        Ok(r) => Ok(r.ret),
+        Err(e) => {
+            if let Some(t) = trace {
+                let t: Vec<&String> = t.iter().filter(|x| !x.starts_with("Core.Object.")).collect();
+                let from = t.len().saturating_sub(60);
+                let t: Vec<&str> = t[from..].iter().map(|x| x.as_str()).collect();
+                eprintln!("inventory (R9-INVENTORY) {function} stopped: {e}\n  last calls: {}", t.join(" > "));
+            }
+            Err(e.to_string().lines().next().unwrap_or_default().chars().take(220).collect())
+        }
+    }
+}
+
+/// One argument of [`call`].
+pub(crate) enum Arg {
+    V(Value),
+    /// An integer, a byte when the parameter is one.
+    I(i32),
+}
+
+/// The local player's pawn and its `WillowInventoryManager`.
+pub fn pawn_and_manager(vm: &mut Vm, pc: ObjRef) -> Option<(ObjRef, ObjRef)> {
+    let pawn = object(vm, pc, "Pawn")?;
+    let manager = object(vm, pawn, "InvManager")?;
+    let wanted = vm.find_class("WillowGame.WillowInventoryManager").ok()?;
+    let class = vm.space.heap.get(manager).ok()?.class;
+    vm.space.classes.is_child_of(class, wanted).then_some((pawn, manager))
+}
+
+/// Gives `inv`'s weapons to `manager` through the game's script (module documentation): the slotted ones in slot
+/// order, then the backpack's.
+pub fn give(vm: &mut Vm, manager: ObjRef, inv: &Inventory, count: &mut dyn FnMut(String)) {
+    let mut slotted: Vec<&Item> = inv.items.iter().filter(|i| i.slot.is_some()).collect();
+    slotted.sort_by_key(|i| i.slot);
+    for item in slotted {
+        let slot = item.slot.unwrap_or(0);
+        let label = super::model::card(item).title;
+        match definition_data(vm, item) {
+            Ok(data) => match call(vm, READY_FUNCTION, manager, vec![Arg::V(data), Arg::I(i32::from(slot)), Arg::I(0)]) {
+                Ok(_) => count(format!("ServerReadyWeaponFromBackpack ran (slot {slot}, {label})")),
+                Err(e) => count(format!("ServerReadyWeaponFromBackpack stopped (slot {slot}, {label}): {e}")),
+            },
+            Err(e) => count(format!("definition data of slot {slot} ({label}) not made: {e}")),
+        }
+    }
+    for item in inv.backpack() {
+        let label = super::model::card(item).title;
+        match definition_data(vm, item) {
+            Ok(data) => match call(vm, BACKPACK_FUNCTION, manager, vec![Arg::V(data)]) {
+                Ok(_) => count(format!("AddBackpackWeaponFromDefinitionData ran ({label})")),
+                Err(e) => count(format!("AddBackpackWeaponFromDefinitionData stopped ({label}): {e}")),
+            },
+            Err(e) => count(format!("definition data of a backpack weapon ({label}) not made: {e}")),
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------------------------- read back
+
+/// One weapon the world's manager holds, as plain data (it crosses to the play thread).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldItem {
+    /// The weapon's identity for matching with the loadout ([`key_of_item`]).
+    pub key: String,
+    /// `QuickSelectSlot` (0 in the backpack).
+    pub slot: u8,
+    pub readied: bool,
+    /// `WillowInventory.GetMark` as stored (`Mark`): 0 none, 1 trash, 2 favourite (the enum's order; UNVERIFIED).
+    pub mark: u8,
+    pub in_backpack: bool,
+}
+
+/// The world's inventory as the play thread mirrors it.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WorldInventory {
+    pub items: Vec<HeldItem>,
+    /// The key of the pawn's `Weapon` (the held one), when it is one of them.
+    pub held: Option<String>,
+    /// A counter that grows with every change seen.
+    pub generation: u64,
+}
+
+static WORLD_INVENTORY: Mutex<Option<WorldInventory>> = Mutex::new(None);
+
+/// The last world inventory read back (`None` before the loadout was given).
+pub fn world_inventory() -> Option<WorldInventory> {
+    WORLD_INVENTORY.lock().ok().and_then(|g| g.clone())
+}
+
+fn publish(mut w: WorldInventory) {
+    if let Ok(mut g) = WORLD_INVENTORY.lock() {
+        let changed = g.as_ref().is_none_or(|old| old.items != w.items || old.held != w.held);
+        let generation = g.as_ref().map_or(0, |o| o.generation);
+        w.generation = if changed { generation + 1 } else { generation };
+        *g = Some(w);
+    }
+}
+
+/// The identity of a loadout item: its type, balance and parts by object path, lower case (two weapons of the same
+/// definition data are the same weapon to the inventory).
+pub fn key_of_item(item: &Item) -> String {
+    let mut parts: Vec<String> = item.parts.iter().map(|(s, p)| format!("{}={}", part_field(s), p)).collect();
+    parts.sort();
+    format!("{}|{}|{}", item.definition, item.balance.as_deref().unwrap_or("None"), parts.join("|")).to_ascii_lowercase()
+}
+
+/// The same identity read from a world weapon's `DefinitionData`.
+pub fn key_of_weapon(vm: &Vm, weapon: ObjRef) -> Option<String> {
+    let data = read(vm, weapon, "DefinitionData")?;
+    let obj = |n: &str| match field(vm, &data, n) {
+        Some(Value::Object(o)) => o,
+        _ => None,
+    };
+    let mut parts: Vec<String> = ow_inventory::equip::WEAPON_PART_FIELDS
+        .iter()
+        .chain(["PrefixPartDefinition", "TitlePartDefinition"].iter())
+        .filter_map(|f| obj(f).map(|o| format!("{f}={}", path_of(vm, Some(o)))))
+        .collect();
+    parts.sort();
+    Some(format!("{}|{}|{}", path_of(vm, obj("WeaponTypeDefinition")), path_of(vm, obj("BalanceDefinition")), parts.join("|")).to_ascii_lowercase())
+}
+
+fn byte(v: Option<Value>) -> u8 {
+    match v {
+        Some(Value::Byte(b)) => b,
+        Some(Value::Int(i)) => u8::try_from(i).unwrap_or(0),
+        _ => 0,
+    }
+}
+
+/// The weapons of `manager`: its `InventoryChain` (each entry's `Inventory` link) then its `Backpack`.
+pub fn manager_weapons(vm: &Vm, manager: ObjRef) -> Vec<(ObjRef, bool)> {
+    let mut out = Vec::new();
+    let mut cursor = object(vm, manager, "InventoryChain");
+    while let Some(o) = cursor {
+        if out.iter().any(|(x, _)| *x == o) || out.len() > 256 {
+            break;
+        }
+        out.push((o, false));
+        cursor = object(vm, o, "Inventory");
+    }
+    if let Some(Value::Array(a)) = read(vm, manager, "Backpack") {
+        for v in a.iter() {
+            if let Value::Object(Some(o)) = v {
+                out.push((*o, true));
+            }
+        }
+    }
+    out
+}
+
+/// Reads `manager` back and publishes it for the play thread.
+pub fn read_back(vm: &mut Vm, pawn: ObjRef, manager: ObjRef) -> WorldInventory {
+    let weapon_class = vm.find_class(WEAPON_CLASS).ok();
+    let vm: &Vm = vm;
+    let mut items = Vec::new();
+    for (o, in_backpack) in manager_weapons(vm, manager) {
+        let Ok(class) = vm.space.heap.get(o).map(|x| x.class) else { continue };
+        if weapon_class.is_none_or(|w| !vm.space.classes.is_child_of(class, w)) {
+            continue;
+        }
+        if ow_world::actors::is_destroyed(&vm.space, o).unwrap_or(false) {
+            continue;
+        }
+        let Some(key) = key_of_weapon(vm, o) else { continue };
+        items.push(HeldItem {
+            key,
+            slot: byte(read(vm, o, "QuickSelectSlot")),
+            readied: matches!(read(vm, o, "bReadied"), Some(Value::Bool(true))),
+            mark: byte(read(vm, o, "Mark")),
+            in_backpack,
+        });
+    }
+    let held = object(vm, pawn, "Weapon").and_then(|w| key_of_weapon(vm, w));
+    let w = WorldInventory { items, held, generation: 0 };
+    publish(w.clone());
+    w
+}
+
+/// The manager's contents as report lines.
+pub fn manager_lines(vm: &Vm, manager: ObjRef) -> Vec<String> {
+    let mut out = Vec::new();
+    for (o, in_backpack) in manager_weapons(vm, manager) {
+        let data = read(vm, o, "DefinitionData");
+        let balance = match data.as_ref().and_then(|d| field(vm, d, "BalanceDefinition")) {
+            Some(Value::Object(b)) => path_of(vm, b),
+            _ => "no definition data".into(),
+        };
+        out.push(format!(
+            "manager {}: {} slot {} readied {} mark {} balance {}",
+            if in_backpack { "backpack" } else { "chain" },
+            ow_attr::eval::class_path(&vm.space, o),
+            byte(read(vm, o, "QuickSelectSlot")),
+            matches!(read(vm, o, "bReadied"), Some(Value::Bool(true))),
+            byte(read(vm, o, "Mark")),
+            balance
+        ));
+    }
+    out
+}
+
+/// One world tick: gives the loadout once the pawn's manager exists, then reads the manager back.
+pub fn tick(vm: &mut Vm, pc: Option<ObjRef>) {
+    if vm.service::<WorldItems>().is_none() && vm.add_service(WorldItems::default()).is_err() {
+        return;
+    }
+    let Some(svc) = vm.service::<WorldItems>() else { return };
+    let Some(pc) = pc else { return };
+    let Some((pawn, manager)) = pawn_and_manager(vm, pc) else { return };
+    if !svc.borrow().given {
+        let Some(inv) = super::model::published() else { return };
+        svc.borrow_mut().given = true;
+        if let Err(e) = super::natives::register(vm) {
+            svc.borrow_mut().count(format!("stand-in natives not bound: {e}"));
+        }
+        let mut notes = Vec::new();
+        let level = super::natives::call_method(vm, pawn, "GetExpLevel", Vec::new());
+        notes.push(format!("the pawn's GetExpLevel before the loadout: {level:?} (a weapon above it is not readied: CanBeUsedBy)"));
+        give(vm, manager, &inv, &mut |n| notes.push(n));
+        let after = manager_lines(vm, manager);
+        let mut s = svc.borrow_mut();
+        notes.into_iter().for_each(|n| s.count(n));
+        after.into_iter().for_each(|l| s.count(format!("after the loadout was given: {l}")));
+    }
+    read_back(vm, pawn, manager);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn item_keys_ignore_part_order_and_case() {
+        let mut a = Item {
+            slot: Some(1),
+            definition: "Invented.WT_Acme".into(),
+            balance: Some("Invented.Bal".into()),
+            manufacturer: None,
+            parts: vec![("Body".into(), "Invented.Body".into()), ("Grip".into(), "Invented.Grip".into())],
+            level: 3,
+            numbers: None,
+        };
+        let k1 = key_of_item(&a);
+        a.parts.reverse();
+        a.slot = None;
+        assert_eq!(k1, key_of_item(&a));
+        assert_eq!(k1, "invented.wt_acme|invented.bal|bodypartdefinition=invented.body|grippartdefinition=invented.grip");
+    }
+}

@@ -860,6 +860,11 @@ fn this(c: &NativeCall<'_>) -> Result<ObjRef, VmError> {
     c.this.ok_or_else(|| err("a movie native called without an object"))
 }
 
+/// Lane R9-INVENTORY: [`target_of`] for the inventory's list natives (`crate::inventory::list`).
+pub(crate) fn wrapper_target(vm: &Vm, me: ObjRef) -> Option<(ObjRef, String)> {
+    target_of(vm, me)
+}
+
 /// The movie a `GFxObject` wrapper belongs to and its path, or the movie itself (root) for a movie player.
 fn target_of(vm: &Vm, me: ObjRef) -> Option<(ObjRef, String)> {
     let svc = vm.service::<Movies>()?;

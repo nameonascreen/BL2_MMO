@@ -98,10 +98,16 @@ pub fn ready(vm: &mut Vm, movie: ObjRef) -> bool {
 /// mark clips hidden, the empty label on an empty cell only, the equipped mark on a filled one only. Which clips the
 /// game's own cell code shows is not read (UNVERIFIED).
 pub fn cell_sets(inv: &Inventory) -> Vec<(String, &'static str, Ext)> {
+    let filled: Vec<u8> = (1..=4u8).filter(|s| inv.in_slot(*s).is_some()).collect();
+    cell_sets_for(&filled)
+}
+
+/// Lane R9-INVENTORY: [`cell_sets`] for the quick slots in `filled`.
+pub fn cell_sets_for(filled_slots: &[u8]) -> Vec<(String, &'static str, Ext)> {
     let mut out = Vec::new();
     for s in 1..=4u8 {
         let cell = format!("_level1.inventory.equippedPanel.cell{s}");
-        let filled = inv.in_slot(s).is_some();
+        let filled = filled_slots.contains(&s);
         for (clip, shown) in [("soldOutLabel", false), ("favorite", false), ("trash", false), ("emptyLabel", !filled), ("equipped", filled)] {
             out.push((format!("{cell}.{clip}"), "_visible", Ext::Bool(shown)));
         }
@@ -188,6 +194,21 @@ pub fn tick(vm: &mut Vm, movie: ObjRef, inv: Option<&Inventory>, fed: &mut Fed, 
     if fed.card_for != Some(key) || fed.ticks % REWRITE_TICKS == 0 {
         let first = fed.card_for != Some(key);
         fed.card_for = Some(key);
+        // Lane R9-INVENTORY: once the world's inventory manager holds the weapons, the game's script fills the card
+        // itself (`ItemCardGFxObject.SetItemCardEx`); only the cells' visibility is still written, from the world's
+        // manager (the game's `SetCellInfo` reaches the movie but its cells keep the movie's placeholders here).
+        if let Some(world) = super::world_items::world_inventory() {
+            let filled: Vec<u8> = world.items.iter().filter(|i| i.readied && i.slot > 0).map(|i| i.slot).collect();
+            let (mut calls, mut failed) = (0, 0);
+            for (target, member, value) in cell_sets_for(&filled) {
+                calls += 1;
+                let call = vec![Ext::String(target), Ext::String("set".into()), Ext::String(member.into()), value];
+                failed += usize::from(crate::world::movies::call_movie(vm, movie, call).is_err());
+            }
+            fed.calls += calls;
+            fed.failed += failed;
+            counts(format!("cells written from the world's manager ({} filled; the card is the script's; {calls} calls, {failed} failed)", filled.len()));
+        } else {
         match inv.and_then(|i| i.first().map(|f| (i, f))) {
             Some((inv, item)) => {
                 let card = model::card(item);
@@ -212,6 +233,7 @@ pub fn tick(vm: &mut Vm, movie: ObjRef, inv: Option<&Inventory>, fed: &mut Fed, 
                 }
             }
             None => counts("no item to show (no loadout published)".into()),
+        }
         }
     }
     let mut rects = Vec::new();

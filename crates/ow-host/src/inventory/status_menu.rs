@@ -59,6 +59,8 @@ pub struct StatusMenu {
     pub opened_at: Option<u64>,
     /// What the feed wrote into it (`crate::inventory::feed`).
     pub fed: super::feed::Fed,
+    /// Lane R9-INVENTORY: the world items' report lines (`crate::inventory::world_items`), refreshed each tick.
+    pub extra: Vec<String>,
 }
 
 impl StatusMenu {
@@ -73,6 +75,7 @@ impl StatusMenu {
             if self.movie.is_some() { "open" } else { "not open" },
             self.opened_at.map_or_else(|| "none".to_string(), |t| t.to_string())
         ));
+        out.extend(self.extra.iter().cloned()); // Lane R9-INVENTORY
         out
     }
 }
@@ -92,8 +95,22 @@ fn object(vm: &Vm, o: ObjRef, name: &str) -> Option<ObjRef> {
 
 /// The controller's HUD's `StatusMenuExMovie`, when one is open.
 pub fn status_movie(vm: &Vm, controller: ObjRef) -> Option<ObjRef> {
-    let hud = object(vm, controller, "myHUD")?;
-    object(vm, hud, "StatusMenuExMovie")
+    let hud = object(vm, controller, "myHUD");
+    if let Some(m) = hud.and_then(|h| object(vm, h, "StatusMenuExMovie")) {
+        return Some(m);
+    }
+    // Lane R9-INVENTORY: with the world's weapons given, `WillowHUD.PlayStatusMovie` can stop after
+    // `WillowGFxUIManager.PlayMovie` has started the movie and before it stores it in `StatusMenuExMovie`; the movie is
+    // then still one of the controller's UI manager's `ScreenMovies`, where `PlayMovie` keeps it. Read from there.
+    let manager = object(vm, controller, "GFxUIManager")?;
+    let wanted = vm.space.classes.by_path("WillowGame.StatusMenuExGFxMovie")?;
+    match read(vm, manager, "ScreenMovies")? {
+        Value::Array(a) => a.iter().find_map(|v| match v {
+            Value::Object(Some(o)) if vm.space.heap.get(*o).is_ok_and(|x| vm.space.classes.is_child_of(x.class, wanted)) => Some(*o),
+            _ => None,
+        }),
+        _ => None,
+    }
 }
 
 /// `WillowGameViewportClient.ViewportUI`, which `ShowStatusMenu` goes through: the client's own `Init` sets it to its
@@ -325,6 +342,12 @@ pub fn tick(vm: &mut Vm, controller: Option<ObjRef>) {
         let lines = usables(vm);
         let mut s = svc.borrow_mut();
         lines.into_iter().for_each(|l| s.count(l));
+    }
+    // Lane R9-INVENTORY: the loadout's weapons given to the world's inventory manager, then read back.
+    super::world_items::tick(vm, controller);
+    if let Some(w) = vm.service::<super::world_items::WorldItems>() {
+        let lines = w.borrow().lines();
+        svc.borrow_mut().extra = lines;
     }
     let Some(pc) = controller else {
         OPEN.store(false, Ordering::Relaxed);
