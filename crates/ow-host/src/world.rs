@@ -307,6 +307,13 @@ impl WorldLink {
     /// Starts the world thread, builds the world on it with `build` and waits for the load. `Err` with the builder's
     /// error, or when the thread could not start or died.
     pub fn spawn(build: Builder) -> Result<(WorldLink, LoadSummary), String> {
+        WorldLink::start(build)?.wait()
+    }
+
+    /// BL2_MMO fork (AI-assisted, Claude Code): [`WorldLink::spawn`]'s first half: starts the world thread building
+    /// the world, and returns at once; [`PendingWorld::wait`] waits for the load. The caller reads its own level data
+    /// meanwhile (the two builds share nothing but the files they read).
+    pub fn start(build: Builder) -> Result<PendingWorld, String> {
         let (request_tx, request_rx) = mpsc::channel::<Request>();
         let (reply_tx, reply_rx) = mpsc::channel::<WorldFrame>();
         let (load_tx, load_rx) = mpsc::channel::<Result<LoadSummary, String>>();
@@ -315,6 +322,22 @@ impl WorldLink {
             .stack_size(ow_vm::interp::STACK_SIZE)
             .spawn(move || serve(build, &load_tx, &request_rx, &reply_tx))
             .map_err(|e| format!("cannot start the world thread: {e}"))?;
+        Ok(PendingWorld { request_tx, reply_rx, load_rx, thread })
+    }
+}
+
+/// BL2_MMO fork: a world thread started by [`WorldLink::start`], its map still loading.
+pub struct PendingWorld {
+    request_tx: mpsc::Sender<Request>,
+    reply_rx: mpsc::Receiver<WorldFrame>,
+    load_rx: mpsc::Receiver<Result<LoadSummary, String>>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+impl PendingWorld {
+    /// Waits for the world's load: the link and its summary, or the builder's error, or why the thread stopped.
+    pub fn wait(self) -> Result<(WorldLink, LoadSummary), String> {
+        let PendingWorld { request_tx, reply_rx, load_rx, thread } = self;
         let summary = match load_rx.recv() {
             Ok(Ok(summary)) => summary,
             Ok(Err(e)) => {

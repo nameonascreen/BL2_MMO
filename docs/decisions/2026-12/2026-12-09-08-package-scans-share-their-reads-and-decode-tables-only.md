@@ -40,6 +40,11 @@ index roots, census listings, holder indexes), decoding every package fully to r
   listing's read also files the holder index, so each file's tables are read once.
 - The world build prints its step end times (`world <map> phases`), for diagnosing loads on the maintainer's machine.
 
+- A level load starts the world build on its thread first (`WorldLink::start`, then `PendingWorld::wait`) and reads
+  the placed particle systems on a thread of their own, while the scene loads on the level thread. Both used to run
+  one after another. The particle store and the scene store are now open at the same time; they were kept apart
+  before for this machine's memory.
+
 **Verified.**
 
 - `Package::load_tables` against `Package::load` on all 552 `.upk` files of the local install: same names, imports
@@ -65,6 +70,8 @@ index roots, census listings, holder indexes), decoding every package fully to r
 
 - After the `find_export` index: Glacial_P materials and lights 14.3 s → 4.9 s; the travel read 28.1 s → 19.7 s
   (same xvfb run, Linux, 2 cores).
+- Overlapping the world build: the travel 18.0 s → 15.7 s here (2 cores; the particle thread gives nothing more
+  on 2 cores, 16.9 s, within noise; more cores are expected to gain, UNVERIFIED).
 - Windows (the maintainer's run of the previous build): the travel to Glacial_P took 27.4 s, against 109.7 s before
   these changes. The Menumap world still took 19.2 s there, against 2.1 s here; the local install has no DLC folders.
 - `cargo test -p ow-container -p ow-package -p ow-defs -p ow-host -p ow-world` passes.

@@ -269,10 +269,31 @@ pub fn load(spec: &LevelSpec) -> Result<(LevelParts, Option<TextureData>), LoadE
     use crate::movement::sanctuary;
     let cooked = &spec.cooked;
     let (map, map_file) = sanctuary::resolve_map(cooked, &spec.map).map_err(|e| fail(1, e.to_string()))?;
+    // BL2_MMO fork (AI-assisted, Claude Code): the map as a world (lane H-WORLD) starts building on its own thread
+    // first, and is waited for below, after the particles and the scene are read here (the two share no state).
+    let pending_world = if spec.on_world {
+        let (cooked, name) = (cooked.clone(), map.clone());
+        let build: crate::world::Builder = Box::new(move || crate::world::build_installed(cooked, name, ow_core::ParityMode::Off));
+        Some(crate::world::WorldLink::start(build).map_err(|e| fail(1, format!("loading {map} as a world: {e}")))?)
+    } else {
+        None
+    };
     // Lane V4-PSYSSIM hook: the placed particle systems, read (their store dropped) before the scene's store opens;
     // drawn only with a window.
-    let mut particles = spec.window.as_ref().map(|_| crate::particles::PlacedParticles::read(cooked, &map));
+    // BL2_MMO fork: read on a thread of its own while the scene loads here (its store is its own), joined below.
+    let particles_job = spec.window.as_ref().map(|_| {
+        let (cooked, map) = (cooked.clone(), map.clone());
+        std::thread::Builder::new()
+            .name("ow-particles".into())
+            .spawn(move || crate::particles::PlacedParticles::read(&cooked, &map))
+    });
     let mut loaded = sanctuary::load_at(cooked, &map, map_file.as_deref()).map_err(|e| fail(1, format!("loading {map}: {e}")))?;
+    let mut particles = match particles_job {
+        None => None,
+        Some(Ok(job)) => Some(job.join().map_err(|_| fail(1, format!("reading {map}'s particle systems: the thread panicked")))?),
+        // A thread that cannot start: read here, as before.
+        Some(Err(_)) => Some(crate::particles::PlacedParticles::read(cooked, &map)),
+    };
     print!("{}", loaded.text);
     // Lane R3-MOVE: the player's movement numbers (sprint, crouch, jump and the rest) read from the packages.
     let movement = crate::movement::pawn_data::read_player(
@@ -299,10 +320,8 @@ pub fn load(spec: &LevelSpec) -> Result<(LevelParts, Option<TextureData>), LoadE
     // collision was built from them.
     let doors = spec.on_world.then(|| crate::doors::MoverCollision::from_scene(&scene, &collision.world));
     // The map as a world (lane H-WORLD), on its own thread, in Off: the slice gate counts only there.
-    let world = if spec.on_world {
-        let (cooked, name) = (cooked.clone(), map.clone());
-        let build: crate::world::Builder = Box::new(move || crate::world::build_installed(cooked, name, ow_core::ParityMode::Off));
-        match crate::world::WorldLink::spawn(build) {
+    let world = if let Some(pending) = pending_world {
+        match pending.wait() {
             Ok((link, summary)) => {
                 print!("{}", summary.text());
                 let pawns = summary.pawns.clone();

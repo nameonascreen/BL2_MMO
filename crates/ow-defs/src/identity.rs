@@ -24,7 +24,6 @@
 //! (`Package::find_export`).
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use ow_core::{FixedHashMap, PackageName};
 use ow_package::PackageId;
@@ -188,16 +187,6 @@ pub(crate) struct FileIndex {
 }
 
 impl FileIndex {
-    /// Reads `file` and keeps only its paths, handing back the package it loaded too: a caller that needs the file
-    /// loaded anyway keeps this load instead of decoding the file a second time, others drop it (lane
-    /// FIX-SCENE-LOAD). A file that cannot be loaded is an error.
-    pub(crate) fn read_with_package(
-        file: &Path,
-    ) -> Result<(FileIndex, Arc<Package>), PackageError> {
-        let package = Package::load(file)?;
-        Ok((FileIndex::of(&package), package))
-    }
-
     /// BL2_MMO fork: the index of `file` read from its tables alone ([`Package::load_tables`]).
     fn read_tables(file: &Path) -> Result<FileIndex, PackageError> {
         Ok(FileIndex::of(&Package::load_tables(file)?))
@@ -235,7 +224,7 @@ impl FileIndex {
         }
     }
 
-    /// BL2_MMO fork (AI-assisted, Claude Code): [`FileIndex::read_with_package`]'s index alone, remembered for the
+    /// BL2_MMO fork (AI-assisted, Claude Code): the index of `file`'s exports, remembered for the
     /// process by path while the file's size and modification time stay the same. Every store's lookups index the
     /// same candidate files; the index is a pure function of the file's bytes, so it is read once.
     pub(crate) fn read_shared(file: &Path) -> Result<FileIndex, PackageError> {
