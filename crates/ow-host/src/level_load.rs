@@ -170,8 +170,9 @@ pub struct TextureData {
 }
 
 impl TextureData {
+    /// R8-UPRENDER: the renderer's texture, PF_DXT1 / PF_DXT5 kept as blocks ([`texture_or_lighting_blocks`]).
     pub fn decode(&self, path: &str) -> Result<ow_assets::texture::TextureAsset, String> {
-        texture_or_lighting(&self.defs, &self.scene, &self.library, &self.baked, path)
+        texture_or_lighting_blocks(&self.defs, &self.scene, &self.library, &self.baked, path)
     }
 }
 
@@ -254,6 +255,22 @@ pub fn texture_or_lighting(
         baked.decode(defs, scene, path)
     } else {
         decode_texture(defs, scene, library, path)
+    }
+}
+
+/// R8-UPRENDER: [`texture_or_lighting`] keeping PF_DXT1 / PF_DXT5 textures as their blocks, for the renderer's
+/// block-compressed upload (`SceneRenderer::new` decodes them where the device cannot sample blocks).
+pub fn texture_or_lighting_blocks(
+    defs: &ow_defs::DefStore,
+    scene: &crate::scene::Scene,
+    library: &MaterialLibrary,
+    baked: &SceneLighting,
+    path: &str,
+) -> Result<ow_assets::texture::TextureAsset, String> {
+    if path.starts_with(lightmap::KEY_PREFIX) {
+        baked.decode_blocks(defs, scene, path)
+    } else {
+        crate::material::decode_texture_blocks(defs, scene, library, path)
     }
 }
 

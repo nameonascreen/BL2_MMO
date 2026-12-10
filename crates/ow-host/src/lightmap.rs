@@ -633,11 +633,37 @@ impl SceneLighting {
         scene: &Scene,
         key: &str,
     ) -> Result<ow_assets::texture::TextureAsset, String> {
+        self.decode_as(defs, scene, key, false)
+    }
+
+    /// Lane R8-UPRENDER: [`SceneLighting::decode`] keeping PF_DXT1 / PF_DXT5 blocks for the block-compressed upload
+    /// (`ow_assets::texture::read_lighting_texture_blocks`).
+    pub fn decode_blocks(
+        &self,
+        defs: &DefStore,
+        scene: &Scene,
+        key: &str,
+    ) -> Result<ow_assets::texture::TextureAsset, String> {
+        self.decode_as(defs, scene, key, true)
+    }
+
+    fn decode_as(
+        &self,
+        defs: &DefStore,
+        scene: &Scene,
+        key: &str,
+        keep_blocks: bool,
+    ) -> Result<ow_assets::texture::TextureAsset, String> {
         let (_, holder) = self
             .textures
             .get(key)
             .ok_or_else(|| format!("{key} is not a lighting texture of the scene"))?;
-        ow_assets::texture::read_lighting_texture(
+        let read = if keep_blocks {
+            ow_assets::texture::read_lighting_texture_blocks
+        } else {
+            ow_assets::texture::read_lighting_texture
+        };
+        read(
             defs.packages().get(holder.package),
             holder.export,
             PropertyPrefix::Ordinary.bytes(),

@@ -399,7 +399,8 @@ fn scene_window(
         None => println!("no player start: camera at the origin"),
     }
     // The texture source owns the scene and the store, and decodes one texture at a time while the renderer uploads.
-    let source = Box::new(move |path: &str| ow_host::level_load::texture_or_lighting(&defs, &scene, &library, &baked, path));
+    // R8-UPRENDER: block-compressed textures kept for the renderer's BC upload.
+    let source = Box::new(move |path: &str| ow_host::level_load::texture_or_lighting_blocks(&defs, &scene, &library, &baked, path));
     let report = Rc::new(RefCell::new(DrawReport::default()));
     let drawer = SceneDrawer::new(
         plan,

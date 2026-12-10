@@ -268,7 +268,8 @@ impl Gpu {
         let timed = adapter.features().contains(timing);
         let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("ow-host"),
-            required_features: if timed { timing } else { wgpu::Features::empty() },
+            // R8-UPRENDER: block-compressed textures where the adapter samples them (crate::render::bc_features).
+            required_features: if timed { timing } else { wgpu::Features::empty() } | crate::render::bc_features(&adapter),
             required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
             ..Default::default()
         }))

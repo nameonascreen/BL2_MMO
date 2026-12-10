@@ -679,6 +679,25 @@ impl Scene {
         defs: &DefStore,
         path: &str,
     ) -> Result<TextureAsset, TextureError> {
+        self.decode_texture_as(defs, path, false)
+    }
+
+    /// Lane R8-UPRENDER: [`Scene::decode_texture`] that keeps a PF_DXT1 / PF_DXT5 texture's blocks
+    /// (`ow_assets::texture::read_texture_blocks`) for a GPU that samples them.
+    pub fn decode_texture_blocks(
+        &self,
+        defs: &DefStore,
+        path: &str,
+    ) -> Result<TextureAsset, TextureError> {
+        self.decode_texture_as(defs, path, true)
+    }
+
+    fn decode_texture_as(
+        &self,
+        defs: &DefStore,
+        path: &str,
+        keep_blocks: bool,
+    ) -> Result<TextureAsset, TextureError> {
         let texture = self
             .textures
             .get(path)
@@ -693,7 +712,8 @@ impl Scene {
         // Lane V0-TEXFMT hook: a streamed mip whose cache bytes cannot be had is left out (listed in the asset's
         // `unavailable`) and the texture draws from the mips that were read, as the game draws from its resident
         // mips until the streamed ones arrive (UNVERIFIED as to the game's own choice of mip).
-        read_texture_with(
+        let read = if keep_blocks { crate::texture::read_texture_blocks } else { read_texture_with };
+        read(
             defs.packages().get(holder.package),
             holder.export,
             // An ordinary object's prefix, as the tool passes it (`--property-offset 4`).

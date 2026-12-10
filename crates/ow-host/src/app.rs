@@ -495,16 +495,18 @@ impl<S: Simulation> ApplicationHandler for App<S> {
         }
     }
 
-    fn device_event(&mut self, _event_loop: &ActiveEventLoop, _id: DeviceId, event: DeviceEvent) {
+    fn device_event(&mut self, _event_loop: &ActiveEventLoop, id: DeviceId, event: DeviceEvent) {
         if let DeviceEvent::MouseMotion { delta } = event {
-            if delta.0.is_finite() && delta.1.is_finite() && (delta.0 != 0.0 || delta.1 != 0.0) {
-                self.cursor_fallback.note_raw_motion(Instant::now()); // Lane R2-UPSTREAM
-            }
-            if let Some(drawer) = self.drawer.as_mut() {
-                drawer.mouse_motion(delta.0, delta.1);
-            }
-            if let Some(input) = self.input.as_mut() {
-                input.mouse_motion(delta.0, delta.1);
+            // Lane R8-UPRENDER (upstream a985dee6): absolute-pointer raw packets and spikes are dropped.
+            if let Some((dx, dy)) = self.cursor_fallback.on_raw_motion(id, Instant::now(), delta) {
+                if let Some(drawer) = self.drawer.as_mut() {
+                    drawer.mouse_motion(dx, dy);
+                }
+                if let Some(input) = self.input.as_mut() {
+                    input.mouse_motion(dx, dy);
+                }
+            } else if self.cursor_fallback.take_absolute_raw_log() {
+                eprintln!("input: ignoring absolute raw mouse device (winit MOUSE_MOVE_ABSOLUTE); using CursorMoved fallback");
             }
         }
     }
@@ -522,7 +524,10 @@ impl<S: Simulation> ApplicationHandler for App<S> {
             (Some(retry), Some(deadline)) => Some(retry.min(deadline)),
             (retry, deadline) => retry.or(deadline),
         };
-        event_loop.set_control_flow(wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
+        // Lane R8-UPRENDER (upstream 8af98185): uncapped (no vsync, no frame cap) and presenting, poll instead of
+        // sleeping until the low-priority redraw wakes the loop (Windows `WM_PAINT`).
+        let poll = !self.options.vsync && wake.is_none();
+        event_loop.set_control_flow(if poll { ControlFlow::Poll } else { wake.map_or(ControlFlow::Wait, ControlFlow::WaitUntil) });
         if !self.backing_off && capped.is_none() {
             if let Some(window) = &self.window {
                 window.request_redraw();

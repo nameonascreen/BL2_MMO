@@ -403,8 +403,12 @@ pub struct TextureMip {
     pub offset: u32,
     pub width: u32,
     pub height: u32,
-    /// `width * height` pixels, 4 bytes each, R, G, B, A, rows top first.
+    /// `width * height` pixels, 4 bytes each, R, G, B, A, rows top first. Empty when the texture was read with its
+    /// blocks kept ([`TextureAsset::blocks`] is `Some`).
     pub rgba: Vec<u8>,
+    /// Lane R8-UPRENDER (from upstream BL2_ReBased `4ddaf5ef`): the mip's stored BC1 or BC3 blocks, as the package
+    /// holds them, when the texture was read with its blocks kept ([`read_texture_blocks`]); empty otherwise.
+    pub blocks: Vec<u8>,
 }
 
 impl TextureMip {
@@ -440,9 +444,45 @@ pub struct TextureAsset {
     /// Always empty from the strict readers ([`read_texture`], [`read_lighting_texture`]), which fail instead; the
     /// [`Missing::Skip`] readers keep the mips they could read and list the rest here.
     pub unavailable: Vec<UnavailableMip>,
+    /// Lane R8-UPRENDER: `Some` when the mips hold their stored blocks ([`TextureMip::blocks`]) instead of decoded
+    /// pixels: a PF_DXT1 or PF_DXT5 texture read by [`read_texture_blocks`] or [`read_lighting_texture_blocks`].
+    /// [`TextureAsset::decode_blocks`] turns such a texture into the one the ordinary readers give.
+    pub blocks: Option<CompressedFormat>,
 }
 
 impl TextureAsset {
+    /// Lane R8-UPRENDER: this texture with every mip decoded to RGBA8, as [`read_texture`] would have decoded it (the
+    /// same [`dxt`] decoder and limits). A texture whose mips already hold pixels comes back as it is.
+    pub fn decode_blocks(mut self) -> Result<TextureAsset, AssetError> {
+        let Some(format) = self.blocks else {
+            return Ok(self);
+        };
+        let mut total_decoded = 0usize;
+        for mip in &mut self.mips {
+            let rgba = dxt(&mip.blocks, mip.width, mip.height, format == CompressedFormat::Bc3)?;
+            check(
+                rgba.len() <= 512 * MIB && total_decoded <= 512 * MIB - rgba.len(),
+                AssetError::DecodedLimit,
+            )?;
+            total_decoded += rgba.len();
+            mip.rgba = rgba;
+            mip.blocks = Vec::new();
+        }
+        self.blocks = None;
+        Ok(self)
+    }
+
+    /// Lane R8-UPRENDER: whether mip `mip` has a pixel whose alpha is below 255, read from its pixels or, for a
+    /// texture holding blocks, from the blocks without decoding them ([`bc1_has_alpha_below_255`],
+    /// [`bc3_has_alpha_below_255`]). `None` for a mip the texture does not have.
+    pub fn mip_has_alpha_below_255(&self, mip: usize) -> Option<Result<bool, AssetError>> {
+        let m = self.mips.get(mip)?;
+        Some(match self.blocks {
+            Some(CompressedFormat::Bc1) => bc1_has_alpha_below_255(&m.blocks, m.width, m.height),
+            Some(CompressedFormat::Bc3) => bc3_has_alpha_below_255(&m.blocks, m.width, m.height),
+            None => Ok(m.rgba.chunks_exact(4).any(|p| p[3] != 255)),
+        })
+    }
     /// Whether the first mip with data (the largest the texture serializes) is among [`TextureAsset::mips`], that is,
     /// the texture decoded at its full resolution.
     pub fn has_top_mip(&self) -> bool {
@@ -451,6 +491,44 @@ impl TextureAsset {
             (Some(_), None) => true,
             (None, _) => false,
         }
+    }
+}
+
+/// Lane R8-UPRENDER (from upstream BL2_ReBased `4ddaf5ef`, the same project under the same MIT licence): the block
+/// formats a GPU with block-compression support samples directly. The block layouts are the public BC1 / BC3 (DXT1 /
+/// DXT5) specification that [`dxt`] already decodes.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompressedFormat {
+    /// PF_DXT1: 8 bytes per 4x4 block.
+    Bc1,
+    /// PF_DXT5: 16 bytes per 4x4 block.
+    Bc3,
+}
+
+impl CompressedFormat {
+    /// The block format of a pixel format, `None` for the uncompressed ones.
+    pub fn of(format: PixelFormat) -> Option<CompressedFormat> {
+        match format {
+            PixelFormat::Dxt1 => Some(CompressedFormat::Bc1),
+            PixelFormat::Dxt5 => Some(CompressedFormat::Bc3),
+            PixelFormat::A8R8G8B8 | PixelFormat::G8 => None,
+        }
+    }
+
+    /// Bytes per 4x4 block.
+    pub fn block_bytes(self) -> usize {
+        match self {
+            CompressedFormat::Bc1 => 8,
+            CompressedFormat::Bc3 => 16,
+        }
+    }
+
+    /// The block bytes of a `width` x `height` mip (`ceil(w/4) * ceil(h/4)` blocks), after the importer's dimension
+    /// check.
+    pub fn expected_bytes(self, width: u32, height: u32) -> Result<usize, AssetError> {
+        texture_dimensions(width, height)?;
+        Ok(width.div_ceil(4) as usize * height.div_ceil(4) as usize * self.block_bytes())
     }
 }
 
@@ -540,6 +618,7 @@ pub fn read_texture(
         &class,
         None,
         Missing::Fail,
+        false,
     )
 }
 
@@ -567,6 +646,37 @@ pub fn read_texture_with(
         &class,
         None,
         missing,
+        false,
+    )
+}
+
+/// Lane R8-UPRENDER (from upstream BL2_ReBased `4ddaf5ef`): [`read_texture_with`] that keeps a PF_DXT1 or PF_DXT5
+/// texture's mips as their stored BC1 / BC3 blocks ([`TextureAsset::blocks`]) instead of decoding them, for a GPU
+/// that samples blocks. Every check of [`read_texture_with`] runs, in the same order, including the decoded-size
+/// limit on the pixels the blocks stand for; the other formats decode as usual.
+pub fn read_texture_blocks(
+    package: &Package,
+    index: i32,
+    property_offset: usize,
+    typer: &dyn ArrayTyper,
+    tfc_root: &Path,
+    missing: Missing,
+) -> Result<TextureAsset, AssetError> {
+    let class = class_name(package, index)?;
+    check(
+        class == "Texture2D" || class == "TerrainWeightMapTexture",
+        AssetError::NotTexture,
+    )?;
+    read_mips(
+        package,
+        index,
+        property_offset,
+        typer,
+        tfc_root,
+        &class,
+        None,
+        missing,
+        true,
     )
 }
 
@@ -604,12 +714,41 @@ pub fn read_lighting_texture(
         &class,
         Some(trailer),
         Missing::Fail,
+        false,
+    )
+}
+
+/// Lane R8-UPRENDER: [`read_lighting_texture`] that keeps PF_DXT1 / PF_DXT5 mips as their blocks, as
+/// [`read_texture_blocks`] does.
+pub fn read_lighting_texture_blocks(
+    package: &Package,
+    index: i32,
+    property_offset: usize,
+    typer: &dyn ArrayTyper,
+    tfc_root: &Path,
+) -> Result<TextureAsset, AssetError> {
+    let class = class_name(package, index)?;
+    let trailer = match class.as_str() {
+        "LightMapTexture2D" => LIGHTMAP_TRAILER,
+        "ShadowMapTexture2D" => TEXTURE_TRAILER,
+        _ => return Err(AssetError::NotLightingTexture),
+    };
+    read_mips(
+        package,
+        index,
+        property_offset,
+        typer,
+        tfc_root,
+        &class,
+        Some(trailer),
+        Missing::Fail,
+        true,
     )
 }
 
 /// The tags, mip records and resident mips of texture export `index` of class `class`; with `trailer`, the payload
 /// must end that many bytes after the records. `missing` says what a streamed mip whose cache bytes cannot be had
-/// does.
+/// does. With `keep_blocks` (lane R8-UPRENDER) a PF_DXT1 / PF_DXT5 mip keeps its blocks instead of decoding.
 #[allow(clippy::too_many_arguments)]
 fn read_mips(
     package: &Package,
@@ -620,6 +759,7 @@ fn read_mips(
     class: &str,
     trailer: Option<usize>,
     missing: Missing,
+    keep_blocks: bool,
 ) -> Result<TextureAsset, AssetError> {
     let (native_at, object_end) = walk_properties(package, index, property_offset, typer)?;
     let mut r = package.reader();
@@ -678,6 +818,7 @@ fn read_mips(
         compression: tags.compression,
         lod_group: tags.lod_group,
         unavailable: Vec::new(),
+        blocks: if keep_blocks { CompressedFormat::of(format) } else { None },
     };
     let tfc = TfcStore::new(tfc_root);
     let mut total_decoded = 0usize;
@@ -717,17 +858,24 @@ fn read_mips(
             AssetError::DecodedSize,
         )?;
         check(payload.len() <= 256 * MIB, AssetError::CompressedLimit)?;
-        let rgba = match format {
-            PixelFormat::G8 => grayscale(&payload, record.width, record.height)?,
-            PixelFormat::A8R8G8B8 => argb(payload, record.width, record.height)?,
-            PixelFormat::Dxt1 => dxt(&payload, record.width, record.height, false)?,
-            PixelFormat::Dxt5 => dxt(&payload, record.width, record.height, true)?,
+        // Lane R8-UPRENDER: kept blocks pass the size check `dxt` makes, and count the pixels they stand for against
+        // the decoded limit, so a kept texture is refused exactly where a decoded one is.
+        let (rgba, blocks) = match (format, asset.blocks) {
+            (_, Some(kept)) => {
+                check(payload.len() == kept.expected_bytes(record.width, record.height)?, AssetError::DxtSize)?;
+                (Vec::new(), payload)
+            }
+            (PixelFormat::G8, None) => (grayscale(&payload, record.width, record.height)?, Vec::new()),
+            (PixelFormat::A8R8G8B8, None) => (argb(payload, record.width, record.height)?, Vec::new()),
+            (PixelFormat::Dxt1, None) => (dxt(&payload, record.width, record.height, false)?, Vec::new()),
+            (PixelFormat::Dxt5, None) => (dxt(&payload, record.width, record.height, true)?, Vec::new()),
         };
+        let pixels = if blocks.is_empty() { rgba.len() } else { record.width as usize * record.height as usize * 4 };
         check(
-            rgba.len() <= 512 * MIB && total_decoded <= 512 * MIB - rgba.len(),
+            pixels <= 512 * MIB && total_decoded <= 512 * MIB - pixels,
             AssetError::DecodedLimit,
         )?;
-        total_decoded += rgba.len();
+        total_decoded += pixels;
         asset.mips.push(TextureMip {
             index: record.index,
             flags: record.flags,
@@ -737,6 +885,7 @@ fn read_mips(
             width: record.width,
             height: record.height,
             rgba,
+            blocks,
         });
     }
     check(!asset.mips.is_empty(), AssetError::NoResidentMip)?;
@@ -994,6 +1143,124 @@ pub fn dxt(data: &[u8], width: u32, height: u32, dxt5: bool) -> Result<Vec<u8>, 
     Ok(pixels)
 }
 
+/// Lane R8-UPRENDER (from upstream BL2_ReBased `4ddaf5ef`): whether any visible pixel `(x < width && y < height)`
+/// in a raw BC1 (`PF_DXT1`) mip decodes to an alpha
+/// below `255` (1-bit transparent black), matching [`dxt`] without allocating RGBA pixels.
+pub fn bc1_has_alpha_below_255(
+    data: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<bool, AssetError> {
+    let expected = CompressedFormat::Bc1.expected_bytes(width, height)?;
+    check(data.len() == expected, AssetError::DxtSize)?;
+    let (w, h) = (width as usize, height as usize);
+    let mut blocks = data.chunks_exact(8);
+    for by in (0..h).step_by(4) {
+        let full_y = by + 4 <= h;
+        for bx in (0..w).step_by(4) {
+            let Some(block) = blocks.next() else {
+                return Err(AssetError::DxtSize);
+            };
+            let color0 = u16::from_le_bytes([block[0], block[1]]);
+            let color1 = u16::from_le_bytes([block[2], block[3]]);
+            // When color0 > color1, all four BC1 palette entries have alpha 255.
+            if color0 > color1 {
+                continue;
+            }
+            let bits = u32::from_le_bytes([block[4], block[5], block[6], block[7]]);
+            if full_y && bx + 4 <= w {
+                // Any 2-bit index equal to 0b11 maps to transparent black (alpha = 0).
+                if ((bits & (bits >> 1)) & 0x5555_5555) != 0 {
+                    return Ok(true);
+                }
+            } else {
+                for i in 0..16usize {
+                    if ((bits >> (i * 2)) & 3) == 3 {
+                        let (x, y) = (bx + i % 4, by + i / 4);
+                        if x < w && y < h {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Lane R8-UPRENDER (from upstream BL2_ReBased `4ddaf5ef`): whether any visible pixel `(x < width && y < height)`
+/// in a raw BC3 (`PF_DXT5`) mip decodes to an alpha
+/// below `255`, matching [`dxt`] without allocating RGBA pixels.
+pub fn bc3_has_alpha_below_255(
+    data: &[u8],
+    width: u32,
+    height: u32,
+) -> Result<bool, AssetError> {
+    let expected = CompressedFormat::Bc3.expected_bytes(width, height)?;
+    check(data.len() == expected, AssetError::DxtSize)?;
+    let (w, h) = (width as usize, height as usize);
+    let mut blocks = data.chunks_exact(16);
+    for by in (0..h).step_by(4) {
+        let full_y = by + 4 <= h;
+        for bx in (0..w).step_by(4) {
+            let Some(block) = blocks.next() else {
+                return Err(AssetError::DxtSize);
+            };
+            let a0 = u32::from(block[0]);
+            let a1 = u32::from(block[1]);
+            let mut alpha_bits = 0u64;
+            for (i, &byte) in block[2..8].iter().enumerate() {
+                alpha_bits |= u64::from(byte) << (8 * i);
+            }
+            if a0 > a1 {
+                // All interpolated alphas (indices 1..=7) are strictly < a0 <= 255; only index 0 can be 255.
+                if a0 < 255 {
+                    return Ok(true);
+                }
+                if full_y && bx + 4 <= w {
+                    if alpha_bits != 0 {
+                        return Ok(true);
+                    }
+                } else {
+                    for i in 0..16usize {
+                        if ((alpha_bits >> (i * 3)) & 7) != 0 {
+                            let (x, y) = (bx + i % 4, by + i / 4);
+                            if x < w && y < h {
+                                return Ok(true);
+                            }
+                        }
+                    }
+                }
+            } else {
+                if a0 == 255 && a1 == 255 && alpha_bits == 0 {
+                    continue;
+                }
+                let mut alpha = [0u32; 8];
+                alpha[0] = a0;
+                alpha[1] = a1;
+                for i in 1..=4u32 {
+                    alpha[i as usize + 1] = ((5 - i) * a0 + i * a1) / 5;
+                }
+                alpha[6] = 0;
+                alpha[7] = 255;
+                let full = full_y && bx + 4 <= w;
+                for i in 0..16usize {
+                    if alpha[((alpha_bits >> (i * 3)) & 7) as usize] < 255 {
+                        if full {
+                            return Ok(true);
+                        }
+                        let (x, y) = (bx + i % 4, by + i / 4);
+                        if x < w && y < h {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1094,6 +1361,7 @@ mod tests {
                     width: s,
                     height: s,
                     rgba: vec![1; (s * s * 4) as usize],
+                    blocks: Vec::new(),
                 })
                 .collect(),
             class: "Texture2D".into(),
@@ -1101,6 +1369,7 @@ mod tests {
             compression: None,
             lod_group: None,
             unavailable: Vec::new(),
+            blocks: None,
         };
         let mut faces: Vec<TextureAsset> = (0..6).map(|_| face(&[8, 4, 2], PixelFormat::Dxt1)).collect();
         faces[3] = face(&[4, 2], PixelFormat::Dxt1);
@@ -1155,6 +1424,72 @@ mod tests {
 
     fn read(package: &Package) -> Result<TextureAsset, AssetError> {
         read_texture(package, 1, 4, &SchemaTyper::new_empty(), Path::new("."))
+    }
+
+    /// Lane R8-UPRENDER: invented BC blocks for the kept-block tests (`n` blocks, each different).
+    fn invented_blocks(n: usize, block: usize, seed: u8) -> Vec<u8> {
+        (0..n * block).map(|i| (i as u8).wrapping_mul(37).wrapping_add(seed)).collect()
+    }
+
+    #[test]
+    fn kept_blocks_decode_to_what_the_ordinary_reader_gives() {
+        for (format, block) in [("PF_DXT1", 8usize), ("PF_DXT5", 16)] {
+            // 8x8, 4x4, 2x2 and 1x1 mips (invented bytes; the 2x2 and 1x1 mips are one partial block each).
+            let m0 = invented_blocks(4, block, 1);
+            let m1 = invented_blocks(1, block, 2);
+            let m2 = invented_blocks(1, block, 3);
+            let m3 = invented_blocks(1, block, 4);
+            let p = texture_package("Texture2D", format, &[(&m0, 0, 8, 8), (&m1, 0, 4, 4), (&m2, 0, 2, 2), (&m3, 0, 1, 1)]);
+            let decoded = read_texture(&p, 1, 4, &SchemaTyper::new_empty(), Path::new(".")).unwrap();
+            let kept = read_texture_blocks(&p, 1, 4, &SchemaTyper::new_empty(), Path::new("."), Missing::Skip).unwrap();
+            assert!(kept.blocks.is_some());
+            assert_eq!(kept.mips[0].blocks, m0);
+            assert!(kept.mips.iter().all(|m| m.rgba.is_empty()));
+            for i in 0..4 {
+                let want = decoded.mips[i].rgba.chunks_exact(4).any(|p| p[3] != 255);
+                assert_eq!(kept.mip_has_alpha_below_255(i).unwrap().unwrap(), want, "{format} mip {i}");
+                assert_eq!(decoded.mip_has_alpha_below_255(i).unwrap().unwrap(), want);
+            }
+            assert_eq!(kept.decode_blocks().unwrap(), decoded);
+        }
+        // A block payload of the wrong size is refused as the decoder refuses it.
+        let short = invented_blocks(3, 8, 0);
+        let p = texture_package("Texture2D", "PF_DXT1", &[(&short, 0, 8, 8)]);
+        let e = read_texture_blocks(&p, 1, 4, &SchemaTyper::new_empty(), Path::new("."), Missing::Fail).unwrap_err();
+        assert_eq!(e, read_texture(&p, 1, 4, &SchemaTyper::new_empty(), Path::new(".")).unwrap_err());
+        // Uncompressed formats decode as usual.
+        let g8 = [7u8; 16];
+        let p = texture_package("Texture2D", "PF_G8", &[(&g8, 0, 4, 4)]);
+        let kept = read_texture_blocks(&p, 1, 4, &SchemaTyper::new_empty(), Path::new("."), Missing::Fail).unwrap();
+        assert_eq!(kept.blocks, None);
+        assert_eq!(kept, read_texture(&p, 1, 4, &SchemaTyper::new_empty(), Path::new(".")).unwrap());
+    }
+
+    #[test]
+    fn block_alpha_checks_match_the_decoder_on_partial_and_mode_blocks() {
+        // BC1: color0 <= color1 with index 3 (transparent black) in the pixel outside a 3x3 mip's view, then inside.
+        let mut bc1 = vec![0x00, 0x10, 0x00, 0x20, 0, 0, 0, 0];
+        bc1[7] = 0b1100_0000; // pixel 15 (x 3, y 3): outside 3x3
+        let rgba = dxt(&bc1, 3, 3, false).unwrap();
+        assert!(!rgba.chunks_exact(4).any(|p| p[3] != 255));
+        assert!(!bc1_has_alpha_below_255(&bc1, 3, 3).unwrap());
+        assert!(bc1_has_alpha_below_255(&bc1, 4, 4).unwrap());
+        // BC3: a0 > a1 with a0 = 255 and every index 0 is opaque; a0 <= a1 with index 7 (255) everywhere is opaque.
+        let mut bc3 = vec![0u8; 16];
+        bc3[0] = 255;
+        bc3[1] = 10;
+        assert!(!bc3_has_alpha_below_255(&bc3, 4, 4).unwrap());
+        bc3[2] = 1; // pixel 0 takes index 1 (alpha 10)
+        assert!(bc3_has_alpha_below_255(&bc3, 4, 4).unwrap());
+        let mut bc3 = vec![0u8; 16];
+        bc3[0] = 10;
+        bc3[1] = 20;
+        for b in &mut bc3[2..8] {
+            *b = 0xff;
+        }
+        let want = dxt(&bc3, 4, 4, true).unwrap().chunks_exact(4).any(|p| p[3] != 255);
+        assert_eq!(bc3_has_alpha_below_255(&bc3, 4, 4).unwrap(), want);
+        assert!(bc3_has_alpha_below_255(&bc3[..8], 4, 4).is_err());
     }
 
     #[test]

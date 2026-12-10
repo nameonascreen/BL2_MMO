@@ -45,7 +45,7 @@ use crate::camera::FlyCamera;
 use crate::draw::{DrawPlan, world_affine};
 use crate::executor::block_on;
 use crate::lighting::SceneLights;
-use crate::lightmap::{self, SceneLighting};
+use crate::lightmap::SceneLighting;
 use crate::material::{MaterialLibrary, decode_texture};
 use crate::render::{Lighting, SceneRenderer};
 use crate::scene::{Scene, SceneAssets};
@@ -392,6 +392,8 @@ fn headless_device() -> Result<(wgpu::Device, wgpu::Queue, String, Errors), Stri
     let name = format!("{} ({:?}, {})", info.name, info.backend, info.driver);
     let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
         label: Some("ow-host capture"),
+        // R8-UPRENDER: block-compressed textures where the adapter samples them (crate::render::bc::wants_bc).
+        required_features: crate::render::bc_features(&adapter),
         required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
         ..Default::default()
     }))
@@ -819,20 +821,25 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
     }
     let (device, queue, adapter, errors) = headless_device()?;
     println!("capture adapter: {adapter}");
-    let mut source = |path: &str| {
-        if path.starts_with(lightmap::KEY_PREFIX) {
-            baked.decode(&defs, &scene, path)
-        } else {
-            decode_texture(&defs, &scene, &library, path)
-        }
-    };
+    // R8-UPRENDER: block-compressed textures kept for the renderer's BC upload; the upload timed.
+    let mut source =
+        |path: &str| crate::level_load::texture_or_lighting_blocks(&defs, &scene, &library, &baked, path);
+    let upload_started = std::time::Instant::now();
     let mut renderer = SceneRenderer::new(&device, &queue, FORMAT, &plan, lighting, &mut source)?;
+    let upload_took = upload_started.elapsed();
     renderer.dynamic_lights = dynamic_lights; // Lane V3-DYNLIGHTS hook
     renderer.shafts.set_source(flares.source.clone()); // Lane V4-FLARES hook
     let u = renderer.upload;
     println!(
         "capture upload: {} meshes, {} textures ({} failed, {} from a lower mip), {} materials grey, {} lighting slots",
         u.meshes, u.textures, u.textures_failed, u.textures_lower_mip, u.grey_materials, u.lightings
+    );
+    // R8-UPRENDER: the upload's time and texture bytes, the block-compressed ones among them.
+    println!(
+        "capture upload time: {} ms; {} texture bytes, {} textures uploaded as BC blocks",
+        crate::stats::millis(upload_took),
+        u.texture_bytes,
+        u.textures_bc
     );
     // Lane V0-GREY hook: what is still drawn without a texture, and why.
     for line in crate::material::diffuse_rules::UntexturedReport::of(&plan, &scene, &library).lines() {

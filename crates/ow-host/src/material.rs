@@ -590,8 +590,30 @@ pub fn decode_texture(
     library: &MaterialLibrary,
     path: &str,
 ) -> Result<ow_assets::texture::TextureAsset, String> {
+    decode_texture_as(defs, scene, library, path, false)
+}
+
+/// Lane R8-UPRENDER: [`decode_texture`] that keeps a PF_DXT1 / PF_DXT5 texture's blocks for the renderer's
+/// block-compressed upload (`ow_assets::texture::read_texture_blocks`).
+pub fn decode_texture_blocks(
+    defs: &DefStore,
+    scene: &Scene,
+    library: &MaterialLibrary,
+    path: &str,
+) -> Result<ow_assets::texture::TextureAsset, String> {
+    decode_texture_as(defs, scene, library, path, true)
+}
+
+fn decode_texture_as(
+    defs: &DefStore,
+    scene: &Scene,
+    library: &MaterialLibrary,
+    path: &str,
+    keep_blocks: bool,
+) -> Result<ow_assets::texture::TextureAsset, String> {
     if scene.textures.contains_key(path) {
-        return scene.decode_texture(defs, path).map_err(|e| e.to_string());
+        let decoded = if keep_blocks { scene.decode_texture_blocks(defs, path) } else { scene.decode_texture(defs, path) };
+        return decoded.map_err(|e| e.to_string());
     }
     let texture = library
         .textures
@@ -608,7 +630,8 @@ pub fn decode_texture(
         .as_ref()
         .ok_or_else(|| format!("no installed package holds {path}"))?;
     // Lane V0-TEXFMT hook: as `Scene::decode_texture`, a streamed mip whose cache bytes cannot be had is left out.
-    ow_assets::texture::read_texture_with(
+    let read = if keep_blocks { ow_assets::texture::read_texture_blocks } else { ow_assets::texture::read_texture_with };
+    read(
         defs.packages().get(holder.package),
         holder.export,
         ow_object::prefix::PropertyPrefix::Ordinary.bytes(),
