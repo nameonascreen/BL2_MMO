@@ -32,6 +32,14 @@ index roots, census listings, holder indexes), decoding every package fully to r
   the global index lists for that root. The menu figure's default head uses it instead of the whole-install index.
   It gives the same "menu scene" lines in a Menumap start.
 
+- `Package::find_export` (sensitive crate) builds a per-package index of export paths once, on its first call
+  (`PathIndex`). The index gives the old linear walk's answer: the first match, or the error of the first export
+  whose path does not build when it comes before any match. Material reading spent most of its time in that walk,
+  through import resolution. `PathIndex` takes no part in `Package` equality.
+- The global index build's table read also files the global fallback's per-file export hashes, and the census
+  listing's read also files the holder index, so each file's tables are read once.
+- The world build prints its step end times (`world <map> phases`), for diagnosing loads on the maintainer's machine.
+
 **Verified.**
 
 - `Package::load_tables` against `Package::load` on all 552 `.upk` files of the local install: same names, imports
@@ -55,6 +63,10 @@ index roots, census listings, holder indexes), decoding every package fully to r
   | Menu head lookup | 13.6 s | 0.4 s |
   | First frame at start | 34 s (after the scan fixes) | about 29.5 s |
 
+- After the `find_export` index: Glacial_P materials and lights 14.3 s → 4.9 s; the travel read 28.1 s → 19.7 s
+  (same xvfb run, Linux, 2 cores).
+- Windows (the maintainer's run of the previous build): the travel to Glacial_P took 27.4 s, against 109.7 s before
+  these changes. The Menumap world still took 19.2 s there, against 2.1 s here; the local install has no DLC folders.
 - `cargo test -p ow-container -p ow-package -p ow-defs -p ow-host -p ow-world` passes.
 
 **UNVERIFIED / not yet.**

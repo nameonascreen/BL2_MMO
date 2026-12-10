@@ -203,6 +203,16 @@ impl FileIndex {
         Ok(FileIndex::of(&Package::load_tables(file)?))
     }
 
+    /// BL2_MMO fork: files the index of `package` (read from `file`'s tables by another scan) in the memo
+    /// [`FileIndex::read_shared`] reads, so the same tables are not read again for it.
+    pub(crate) fn remember(file: &Path, package: &Package) {
+        if let Some(stamp) = ow_package::package::file_stamp(file)
+            && let Ok(mut table) = index_table().lock()
+        {
+            table.insert(file.to_path_buf(), (stamp, Ok(FileIndex::of(package))));
+        }
+    }
+
     /// The index of a loaded package's exports.
     fn of(package: &Package) -> FileIndex {
         let mut by_path = FixedHashMap::default();
@@ -229,11 +239,7 @@ impl FileIndex {
     /// process by path while the file's size and modification time stay the same. Every store's lookups index the
     /// same candidate files; the index is a pure function of the file's bytes, so it is read once.
     pub(crate) fn read_shared(file: &Path) -> Result<FileIndex, PackageError> {
-        use std::collections::HashMap;
-        use std::sync::{Mutex, OnceLock};
-        type Memo = Mutex<HashMap<std::path::PathBuf, ((u64, std::time::SystemTime), Result<FileIndex, PackageError>)>>;
-        static MEMO: OnceLock<Memo> = OnceLock::new();
-        let memo = MEMO.get_or_init(|| Mutex::new(HashMap::new()));
+        let memo = index_table();
         let stamp = ow_package::package::file_stamp(file);
         if let Some(stamp) = stamp
             && let Ok(table) = memo.lock()
@@ -355,4 +361,14 @@ mod tests {
         let set = LoadSet::new(vec![PackageName::parse("Startup").unwrap()]);
         assert_eq!(set.packages.len(), 1);
     }
+}
+
+/// BL2_MMO fork: the process-wide memo behind [`FileIndex::read_shared`].
+type IndexMemo = std::sync::Mutex<
+    std::collections::HashMap<std::path::PathBuf, ((u64, std::time::SystemTime), Result<FileIndex, PackageError>)>,
+>;
+
+fn index_table() -> &'static IndexMemo {
+    static MEMO: std::sync::OnceLock<IndexMemo> = std::sync::OnceLock::new();
+    MEMO.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }

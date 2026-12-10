@@ -3110,6 +3110,8 @@ fn list_file(file: &Path) -> FileListing {
 /// [`list_file`] read from the file.
 fn list_file_fresh(file: &Path) -> FileListing {
     let pkg = Package::load_tables(file)?;
+    // BL2_MMO fork: the same tables give the file's holder index, filed for later lookups.
+    FileIndex::remember(file, &pkg);
     let listing = (1..=pkg.exports.len() as i32)
         .map(|i| {
             let class = pkg.object(i)?.class;

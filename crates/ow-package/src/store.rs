@@ -1754,7 +1754,16 @@ fn roots_memo(path: &PathBuf) -> Option<FixedHashSet<String>> {
     {
         return roots.clone();
     }
-    let roots = Package::load_tables(path).ok().and_then(|package| roots_of(&package));
+    // The same read fills the global fallback's per-file export hashes ([`exports_memo`]), so a later lookup walking
+    // the candidates finds them read already (the index build runs on worker threads).
+    let roots = Package::load_tables(path).ok().and_then(|package| {
+        if stamp.is_some()
+            && let Ok(mut table) = exports_table().lock()
+        {
+            table.insert(path.clone(), FileExports::read(&package, stamp));
+        }
+        roots_of(&package)
+    });
     if let Some(stamp) = stamp
         && let Ok(mut table) = memo.lock()
     {
@@ -1767,10 +1776,7 @@ fn roots_memo(path: &PathBuf) -> Option<FixedHashSet<String>> {
 /// ([`Package::load_tables`]), remembered for the process while the file's size and modification time are `stamp`.
 /// `None` when the file's tables do not load (not remembered, so the next lookup tries again).
 fn exports_memo(path: &Path, stamp: Option<FileStamp>) -> Option<FileExports> {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    static MEMO: OnceLock<Mutex<HashMap<PathBuf, FileExports>>> = OnceLock::new();
-    let memo = MEMO.get_or_init(|| Mutex::new(HashMap::new()));
+    let memo = exports_table();
     if stamp.is_some()
         && let Ok(table) = memo.lock()
         && let Some(file) = table.get(path)
@@ -1786,4 +1792,11 @@ fn exports_memo(path: &Path, stamp: Option<FileStamp>) -> Option<FileExports> {
         table.insert(path.to_path_buf(), file.clone());
     }
     Some(file)
+}
+
+/// The process-wide table behind [`exports_memo`], by path.
+fn exports_table() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, FileExports>> {
+    use std::sync::{Mutex, OnceLock};
+    static MEMO: OnceLock<Mutex<std::collections::HashMap<PathBuf, FileExports>>> = OnceLock::new();
+    MEMO.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }

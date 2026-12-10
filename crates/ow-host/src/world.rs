@@ -1538,7 +1538,10 @@ fn installed_packages(cooked: &std::path::Path, mode: ParityMode) -> Result<ow_p
 /// Off the INT localization roots of the install (as `ow-cli --slice-run` builds its VM). Runs on the world thread.
 pub fn build_installed(cooked: PathBuf, map: String, mode: ParityMode) -> Result<(World, LoadSummary), String> {
     let started = Instant::now();
+    // BL2_MMO fork: each step's end time, printed once the map is in (load-time diagnosis).
+    let mut phases: Vec<(&str, std::time::Duration)> = Vec::new();
     let mut defs = DefStore::new(installed_packages(&cooked, mode)?, IdentityPolicy::FirstInScanOrder, mode);
+    phases.push(("store", started.elapsed()));
     if mode == ParityMode::Off {
         // BL2_MMO fork: the install's class index (the travel station lookup reads it on the first ticks) is read
         // in the background while the map loads (`DefStore::start_class_index`).
@@ -1557,6 +1560,7 @@ pub fn build_installed(cooked: PathBuf, map: String, mode: ParityMode) -> Result
         vm.add_service(backend).map_err(|e| e.to_string())?;
     }
     let mut world = World::new(vm, play_balance()?, &[]).map_err(|e| e.to_string())?;
+    phases.push(("vm and world", started.elapsed()));
     if mode == ParityMode::Off {
         // The fork's UI movies (`movies`), bound before the bring-up's packs so their natives win.
         let gpu = movies::run_gpu().unwrap_or_else(|e| {
@@ -1582,6 +1586,7 @@ pub fn build_installed(cooked: PathBuf, map: String, mode: ParityMode) -> Result
     // The fork: the CLI map route's set-up before the load (Off only; `bringup`).
     let mut bring = bringup::BringUpReport::default();
     let player = if mode == ParityMode::Off { bringup::set_up_before_load(&mut world, &mut bring) } else { None };
+    phases.push(("services and bring-up", started.elapsed()));
     let name = PackageName::parse(&map).map_err(|e| format!("{map}: {e}"))?;
     if mode == ParityMode::Off {
         let loaded = travel::LoadedMap(map.clone());
@@ -1593,6 +1598,7 @@ pub fn build_installed(cooked: PathBuf, map: String, mode: ParityMode) -> Result
         }
     }
     let report = load_map(&mut world, &name).map_err(|e| format!("loading {map} into the world: {e}"))?;
+    phases.push(("map load", started.elapsed()));
     if mode == ParityMode::Off {
         bringup::bring_up(&mut world, &cooked, &map, player, &report.levels, &mut bring);
     }
@@ -1614,6 +1620,11 @@ pub fn build_installed(cooked: PathBuf, map: String, mode: ParityMode) -> Result
         world.skip_bare_ticks();
     }
     install_physics(&mut world, bindings)?;
+    phases.push(("kismet and physics", started.elapsed()));
+    println!(
+        "world {map} phases (ms, end times): {}",
+        phases.iter().map(|(n, t)| format!("{n} {}", t.as_millis())).collect::<Vec<_>>().join(", ")
+    );
     summary.load_time = started.elapsed();
     Ok((world, summary))
 }

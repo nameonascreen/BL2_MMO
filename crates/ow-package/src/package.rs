@@ -110,7 +110,23 @@ pub struct Package {
     pub imports: Vec<ObjectEntry>,
     /// Export `1` is `exports[0]`.
     pub exports: Vec<ObjectEntry>,
+    /// BL2_MMO fork: [`Package::find_export`]'s path index, built on first use.
+    pub path_index: PathIndex,
 }
+
+/// BL2_MMO fork (AI-assisted, Claude Code): each export path (ASCII-folded) to its first export index, and the first
+/// export whose path does not build with its error, built once per package on the first [`Package::find_export`].
+/// The walk `find_export` did on every call is done once; the answers are the walk's. It takes no part in equality.
+#[derive(Debug, Clone, Default)]
+pub struct PathIndex(std::sync::OnceLock<(std::collections::HashMap<String, i32>, Option<(i32, PackageError)>)>);
+
+impl PartialEq for PathIndex {
+    fn eq(&self, _: &PathIndex) -> bool {
+        true
+    }
+}
+
+impl Eq for PathIndex {}
 
 impl Package {
     /// Reads, decodes and parses the package file at `path` (C++ `Package::load`).
@@ -197,6 +213,7 @@ impl Package {
             names,
             imports,
             exports,
+            path_index: PathIndex::default(),
         })
     }
 
@@ -262,12 +279,29 @@ impl Package {
         } else {
             object_path
         };
-        for index in 1..=self.exports.len() as i32 {
-            if self.path_of(index)?.eq_ignore_ascii_case(wanted) {
-                return Ok(Some(index));
+        // BL2_MMO fork: the walk below, done once and kept ([`PathIndex`]). The walk returned the first match, or the
+        // error of the first export whose path did not build when that came before any match.
+        let (by_path, broken) = self.path_index.0.get_or_init(|| {
+            let mut by_path = std::collections::HashMap::with_capacity(self.exports.len());
+            let mut broken = None;
+            for index in 1..=self.exports.len() as i32 {
+                match self.path_of(index) {
+                    Ok(path) => {
+                        by_path.entry(path.to_ascii_lowercase()).or_insert(index);
+                    }
+                    Err(e) => {
+                        broken = Some((index, e));
+                        break;
+                    }
+                }
             }
+            (by_path, broken)
+        });
+        match (by_path.get(&wanted.to_ascii_lowercase()), broken) {
+            (Some(&index), _) => Ok(Some(index)),
+            (None, Some((_, e))) => Err(e.clone()),
+            (None, None) => Ok(None),
         }
-        Ok(None)
     }
 }
 
