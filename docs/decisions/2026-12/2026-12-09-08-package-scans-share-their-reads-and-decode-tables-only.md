@@ -24,6 +24,14 @@ index roots, census listings, holder indexes), decoding every package fully to r
   `list_file` (ow-defs census), `FileIndex` (ow-defs holder index). Each is a pure function of the file's bytes.
   The holder-index prefetch now loads a candidate package only when it holds the path asked for.
 
+- The global fallback (`PackageStore::find_global`) reads a candidate file's export hashes from its tables alone,
+  memoized per process; the whole package is loaded only for a file that may hold the path, and its `find_export`
+  decides, as before. The global-fallback load counts (tests) are unchanged.
+- `class_index` (the install's class index) is memoized per process for the same file list and stamps.
+- `DefStore::exports_of_class_in(root, class)`: exports of a class under one outermost object, read from the files
+  the global index lists for that root. The menu figure's default head uses it instead of the whole-install index.
+  It gives the same "menu scene" lines in a Menumap start.
+
 **Verified.**
 
 - `Package::load_tables` against `Package::load` on all 552 `.upk` files of the local install: same names, imports
@@ -38,7 +46,16 @@ index roots, census listings, holder indexes), decoding every package fully to r
   | World | 16.1 s | 2.4 s |
   | Package opens | 4134 | 1704 |
 
-- `cargo test -p ow-container -p ow-package -p ow-defs` passes.
+- A windowed Menumap start with a scripted travel to Glacial_P (xvfb, Linux, 2 cores), before → after:
+
+  | Step | Before | After |
+  |---|---|---|
+  | Travel read on the level thread | 59.1 s | 23.2 s |
+  | Glacial_P materials and lights | 26.5 s | about 13 s |
+  | Menu head lookup | 13.6 s | 0.4 s |
+  | First frame at start | 34 s (after the scan fixes) | about 29.5 s |
+
+- `cargo test -p ow-container -p ow-package -p ow-defs -p ow-host -p ow-world` passes.
 
 **UNVERIFIED / not yet.**
 

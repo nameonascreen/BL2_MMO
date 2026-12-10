@@ -520,7 +520,8 @@ pub fn default_head(defs: &mut DefStore, space: &mut ObjectSpace, class: &str) -
     let type_name = default_text(defs, space, HEAD_TYPE, "CustomizationTypeName").ok_or("CustomizationType_Head names no CustomizationTypeName")?;
     // Every customization definition of the defaults package (`DefStore::exports_of_class`: the install's class
     // index), kept when it agrees: the head type, a usage flag of the class's.
-    let paths = defs.exports_of_class("WillowGame.CustomizationDefinition").map_err(|e| e.to_string())?;
+    // BL2_MMO fork: read from the files that hold the defaults package only, not the whole install's class index.
+    let paths = defs.exports_of_class_in(DEFAULT_CUSTOMS, "WillowGame.CustomizationDefinition").map_err(|e| e.to_string())?;
     let prefix = format!("{}.", DEFAULT_CUSTOMS.to_ascii_lowercase());
     let wanted = format!("{type_name}_Default").to_ascii_lowercase();
     let mut agreeing: Vec<(bool, String, ObjRef)> = Vec::new();

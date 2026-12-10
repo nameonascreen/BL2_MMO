@@ -2824,6 +2824,31 @@ impl DefStore {
     /// Every object path whose export's class is exactly `class_path` (`Package.Class`; subclasses are not included)
     /// over every file of the scan, `Default__` objects left out, each path once at its first holder's place, in scan
     /// order then export order: the tools' census (`tools/weapon_catalog.py` `Census`). Loads no definition.
+    /// BL2_MMO fork (AI-assisted, Claude Code): [`DefStore::exports_of_class`] narrowed to the exports under the
+    /// outermost object `root` (`root.…`), read from the files the global index lists for that root only, instead of
+    /// the whole install's class index. The same paths in the same order as filtering `exports_of_class` by the prefix
+    /// (each path once, scan order), without building the census.
+    pub fn exports_of_class_in(&mut self, root: &str, class_path: &str) -> Result<Vec<ObjectPath>, DefError> {
+        let prefix = format!("{}.", root.to_ascii_lowercase());
+        let files = self.packages.global_candidates(&format!("{root}.Object"));
+        let mut seen: FixedHashSet<String> = FixedHashSet::default();
+        let mut out = Vec::new();
+        for file in &files {
+            let Ok((_, listing)) = list_file(file) else { continue };
+            for (path, _, full) in listing {
+                if is_class_default(&path) || !path.to_ascii_lowercase().starts_with(&prefix) || !seen.insert(path.clone()) {
+                    continue;
+                }
+                if full.eq_ignore_ascii_case(class_path) {
+                    out.push(ObjectPath::parse(&path).map_err(|e| {
+                        DefError::NotADefinition(format!("{path}: not an object path ({e})"))
+                    })?);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     pub fn exports_of_class(&mut self, class_path: &str) -> Result<Vec<ObjectPath>, DefError> {
         if self.classes_of_paths.is_none() {
             // BL2_MMO fork: a background build started earlier is waited for; one that failed is redone here.
@@ -3024,6 +3049,29 @@ fn build_census(files: &[PathBuf]) -> CensusBuilt {
 
 /// The census paths with their first holder's `Package.Class` ([`DefStore::exports_of_class`]).
 fn class_index(files: &[PathBuf]) -> Vec<(String, String)> {
+    // BL2_MMO fork (AI-assisted, Claude Code): remembered for the process per file list, while every file's size and
+    // modification time stay the same (the index is a pure function of the files, in order).
+    use std::sync::{Mutex, OnceLock};
+    type Key = Vec<(PathBuf, Option<(u64, std::time::SystemTime)>)>;
+    static MEMO: OnceLock<Mutex<Option<(Key, Vec<(String, String)>)>>> = OnceLock::new();
+    let memo = MEMO.get_or_init(|| Mutex::new(None));
+    let key: Key = files.iter().map(|f| (f.clone(), ow_package::package::file_stamp(f))).collect();
+    if key.iter().all(|(_, stamp)| stamp.is_some())
+        && let Ok(held) = memo.lock()
+        && let Some((k, index)) = held.as_ref()
+        && *k == key
+    {
+        return index.clone();
+    }
+    let index = class_index_fresh(files);
+    if let Ok(mut held) = memo.lock() {
+        *held = Some((key, index.clone()));
+    }
+    index
+}
+
+/// [`class_index`] built from the files.
+fn class_index_fresh(files: &[PathBuf]) -> Vec<(String, String)> {
     let built = build_census(files);
     built.census.entries.into_iter().map(|e| e.path).zip(built.first_class).collect()
 }

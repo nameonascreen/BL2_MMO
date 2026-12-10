@@ -633,16 +633,18 @@ impl PackageStore {
                 continue;
             }
             self.count_load(&path);
-            let Ok(package) = Package::load(&path) else {
+            // BL2_MMO fork (AI-assisted, Claude Code): the file's export hashes come from its tables alone, read once
+            // for the process ([`exports_memo`]); the whole package is loaded only for a file that may hold the path.
+            // The answer is the one the whole load gave: `find_export` on the loaded file decides, as before.
+            let Some(file) = exports_memo(&path, stamp) else {
                 // Not remembered: the next lookup tries the file again, as the C++ does.
                 self.global_files.remove(&position);
                 continue;
             };
-            let found = package.find_export(global_path).ok().flatten();
-            self.global_files
-                .insert(position, FileExports::read(&package, stamp));
-            if let Some(index) = found {
-                return Some((package, index));
+            let may_hold = file.may_hold(global_path);
+            self.global_files.insert(position, file);
+            if may_hold && let Some(found) = try_file(&path, global_path) {
+                return Some(found);
             }
         }
         None
@@ -1759,4 +1761,29 @@ fn roots_memo(path: &PathBuf) -> Option<FixedHashSet<String>> {
         table.insert(path.clone(), (stamp, roots.clone()));
     }
     roots
+}
+
+/// BL2_MMO fork (AI-assisted, Claude Code): [`FileExports::read`] of `path` from its tables alone
+/// ([`Package::load_tables`]), remembered for the process while the file's size and modification time are `stamp`.
+/// `None` when the file's tables do not load (not remembered, so the next lookup tries again).
+fn exports_memo(path: &Path, stamp: Option<FileStamp>) -> Option<FileExports> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    static MEMO: OnceLock<Mutex<HashMap<PathBuf, FileExports>>> = OnceLock::new();
+    let memo = MEMO.get_or_init(|| Mutex::new(HashMap::new()));
+    if stamp.is_some()
+        && let Ok(table) = memo.lock()
+        && let Some(file) = table.get(path)
+        && file.stamp == stamp
+    {
+        return Some(file.clone());
+    }
+    let package = Package::load_tables(path).ok()?;
+    let file = FileExports::read(&package, stamp);
+    if stamp.is_some()
+        && let Ok(mut table) = memo.lock()
+    {
+        table.insert(path.to_path_buf(), file.clone());
+    }
+    Some(file)
 }
