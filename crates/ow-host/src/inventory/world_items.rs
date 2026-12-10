@@ -91,7 +91,7 @@ pub(crate) fn field(vm: &Vm, v: &Value, name: &str) -> Option<Value> {
 }
 
 /// Writes field `name` of the struct value `data`.
-fn set_field(vm: &Vm, data: &mut Value, name: &str, v: Value) -> Result<(), String> {
+pub(crate) fn set_field(vm: &Vm, data: &mut Value, name: &str, v: Value) -> Result<(), String> {
     let Value::Struct(s) = data else { return Err("DefinitionData is not a struct".into()) };
     let layout = vm.space.classes.struct_layout(s.ty).ok_or("the definition data struct has no layout")?;
     let (at, _) = layout
@@ -107,7 +107,7 @@ pub(crate) fn path_of(vm: &Vm, o: Option<ObjRef>) -> String {
     o.and_then(|o| ow_vm::path_name::path_name(vm, o).ok()).unwrap_or_else(|| "None".into())
 }
 
-fn find(vm: &mut Vm, path: &str) -> Result<ObjRef, String> {
+pub(crate) fn find(vm: &mut Vm, path: &str) -> Result<ObjRef, String> {
     let p = ow_core::ObjectPath::parse(path).map_err(|e| format!("{path}: {e}"))?;
     let found = vm.defs.find(&mut vm.space, &p);
     vm.log.extend(vm.defs.take_log());
@@ -227,6 +227,58 @@ pub fn give(vm: &mut Vm, manager: ObjRef, inv: &Inventory, count: &mut dyn FnMut
     }
 }
 
+/// Lane R10-INVENTORY: the native that picks a weapon's prefix and title (NATIVE_CACHE_WEAPON_CARD.md section 2,
+/// bound in Off by `ow_inventory::equip::name_parts`).
+pub const CHOOSE_NAME_PARTS: &str = "WillowGame.WillowWeapon.ChooseRandomNameParts";
+
+/// Lane R10-INVENTORY: names the manager's weapons whose definition data holds no name parts.
+///
+/// A save's weapon carries its prefix and title in its definition data, and `InitializeFromDefinitionData` keeps them
+/// (`bForceSelectNameParts` false, as the manager's ready and backpack paths pass it). The loadout file's weapons are
+/// definitions with no name parts unless the file names `part Prefix` / `part Title`, so the script's name
+/// (`GenerateHumanReadableNameFromDefinitionParts`: manufacturer, prefix, title, else the type's `Typename`) came out
+/// blank. Such a weapon is named the way the game names a weapon whose name parts are chosen at initialisation (the
+/// `InitializeInternal` name-part branch): `ChooseRandomNameParts` on the weapon (the type's and parts' `PrefixList` /
+/// `TitleList` by level, priority and expressions; no random draw), then its cached name is dropped
+/// (`bItemNameGenerated` false) so the script builds it again. The branch's other steps (the name parts' attribute
+/// slots and effects, `InitializeAttributeSlotsForNameParts`, `ApplyNamePartWeaponAttributeEffects`) are not run here:
+/// the name parts' stat effects are not applied (UNVERIFIED whether a loadout weapon should carry them).
+pub fn name_unnamed_weapons(vm: &mut Vm, manager: ObjRef, count: &mut dyn FnMut(String)) {
+    if vm.find_function(CHOOSE_NAME_PARTS).is_err() {
+        return;
+    }
+    let Ok(weapon_class) = vm.find_class(WEAPON_CLASS) else { return };
+    for (o, _) in manager_weapons(vm, manager) {
+        let Ok(class) = vm.space.heap.get(o).map(|x| x.class) else { continue };
+        if !vm.space.classes.is_child_of(class, weapon_class) {
+            continue;
+        }
+        let Some(data) = read(vm, o, "DefinitionData") else { continue };
+        let named = ["PrefixPartDefinition", "TitlePartDefinition"]
+            .iter()
+            .any(|f| matches!(field(vm, &data, f), Some(Value::Object(Some(_)))));
+        if named {
+            continue;
+        }
+        match call(vm, CHOOSE_NAME_PARTS, o, Vec::new()) {
+            Ok(_) => {
+                let _ = write(vm, o, "bItemNameGenerated", Value::Bool(false));
+                let name = match super::natives::call_method(vm, o, "GetShortHumanReadableName", Vec::new()) {
+                    Some(Value::Str(s)) => s.to_string(),
+                    _ => String::new(),
+                };
+                let data = read(vm, o, "DefinitionData");
+                let part = |f: &str| match data.as_ref().and_then(|d| field(vm, d, f)) {
+                    Some(Value::Object(p)) => path_of(vm, p),
+                    _ => "None".into(),
+                };
+                count(format!("ChooseRandomNameParts ran: prefix {}, title {}, short name {name:?}", part("PrefixPartDefinition"), part("TitlePartDefinition")));
+            }
+            Err(e) => count(format!("ChooseRandomNameParts stopped: {e}")),
+        }
+    }
+}
+
 // ------------------------------------------------------------------------------------------------- read back
 
 /// One weapon the world's manager holds, as plain data (it crosses to the play thread).
@@ -271,7 +323,13 @@ fn publish(mut w: WorldInventory) {
 /// The identity of a loadout item: its type, balance and parts by object path, lower case (two weapons of the same
 /// definition data are the same weapon to the inventory).
 pub fn key_of_item(item: &Item) -> String {
-    let mut parts: Vec<String> = item.parts.iter().map(|(s, p)| format!("{}={}", part_field(s), p)).collect();
+    // Lane R10-INVENTORY: the name parts are not part of the identity (the world may choose them, name_unnamed_weapons).
+    let mut parts: Vec<String> = item
+        .parts
+        .iter()
+        .filter(|(s, _)| !s.eq_ignore_ascii_case("Prefix") && !s.eq_ignore_ascii_case("Title"))
+        .map(|(s, p)| format!("{}={}", part_field(s), p))
+        .collect();
     parts.sort();
     format!("{}|{}|{}", item.definition, item.balance.as_deref().unwrap_or("None"), parts.join("|")).to_ascii_lowercase()
 }
@@ -285,7 +343,6 @@ pub fn key_of_weapon(vm: &Vm, weapon: ObjRef) -> Option<String> {
     };
     let mut parts: Vec<String> = ow_inventory::equip::WEAPON_PART_FIELDS
         .iter()
-        .chain(["PrefixPartDefinition", "TitlePartDefinition"].iter())
         .filter_map(|f| obj(f).map(|o| format!("{f}={}", path_of(vm, Some(o)))))
         .collect();
     parts.sort();
@@ -388,7 +445,16 @@ pub fn tick(vm: &mut Vm, pc: Option<ObjRef>) {
         let mut notes = Vec::new();
         let level = super::natives::call_method(vm, pawn, "GetExpLevel", Vec::new());
         notes.push(format!("the pawn's GetExpLevel before the loadout: {level:?} (a weapon above it is not readied: CanBeUsedBy)"));
+        // Lane R10-INVENTORY: the natives the R10 paths stop at, bound before the weapons are given.
+        if let Err(e) = super::natives_r10::register(vm) {
+            notes.push(format!("R10 natives not bound: {e}"));
+        }
         give(vm, manager, &inv, &mut |n| notes.push(n));
+        name_unnamed_weapons(vm, manager, &mut |n| notes.push(n)); // Lane R10-INVENTORY
+        // Lane R10-INVENTORY: the loadout file's gear.
+        let gear = super::gear::published();
+        super::gear::give(vm, manager, &gear, &mut |n| notes.push(n));
+        notes.extend(super::gear::item_lines(vm, manager).into_iter().map(|l| format!("after the gear was given: {l}")));
         let after = manager_lines(vm, manager);
         let mut s = svc.borrow_mut();
         notes.into_iter().for_each(|n| s.count(n));

@@ -693,33 +693,6 @@ impl Vm {
         })
     }
 
-    /// Lane R9-INVENTORY (BL2_MMO fork): whether script function `f`'s body is only a call of
-    /// `Core.Object.EndState` (the root's empty event) with no other statement than the closing return, as
-    /// `WillowWeapon.Inactive.EndState` is. Read from the decoded script, loading nothing; `None` for a native or a
-    /// function whose script does not decode. What such a body does is what the root event does: nothing.
-    pub fn script_only_calls_root_end_state(&self, f: FuncId) -> Option<bool> {
-        if self.function(f).is_some_and(|d| d.is_native()) {
-            return None;
-        }
-        let code = code_of(self, f)?;
-        if code.info.flags & FUNC_NATIVE != 0 {
-            return None;
-        }
-        let package = self.defs.packages().shared(code.package);
-        let script = ow_script::decode::decode(&package, &code.info).ok()?;
-        use ow_script::ops::op;
-        Some(match script.statements.as_slice() {
-            [call, ret, end] => {
-                call.op == op::FINAL_FUNCTION
-                    && call.refs.first().and_then(|r| package.path_of(*r).ok()).is_some_and(|p| p.eq_ignore_ascii_case("Core.Object.EndState"))
-                    && ret.op == op::RETURN
-                    && matches!(ret.kids.as_slice(), [k] if k.op == op::NOTHING)
-                    && end.op == op::END_OF_SCRIPT
-            }
-            _ => false,
-        })
-    }
-
     /// [`Vm::find_method`] without loading anything, for a write-free preflight (lane IMPL-MESH-REST): the same answer,
     /// state first, or `None` when a class of the chain has package code that is not loaded yet (the answer would need
     /// a load). A class with no package code (one the VM declared) adds nothing, as `find_method` finds nothing there.

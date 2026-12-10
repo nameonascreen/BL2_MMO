@@ -1276,6 +1276,72 @@ pub fn convert(
     Ok((out, c.report))
 }
 
+/// Lane R10-INVENTORY (BL2_MMO fork): a library movie's `ImportAssets(2)` tags, moved to the end of its top-level
+/// stream (before `End`), the tags of one code and URL merged into one, in the order of their first appearance.
+///
+/// Why: Ruffle (THIRD_PARTY.md "Ruffle crates", read in its `MovieClip::preload` and `LoadManager::load_asset_movie`)
+/// preloads an imported library once, and that preload stops at the library's first `ImportAssets` tag (it waits for
+/// the nested import and is never resumed: only the root movie's preload is). So every export after a library's first
+/// import was never registered: `SharedWillowInventory`'s `inventory - storage panel`, which the StatusMenu places as
+/// `storagePanel`, is one, and the backpack panel was never made. With the imports last, every export registers first;
+/// the import itself then registers its names, and the nested library fills them in when it loads (`export_assets`
+/// registers into the importer by name). Only the first import tag of a library is still reached (each import ends
+/// that preload): the count of later ones is returned, for the host's report. Not a game rule; Scaleform resolves
+/// nested imports itself.
+pub fn defer_library_imports(swf: &[u8]) -> Result<(Vec<u8>, usize, usize), GfxError> {
+    let body = swf.get(8..).ok_or_else(|| err("SWF shorter than its header"))?;
+    let start = header_end(body)?;
+    let tags = read_tags(body, start, body.len())?;
+    let mut merged: Vec<(u16, String, Vec<u8>, Vec<u8>)> = Vec::new(); // (code, url, prefix up to the count, entries)
+    let mut rest = Vec::new();
+    let mut moved = 0;
+    for &(code, b) in &tags {
+        if code == IMPORT_ASSETS || code == IMPORT_ASSETS2 {
+            moved += 1;
+            let url_end = b.iter().position(|&c| c == 0).ok_or_else(|| err("import URL not terminated"))?;
+            let count_at = url_end + 1 + if code == IMPORT_ASSETS2 { 2 } else { 0 };
+            let count = usize::from(u16_at(b, count_at)?);
+            let entries = b.get(count_at + 2..).ok_or_else(|| err("import shorter than its count"))?;
+            let url = String::from_utf8_lossy(&b[..url_end]).into_owned();
+            // Each entry is a u16 id and a terminated name: checked, so a merge never misreads.
+            let mut at = 0;
+            for _ in 0..count {
+                let n = entries.get(at + 2..).and_then(|r| r.iter().position(|&c| c == 0)).ok_or_else(|| err("import entry not terminated"))?;
+                at += 2 + n + 1;
+            }
+            match merged.iter_mut().find(|m| m.0 == code && m.1 == url) {
+                Some(m) => {
+                    let c = u16::from_le_bytes([m.2[m.2.len() - 2], m.2[m.2.len() - 1]]) + count as u16;
+                    let l = m.2.len();
+                    m.2[l - 2..].copy_from_slice(&c.to_le_bytes());
+                    m.3.extend_from_slice(&entries[..at]);
+                }
+                None => merged.push((code, url, b[..count_at + 2].to_vec(), entries[..at].to_vec())),
+            }
+        } else if code != 0 {
+            rest.push((code, b));
+        }
+    }
+    if moved == 0 {
+        return Ok((swf.to_vec(), 0, 0));
+    }
+    let mut out_body = body[..start].to_vec();
+    for (code, b) in rest {
+        write_tag(&mut out_body, code, b);
+    }
+    let unreached = merged.len().saturating_sub(1);
+    for (code, _, prefix, entries) in &merged {
+        let mut b = prefix.clone();
+        b.extend_from_slice(entries);
+        write_tag(&mut out_body, *code, &b);
+    }
+    write_tag(&mut out_body, 0, &[]);
+    let mut out = swf[..4].to_vec();
+    out.extend_from_slice(&((8 + out_body.len()) as u32).to_le_bytes());
+    out.extend(out_body);
+    Ok((out, moved, unreached))
+}
+
 #[cfg(test)]
 #[path = "gfx_tests.rs"]
 mod tests;

@@ -12,6 +12,8 @@
 //!   host reads the arguments it needs by path, so no movie clip is converted whole);
 //! - `"new"`: `target[a] = new (eval(b))()`, returns true (the stand-in for `CreateObject`);
 //! - `"typeof"`: returns `typeof target[a]`;
+//! - `"keep"` (lane R10-INVENTORY): as `"apply"`, and the result is pushed onto `_level0.__owkept` (an array made
+//!   with `__owargs`); returns its index there, so the host can hold an object a method returned by its path;
 //! - anything else: returns `target[op](a, b)`.
 //!
 //! **The movie's own external calls** (BL2_MMO fork): before the movie loads, the wrapper keeps the original
@@ -278,7 +280,18 @@ fn callback_body() -> Vec<u8> {
     a.o(GET_MEMBER);
     a.o(RETURN);
     a.label("not_get");
+    // Lane R10-INVENTORY: "keep" is "apply" whose result is pushed onto `_level0.__owkept`; it returns the index.
+    a.unless_op("keep", "not_keep");
+    a.s("k");
+    a.push(&[P::Bool(true)]);
+    a.o(DEFINE_LOCAL);
+    a.branch(JUMP, "apply_body");
+    a.label("not_keep");
     a.unless_op("apply", "not_apply");
+    a.s("k");
+    a.push(&[P::Bool(false)]);
+    a.o(DEFINE_LOCAL);
+    a.label("apply_body");
     // for (i = 0; i < b.length; i++) if (b[i] is a reference) b[i] = eval(b[i].substr(1));
     a.push(&[P::Int(0)]);
     a.op(STORE_REG, &[2]);
@@ -321,6 +334,25 @@ fn callback_body() -> Vec<u8> {
     a.o(GET_MEMBER);
     a.s("apply");
     a.o(CALL_METHOD);
+    // Lane R10-INVENTORY: for "keep", `return _level0.__owkept.push(result) - 1;`
+    a.op(STORE_REG, &[3]);
+    a.o(POP);
+    a.s("k");
+    a.o(GET_VAR);
+    a.o(NOT);
+    a.branch(IF, "apply_return");
+    a.push(&[P::Reg(3), P::Int(1)]);
+    a.s("_level0");
+    a.o(GET_VAR);
+    a.s("__owkept");
+    a.o(GET_MEMBER);
+    a.s("push");
+    a.o(CALL_METHOD);
+    a.push(&[P::Int(1)]);
+    a.o(SUBTRACT);
+    a.o(RETURN);
+    a.label("apply_return");
+    a.push(&[P::Reg(3)]);
     a.o(RETURN);
     a.label("not_apply");
     a.unless_op("keys", "not_keys");
@@ -534,6 +566,7 @@ fn frame_script(movie: &str) -> Vec<u8> {
     // The bridge's own storage, and the movie's external calls routed through it (module notes).
     level0_new(&mut a, "__owargs", "Array");
     level0_new(&mut a, "__ow", "Object");
+    level0_new(&mut a, "__owkept", "Array"); // Lane R10-INVENTORY: "keep" results
     // ASSetPropFlags(ExternalInterface, "call", 0, 4): `call` is read-only in Ruffle (as in Flash Player), so without
     // clearing that the assignment below did nothing and the movie's calls reached the host unrouted.
     a.push(&[P::Int(4), P::Int(0), P::Str("call")]);

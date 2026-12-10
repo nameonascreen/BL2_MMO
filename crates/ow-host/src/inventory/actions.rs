@@ -15,8 +15,21 @@ pub fn keys_of(name: &str) -> Vec<String> {
     }
 }
 
+/// Lane R10-INVENTORY: whether a segment is `inv use`: one use of what the player is at (the window's E,
+/// `crate::world::touch::request_use`; the game's own `WillowPlayerController.Use` decides what it does, a pickup's
+/// pick-up among it).
+pub fn asks_use(name: &str) -> bool {
+    let mut w = name.split_whitespace();
+    matches!((w.next(), w.next(), w.next()), (Some("inv"), Some("use"), None))
+}
+
 /// Carries out a play script segment's inventory keys (module documentation).
 pub fn segment(name: &str) {
+    if asks_use(name) {
+        println!("inventory (R10-INVENTORY) script use");
+        crate::world::touch::request_use();
+        return;
+    }
     for k in keys_of(name) {
         println!("inventory (R9-INVENTORY) script key {k}");
         crate::world::movies::push_window_key(&k, 0);
@@ -34,5 +47,6 @@ mod tests {
         assert_eq!(keys_of("inv key Left Down"), vec!["Left".to_string(), "Down".to_string()]);
         assert!(keys_of("inventory").is_empty());
         assert!(keys_of("inv drop").is_empty());
+        assert!(asks_use("inv use") && !asks_use("inv use more") && !asks_use("inv key E") && !asks_use("use"));
     }
 }

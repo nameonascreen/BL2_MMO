@@ -361,3 +361,53 @@ fn a_partial_font_is_renamed_and_its_edit_texts_use_the_fuller_one() {
     let one = tag(DEFINE_FONT3, &font3(1, "Solo", 3));
     assert_eq!(merge_subset_fonts(&one).unwrap(), (one.clone(), Vec::new()));
 }
+
+/// An invented ImportAssets2 body: URL, the two reserved bytes, then `(id, name)` entries.
+fn import2(url: &str, entries: &[(u16, &str)]) -> Vec<u8> {
+    let mut b = url.as_bytes().to_vec();
+    b.extend_from_slice(&[0, 1, 0]);
+    b.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    for (id, n) in entries {
+        b.extend_from_slice(&id.to_le_bytes());
+        b.extend_from_slice(n.as_bytes());
+        b.push(0);
+    }
+    b
+}
+
+// Lane R10-INVENTORY: a library's imports move after its exports, merged by URL.
+#[test]
+fn a_librarys_imports_move_to_its_end_merged_by_url() {
+    let mut stream = vec![0x00, 0x00, 0x18, 0x01, 0x00]; // a zero-bit rect, rate 24, one frame
+    for t in [
+        tag(EXPORT_ASSETS, &[1, 0, 6, 0, b'a', 0]),
+        tag(IMPORT_ASSETS2, &import2("../Lib/A.swf", &[(80, "button")])),
+        tag(IMPORT_ASSETS2, &import2("../Lib/B.swf", &[(90, "rt")])),
+        tag(EXPORT_ASSETS, &[1, 0, 88, 0, b'p', 0]),
+        tag(IMPORT_ASSETS2, &import2("../Lib/B.swf", &[(96, "lt")])),
+        tag(0, &[]),
+    ] {
+        stream.extend(t);
+    }
+    let mut swf = b"FWS\x08".to_vec();
+    swf.extend_from_slice(&((8 + stream.len()) as u32).to_le_bytes());
+    swf.extend(stream);
+    let (out, moved, unreached) = defer_library_imports(&swf).unwrap();
+    assert_eq!((moved, unreached), (3, 1));
+    assert_eq!(u32::from_le_bytes(out[4..8].try_into().unwrap()) as usize, out.len());
+    let b = &out[8..];
+    let tags = read_tags(b, header_end(b).unwrap(), b.len()).unwrap();
+    let codes: Vec<u16> = tags.iter().map(|t| t.0).collect();
+    assert_eq!(codes, vec![EXPORT_ASSETS, EXPORT_ASSETS, IMPORT_ASSETS2, IMPORT_ASSETS2, 0]);
+    assert_eq!(parse_assets(tags[2].1, IMPORT_ASSETS2).unwrap(), ("../Lib/A.swf".to_string(), vec![(80, "button".to_string())]));
+    assert_eq!(
+        parse_assets(tags[3].1, IMPORT_ASSETS2).unwrap(),
+        ("../Lib/B.swf".to_string(), vec![(90, "rt".to_string()), (96, "lt".to_string())])
+    );
+    // a movie with no import is unchanged
+    let mut plain = b"FWS\x08".to_vec();
+    let s2 = [vec![0x00, 0x00, 0x18, 0x01, 0x00], tag(0, &[])].concat();
+    plain.extend_from_slice(&((8 + s2.len()) as u32).to_le_bytes());
+    plain.extend(s2);
+    assert_eq!(defer_library_imports(&plain).unwrap(), (plain.clone(), 0, 0));
+}

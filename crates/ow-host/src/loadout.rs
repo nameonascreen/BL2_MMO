@@ -208,7 +208,8 @@ pub fn parse_loadout(text: &str, base: &Path) -> Result<Vec<LoadoutEntry>, Strin
     let mut out = Vec::new();
     for (n, raw) in text.lines().enumerate() {
         let line = raw.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
+        // Lane R10-INVENTORY: `gear` lines name items (crate::inventory::gear), not weapons.
+        if line.is_empty() || crate::inventory::gear::is_gear_line(line) {
             continue;
         }
         let (slot, file) = match line.split_once(char::is_whitespace) {
