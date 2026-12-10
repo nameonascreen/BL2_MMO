@@ -738,6 +738,8 @@ struct Travel {
     /// Loading screen frames presented, and whether its screenshot was taken.
     presented: u64,
     shot_taken: bool,
+    /// Lane R7-POLISH: the destination's loading picture and tip (`None`: the stand-in).
+    art: Option<crate::loading_screen::LevelArt>,
 }
 
 /// What the window's level host keeps (module notes): the simulation and the level's drawer, a travel in progress,
@@ -816,13 +818,21 @@ impl HostState {
         if self.gpu.is_none() {
             return Err(SimError { message: "travel: the window's device is not attached yet".into() });
         }
+        // Lane R7-POLISH: the destination's loading picture and tip, read before the level (`crate::loading_screen`).
+        let (art, art_lines) = crate::loading_screen::level_art(&spec.cooked, &t.map, u64::from(self.travels) + loose_hash(&t.map));
+        for l in &art_lines {
+            println!("travel: {l}");
+        }
+        if let (Some(screen), Some((device, queue, _))) = (self.screen.as_mut(), self.gpu.as_ref()) {
+            screen.set_art(device, queue, art.as_ref());
+        }
         let (requests, served) = mpsc::channel();
         let phase = match load_on_thread(spec, served) {
             Ok(rx) => Phase::Building(rx, requests),
             Err(e) => return fallback(&t, &e),
         };
         println!("travel: building {} on the level thread; the loading screen shows", t.map);
-        self.travel = Some(Travel { to: t, phase, started, last_note: started, presented: 0, shot_taken: false });
+        self.travel = Some(Travel { to: t, phase, started, last_note: started, presented: 0, shot_taken: false, art });
         Ok(())
     }
 
@@ -919,6 +929,11 @@ impl HostState {
             explosions: Vec::new(),
         }
     }
+}
+
+/// Lane R7-POLISH: a small fixed number from a map's name (FNV-1a), so the tip a travel shows varies by level.
+fn loose_hash(map: &str) -> u64 {
+    map.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b.to_ascii_lowercase())).wrapping_mul(0x0100_0000_01b3))
 }
 
 /// The in-process load failed: the old way, a new process on the destination (`crate::world::travel::relaunch`).
@@ -1036,7 +1051,11 @@ impl Drawer for LevelDrawer {
                     if let Some(dir) = path.parent() {
                         let _ = std::fs::create_dir_all(dir);
                     }
-                    let rgba = crate::loading_screen::rgba(s.size, &s.message, Some(t.started.elapsed()));
+                    // Lane R7-POLISH: with the level's picture when one read.
+                    let rgba = match &t.art {
+                        Some(a) => crate::loading_screen::rgba_art(s.size, &s.message, a, Some(t.started.elapsed())),
+                        None => crate::loading_screen::rgba(s.size, &s.message, Some(t.started.elapsed())),
+                    };
                     match ow_assets::png::encode(s.size.0, s.size.1, &rgba).map_err(|e| e.to_string()).and_then(|png| {
                         std::fs::write(&path, png).map_err(|e| e.to_string())
                     }) {

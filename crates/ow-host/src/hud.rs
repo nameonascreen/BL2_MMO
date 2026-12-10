@@ -80,6 +80,29 @@ pub fn play_ammo() -> Option<Ammo> {
     PLAY_AMMO.lock().ok().and_then(|slot| *slot)
 }
 
+/// Lane R7-POLISH: the grenade pool's (count, maximum) as play last set it (`None`: no grenade pool in play).
+static PLAY_GRENADES: std::sync::Mutex<Option<(i32, f64)>> = std::sync::Mutex::new(None);
+
+/// Lane R7-POLISH: sets the grenade count the HUD shows: the grenade resource pool's `GetAmmoCount` and maximum
+/// (`crate::loadout::AmmoPool`, the pool `crate::melee` throws from); `None` hides the panel.
+pub fn set_play_grenades(g: Option<(i32, f64)>) {
+    if let Ok(mut slot) = PLAY_GRENADES.lock() {
+        *slot = g;
+    }
+}
+
+/// Lane R7-POLISH: the grenade count last set by play.
+pub fn play_grenades() -> Option<(i32, f64)> {
+    PLAY_GRENADES.lock().ok().and_then(|slot| *slot)
+}
+
+/// Lane R7-POLISH: the grenade panel's text `<count> / <max>`, no-break spaces around the slash (HUD_PARITY.md, read
+/// live: the retired host's `grenadeText`); the maximum rounded down to a whole grenade.
+pub fn grenade_text(count: i32, max: f64) -> String {
+    let m = if max.is_finite() { max.floor() as i64 } else { 0 };
+    format!("{count}{NBSP}/{NBSP}{m}")
+}
+
 /// The no-break space the game puts around `/` in the ammo text (HUD_PARITY.md, read live).
 const NBSP: char = '\u{a0}';
 
@@ -101,6 +124,8 @@ pub struct HudInputs {
     /// Lane R5-PHASELOCK hook: the action skill's cooldown icon frame and lock bar (`crate::action_skill`); `None`
     /// writes nothing.
     pub action_skill: Option<crate::action_skill::ActionSkillHud>,
+    /// Lane R7-POLISH: the grenade pool's (count, maximum); `None` (or a maximum of 0) hides the panel.
+    pub grenades: Option<(i32, f64)>,
 }
 
 /// The held weapon's ammunition.
@@ -225,11 +250,14 @@ pub fn root_label(w: u32, h: u32) -> &'static str {
     if (r - 16.0 / 9.0).abs() <= (r - 4.0 / 3.0).abs() { "16_9" } else { "4_3" }
 }
 
-/// Clips that otherwise show the movie's placeholder state (a full boss bar, a grenade count) and that play has no
-/// input for: hidden rather than shown with made-up values. `bossModule`: no boss or target in play. `grenades`: no
-/// grenade ammunition in play (the retired host hid the panel when the grenade maximum was 0). When the game shows
-/// or hides them is native and not read (UNVERIFIED).
-pub const HIDDEN_WITHOUT_INPUT: &[&str] = &["bossModule", "grenades"];
+/// Clips that otherwise show the movie's placeholder state (a full boss bar) and that play has no input for: hidden
+/// rather than shown with made-up values. `bossModule`: no boss or target in play. When the game shows or hides it is
+/// native and not read (UNVERIFIED). Lane R7-POLISH: `grenades` left this list; it is fed from the grenade pool
+/// ([`plan`]) and hidden only without one, or with a maximum of 0 (the retired host's rule).
+pub const HIDDEN_WITHOUT_INPUT: &[&str] = &["bossModule"];
+
+/// Lane R7-POLISH: the grenade panel (HUD_PARITY.md, the retired host's clip names read in its Ruffle bench and live).
+pub const GRENADES: &str = "_level1.p1.grenades";
 
 /// The writes for `i`, every one of them (module notes' table); [`HudDriver`] sends only the changed ones.
 pub fn plan(i: &HudInputs) -> Vec<Call> {
@@ -287,6 +315,20 @@ pub fn plan(i: &HudInputs) -> Vec<Call> {
             }
             None => out.push(Call::goto(&format!("{P1}.activeAbility"), Ext::Number(1.0))),
         }
+    }
+    // Lane R7-POLISH: the grenade panel, `p1.grenades` on the bar frame of count / max (frame 1 full, as the other
+    // bars) and `grenades.grenadesDisp` `<count> / <max>`; hidden without a pool or with a maximum of 0 (the retired
+    // host's rule, HUD_PARITY.md "Values the host pushes"). The mod's icon (`grenades.protean.payload`: none, standard,
+    // transfusion, mirv, bouncing, area, singularity) is not driven: it needs the equipped grenade mod's delivery
+    // part, and the save's item serials are not decoded. The native that feeds the panel (`UpdateGrenades`) is not
+    // read: UNVERIFIED stand-in.
+    match i.grenades {
+        Some((c, m)) if m > 0.0 => {
+            out.push(Call::set(GRENADES, "_visible", Ext::Bool(true)));
+            out.push(Call::goto(GRENADES, Ext::Number(bar_frame(f64::from(c) / m))));
+            out.push(Call::set(&format!("{GRENADES}.grenadesDisp"), "text", Ext::String(grenade_text(c, m))));
+        }
+        _ => out.push(Call::set(GRENADES, "_visible", Ext::Bool(false))),
     }
     for clip in HIDDEN_WITHOUT_INPUT {
         out.push(Call::set(&format!("{P1}.{clip}"), "_visible", Ext::Bool(false)));
@@ -354,7 +396,8 @@ impl HudDriver {
         )];
         out.push(
             "hud not driven (no input in play): the minimap's map movie and icons, the damage direction indicators, \
-             XP, level, action skill (static); hidden: the boss bar, grenades, and ammo while no weapon is read"
+             XP, level, action skill (static), the grenade mod's icon (no item serials); hidden: the boss bar, and ammo \
+             while no weapon is read, grenades while no grenade pool is read"
                 .into(),
         );
         for (k, n) in &self.counts {
@@ -417,6 +460,7 @@ pub fn inputs(vm: &Vm, controller: ObjRef, pawn: Option<ObjRef>, vitals: Option<
         view_yaw,
         scale: Some(crate::settings::hud_scale().movie_scale()), // Lane R2-OPTIONS hook
         action_skill: crate::action_skill::hud_state(),            // Lane R5-PHASELOCK hook
+        grenades: play_grenades(),                                  // Lane R7-POLISH hook
     }
 }
 
@@ -507,11 +551,14 @@ pub fn tick(vm: &mut Vm, controller: Option<ObjRef>, pawn: Option<ObjRef>, vital
         }
     };
     let line = format!(
-        "read back: root frame {}, p1 {}, health frame {}, health text {}",
+        "read back: root frame {}, p1 {}, health frame {}, health text {}, grenades visible {} frame {} text {}",
         get(vm, "_level1", "_currentframe"),
         get(vm, P1, "_name"),
         get(vm, &format!("{P1}.health"), "_currentframe"),
         get(vm, &format!("{P1}.health.health_disp"), "text"),
+        get(vm, GRENADES, "_visible"),
+        get(vm, GRENADES, "_currentframe"),
+        get(vm, &format!("{GRENADES}.grenadesDisp"), "text"),
     );
     driver.borrow_mut().count(line);
 }

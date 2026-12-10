@@ -386,6 +386,62 @@ pub struct ExtraMesh {
     /// Lane V1-CHARMAT hook: each vertex's packed tangent and the fit's check (`crate::anim::materials::tangents_of`).
     pub tangents: Vec<[f32; 4]>,
     pub tangent_check: crate::anim::materials::TangentCheck,
+    /// Lane R7-POLISH: a mesh posed by the body's bones (UE3's parent anim component, as the body composition's
+    /// `CustomHead` entry is: `ParentAttachmentIdentifier` "Parent"): for each of its bones, the body bone of the same
+    /// name. `None`: drawn in its own bind pose, as before.
+    pub follow: Option<Vec<Option<usize>>>,
+}
+
+/// Lane R7-POLISH: each bone of `extra`, the bone of `body` with the same name (case ignored), as UE3 matches a parent
+/// anim component's bones by name (public UE3; UNVERIFIED for BL2's native).
+pub fn follow_map(extra: &Skeleton, body: &Skeleton) -> Vec<Option<usize>> {
+    extra.names.iter().map(|n| body.names.iter().position(|b| b.eq_ignore_ascii_case(n))).collect()
+}
+
+/// Lane R7-POLISH: the skin matrices of a mesh that follows the body (`map` from [`follow_map`]): a matched bone takes
+/// the body bone's posed model matrix; an unmatched bone keeps its bind offset from its own parent (a root keeps its
+/// bind place).
+pub fn follower_skin(extra: &Skeleton, map: &[Option<usize>], body_pose: &Pose) -> Vec<Affine> {
+    let mut model: Vec<Affine> = Vec::with_capacity(extra.bone_count());
+    for i in 0..extra.bone_count() {
+        let m = match (map.get(i).copied().flatten().and_then(|j| body_pose.model.get(j)), extra.parents[i]) {
+            (Some(b), _) => *b,
+            (None, Some(p)) => extra.bind_model[i].then(&extra.inverse_bind[p]).then(&model[p]),
+            (None, None) => extra.bind_model[i],
+        };
+        model.push(m);
+    }
+    extra.inverse_bind.iter().zip(&model).map(|(inv, m)| inv.then(m)).collect()
+}
+
+/// Lane R7-POLISH: a skeletal mesh posed by `body`'s bones and placed with the body's mesh component, its materials
+/// read into `scene` (the front end's stand-in head, `crate::menu::scene`).
+pub fn follower_extra(
+    defs: &mut DefStore,
+    space: &mut ObjectSpace,
+    scene: &mut crate::scene::Scene,
+    mesh_ref: ObjRef,
+    name: String,
+    body: &Pawn,
+) -> Result<ExtraMesh, String> {
+    let r = mesh::read_package_mesh(defs, space, mesh_ref, &[])?;
+    let skeleton = Skeleton::new(&r.mesh).map_err(|e| e.to_string())?;
+    let materials = scene_materials(defs, space, scene, &r.materials);
+    let normals = bind_normals(&r.mesh);
+    let (tangents, tangent_check) = crate::anim::materials::tangents_of(&r.packed, &normals);
+    let follow = follow_map(&skeleton, &body.skeleton);
+    Ok(ExtraMesh {
+        name,
+        normals,
+        tangents,
+        tangent_check,
+        mesh: r.mesh,
+        skeleton,
+        materials,
+        component_placement: body.def.component_placement,
+        sections: Vec::new(),
+        follow: Some(follow),
+    })
 }
 
 /// One pawn, loaded: its look, its tree and clips, and its pose state.
@@ -566,6 +622,7 @@ fn load_def(
                     materials,
                     component_placement: a.placement,
                     sections: Vec::new(),
+                    follow: None, // Lane R7-POLISH
                 });
             }
             Err(e) => extras_skipped.push(format!("{} ({path}): {e}", a.component)),
@@ -1042,8 +1099,12 @@ impl PawnLayer {
                     continue;
                 };
                 self.palette.clear();
-                self.palette
-                    .extend(skin_matrices(&extra.skeleton, &extra.skeleton.bind_pose()).iter().map(Affine::to_engine));
+                // Lane R7-POLISH: a follower takes the body's pose.
+                let skins = match &extra.follow {
+                    Some(map) => follower_skin(&extra.skeleton, map, &pose),
+                    None => skin_matrices(&extra.skeleton, &extra.skeleton.bind_pose()),
+                };
+                self.palette.extend(skins.iter().map(Affine::to_engine));
                 gpu.skin(queue, encoder, &self.palette, &at.to_engine())?;
                 gpu.set_view_env(queue, view_proj, lighting, env.as_ref()); // Lane V3-LIGHTENV hook
             }

@@ -1048,6 +1048,7 @@ fn start_loaded(vm: &mut Vm, svc: &Rc<RefCell<Movies>>, gpu: &MovieGpu, me: ObjR
             // The `ext*` calls the first frames raised wait for the next movie call or tick (in the game they come from
             // the movie's first `Advance`, which the script's `Start` runs after its own set-up).
             svc.borrow_mut().count(format!("started {path}"));
+            apply_priority_effects(vm)?; // Lane R7-POLISH
             Ok(Value::Bool(true))
         }
         Err(e) => {
@@ -1133,6 +1134,83 @@ fn close(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         s.wrappers.retain(|_, (slot, _)| *slot != id);
     }
     s.count("closed a movie");
+    drop(s);
+    apply_priority_effects(c.vm)?; // Lane R7-POLISH
+    Ok(Value::None)
+}
+
+// ------------------------------------------------------------------------------------- priority effects (R7-POLISH)
+
+/// Lane R7-POLISH: a movie's `Priority` (a byte; 0 when the class declares none).
+fn priority_of(vm: &Vm, o: ObjRef) -> i32 {
+    match read(vm, o, "Priority") {
+        Some(Value::Byte(b)) => i32::from(b),
+        Some(Value::Int(i)) => i,
+        _ => 0,
+    }
+}
+
+/// Lane R7-POLISH: the open movies' priority effects. The script's half is read
+/// (`GFxMoviePlayer.ApplyPriorityEffect`, an event: it calls `ApplyPriorityVisibilityEffect(!hidden)` when the hidden
+/// state changes, unless the movie has `bIgnoreVisibilityEffect` and the request is to hide, and the blur half alike;
+/// the front end's override hands both to its menu clip, whose ActionScript sets `inner._visible` and `_alpha` 25 or
+/// 100). The native half that calls the event is not read; this is public UE3's rule as a stand-in, UNVERIFIED for BL2:
+/// the movies in draw order (`Priority`, then start order), from the top down, each told whether a movie above it
+/// asks to hide (`bHideLesserMovies`) or blur (`bBlurLesserMovies`) the movies under it. Run whenever a movie starts,
+/// closes or changes priority. The event's parameters are matched by name, so their order is the package's.
+fn apply_priority_effects(vm: &mut Vm) -> Result<(), VmError> {
+    let svc = service(vm)?;
+    let mut order: Vec<(i32, usize, ObjRef)> =
+        svc.borrow().slots.iter().enumerate().map(|(k, s)| (0, k, s.owner)).collect();
+    for e in &mut order {
+        e.0 = priority_of(vm, e.2);
+    }
+    order.sort_by_key(|&(p, k, _)| (p, k));
+    let flag = |vm: &Vm, o: ObjRef, n: &str| matches!(read(vm, o, n), Some(Value::Bool(true)));
+    let (mut blur, mut hide) = (false, false);
+    for &(_, _, o) in order.iter().rev() {
+        let Ok(h) = vm.space.heap.get(o) else { continue };
+        let (class, state) = (h.class, h.state);
+        if let Some(f) = vm.find_method(class, "ApplyPriorityEffect", state)? {
+            let args: Vec<Value> = vm
+                .function(f)
+                .map(|d| {
+                    d.params
+                        .iter()
+                        .map(|p| {
+                            let n = vm.space.names.text(p.name).to_ascii_lowercase();
+                            Value::Bool(if n.contains("blur") { blur } else if n.contains("hidden") { hide } else { false })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let before = (flag(vm, o, "bIsPriorityHidden"), flag(vm, o, "bIsPriorityBlurred"));
+            if let Err(e) = vm.call(f, Some(o), args) {
+                svc.borrow_mut().count(format!("ApplyPriorityEffect stopped: {}", e.to_string().lines().next().unwrap_or_default()));
+            } else if before != (hide, blur) {
+                let name = ow_attr::eval::class_path(&vm.space, o);
+                svc.borrow_mut().count(format!("priority effect on {name}: hidden {hide}, blurred {blur}"));
+            }
+        }
+        blur |= flag(vm, o, "bBlurLesserMovies");
+        hide |= flag(vm, o, "bHideLesserMovies");
+    }
+    dispatch(vm)
+}
+
+/// Lane R7-POLISH: `SetPriority(NewPriority)`: the movie's `Priority`, then the priority effects again (public UE3:
+/// the native keeps the field and re-sorts the open movies; UNVERIFIED for BL2).
+fn set_priority(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let me = this(c)?;
+    let p = match c.arg(0) {
+        Ok(Value::Byte(b)) => Value::Byte(*b),
+        Ok(Value::Int(i)) => Value::Byte((*i).clamp(0, 255) as u8),
+        _ => return counted(c, "SetPriority without a byte argument"),
+    };
+    write(c.vm, me, "Priority", p)?;
+    if slot_of(&service(c.vm)?.borrow(), me).is_some() {
+        apply_priority_effects(c.vm)?;
+    }
     Ok(Value::None)
 }
 
@@ -1548,6 +1626,7 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     }
     bind_fn(vm, "GearboxFramework.GFxMovieDefinition.SpawnPlayerMovie", spawn_player_movie)?;
     bind_fn(vm, "GFxUI.GFxMoviePlayer.Start", start)?;
+    bind_fn(vm, "GFxUI.GFxMoviePlayer.SetPriority", set_priority)?; // Lane R7-POLISH
     bind_fn(vm, "GFxUI.GFxMoviePlayer.Close", close)?;
     bind_fn(vm, "GFxUI.GFxMoviePlayer.Advance", advance)?;
     bind_fn(vm, "GFxUI.GFxMoviePlayer.SetPause", |c| {
@@ -1692,7 +1771,6 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         // Lane R3-MENUBG: void GFxMoviePlayer natives the front end's title and main menu path now meets (public UE3
         // declarations; not read): draw priority, timing, input capture and focus keys, 3D view, data-store
         // bindings, split screen. Counted no-ops, UNVERIFIED; without them the title's `extContinue` stopped.
-        "GFxUI.GFxMoviePlayer.SetPriority",
         "GFxUI.GFxMoviePlayer.SetTimingMode",
         "GFxUI.GFxMoviePlayer.SetMovieCanReceiveInput",
         "GFxUI.GFxMoviePlayer.AddCaptureKey",
