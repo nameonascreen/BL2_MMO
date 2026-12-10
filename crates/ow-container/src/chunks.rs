@@ -236,6 +236,48 @@ pub fn decode_partial_upto(input: &[u8], upto: usize) -> Result<Vec<u8>, Contain
     Ok(output)
 }
 
+/// BL2_MMO fork (AI-assisted, Claude Code): the byte ranges of a package file that [`decode_partial_upto`] reads for
+/// a limit of `upto`, from the file's first bytes (`head`): the summary and its compression table, then each chunk
+/// whose decoded bytes start before `upto`. `None` when `head` is not a partially compressed package or does not hold
+/// the whole table (the caller then reads the whole file). The ranges are a reading plan only: the decode that
+/// follows checks everything, as it does on the whole file. The walk is [`decode_partial_upto`]'s, offsets included.
+pub fn partial_ranges(head: &[u8], upto: usize) -> Option<Vec<std::ops::Range<usize>>> {
+    if word(head, 0).ok()? != PACKAGE_TAG || word(head, 4).ok()? != BL2_VERSION_WORD {
+        return None;
+    }
+    let length = i64::from(word(head, 12).ok()? as i32);
+    let string_bytes = usize::try_from(length.unsigned_abs() * if length < 0 { 2 } else { 1 }).ok()?;
+    let flags_at = 16usize.checked_add(string_bytes)?;
+    if word(head, flags_at).ok()? & COMPRESSED_FLAG == 0 {
+        return None;
+    }
+    let mut cursor = flags_at + 4 + 24 + 20 + 16;
+    let generations = word(head, cursor).ok()? as usize;
+    cursor = cursor.checked_add(4)?.checked_add(generations.checked_mul(12)?)?.checked_add(8)?;
+    let count = word(head, cursor.checked_add(4)?).ok()? as usize;
+    cursor += 8;
+    let table_end = cursor.checked_add(count.checked_mul(16)?)?;
+    if table_end > head.len() {
+        return None;
+    }
+    let mut ranges = vec![0..table_end];
+    for i in 0..count {
+        let at = cursor + i * 16;
+        let dest = word(head, at).ok()? as usize;
+        let source = word(head, at + 8).ok()? as usize;
+        let stored = word(head, at + 12).ok()? as usize;
+        if i == 0 {
+            // The bytes before the first chunk's destination are copied from the file as they are.
+            ranges.push(0..dest);
+        }
+        if dest >= upto {
+            break;
+        }
+        ranges.push(source..source.checked_add(stored)?);
+    }
+    Some(ranges)
+}
+
 #[cfg(test)]
 mod tests {
     //! Re-expressed from `tests/package_test.py` (its `container()` helper, the compressed cases and the partial case
@@ -461,6 +503,23 @@ mod tests {
     fn partial_package_decodes() {
         let (partial, want) = partial();
         assert_eq!(decode_package(&partial).unwrap(), want);
+    }
+
+    /// BL2_MMO fork: the reading plan covers the table and the one chunk, and a sparse copy of the file holding only
+    /// those ranges decodes as the whole file does.
+    #[test]
+    fn partial_ranges_read_only_what_the_decode_needs() {
+        let (partial, want) = partial();
+        let ranges = partial_ranges(&partial, 129).unwrap();
+        let mut sparse = vec![0u8; partial.len()];
+        for r in &ranges {
+            sparse[r.clone()].copy_from_slice(&partial[r.clone()]);
+        }
+        assert_eq!(crate::decode_package_upto(&sparse, 129).unwrap(), want);
+        assert_eq!(partial_ranges(&partial[..40], 129), None);
+        let mut plain = partial.clone();
+        put(&mut plain, 16, 0); // no compressed flag (the folder name is empty, so the flags are at 16)
+        assert_eq!(partial_ranges(&plain, 129), None, "an uncompressed package has no plan");
     }
 
     /// BL2_MMO fork: a prefix decode gives the full decode's bytes when its limit falls inside the chunks, and the

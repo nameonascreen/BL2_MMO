@@ -161,7 +161,7 @@ impl Package {
     /// only its header is real (the rest is zeros past the chunks that hold the header); such a package must never be
     /// read for an export's body, and it is never shared with [`Package::load`]'s callers.
     pub fn load_tables(path: &Path) -> Result<Package, PackageError> {
-        let raw = std::fs::read(path).map_err(|_| PackageError::Open)?;
+        let raw = read_header_parts(path).map_err(|_| PackageError::Open)?;
         let source = lexically_normal(&std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()));
         let name = path
             .file_stem()
@@ -762,4 +762,43 @@ mod shared {
         }
         table.insert(source, (stamp, Arc::downgrade(package)));
     }
+}
+
+/// BL2_MMO fork (AI-assisted, Claude Code): the file at `path` as [`Package::load_tables`] needs it: its full length,
+/// with only the ranges the header decode reads filled in (`ow_container::chunks::partial_ranges`) and zeros
+/// elsewhere, so a large package is not read from disk whole to list its tables. A file whose plan does not read
+/// (not partially compressed, or a table longer than the first read) is read whole.
+fn read_header_parts(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    const HEAD: usize = 64 * 1024;
+    let mut file = std::fs::File::open(path)?;
+    let len = usize::try_from(file.metadata()?.len()).map_err(std::io::Error::other)?;
+    if len <= HEAD * 4 {
+        let mut all = Vec::with_capacity(len);
+        file.read_to_end(&mut all)?;
+        return Ok(all);
+    }
+    let mut head = vec![0u8; HEAD];
+    file.read_exact(&mut head)?;
+    let upto = head
+        .get(8..12)
+        .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .filter(|&n| n > 0)
+        .map_or(usize::MAX, |n| n as usize);
+    let Some(ranges) = ow_container::chunks::partial_ranges(&head, upto) else {
+        let mut all = head;
+        file.read_to_end(&mut all)?;
+        return Ok(all);
+    };
+    let mut sparse = vec![0u8; len];
+    sparse[..HEAD].copy_from_slice(&head);
+    for r in ranges {
+        let (start, end) = (r.start.max(HEAD).min(len), r.end.min(len));
+        if start >= end {
+            continue;
+        }
+        file.seek(SeekFrom::Start(start as u64))?;
+        file.read_exact(&mut sparse[start..end])?;
+    }
+    Ok(sparse)
 }

@@ -45,6 +45,14 @@ index roots, census listings, holder indexes), decoding every package fully to r
   one after another. The particle store and the scene store are now open at the same time; they were kept apart
   before for this machine's memory.
 
+- `Package::load_tables` reads only the file ranges the header decode needs. These are the summary with its
+  compression table, plus the chunks whose decoded bytes start before the header's end
+  (`ow_container::chunks::partial_ranges`, sensitive crate). The file's other bytes are zeros at the full length,
+  so the decode's own checks run unchanged. Files of 256 KiB or less, and files whose plan does not read, are read
+  whole. The maintainer's Windows run spent 10.4 s on the first scans at start and 18 s in the Menumap world's set-up.
+  This machine's file cache hides both, so whole-file reads are the suspected cause (UNVERIFIED). New synthetic
+  test `partial_ranges_read_only_what_the_decode_needs`.
+
 **Verified.**
 
 - `Package::load_tables` against `Package::load` on all 552 `.upk` files of the local install: same names, imports
@@ -70,6 +78,8 @@ index roots, census listings, holder indexes), decoding every package fully to r
 
 - After the `find_export` index: Glacial_P materials and lights 14.3 s → 4.9 s; the travel read 28.1 s → 19.7 s
   (same xvfb run, Linux, 2 cores).
+- The ranged read: `load_tables` still matches `load` on all 552 `.upk` files (names, imports, exports, every
+  `path_of`).
 - Overlapping the world build: the travel 18.0 s → 15.7 s here (2 cores; the particle thread gives nothing more
   on 2 cores, 16.9 s, within noise; more cores are expected to gain, UNVERIFIED).
 - Windows (the maintainer's run of the previous build): the travel to Glacial_P took 27.4 s, against 109.7 s before

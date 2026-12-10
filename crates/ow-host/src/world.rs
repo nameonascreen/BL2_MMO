@@ -1592,6 +1592,7 @@ pub fn build_installed(cooked: PathBuf, map: String, mode: ParityMode) -> Result
         });
         let game = cooked.parent().and_then(std::path::Path::parent).map(std::path::Path::to_path_buf).unwrap_or_else(|| cooked.clone());
         movies::install(&mut world.vm, gpu, &game).map_err(|e| e.to_string())?;
+        phases.push(("movies", started.elapsed()));
         movies::register(&mut world.vm).map_err(|e| e.to_string())?;
         crate::hud::register(&mut world.vm).map_err(|e| e.to_string())?; // Lane V7-HUD
         // Lane V7-OPTIONS: the options menu's natives over the host's own settings (crate::menu::options).
@@ -1605,6 +1606,7 @@ pub fn build_installed(cooked: PathBuf, map: String, mode: ParityMode) -> Result
         challenges::register(&mut world.vm).map_err(|e| e.to_string())?;
         skill_effects::register(&mut world.vm).map_err(|e| e.to_string())?;
         player_stats::register(&mut world.vm).map_err(|e| e.to_string())?;
+        phases.push(("natives", started.elapsed()));
     }
     // The fork: the CLI map route's set-up before the load (Off only; `bringup`).
     let mut bring = bringup::BringUpReport::default();
