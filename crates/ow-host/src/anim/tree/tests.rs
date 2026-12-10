@@ -756,6 +756,11 @@ fn stop_on_last_frame_drops_the_blend_out() {
     d.tick(0.2).unwrap();
     assert!(!d.is_playing("WeaponAction"));
     assert!(close(x(&mut d), 10.0, 1e-9));
+    // Lane R7-ENEMY: the host's `Hold` ending keeps the last frame past the end.
+    let mut d = Driver::new(&t, &lib, &sk, Inputs::default()).unwrap();
+    d.play("WeaponAction", Play::once("Move", 0.1, 0.4).with_ending(Ending::Hold)).unwrap();
+    d.tick(1.5).unwrap();
+    assert!(close(x(&mut d), 30.0, 1e-9));
 }
 
 #[test]

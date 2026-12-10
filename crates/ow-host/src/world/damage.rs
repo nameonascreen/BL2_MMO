@@ -125,6 +125,8 @@ pub struct Applied {
     pub source: String,
     /// Where the chain stopped, when it did not finish (the error of the first pellet that stopped).
     pub stopped: Option<String>,
+    /// Lane R7-ENEMY: the death special move the script chose, when the pawn is dying after the hit.
+    pub death_move: Option<DeathMove>,
 }
 
 /// The script and native functions whose call the log reports as the pawn's reaction (matched by function name).
@@ -174,7 +176,8 @@ impl HitOutcome {
                 a.enemy_after.as_deref().unwrap_or("none"),
                 if a.kept { "kept" } else { "gone" },
                 if a.reactions.is_empty() { "none".to_string() } else { a.reactions.join(", ") },
-            ) + &a.stopped.as_ref().map_or_else(String::new, |e| format!("; TakeDamage stopped after {} whole pellet(s): {e}", a.pellets)),
+            ) + &a.death_move.as_ref().map_or_else(String::new, |m| format!("; death move {} (clip {})", m.path, if m.clip.is_empty() { "not read" } else { &m.clip }))
+                + &a.stopped.as_ref().map_or_else(String::new, |e| format!("; TakeDamage stopped after {} whole pellet(s): {e}", a.pellets)),
         }
     }
 }
@@ -368,6 +371,89 @@ pub struct PawnVitals {
     pub shield: Option<(f32, f32)>,
     /// The pawn's script state, when it is in one (`Dying` after death).
     pub state: Option<String>,
+    /// Lane R7-ENEMY: the death special move the script chose (`WillowPawn.CurrentDeathAnimation`, written by
+    /// `PlayDeathAnim`), as the drawer plays it; `None` before death or where it is unset.
+    pub death_move: Option<DeathMove>,
+}
+
+/// Lane R7-ENEMY: a death special move definition as the drawer plays it (`crate::anim::pawns::enemy`): its path and
+/// the fields a target special move carries (`AnimName`, `AnimNodeName`, `PlayRate`, `BlendInTime`, `EndingCondition`'s
+/// value name), read from the world VM after the tick. A field that does not read is left at its default.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct DeathMove {
+    pub path: String,
+    pub clip: String,
+    pub node: String,
+    pub rate: f32,
+    pub blend_in: f32,
+    pub ending: Option<String>,
+}
+
+fn name_text(vm: &Vm, o: ObjRef, n: &str) -> Option<String> {
+    match read(vm, o, n)? {
+        Value::Name(x) => Some(vm.space.names.text(x).into_owned()),
+        _ => None,
+    }
+}
+
+fn enum_text(vm: &Vm, o: ObjRef, n: &str) -> Option<String> {
+    let class = vm.space.heap.get(o).ok()?.class;
+    let p = vm.space.prop(class, n)?;
+    let Value::Byte(b) = vm.space.read(o, PropAddr::scalar(p)).ok()? else { return None };
+    let ow_object::layout::PropKind::Byte { enum_: Some(e) } = &vm.space.classes.decl(p)?.kind else { return Some(b.to_string()) };
+    let values = vm.space.classes.enum_layout(*e)?.values();
+    Some(values.get(usize::from(*b)).map_or_else(|| b.to_string(), |x| vm.space.names.text(*x).into_owned()))
+}
+
+/// Lane R7-ENEMY: the value of field `name` of struct value `v` (by the struct's layout).
+pub fn struct_field(space: &ow_object::heap::ObjectSpace, v: &Value, name: &str) -> Option<Value> {
+    let s = v.as_struct()?;
+    let id = space.names.find(name)?;
+    let (index, _) = space.classes.struct_layout(s.ty)?.field(id)?;
+    s.fields.get(usize::try_from(index).ok()?).cloned()
+}
+
+/// Lane R7-ENEMY: a `SpecialMoveRandom`'s stand-in pick: the first `RandomList` entry with a positive `Weight`, its
+/// `SMD`. The game picks at random by weight in a native that is not read; the drawer cannot reproduce that draw, so
+/// it takes the first eligible entry (a host choice, UNVERIFIED). `None` for a definition with no `RandomList`.
+pub fn random_pick(space: &ow_object::heap::ObjectSpace, m: ObjRef) -> Option<ObjRef> {
+    let class = space.heap.get(m).ok()?.class;
+    let p = space.prop(class, "RandomList")?;
+    let Value::Array(list) = space.read(m, PropAddr::scalar(p)).ok()? else { return None };
+    list.iter().find_map(|e| {
+        let weight = match struct_field(space, e, "Weight")? {
+            Value::Float(w) => f64::from(w),
+            Value::Int(w) => f64::from(w),
+            _ => 0.0,
+        };
+        match struct_field(space, e, "SMD")? {
+            Value::Object(Some(o)) if weight > 0.0 => Some(o),
+            _ => None,
+        }
+    })
+}
+
+/// Lane R7-ENEMY: [`DeathMove`] of `pawn` (reads only; an unloaded definition gives its path alone). A
+/// `SpecialMoveRandom` is read through [`random_pick`], its path reported as `<random> -> <picked>`.
+pub fn death_move(vm: &Vm, pawn: ObjRef) -> Option<DeathMove> {
+    let chosen = object(vm, pawn, "CurrentDeathAnimation")?;
+    let named = |o: ObjRef| vm.defs.handle_path(o).unwrap_or_else(|| path_or_none(vm, Some(o)));
+    let (m, path) = match random_pick(&vm.space, chosen) {
+        Some(p) => (p, format!("{} -> {}", named(chosen), named(p))),
+        None => (chosen, named(chosen)),
+    };
+    if vm.defs.is_unloaded(&vm.space, m) {
+        return Some(DeathMove { path, rate: 1.0, ..DeathMove::default() });
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    Some(DeathMove {
+        path,
+        clip: name_text(vm, m, "AnimName").unwrap_or_default(),
+        node: name_text(vm, m, "AnimNodeName").filter(|n| n != "None").unwrap_or_default(),
+        rate: number(vm, m, "PlayRate").map_or(1.0, |r| r as f32),
+        blend_in: number(vm, m, "BlendInTime").map_or(0.0, |r| r as f32),
+        ending: enum_text(vm, m, "EndingCondition"),
+    })
 }
 
 impl PawnVitals {
@@ -401,6 +487,7 @@ pub fn pawn_vitals(vm: &Vm, pawn: ObjRef) -> PawnVitals {
         shape,
         health: ow_combat::links5_13_14::victim_health_off(vm, pawn).ok(),
         shield: ow_combat::bcyl_tail::shield(vm, pawn).ok().filter(|(_, m)| *m > 0.0),
+        death_move: if state.as_deref() == Some("Dying") { death_move(vm, pawn) } else { None }, // Lane R7-ENEMY
         state,
     }
 }
@@ -412,7 +499,15 @@ pub fn actor_path(vm: &Vm, o: ObjRef) -> Option<String> {
             let pkg = vm.defs.packages().get(package);
             Some(format!("{}.{}", pkg.name, pkg.path_of(index).unwrap_or_default()))
         }
-        _ => ow_vm::path_name::path_name(vm, o).ok(),
+        // Lane R7-ENEMY: the test enemy by its fixed path ([`TEST_ENEMY_PATH`]), so the drawer can load it before it spawns.
+        _ if TEST_ENEMY_OBJ.lock().ok().and_then(|g| *g) == Some(o) => Some(TEST_ENEMY_PATH.to_string()),
+        // Lane R7-ENEMY: an actor the world's `Spawn` made carries no name (it is made with an empty one), so its path
+        // is empty; it is then named by its class and its heap slot (`<class>@<slot>`, a host label, unique while the
+        // actor lives), so play can name it in a hit.
+        _ => {
+            let path = ow_vm::path_name::path_name(vm, o).ok().filter(|p| !p.is_empty() && !p.ends_with('.'));
+            path.or_else(|| Some(format!("{}@{}", ow_attr::eval::class_path(&vm.space, o), o.index())))
+        }
     }
 }
 
@@ -487,6 +582,10 @@ impl DamageWorld {
                     self.built.insert(label.to_string(), built);
                 }
                 let (weapon, mode) = self.built[label].clone().map_err(|e| format!("the weapon in the world: {e}"))?;
+                // Lane R7-ENEMY: the weapon is the hit's causer, and the chain asks a causer for its instigator
+                // (`Actor.GetInstigator`); a held weapon's `Instigator` is its holder's pawn (public UE3 inventory),
+                // so the weapon built here is given the local player's pawn. A host setting, UNVERIFIED.
+                set_instigator(vm, weapon, player_pawn);
                 let batch = ow_combat::hit::shot::plan_shot(vm, weapon, mode, player_pawn)
                     .map_err(|e| format!("the shot: {e}"))?
                     .ok_or("the weapon has no firing mode (InstantFire fires no pellet)")?;
@@ -539,10 +638,21 @@ impl DamageWorld {
                 }
             }
         }
+        // Lane R7-ENEMY: the drawer reads the death move's clip; a `SpecialMoveRandom`'s picked entry the store has not
+        // loaded is loaded here (a host read for the drawing, after the chain; nothing of the chain reads it).
+        if let Some(chosen) = object(vm, victim, "CurrentDeathAnimation")
+            && let Some(picked) = random_pick(&vm.space, chosen)
+            && vm.defs.is_unloaded(&vm.space, picked)
+        {
+            let _ = vm.defs.ensure_loaded(&mut vm.space, picked);
+            let log = vm.defs.take_log();
+            vm.log.extend(log);
+        }
         let after = pawn_vitals(vm, victim);
         out.health_after = after.health.map_or(0.0, |(c, _)| f64::from(c));
         out.shield_after = after.shield.map(|(c, _)| f64::from(c));
         out.state_after = after.state.unwrap_or_else(|| "none".into());
+        out.death_move = after.death_move; // Lane R7-ENEMY
         out.enemy_after = enemy_of(vm, victim);
         out.kept = !ow_world::actors::is_destroyed(&vm.space, victim).unwrap_or(true);
         // A chain that stopped partway (a NotYet past `SetHealth`) has written what it wrote: the outcome keeps the
@@ -553,6 +663,22 @@ impl DamageWorld {
 }
 
 // ------------------------------------------------------------------------------------------------- natives
+/// Lane R7-ENEMY: writes `pawn` into `weapon`'s `Instigator` when the class declares it and it is still None.
+fn set_instigator(vm: &mut Vm, weapon: ObjRef, pawn: Option<ObjRef>) {
+    let Some(pawn) = pawn else { return };
+    let Ok(class) = vm.space.heap.get(weapon).map(|o| o.class) else { return };
+    let Some(p) = vm.space.prop(class, "Instigator") else { return };
+    if matches!(vm.space.read(weapon, PropAddr::scalar(p)), Ok(Value::Object(None))) {
+        let _ = vm.space.write(weapon, PropAddr::scalar(p), Value::Object(Some(pawn)));
+    }
+}
+
+/// Lane R7-ENEMY: the native key of `Actor.GetInstigator` (the actor's side of `IDamageCauser.GetInstigator`).
+pub const GET_INSTIGATOR: &str = "Engine.Actor.GetInstigator";
+/// The log line [`register`] writes when it binds [`GET_INSTIGATOR`].
+pub const INSTIGATOR_READING: &str = "harness input: Actor.GetInstigator (a native not read) answers the actor's own \
+     Instigator field, as its name and the field suggest (UNVERIFIED)";
+
 
 /// The native key of the knockback body getter the AI pawn's `HandleMomentum` calls.
 pub const GET_KNOCKBACK_BODY: &str = "WillowGame.BodyClassDefinition.GetKnockbackBody";
@@ -605,11 +731,69 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     if bound_now && !bound_before {
         vm.log.push(KNOCKBACK_READING.to_string());
     }
+    register_convert_damage_to_healing(vm)?; // Lane R7-ENEMY
+    // Lane R7-ENEMY: `Actor.GetInstigator`, which the gun's chain reaches on its causer (the weapon). Keep-existing.
+    if vm.find_function(GET_INSTIGATOR).ok().is_some_and(|id| !vm.is_bound(id)) {
+        ow_combat::hit::bind_fn(vm, GET_INSTIGATOR, |c| {
+            Ok(Value::Object(c.this.and_then(|a| object(c.vm, a, "Instigator"))))
+        })?;
+        vm.log.push(INSTIGATOR_READING.to_string());
+    }
     // The AI's awareness and action natives the hit's script reaches (`WillowMind.NotifyAttackedBy`, the target
     // records, the holds), as `ow-package --combat-run`'s world binds them; keep-existing, Off only.
     use ow_vm::api::NativePack;
     ow_ai::awareness::vm::Pack.register(vm)?;
     ow_ai::awareness::actions::Pack.register(vm)?;
+    Ok(())
+}
+
+/// Lane R7-ENEMY: the native key of the pipeline's damage-to-healing conversion, and its base declaration.
+pub const CONVERT_DAMAGE_TO_HEALING: &str = "WillowGame.WillowDamagePipeline.ConvertDamageToHealing";
+pub const CONVERT_DAMAGE_TO_HEALING_BASE: &str = "Engine.DamagePipeline.ConvertDamageToHealing";
+
+/// The log line [`register_convert_damage_to_healing`] writes once.
+pub const CONVERT_READING: &str = "harness input: WillowDamagePipeline.ConvertDamageToHealing (a native not read) \
+     answers false (no conversion; the damage is passed by value and left unchanged) unless the pipeline's DamageTypeDef \
+     is a healing damage type, which is refused NotRead; a healing skill of the instigator (Restoration) is not read \
+     (UNVERIFIED)";
+
+/// Lane R7-ENEMY: `DamagePipeline.ConvertDamageToHealing(IncomingDamage, DamagedPawn, DamageInstigator, DamageSource,
+/// InHitInfo)`, a native bool not read here (no Ghidra on this machine; NATIVE_DAMAGE_DEATH.md lists it "not read").
+/// What the installed script shows (`research/script_disasm.py`, listings under ignored `local/analysis/r7-enemy/`):
+/// its only caller is `WillowCoopGameInfo.ConvertDamageToHealing`, reached from `Pawn.TakeDamage`'s friendly-fire branch
+/// (friendly fire the pipeline may not inflict, or a healing damage type); after its duel, injured and vehicle checks
+/// it returns this native's answer. `Pawn.TakeDamage` heals the victim by the pipeline's summary when the answer is
+/// true, and otherwise applies no damage on that branch. A hit on an enemy (not friendly fire, not a healing type)
+/// never reaches it. The model: `false` (no conversion, nothing written) where the pipeline's `DamageTypeDef` is not a
+/// healing damage type (`ow_combat::link34::is_healing`), so the default with no healing source leaves damage as it
+/// was; a healing type is `NotRead` (how much it heals is the native's). Off only, keep-existing. UNVERIFIED.
+pub fn convert_damage_to_healing(vm: &Vm, pipeline: Option<ObjRef>) -> Result<bool, VmError> {
+    let definition = pipeline.and_then(|p| object(vm, p, "DamageTypeDef"));
+    if let Some(d) = definition
+        && ow_combat::link34::is_healing(vm, d)?
+    {
+        return Err(ow_core::NotYet::not_read(
+            "WillowDamagePipeline.ConvertDamageToHealing with a healing damage type (the amount converted)",
+            "docs/verification/NATIVE_DAMAGE_DEATH.md",
+        )
+        .into());
+    }
+    Ok(false)
+}
+
+fn register_convert_damage_to_healing(vm: &mut Vm) -> Result<(), VmError> {
+    let mut bound = false;
+    for key in [CONVERT_DAMAGE_TO_HEALING, CONVERT_DAMAGE_TO_HEALING_BASE] {
+        let Ok(id) = vm.find_function(key) else { continue };
+        if vm.is_bound(id) {
+            continue;
+        }
+        ow_combat::hit::bind_fn(vm, key, |c| Ok(Value::Bool(convert_damage_to_healing(c.vm, c.this)?)))?;
+        bound = true;
+    }
+    if bound {
+        vm.log.push(CONVERT_READING.to_string());
+    }
     Ok(())
 }
 
@@ -701,6 +885,11 @@ pub const TEST_ENEMY_DISTANCE: f64 = 250.0;
 /// The test enemy's level when the input names none (a host choice).
 pub const TEST_ENEMY_LEVEL: i32 = 5;
 
+/// Lane R7-ENEMY: the object path the test enemy is named by in the world's pawns and play's hits (a host label).
+pub const TEST_ENEMY_PATH: &str = "OW_SPAWN_ENEMY.TestEnemy";
+/// Lane R7-ENEMY: the test enemy, once spawned through the world's `Spawn` (for [`actor_path`]).
+static TEST_ENEMY_OBJ: Mutex<Option<ObjRef>> = Mutex::new(None);
+
 /// The test enemy's state: not asked, asked and waiting for the player's pawn, done (with its lines).
 #[derive(Debug, Default)]
 pub struct TestEnemy {
@@ -708,11 +897,32 @@ pub struct TestEnemy {
     pub done: bool,
     /// The enemy made, once made.
     pub pawn: Option<ObjRef>,
+    /// Lane R7-ENEMY: how it was made.
+    pub route: Option<EnemyRoute>,
 }
 
 impl TestEnemy {
     pub fn from_env() -> TestEnemy {
-        TestEnemy { asked: std::env::var(SPAWN_ENEMY_ENV).ok().filter(|v| !v.is_empty()), done: false, pawn: None }
+        TestEnemy { asked: std::env::var(SPAWN_ENEMY_ENV).ok().filter(|v| !v.is_empty()), done: false, pawn: None, route: None }
+    }
+
+    /// Lane R7-ENEMY: the enemy asked and not spawned yet, as a world pawn under [`TEST_ENEMY_PATH`] with its
+    /// archetype, far below the map until the world places it (`None` when nothing is asked or it is spawned).
+    pub fn placeholder(&self) -> Option<crate::world::PawnActor> {
+        let asked = self.asked.as_deref().filter(|_| !self.done)?;
+        let what = asked.rsplit_once('@').map_or(asked, |(w, _)| w);
+        let archetype = match ow_combat::run::KINDS.iter().find(|k| k.0 == what) {
+            Some(k) => k.2.to_string(),
+            None => what.split_once(':')?.1.to_string(),
+        };
+        Some(crate::world::PawnActor {
+            path: TEST_ENEMY_PATH.to_string(),
+            class: "WillowGame.WillowAIPawn".to_string(),
+            archetype: Some(archetype),
+            location: [0.0, 0.0, -1.0e6],
+            rotation: ow_core::units::Rotator::new(0, 0, 0),
+            vitals: PawnVitals::default(),
+        })
     }
 
     /// Spawns the asked enemy once the local player's pawn exists; the report lines (empty while waiting).
@@ -721,8 +931,9 @@ impl TestEnemy {
         let Some((_, Some(player))) = local_player(vm) else { return Vec::new() };
         self.done = true;
         match spawn_test_enemy(vm, &asked, player) {
-            Ok((pawn, line)) => {
+            Ok((pawn, route, line)) => {
                 self.pawn = Some(pawn);
+                self.route = Some(route);
                 vec![line]
             }
             Err(e) => vec![format!("test enemy ({SPAWN_ENEMY_ENV}={asked}) not spawned: {e}")],
@@ -730,14 +941,31 @@ impl TestEnemy {
     }
 }
 
-/// Makes the test enemy `asked` in front of `player` with `ow_combat::hit::spawn_enemy`, the combat run's model of the
-/// stock spawn (a copy of the archetype read from its package, its pawn balance picked in Off, a mind and a health
-/// pool given by `adopt`; UNVERIFIED as a model of the population spawn, which is not run). The world's own `Spawn`
-/// with the archetype as template stops at begin play (`WillowPawn.InitializeRBPhysics`: the rigid-body set-up of a
-/// `BulletListenerComponent`, NATIVE_LINK1_RIGID_BODY_LAYER.md, not read), so the enemy is not in the world's actor
-/// list: the world does not tick it (no AI step, no movement), and play reaches it through [`DamageWorld`]'s own list.
-/// Its `TakeDamage` chain is the full script either way. Answers the pawn and the report line.
-fn spawn_test_enemy(vm: &mut Vm, asked: &str, player: ObjRef) -> Result<(ObjRef, String), String> {
+/// How the test enemy was made ([`spawn_test_enemy`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnemyRoute {
+    /// Lane R7-ENEMY: through the world's own `Spawn` with the archetype as template: in the world's actor list, its
+    /// components instanced and its begin play run; the world ticks it.
+    WorldSpawn,
+    /// Lane R6-DAMAGE's model (`ow_combat::hit::spawn_enemy`, a copy outside the actor list), taken only when the
+    /// world's spawn refused, with the refusal in the report line.
+    CombatCopy,
+}
+
+/// Lane R7-ENEMY: the test enemy `asked` in front of `player`, made by the world's own `Spawn` (`ow_world::actors::spawn`)
+/// with the archetype the store holds as its `ActorTemplate`, spawned by the `WorldInfo` at the spot with no collision
+/// placement asked (as the slice gate's target dummy and the bridge's player pawn are): the spawn copies its components
+/// (the instancing plan and the component attach), and play has begun, so its begin-play events run
+/// (`PreBeginPlay`, `PostBeginPlay`, `SetInitialState`; `WillowPawn.InitializeRBPhysics` among them, with the
+/// `BulletListenerComponent` row of decision 2026-12-09, UNVERIFIED). Then what the population spawn gives a pawn that
+/// the world's `Spawn` does not, by the combat run's model (UNVERIFIED as a model of the population spawn, which is not
+/// run): the archetype record, the pawn balance picked in Off (`ow_combat::spawn_balance`), and `adopt` (authority,
+/// level and game stage, a mind with its AI component, the death preparation, the health pool).
+///
+/// Where the world's spawn refuses before the actor joins the list, the R6 model ([`EnemyRoute::CombatCopy`]) is taken
+/// and the line names the refusal; a refusal after the actor joined is reported and no enemy is made (the half-made
+/// actor stays in the list, as the world's spawn leaves every such actor). Answers the pawn, its route and the line.
+fn spawn_test_enemy(vm: &mut Vm, asked: &str, player: ObjRef) -> Result<(ObjRef, EnemyRoute, String), String> {
     let (what, level) = match asked.rsplit_once('@') {
         Some((w, l)) => (w, l.parse::<i32>().map_err(|_| format!("bad level {l}"))?),
         None => (asked, TEST_ENEMY_LEVEL),
@@ -769,35 +997,107 @@ fn spawn_test_enemy(vm: &mut Vm, asked: &str, player: ObjRef) -> Result<(ObjRef,
     })
     .map_err(vm_text)?;
     ow_combat::death::enable_deaths(vm).map_err(|e| format!("enable_deaths: {e}"))?;
-    let enemy = ow_combat::hit::spawn_enemy(vm, &package, &archetype, level, level).map_err(|e| format!("spawn_enemy: {e}"))?;
-    let pawn = enemy.pawn;
     let a = f64::from(yaw) * std::f64::consts::PI / 32768.0;
     let spot = [at[0] + TEST_ENEMY_DISTANCE * ow_core::num::cos_f64(a), at[1] + TEST_ENEMY_DISTANCE * ow_core::num::sin_f64(a), at[2]];
     // It stands where the player looks and faces the player.
-    let write = |vm: &mut Vm, name: &str, v: Value| -> Result<(), String> {
-        let class = vm.space.heap.get(pawn).map_err(|e| e.to_string())?.class;
-        let p = vm.space.prop(class, name).ok_or_else(|| format!("the pawn has no {name}"))?;
-        vm.space.write(pawn, PropAddr::scalar(p), v).map_err(|e| e.to_string())
+    let facing = (0, yaw.wrapping_add(32768), 0);
+    let player_half = object(vm, player, "CylinderComponent").and_then(|c| number(vm, c, "CollisionHeight"));
+    let (pawn, route, note) = match spawn_by_world(vm, world_info, &package, &archetype, level, &location, &rotation, spot, facing, player_half) {
+        Ok(pawn) => (pawn, EnemyRoute::WorldSpawn, String::new()),
+        Err((false, why)) => {
+            let enemy = ow_combat::hit::spawn_enemy(vm, &package, &archetype, level, level).map_err(|e| format!("spawn_enemy: {e}"))?;
+            let pawn = enemy.pawn;
+            let write = |vm: &mut Vm, name: &str, v: Value| -> Result<(), String> {
+                let class = vm.space.heap.get(pawn).map_err(|e| e.to_string())?.class;
+                let p = vm.space.prop(class, name).ok_or_else(|| format!("the pawn has no {name}"))?;
+                vm.space.write(pawn, PropAddr::scalar(p), v).map_err(|e| e.to_string())
+            };
+            let own_location = read(vm, pawn, "Location").ok_or("the enemy has no Location")?;
+            let own_rotation = read(vm, pawn, "Rotation").ok_or("the enemy has no Rotation")?;
+            write(vm, "Location", ow_world::fork_pose::with_vector(&own_location, spot))?;
+            write(vm, "Rotation", ow_world::fork_pose::with_rotation(&own_rotation, facing))?;
+            (pawn, EnemyRoute::CombatCopy, format!("; the world's spawn refused before the actor was made ({why}), so R6's copy outside the actor list was made, not ticked"))
+        }
+        Err((true, why)) => return Err(format!("the world's spawn stopped after the actor joined the list: {why}")),
     };
-    let own_location = read(vm, pawn, "Location").ok_or("the enemy has no Location")?;
-    let own_rotation = read(vm, pawn, "Rotation").ok_or("the enemy has no Rotation")?;
-    write(vm, "Location", ow_world::fork_pose::with_vector(&own_location, spot))?;
-    write(vm, "Rotation", ow_world::fork_pose::with_rotation(&own_rotation, (0, yaw.wrapping_add(32768), 0)))?;
     let v = pawn_vitals(vm, pawn);
+    let spot = read(vm, pawn, "Location").and_then(|l| ow_world::fork_pose::vector(&l)).unwrap_or(spot);
     let line = format!(
-        "test enemy ({SPAWN_ENEMY_ENV}={asked}): {archetype} from {package} made as {} at ({}, {}, {}) \
-         (ow_combat::hit::spawn_enemy; not in the world's actor list, not ticked), level {level}, mind {}, health {}, \
-         shield {}, hit shape {:?}",
+        "test enemy ({SPAWN_ENEMY_ENV}={asked}): {archetype} from {package} made as {} at ({}, {}, {}) by {}{note}, level \
+         {level}, its ExpLevel {}, mind {}, health {}, shield {}, hit shape {:?}, state {}",
         actor_path(vm, pawn).unwrap_or_default(),
         ow_core::fmt::fmt_f(spot[0], 1),
         ow_core::fmt::fmt_f(spot[1], 1),
         ow_core::fmt::fmt_f(spot[2], 1),
-        path_or_none(vm, Some(enemy.mind)),
+        match route {
+            EnemyRoute::WorldSpawn => "the world's Spawn (in the actor list, components instanced, begin play run, ticked)",
+            EnemyRoute::CombatCopy => "ow_combat::hit::spawn_enemy",
+        },
+        number(vm, pawn, "ExpLevel").map_or_else(|| "not read".into(), |l| ow_core::fmt::fmt_f(l, 0)),
+        object(vm, pawn, "MyWillowMind").and_then(|m| actor_path(vm, m)).unwrap_or_else(|| "none".into()),
         v.health.map_or_else(|| "not read".into(), |(c, m)| format!("{c} of {m}")),
         v.shield.map_or_else(|| "none".into(), |(c, m)| format!("{c} of {m}")),
         v.shape,
+        v.state.as_deref().unwrap_or("none"),
     );
-    Ok((pawn, line))
+    Ok((pawn, route, line))
+}
+
+/// Lane R7-ENEMY: the world's `Spawn` of the archetype, then the population spawn's model ([`spawn_test_enemy`]).
+/// `Err((joined, why))`: `joined` when the refusal came after the actor joined the actor list.
+#[allow(clippy::too_many_arguments)]
+fn spawn_by_world(
+    vm: &mut Vm,
+    world_info: ObjRef,
+    package: &str,
+    archetype_path: &str,
+    level: i32,
+    location: &Value,
+    rotation: &Value,
+    spot: [f64; 3],
+    facing: (i32, i32, i32),
+    player_half: Option<f64>,
+) -> Result<ObjRef, (bool, String)> {
+    let before = |why: String| (false, why);
+    let parsed = ow_core::ObjectPath::parse(archetype_path).map_err(|_| before(format!("{archetype_path} is not an object path")))?;
+    let found = vm.defs.find(&mut vm.space, &parsed);
+    vm.log.extend(vm.defs.take_log());
+    let archetype = found
+        .map_err(|e| before(format!("finding the archetype: {e}")))?
+        .ok_or_else(|| before(format!("no package holds {archetype_path}")))?;
+    let class = vm.space.heap.get(archetype).map_err(|e| before(e.to_string()))?.class;
+    // Its feet on the player's floor: the cylinder's centre moved by the difference of the two half heights (the spot
+    // search, which would find the floor, is not asked; a host choice).
+    let mut spot = spot;
+    if let (Some(p), Some(e)) = (player_half, object(vm, archetype, "CylinderComponent").and_then(|c| number(vm, c, "CollisionHeight"))) {
+        spot[2] += e - p;
+    }
+    let req = ow_world::actors::SpawnRequest::new(Some(class))
+        .with_template(Some(archetype))
+        .with_location(ow_world::fork_pose::with_vector(location, spot))
+        .with_rotation(ow_world::fork_pose::with_rotation(rotation, facing))
+        .with_no_collision_fail(true);
+    let pawn = match ow_world::actors::spawn_tracking_inserted(vm, world_info, &req) {
+        Ok(ow_world::actors::SpawnTracked::Live(p)) => p,
+        Ok(ow_world::actors::SpawnTracked::NotInserted) => return Err(before("the spawn made no actor".into())),
+        Ok(ow_world::actors::SpawnTracked::DestroyedDuringBeginPlay(_)) => {
+            return Err((true, "the actor was destroyed during its begin play".into()));
+        }
+        Err((inserted, e)) => return Err((inserted.is_some(), e.to_string())),
+    };
+    let joined = |why: String| (true, why);
+    if let Ok(mut g) = TEST_ENEMY_OBJ.lock() {
+        *g = Some(pawn); // named by TEST_ENEMY_PATH from here on
+    }
+    // The heap's archetype field (as the bridge's player pawn records it, decision 2026-11-26-14) and the combat run's
+    // archetype record (the store's archetype object itself here, never written by the spawn: it copied from it).
+    vm.space.heap.get_mut(pawn).map_err(|e| joined(e.to_string()))?.archetype = Some(archetype);
+    ow_combat::hit::record_archetype(vm, pawn, archetype).map_err(|e| joined(e.to_string()))?;
+    ow_combat::spawn_balance::pick(vm, pawn, package, archetype_path).map_err(|e| joined(format!("the pawn balance: {e}")))?;
+    // Its begin play possessed it (`SpawnDefaultController` -> `WillowMind.Possess`); what the combat run's adopt adds
+    // around a possessed pawn follows (`settle_possessed`; a pawn left without a mind is adopted).
+    ow_combat::hit::settle_possessed(vm, pawn, level, level).map_err(|e| joined(format!("settle_possessed: {e}")))?;
+    Ok(pawn)
 }
 
 impl DamageWorld {

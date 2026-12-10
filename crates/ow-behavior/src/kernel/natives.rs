@@ -1430,8 +1430,9 @@ fn registered_twice() -> VmError {
 }
 
 /// The kernel rule's refusal of a provider registered twice on one consumer.
-fn provider_twice() -> VmError {
-    NotYet::not_read("a provider registered twice on one consumer", RECORD_SECTION_C).into()
+fn provider_twice(path: &str) -> VmError {
+    // Lane R7-ENEMY (BL2_MMO fork): the definition is named, so a refusal says which one repeats.
+    NotYet::not_read(format!("a provider registered twice on one consumer ({path})"), RECORD_SECTION_C).into()
 }
 
 // IntializeBehaviorProviderForConsumer(ConsumerHandle, ProviderDefinition), on a kernel process (section C).
@@ -1487,7 +1488,7 @@ fn provider_into(vm: &mut Vm, pid: i32, definition: ObjRef) -> Result<Value, VmE
         )
     };
     if known {
-        return Err(provider_twice());
+        return Err(provider_twice(&path));
     }
     let mut planned = None;
     if definition_resident(vm, definition)? {

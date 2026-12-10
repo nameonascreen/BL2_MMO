@@ -94,6 +94,7 @@ pub fn kind(name: &str) -> Option<PawnKind> {
         .find(|k| k.name.eq_ignore_ascii_case(name))
 }
 
+pub mod enemy; // Lane R7-ENEMY: the test enemy
 pub mod look;
 pub mod mesh;
 pub mod placed;
@@ -808,6 +809,8 @@ pub struct PawnLayer {
     /// bind-pose box (model space), read once.
     pub env: crate::lighting::environment::EnvLayer,
     env_boxes: Vec<Option<([f32; 3], [f32; 3])>>,
+    /// Lane R7-ENEMY hook: the capture enemy's death move, played after each clock reset (`enemy::play_capture_death`).
+    pub capture_death: Option<crate::world::damage::DeathMove>,
 }
 
 impl PawnLayer {
@@ -822,6 +825,7 @@ impl PawnLayer {
             not_drawn: Vec::new(),
             env: Default::default(),     // Lane V3-LIGHTENV hook
             env_boxes: Vec::new(),       // Lane V3-LIGHTENV hook
+            capture_death: None,         // Lane R7-ENEMY hook
         }
     }
 
