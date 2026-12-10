@@ -59,6 +59,16 @@ moved out (2026-11-26). A newer row below wins. Whoever moves rows out brings ev
 A lane adds its row directly under the next line, above the newest row, in the form of the rows below.
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
+**R10-INVENTORY (2026-12-10, BL2_MMO fork Linux runner, llvmpipe, on visual/r10-inventory from kismet-runtime 424fd2ed):**
+AI-assisted (Claude Code). `cargo test --workspace --release --no-fail-fast`: 5,477 passed / 5 failed / 85 ignored: the 4 known
+Linux numeric-oracle failures (`ow-core` `num::tests` x3, `ow-attr` `pow_forms`) and this lane's
+`world::tests::link6::an_actor_in_a_state_is_sent_its_end_state_before_destroyed` (its expectation gave
+`BusyStatedActor` a `Destroyed` note it does not declare; fixed after); the rerun of `ow-world --lib`: 932 passed / 0
+failed / 8 ignored. Headless `--play --play-script` Sanctuary_P with the world and `local/weapons/r10/loadout.txt`:
+bring-up `failures 0`; the storage panel draws and lists the backpack (`SetList` 1 and 5 entries), weapons named by
+`ChooseRandomNameParts` ("Aegis", "Smooth Repeater"), unequip to slot 0 with `EndState` sent on the weapon's destroy and
+`Escape` closing the menu after. Gear stops at `SetBase`, drop at `GetActorEyesViewPoint`. Decision `2026-12-10-03`.
+
 **R9-INVENTORY (2026-12-10, BL2_MMO fork Linux runner, llvmpipe, on visual/r9-inventory from kismet-runtime ed18e3bd):**
 AI-assisted (Claude Code). `cargo test --workspace --release --no-fail-fast`: 5,474 passed / 4 failed / 85 ignored: the 4 known
 Linux numeric-oracle failures (`ow-core` `num::tests` x3, `ow-attr` `pow_forms`). Headless `--play --play-script` Sanctuary_P

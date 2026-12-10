@@ -520,7 +520,7 @@ fn card(vm: &mut Vm) -> Result<(), VmError> {
 
 /// Replaces the binding at `path` with one that answers `f`'s value when it has one (counted as `what`), and runs
 /// the earlier binding otherwise. Nothing when the function is missing or not bound.
-fn wrap(vm: &mut Vm, path: &str, what: &'static str, f: impl Fn(&mut NativeCall<'_>) -> Option<Value> + 'static) -> Result<(), VmError> {
+pub(crate) fn wrap(vm: &mut Vm, path: &str, what: &'static str, f: impl Fn(&mut NativeCall<'_>) -> Option<Value> + 'static) -> Result<(), VmError> {
     let Ok(id) = vm.find_function(path) else { return Ok(()) };
     let Some(key) = vm.function(id).and_then(|d| d.native_key.clone()) else { return Ok(()) };
     let package = path.split('.').next().unwrap_or_default().to_string();

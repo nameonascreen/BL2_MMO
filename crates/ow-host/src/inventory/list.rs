@@ -156,11 +156,67 @@ fn set_list(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         kept.push(thing);
     }
     let n = kept.len();
+    // Lane R10-INVENTORY: the movie's list asks its provider for each row synchronously
+    // (`_dataProvider.requestItemAt(i, this)`, the multitype list's ActionScript, read under ignored
+    // local/analysis/r10-inventory/) and reads the returned object at once. The script's `RequestItemAt` reaches the movie
+    // through a relay that runs after the ActionScript returns (crate::world::movies, `SetFunction`), so its answer never
+    // arrived and no row drew. So the elements are also put on the movie's provider object by index, and its
+    // `requestItemAt` becomes the movie's own `gfx.data.DataProvider.prototype.requestItemAt` (`this[index]`, then the
+    // optional callback): the same objects, answered in the movie. UNVERIFIED stand-in for Scaleform's synchronous
+    // `SetFunction` call.
+    let element_paths: Vec<String> =
+        elements.iter().filter_map(|e| if let Value::Object(Some(o)) = e { crate::world::movies::wrapper_target(c.vm, *o).map(|(_, p)| p) } else { None }).collect();
+    let provider_target = crate::world::movies::wrapper_target(c.vm, provider);
     let _ = write(c.vm, provider, "CachedObjects", Value::Array(std::rc::Rc::new(elements)));
     set_things(c.vm, provider, kept);
     note(c.vm, &format!("InventoryListPanelGFxObject.SetList (stand-in) listed {n} thing(s)"));
-    let _ = call_method(c.vm, provider, "Invalidate", Vec::new());
+    if let Some((owner, ppath)) = provider_target {
+        let set = |vm: &mut Vm, member: String, v: Ext| {
+            let _ = crate::world::movies::call_movie(vm, owner, vec![Ext::String(ppath.clone()), Ext::String("set".into()), Ext::String(member), v]);
+        };
+        for (i, path) in element_paths.iter().enumerate() {
+            set(c.vm, i.to_string(), Ext::String(format!("\u{1}{path}")));
+        }
+        set(c.vm, "requestItemAt".into(), Ext::String("\u{1}_global.gfx.data.DataProvider.prototype.requestItemAt".into()));
+    }
+    // `Invalidate` is the script's `ActionScriptVoid('invalidate')`, which passes its own parameters; the movie's
+    // `invalidate(length)` takes the list's length. Passed when the declaration has the parameter; otherwise the movie's
+    // `invalidate` is called with the length after it (R9 called it with none, leaving the length undefined).
+    let takes_length = c.vm.find_function("WillowGame.DeferredDataProviderGFxObject.Invalidate").ok().and_then(|f| c.vm.function(f)).is_some_and(|d| !d.params.is_empty());
+    let len = i32::try_from(n).unwrap_or(0);
+    let _ = call_method(c.vm, provider, "Invalidate", if takes_length { vec![Value::Int(len)] } else { Vec::new() });
+    if !takes_length && let Some((owner, ppath)) = crate::world::movies::wrapper_target(c.vm, provider) {
+        let _ = crate::world::movies::call_movie(c.vm, owner, vec![Ext::String(ppath), Ext::String("apply".into()), Ext::String("invalidate".into()), Ext::List(vec![Ext::Number(f64::from(len))])]);
+    }
+    if let Some(list) = object(c.vm, panel, "InventoryList") {
+        finish_initial_init(c.vm, list, n);
+    }
     Ok(Value::None)
+}
+
+/// Lane R10-INVENTORY: the multitype list's initial set-up. The movie's list (`MultitypeScrollingList`, ActionScript)
+/// draws nothing until its `bInitialInitComplete`: `invalidateData` returns at once before it, and only its
+/// `ContinueInitialInit` (one more row made per call, true once every row is made) sets it. The script calls that
+/// through the native `MultitypeScrollingListGFxObject.ContinueInitialInit` (no script caller: the engine runs it,
+/// by its name a step at a time; not read) and reads the script-side `bInitialInitComplete` back
+/// (`InventoryListPanelGFxObject.extOnSetActive`). Stand-in: right after `SetList`, the movie's `ContinueInitialInit`
+/// is run until it answers true (at most one call per row and one more), the script's flag set from its answer, and
+/// the list's `invalidateData` run so it draws the rows. UNVERIFIED: when and how often the engine steps it.
+fn finish_initial_init(vm: &mut Vm, list: ObjRef, rows: usize) {
+    let Some((owner, path)) = crate::world::movies::wrapper_target(vm, list) else { return };
+    let mut done = false;
+    for _ in 0..=rows + 1 {
+        let r = crate::world::movies::call_movie(vm, owner, vec![Ext::String(path.clone()), Ext::String("apply".into()), Ext::String("ContinueInitialInit".into()), Ext::List(Vec::new())]);
+        if matches!(r, Ok(Some(Ext::Bool(true)))) {
+            done = true;
+            break;
+        }
+    }
+    let _ = write(vm, list, "bInitialInitComplete", Value::Bool(done));
+    if done {
+        let _ = crate::world::movies::call_movie(vm, owner, vec![Ext::String(path), Ext::String("apply".into()), Ext::String("invalidateData".into()), Ext::List(Vec::new())]);
+    }
+    note(vm, &format!("MultitypeScrollingList initial init (stand-in) complete {done} for {rows} row(s)"));
 }
 
 /// Binds the list natives (module documentation).
@@ -175,6 +231,21 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         ow_combat::hit::bind_fn(vm, path, f)
     };
     bind(vm, "WillowGame.InventoryListPanelGFxObject.SetList", set_list)?;
+    // Lane R10-INVENTORY: `ContinueInitialInit()` itself, should the script call it: one step of the movie's own.
+    bind(vm, "WillowGame.MultitypeScrollingListGFxObject.ContinueInitialInit", |c| {
+        let returns = c.vm.function(c.function).is_some_and(|d| d.result.is_some());
+        let Some(me) = c.this else { return Ok(if returns { Value::Bool(false) } else { Value::None }) };
+        let mut done = false;
+        if let Some((owner, path)) = crate::world::movies::wrapper_target(c.vm, me) {
+            let r = crate::world::movies::call_movie(c.vm, owner, vec![Ext::String(path), Ext::String("apply".into()), Ext::String("ContinueInitialInit".into()), Ext::List(Vec::new())]);
+            done = matches!(r, Ok(Some(Ext::Bool(true))));
+            if done {
+                let _ = write(c.vm, me, "bInitialInitComplete", Value::Bool(true));
+            }
+        }
+        note(c.vm, "MultitypeScrollingListGFxObject.ContinueInitialInit (stand-in: one step of the movie's own)");
+        Ok(if returns { Value::Bool(done) } else { Value::None })
+    })?;
     // `EmptyData()`: the provider's cached objects emptied (by the name).
     for path in ["WillowGame.InventoryDataProviderGFxObject.EmptyData", "WillowGame.DeferredDataProviderGFxObject.EmptyData"] {
         bind(vm, path, |c| {

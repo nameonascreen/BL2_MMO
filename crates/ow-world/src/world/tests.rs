@@ -4798,8 +4798,8 @@ mod link6 {
         });
     }
 
-    // NATIVE_ACTOR_SETBASE.md test 11: the destroy's empty-EndState lift, on real state frames (`GotoState`; review
-    // of #800, item 1).
+    // NATIVE_ACTOR_SETBASE.md test 11, now the destroy's EndState (lane R10-INVENTORY; NATIVE_ENGINE_CORE.md destroy
+    // step 5), on real state frames (`GotoState`; review of #800, item 1).
     fn in_state(x: &mut Fx, class: &str, state: &str) -> ObjRef {
         let a = x.spawn(class);
         assert_eq!(x.w.vm.space.heap.get(a).unwrap().state, None, "{class}: spawned in no state");
@@ -4811,26 +4811,30 @@ mod link6 {
     }
 
     #[test]
-    fn a_bare_end_state_is_lifted_and_any_other_is_refused() {
+    fn an_actor_in_a_state_is_sent_its_end_state_before_destroyed() {
         run(|| {
             let mut x = fx();
-            for (class, state, lifted) in [
-                ("StatedActor", "Bare", true),
-                ("StatedActor", "Fallback", true),
-                ("StatedActor", "Busy", false),
-                ("StatedActor", "NativeEnd", false),
-                ("StatedActor", "Child", false),
-                ("BusyStatedActor", "Fallback", false),
+            // (class, state, destroyed, whether the resolved EndState has a body that notes 40)
+            for (class, state, sent, busy) in [
+                ("StatedActor", "Bare", true, false),
+                ("StatedActor", "Fallback", true, false),
+                ("StatedActor", "Busy", true, true),
+                ("StatedActor", "NativeEnd", false, false),
+                ("StatedActor", "Child", true, true),
+                ("BusyStatedActor", "Fallback", true, true),
             ] {
                 let a = in_state(&mut x, class, state);
                 let from = x.notes.borrow().len();
                 let before = counters(&x);
                 let r = crate::actors::destroy(&mut x.w.vm, a);
-                if lifted {
+                if sent {
                     assert_eq!(r.unwrap(), true, "{class} {state}");
-                    let notes: Vec<i32> = x.notes.borrow()[from..].iter().map(|(_, k)| *k).collect();
-                    assert!(notes.contains(&41) && !notes.contains(&40), "{class} {state}: Destroyed, no EndState: {notes:?}");
-                    let line = crate::actors::lifted_destroy_line(state);
+                    let notes: Vec<i32> = x.notes.borrow()[from..].iter().map(|(_, k)| *k).filter(|k| matches!(k, 40 | 41)).collect();
+                    // BusyStatedActor declares no Destroyed of its own (no note 41).
+                    let destroyed: &[i32] = if class == "StatedActor" { &[41] } else { &[] };
+                    let want: Vec<i32> = if busy { [&[40][..], destroyed].concat() } else { destroyed.to_vec() };
+                    assert_eq!(notes, want, "{class} {state}: EndState's body, then Destroyed");
+                    let line = crate::actors::stated_destroy_line(state);
                     assert!(x.w.vm.log.iter().any(|l| *l == line), "{state}: logged");
                     // The frame goes with the actor (review of #800, item 5): a kept frame would still resolve the
                     // state's EndState.
@@ -4841,7 +4845,7 @@ mod link6 {
                     assert_eq!(counters(&x), before, "{class} {state}: nothing written");
                 }
             }
-            // A state named on the heap with no frame: the lookup would make the frame (a write), so no lift.
+            // A state named on the heap with no frame: the lookup would make the frame (a write), so refused.
             let cold = x.spawn("StatedActor");
             let bare = x.name("Bare");
             x.w.vm.space.heap.get_mut(cold).unwrap().state = Some(bare);

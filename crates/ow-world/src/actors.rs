@@ -1452,7 +1452,8 @@ pub(crate) fn needs_base_search(space: &ObjectSpace, o: ObjRef) -> Result<bool, 
 ///   does not declare `ControllerList`/`PawnList` is `NotYet { LayerAbsent }`. A `NotYet` after the first write is
 ///   marked [`PARTIAL_WRITES`] (kind kept); nothing is rolled back. All UNVERIFIED in the running game.
 /// - `NotYet`, before anything changes, for the parts this world cannot run: an actor with Kismet events in `GeneratedEvents` (the destroyed-event class is not
-///   confirmed: W5-KISMET), an actor in a state (`EndState` and the state frame: W5-STATES), an actor with a `Base`,
+///   confirmed: W5-KISMET), an actor in a state whose `EndState` cannot be sent load-free (lane R10-INVENTORY: in Off
+///   a script `EndState` found without a load is sent, [`sendable_end_state`]; Reference refuses every state), an actor with a `Base`,
 ///   with attached actors based on it, or touching others (the unbase and untouch routines are physics natives, not
 ///   read), and a `Destroy` of an actor whose own destroy routine is running.
 /// - Otherwise: `bPendingDelete`, script `Destroyed()`, `SetOwner(None)` (`LostChild` to the old owner), then the
@@ -1470,10 +1471,11 @@ pub fn destroy(vm: &mut Vm, actor: ObjRef) -> Result<bool, VmError> {
         }
         Preflight::Run(drop) => drop,
     };
-    // The empty-`EndState` lift, logged on every lifted destroy (the preflight let it through).
-    if off && let Some(state) = vm.space.heap.get(actor)?.state {
+    // Lane R10-INVENTORY: an actor in a state gets `EndState(None)` (below); logged on every such destroy.
+    let in_state = if off { vm.space.heap.get(actor)?.state } else { None };
+    if let Some(state) = in_state {
         let name = vm.space.names.text(state).into_owned();
-        vm.log.push(lifted_destroy_line(&name));
+        vm.log.push(stated_destroy_line(&name));
     }
     set_field(&mut vm.space, actor, "bPendingDelete", Value::Bool(true))?;
     actors
@@ -1482,6 +1484,18 @@ pub fn destroy(vm: &mut Vm, actor: ObjRef) -> Result<bool, VmError> {
         .destroying
         .push(actor);
     let events = (|| -> Result<bool, VmError> {
+        // Lane R10-INVENTORY (NATIVE_ENGINE_CORE.md destroy step 5, Off only): an actor in a state is sent
+        // `EndState(None)` through the state frame (its active state, parents, class chain; the probe rule on the
+        // `EndState` bit) after `bPendingDelete` and before `Destroyed()`; when that destroyed the actor, the routine
+        // is done (the first `bDeleteMe` checkpoint of NATIVE_ACTOR_DESTROY_REENTRANT.md section 2). The note's
+        // condition ("a state frame with non-zero latent bookkeeping", its least certain part) is taken as "the actor
+        // is in a state": UNVERIFIED.
+        if in_state.is_some() {
+            ow_vm::states::send_world_event(vm, actor, "EndState", vec![Value::Name(ow_object::ids::NameId::NONE)])?;
+            if is_destroyed(&vm.space, actor)? {
+                return Ok(true);
+            }
+        }
         send_event(vm, actor, "Destroyed", Vec::new())?;
         if let Some(drop) = &drop {
             world_drop(vm, actor, drop)?;
@@ -1826,21 +1840,21 @@ pub fn after_writes(e: VmError) -> VmError {
     }
 }
 
-/// Whether the `EndState` Off event dispatch would resolve for `actor`, without a load, is a script function whose
-/// body is a bare return (the destroy's lift; module documentation). The lookup is the state frame's
-/// ([`ow_vm::states::find_loaded_event`]: the active state, its parent states, then the class chain; review of #800,
-/// item 1); no frame, a lookup that would need a load, no function, or any other body is no lift.
-pub(crate) fn bare_end_state(vm: &Vm, actor: ObjRef) -> Result<bool, VmError> {
+/// Lane R10-INVENTORY: whether the `EndState` the Off event dispatch resolves for `actor` can be sent by the destroy:
+/// found without a load ([`ow_vm::states::find_loaded_event`]: the active state, its parent states, then the class
+/// chain; review of #800, item 1) and a script function, so that sending it after the first write cannot stop on a
+/// missing frame, a load or an unbound native. No frame, a lookup that would need a load, no function, or a native
+/// `EndState` is refused before any write.
+pub(crate) fn sendable_end_state(vm: &Vm, actor: ObjRef) -> Result<bool, VmError> {
     Ok(match ow_vm::states::find_loaded_event(vm, actor, "EndState")? {
-        // Lane R9-INVENTORY: a body that only calls the root's empty `Object.EndState` counts as bare too.
-        Some(Some(f)) => vm.script_is_bare_return(f) == Some(true) || vm.script_only_calls_root_end_state(f) == Some(true),
+        Some(Some(f)) => vm.function(f).is_some_and(|d| !d.is_native()),
         _ => false,
     })
 }
 
-/// The line a lifted destroy logs (the hub's ruling), a harness input so the slice gate lists it.
-pub fn lifted_destroy_line(state: &str) -> String {
-    format!("harness input: hub ruling: destroy in state {state}, its EndState a bare return; EndState not sent (UNVERIFIED)")
+/// The line a destroy of an actor in a state logs (lane R10-INVENTORY), a harness input so the slice gate lists it.
+pub fn stated_destroy_line(state: &str) -> String {
+    format!("harness input: destroy in state {state}: EndState(None) sent before Destroyed (NATIVE_ENGINE_CORE.md destroy step 5; its condition UNVERIFIED)")
 }
 
 /// What a destroy will do, decided before its first write ([`destroy_preflight`]).
@@ -1929,9 +1943,10 @@ pub(crate) fn destroy_preflight(vm: &Vm, actors: &Rc<RefCell<Actors>>, actor: Ob
         }
     }
     drop(a);
-    // The empty-`EndState` lift (NATIVE_ACTOR_SETBASE.md section 4.3; the hub's ruling, UNVERIFIED), Off only: the
-    // `EndState` the lookup resolves for the actor's state, without a load, a script whose body is a bare return.
-    if off && x.state.is_some() && bare_end_state(vm, actor)? {
+    // Lane R10-INVENTORY, Off only: an actor in a state is destroyed with its `EndState` sent ([`destroy`]); this
+    // replaces the empty-`EndState` lift of the hub's ruling (NATIVE_ACTOR_SETBASE.md section 4.3), whose bare bodies
+    // are now sent and do nothing. Refused before any write when that `EndState` cannot be sent load-free.
+    if off && x.state.is_some() && sendable_end_state(vm, actor)? {
     } else if x.state.is_some() {
         return Err(NotYet::layer_absent(
             "EndState when an actor in a state is destroyed",

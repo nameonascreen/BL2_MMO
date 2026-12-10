@@ -622,6 +622,27 @@ fn convert(vm: &mut Vm, path: &str, depth: u32) -> Result<String, String> {
     let result = ow_ui::gfx::convert(version, &body, &table, &mut sources).map_err(|e| e.to_string());
     let out = match result {
         Ok((swf, report)) => {
+            // Lane R10-INVENTORY: a library's imports go after its exports (ow_ui::gfx::defer_library_imports: Ruffle
+            // stops a library's preload at its first import, so later exports, the StatusMenu's storage panel among
+            // them, never registered).
+            let swf = if depth > 0 {
+                match ow_ui::gfx::defer_library_imports(&swf) {
+                    Ok((out, moved, unreached)) => {
+                        if moved > 0 {
+                            svc.borrow_mut().count(format!(
+                                "library {path}: {moved} import tag(s) moved after its exports (R10-INVENTORY); {unreached} later import tag(s) not reached by Ruffle"
+                            ));
+                        }
+                        out
+                    }
+                    Err(e) => {
+                        svc.borrow_mut().count(format!("library {path}: imports not moved: {e}"));
+                        swf
+                    }
+                }
+            } else {
+                swf
+            };
             let file = cache.join(&rel);
             if let Some(dir) = file.parent() {
                 let _ = std::fs::create_dir_all(dir);
@@ -897,6 +918,90 @@ fn action_script(c: &mut NativeCall<'_>, object_level: bool) -> Result<Value, Vm
         (Some(r), Some(kind)) => from_ext(c.vm, &kind, &r).unwrap_or(Value::None),
         _ => Value::None,
     })
+}
+
+/// Lane R10-INVENTORY: `ActionScriptObject(Path)` (movie and `GFxObject` level), as the other `ActionScript*` forms
+/// (module notes), for a method that returns an object: the harness's `"keep"` op calls it and keeps the result at
+/// `_level0.__owkept[i]`, and the answer is a wrapper of that path (None when the result is not an object, movie clip
+/// or function). UNVERIFIED stand-in for Scaleform handing the script the returned object itself.
+fn action_script_object(c: &mut NativeCall<'_>, object_level: bool) -> Result<Value, VmError> {
+    let me = this(c)?;
+    let name = str_arg(c, 0);
+    let (args, _) = caller_args(c.vm);
+    let class = match c.vm.function(c.function).and_then(|d| d.result.as_ref()).map(|r| r.kind.clone()) {
+        Some(PropKind::Object { class, .. }) => Some(class),
+        _ => None,
+    };
+    let Some((owner, base)) = target_of(c.vm, me) else { return Ok(Value::Object(None)) };
+    let Some(slot) = service(c.vm)?.borrow().slots.iter().find(|s| s.owner == owner).map(|s| s.id) else {
+        return Ok(Value::Object(None));
+    };
+    let (target, method) = if object_level { (base, name) } else { split_path(&name) };
+    let r = ow(c.vm, owner, vec![Ext::String(target), Ext::String("keep".into()), Ext::String(method), Ext::List(args)])?;
+    let Some(Ext::Number(i)) = r else { return Ok(Value::Object(None)) };
+    let member = format!("{}", i as i64);
+    let t = type_of(c.vm, owner, "_level0.__owkept", &member)?;
+    if !matches!(t.as_str(), "object" | "movieclip" | "function") {
+        return Ok(Value::Object(None));
+    }
+    let w = wrap(c.vm, owner, slot, class, format!("_level0.__owkept.{member}"))?;
+    Ok(Value::Object(Some(w)))
+}
+
+/// Lane R10-INVENTORY: `GFxObject.GetDisplayInfo` / `SetDisplayInfo` (the binding's notes).
+fn display_info(c: &mut NativeCall<'_>, set: bool) -> Result<Value, VmError> {
+    const MEMBERS: [(&str, &str); 11] = [
+        ("X", "_x"),
+        ("Y", "_y"),
+        ("Z", "_z"),
+        ("Rotation", "_rotation"),
+        ("XRotation", "_xrotation"),
+        ("YRotation", "_yrotation"),
+        ("XScale", "_xscale"),
+        ("YScale", "_yscale"),
+        ("ZScale", "_zscale"),
+        ("Alpha", "_alpha"),
+        ("Visible", "_visible"),
+    ];
+    let me = this(c)?;
+    let Some((owner, slot, path)) = object_target(c.vm, me) else { return Ok(Value::None) };
+    let Value::Struct(sv) = c.arg(0)?.clone() else { return Ok(Value::None) };
+    let fields = struct_fields(c.vm, sv.ty);
+    let at = |n: &str| fields.iter().find(|(x, _)| x.eq_ignore_ascii_case(n)).map(|(_, i)| *i);
+    if set {
+        for (f, m) in MEMBERS {
+            let (Some(i), Some(h)) = (at(f), at(&format!("has{f}"))) else { continue };
+            if !matches!(sv.fields.get(h), Some(Value::Bool(true))) {
+                continue;
+            }
+            let v = match sv.fields.get(i) {
+                Some(Value::Float(x)) => Ext::Number(f64::from(*x)),
+                Some(Value::Bool(b)) => Ext::Bool(*b),
+                _ => continue,
+            };
+            ow(c.vm, owner, vec![Ext::String(path.clone()), Ext::String("set".into()), Ext::String(m.into()), v])?;
+        }
+        return Ok(Value::None);
+    }
+    let mut out = (*sv).clone();
+    for (f, m) in MEMBERS {
+        let Some(i) = at(f) else { continue };
+        let kind = if f == "Visible" { PropKind::Bool } else { PropKind::Float };
+        let v = read_member(c.vm, owner, slot, &path, m, &kind)?;
+        if let Some(x) = out.fields.get_mut(i) {
+            *x = v;
+        }
+        if let Some(h) = at(&format!("has{f}"))
+            && let Some(x) = out.fields.get_mut(h)
+        {
+            *x = Value::Bool(true);
+        }
+    }
+    let value = Value::Struct(std::rc::Rc::new(out));
+    if c.vm.function(c.function).is_some_and(|d| d.params.first().is_some_and(|p| p.is_out())) {
+        c.set_out(0, value.clone())?;
+    }
+    Ok(if c.vm.function(c.function).is_some_and(|d| d.result.is_some()) { value } else { Value::None })
 }
 
 fn set_variable(c: &mut NativeCall<'_>, value: Ext) -> Result<Value, VmError> {
@@ -1651,6 +1756,15 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     for name in ["ActionScriptVoid", "ActionScriptInt", "ActionScriptFloat", "ActionScriptString"] {
         bind_fn(vm, &format!("GFxUI.GFxObject.{name}"), |c| action_script(c, true))?;
     }
+    // Lane R10-INVENTORY: `GetDisplayInfo(out D)` / `SetDisplayInfo(D)` (not read; the backpack cells' trash and
+    // favourite marks use them): an `ASDisplayInfo`'s fields by name as the clip's display members (`X` -> `_x`, `Y`,
+    // `Z`, `Rotation`, `XRotation`, `YRotation`, `XScale`, `YScale`, `ZScale`, `Alpha`, `Visible`); `Get` reads each
+    // and sets its `has<Field>` flag, `Set` writes those whose `has<Field>` flag is set. UNVERIFIED stand-in.
+    bind_fn(vm, "GFxUI.GFxObject.GetDisplayInfo", |c| display_info(c, false))?;
+    bind_fn(vm, "GFxUI.GFxObject.SetDisplayInfo", |c| display_info(c, true))?;
+    // Lane R10-INVENTORY: the object-returning form.
+    bind_fn(vm, "GFxUI.GFxObject.ActionScriptObject", |c| action_script_object(c, true))?;
+    bind_fn(vm, "GFxUI.GFxMoviePlayer.ActionScriptObject", |c| action_script_object(c, false))?;
     bind_fn(vm, "GFxUI.GFxMoviePlayer.SetVariableString", |c| {
         let v = to_ext(c.vm, &BTreeMap::new(), &Value::string(&str_arg(c, 1)));
         set_variable(c, v)

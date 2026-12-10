@@ -553,6 +553,16 @@ fn play(
                 let inventory = b.inventory(); // Lane R8-UPINV hook: the inventory's items
                 inventory.lines().iter().for_each(|l| println!("{l}"));
                 ow_host::inventory::model::publish(inventory);
+                // Lane R10-INVENTORY hook: the loadout file's gear lines (ow_host::inventory::gear).
+                if let Some(path) = weapons.1 {
+                    match ow_host::inventory::gear::read_gear(path) {
+                        Ok(g) => {
+                            println!("inventory (R10-INVENTORY) gear: {} item(s) from the loadout file", g.len());
+                            ow_host::inventory::gear::publish(g);
+                        }
+                        Err(e) => println!("inventory (R10-INVENTORY) gear not read: {e}"),
+                    }
+                }
                 Some(b)
             }
             Err(e) => {

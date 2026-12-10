@@ -237,7 +237,28 @@ pub(crate) fn complete(vm: &Vm, v: &Value, kind: &PropKind, dim: i32) -> bool {
 /// The plan of `BuildCompositeMesh` for definition data `data`: steps 1 to 4 of the module documentation. `None` when
 /// `D.WeaponTypeDefinition` is None. It reads only resident objects and writes nothing.
 pub fn composite_plan(vm: &Vm, data: &Value) -> Result<Option<CompositePlan>, VmError> {
-    let Some(ty) = object_of(&data_field(vm, data, "WeaponTypeDefinition")?, "WeaponTypeDefinition")? else {
+    composite_plan_with(vm, data, "WeaponTypeDefinition", &WEAPON_ALL_PARTS[..WALKED_PARTS])
+}
+
+/// The item part slots of `ItemDefinitionData` the item twin walks (lane R10-INVENTORY), in the struct's order.
+pub const ITEM_WALKED_PARTS: [&str; 9] = [
+    "AlphaItemPartDefinition",
+    "BetaItemPartDefinition",
+    "GammaItemPartDefinition",
+    "DeltaItemPartDefinition",
+    "EpsilonItemPartDefinition",
+    "ZetaItemPartDefinition",
+    "EtaItemPartDefinition",
+    "ThetaItemPartDefinition",
+    "MaterialItemPartDefinition",
+];
+
+/// Lane R10-INVENTORY (BL2_MMO fork): [`composite_plan`] with the definition field and the part slots named, so
+/// `WillowItem`'s twin can take the weapon's rule over `ItemDefinitionData` (`ItemDefinition`, [`ITEM_WALKED_PARTS`]).
+/// That the twin's body follows the weapon's rule is NATIVE_SKELMESH_MERGE.md section 1's reading ("the same part-walk
+/// shape", not matched to its exec function): **UNVERIFIED**.
+pub fn composite_plan_with(vm: &Vm, data: &Value, definition: &str, slots: &[&str]) -> Result<Option<CompositePlan>, VmError> {
+    let Some(ty) = object_of(&data_field(vm, data, definition)?, definition)? else {
         return Ok(None);
     };
     resident_definition(vm, ty)?;
@@ -250,7 +271,7 @@ pub fn composite_plan(vm: &Vm, data: &Value) -> Result<Option<CompositePlan>, Vm
     };
     let mut names = Vec::new();
     let mut meshes = Vec::new();
-    for slot in &WEAPON_ALL_PARTS[..WALKED_PARTS] {
+    for slot in slots {
         let Some(part) = object_of(&data_field(vm, data, slot)?, slot)? else {
             continue;
         };
@@ -290,7 +311,26 @@ pub fn plan_build(
     component: Option<ObjRef>,
     data: &Value,
 ) -> Result<(Option<ObjRef>, Option<SlotWrite>), VmError> {
-    match composite_plan(vm, data)? {
+    plan_from(vm, component, composite_plan(vm, data)?)
+}
+
+/// Lane R10-INVENTORY: `WillowItem.BuildCompositeMesh(component, data)` by the weapon's rule over
+/// `ItemDefinitionData` ([`composite_plan_with`], UNVERIFIED), then its one write; the answered mesh.
+pub fn build_item_composite_mesh(vm: &mut Vm, component: Option<ObjRef>, data: &Value) -> Result<Option<ObjRef>, VmError> {
+    let plan = composite_plan_with(vm, data, "ItemDefinition", &ITEM_WALKED_PARTS)?;
+    let (mesh, fill) = plan_from(vm, component, plan)?;
+    if let Some(w) = fill {
+        w.apply(vm)?;
+    }
+    Ok(mesh)
+}
+
+fn plan_from(
+    vm: &Vm,
+    component: Option<ObjRef>,
+    plan: Option<CompositePlan>,
+) -> Result<(Option<ObjRef>, Option<SlotWrite>), VmError> {
+    match plan {
         None => Ok((None, None)),
         Some(CompositePlan::Gestalt { definition, mesh, names }) => {
             let c = component.ok_or_else(|| bad(BUILD, "BuildCompositeMesh: the component is None"))?;

@@ -780,6 +780,15 @@ fn item_composite_mesh(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let Some(Value::Object(Some(def))) = slot.and_then(|i| sv.fields.get(i)).cloned() else {
         return Ok(Value::Object(None));
     };
+    // Lane R10-INVENTORY: the parts the item twin's walk reads (loaded below, before the walk).
+    let mut wanted: Vec<ObjRef> = ow_inventory::gestalt::ITEM_WALKED_PARTS
+        .iter()
+        .filter_map(|n| layout.fields().find(|(_, d)| c.vm.space.names.text(d.name).eq_ignore_ascii_case(n)).map(|(i, _)| i as usize))
+        .filter_map(|i| match sv.fields.get(i) {
+            Some(Value::Object(Some(o))) => Some(*o),
+            _ => None,
+        })
+        .collect();
     if c.vm.defs.is_unloaded(&c.vm.space, def) {
         let _ = c.vm.defs.ensure_loaded(&mut c.vm.space, def);
         let log = c.vm.defs.take_log();
@@ -787,8 +796,22 @@ fn item_composite_mesh(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     }
     match read(c.vm, def, "bUseMeshCompositing") {
         Some(Value::Bool(false)) => Ok(Value::Object(None)),
+        // Lane R10-INVENTORY: a compositing item takes the weapon's rule over its definition data
+        // (ow_inventory::gestalt::build_item_composite_mesh; that the item twin follows it is UNVERIFIED).
         Some(Value::Bool(true)) => {
-            Err(NotYet::not_read("WillowItem.BuildCompositeMesh: a compositing item's mesh (the item gestalt path)", RECORD).into())
+            // As the definition above: the gestalt definition and the parts the walk reads are loaded first.
+            if let Some(Value::Object(Some(g))) = read(c.vm, def, "GestaltMesh") {
+                wanted.push(g);
+            }
+            for o in wanted {
+                if c.vm.defs.is_unloaded(&c.vm.space, o) {
+                    let _ = c.vm.defs.ensure_loaded(&mut c.vm.space, o);
+                    let log = c.vm.defs.take_log();
+                    c.vm.log.extend(log);
+                }
+            }
+            let component = ow_combat::hit::arg_object(c, 0)?;
+            Ok(Value::Object(ow_inventory::gestalt::build_item_composite_mesh(c.vm, component, &data)?))
         }
         _ => Err(NotYet::not_read("WillowItem.BuildCompositeMesh: an item definition that does not read", RECORD).into()),
     }
