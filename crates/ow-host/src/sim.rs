@@ -72,6 +72,27 @@ pub struct ViewPose {
     pub rotation: Rotator,
     /// The view is the debugging fly camera, not the pawn's eye.
     pub fly: bool,
+    /// BL2_MMO fork: the pawn's bob at this view (`WalkBob`, in `eye` already, and the vertical velocity), for the
+    /// arms' `WeaponBob` (`crate::weapon::view`). Zero for the fly and menu cameras.
+    pub bob: BobPose,
+}
+
+/// BL2_MMO fork: `WalkBob` (uu, world axes) and the pawn's vertical velocity (uu/s) at a view.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct BobPose {
+    pub walk: [f32; 3],
+    pub rise: f32,
+}
+
+impl BobPose {
+    /// `WillowPawn.WeaponBob(damping)` (`ow_assets::movement::mover::Mover::weapon_bob`, the same rule).
+    pub fn weapon_bob(&self, damping: f32) -> [f32; 3] {
+        let mut z = (0.55 * damping + 0.45) * self.walk[2];
+        if self.rise > 0.0 {
+            z -= self.rise.min(300.0) * 0.005;
+        }
+        [damping * self.walk[0], damping * self.walk[1], z]
+    }
 }
 
 /// What the simulation gives the host after a step: everything the renderer may read.

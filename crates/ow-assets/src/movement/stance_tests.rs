@@ -280,3 +280,32 @@ fn script_actions_hold_the_sprint_and_crouch_keys_and_read_back() {
     assert_eq!(words, ["1", "jf"], "the old actions words stay");
     assert!(parse_script("1 1 0 x 0 bad").is_err());
 }
+
+/// BL2_MMO fork: the bob (section 15 step 5) stays zero standing still, swings sideways and up while running at the
+/// documented amplitudes (b x speed sideways, b x 0.75 x speed up), and decays once airborne; `WeaponBob` scales it.
+#[test]
+fn walking_bobs_the_eye_and_a_jump_lets_it_decay() {
+    let world = CollisionWorld::new(vec![floor()]);
+    let mut m = standing(&world);
+    hold(&world, &mut m, input(0.0, 0.0, false, false), 0.5);
+    assert_eq!(m.walk_bob, [0.0; 3], "no bob standing still");
+    let mut side: f64 = 0.0;
+    let mut up: f64 = 0.0;
+    for _ in 0..ticks(2.0) {
+        m.tick(&world, &input(1.0, 0.0, false, false), DT);
+        side = side.max(m.walk_bob[0].hypot(m.walk_bob[1]));
+        up = up.max(m.walk_bob[2].abs());
+    }
+    let b = m.params.bob;
+    let v = speed(&m);
+    assert!(side > 0.8 * b * v && side <= b * v + 1e-9, "side {side} against {}", b * v);
+    assert!(up > 0.8 * b * 0.75 * v && up <= b * 0.75 * v + 1e-9, "up {up} against {}", b * 0.75 * v);
+    let wb = m.weapon_bob(0.5);
+    assert!((wb[0] - 0.5 * m.walk_bob[0]).abs() < 1e-12);
+    let before = m.walk_bob;
+    m.tick(&world, &MoveInput { jump: true, ..input(1.0, 0.0, false, false) }, DT);
+    m.tick(&world, &input(1.0, 0.0, false, false), DT);
+    assert_eq!(m.bob_time, 0.0, "BobTime resets in the air");
+    let decay = (1.0 - 8.0 * DT) * (1.0 - 8.0 * DT);
+    assert!((m.walk_bob[2] - before[2] * decay).abs() < 1e-9 || m.physics == Physics::Walking);
+}

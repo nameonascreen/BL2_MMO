@@ -117,6 +117,11 @@ pub struct MovementParams {
     /// Lane R3-MOVE: the crouch toggle option (profile 134; off: hold to crouch) and `DoubleClickTime`.
     pub crouch_toggle: bool,
     pub double_click_time: f64,
+    /// BL2_MMO fork: the bob amplitude `Bob`, the sprint's base `BobBaseValue` and the sprint definition's
+    /// `BobScalar` (`NATIVE_PLAYER_MOVEMENT.md` section 15 step 5).
+    pub bob: f64,
+    pub bob_base_value: f64,
+    pub sprint_bob_scalar: f64,
 }
 
 impl MovementParams {
@@ -169,6 +174,9 @@ impl MovementParams {
             sprint_foot_speed_scale_down: 0.0,
             crouch_toggle: false,
             double_click_time: 0.25,
+            bob: 0.005,
+            bob_base_value: 0.005,
+            sprint_bob_scalar: 1.0,
         }
     }
 
@@ -300,6 +308,9 @@ pub struct Mover {
     pub base_eye_height: f64,
     /// Lane R3-MOVE: the script state behind sprint and crouch.
     pub stance: StanceState,
+    /// BL2_MMO fork: `BobTime` and `WalkBob` (section 15 step 5).
+    pub bob_time: f64,
+    pub walk_bob: V3,
 }
 
 /// How many moves one walking or falling move may be split into (hits handled), before the rest is dropped.
@@ -323,6 +334,8 @@ impl Mover {
             eye_height: params.base_eye_height,
             base_eye_height: params.base_eye_height,
             stance: StanceState::default(),
+            bob_time: 0.0,
+            walk_bob: ZERO,
         }
     }
 
@@ -354,7 +367,48 @@ impl Mover {
     /// toward `BaseEyeHeight` (section 15 step 2 without its on-ground shift), so it differs from `BaseEyeHeight`
     /// only after a crouch or a stand-up; standing still it is `BaseEyeHeight` as before.
     pub fn eye(&self) -> V3 {
+        add(add(self.location, self.walk_bob), [0.0, 0.0, self.eye_height])
+    }
+
+    /// BL2_MMO fork: the eye without `WalkBob` (the centre plus `EyeHeight`), where the arms are placed before
+    /// [`Mover::weapon_bob`] is added (UNVERIFIED: the public UE3 weapon placement, not read for BL2).
+    pub fn eye_unbobbed(&self) -> V3 {
         add(self.location, [0.0, 0.0, self.eye_height])
+    }
+
+    /// BL2_MMO fork: `WillowPawn.WeaponBob(Speed)` (`NATIVE_PLAYER_MOVEMENT.md` section 16), with `Speed` the
+    /// weapon's `BobDamping`: X and Y are `WalkBob` times it, Z is `WalkBob.Z` times (0.55 x it + 0.45), lowered by
+    /// min(vertical velocity, 300) x 0.005 while rising. An offset for the arms, not the camera.
+    pub fn weapon_bob(&self, damping: f64) -> V3 {
+        let mut z = (0.55 * damping + 0.45) * self.walk_bob[2];
+        if self.velocity[2] > 0.0 {
+            z -= self.velocity[2].min(300.0) * 0.005;
+        }
+        [damping * self.walk_bob[0], damping * self.walk_bob[1], z]
+    }
+
+    /// BL2_MMO fork: section 15 step 5, the bob, every tick after the eye height.
+    fn update_bob(&mut self, dt: f64) {
+        let p = &self.params;
+        let b = if self.sprinting { p.bob_base_value * p.sprint_bob_scalar } else { p.bob.clamp(-0.05, 0.05) };
+        if self.physics == Physics::Walking {
+            let speed = (self.velocity[0] * self.velocity[0] + self.velocity[1] * self.velocity[1]).sqrt();
+            let ground = self.ground_speed();
+            if speed >= 10.0 && ground > 0.0 {
+                self.bob_time += dt * ((speed * 0.7) / ground + 0.3);
+            } else {
+                self.bob_time += dt * 0.2;
+            }
+            if speed > 10.0 {
+                let right = rotator_axes(Rotator::new(0, self.view.yaw, 0))[1];
+                let side = b * speed * (8.0 * self.bob_time).sin();
+                self.walk_bob = [right[0] * side, right[1] * side, b * 0.75 * speed * (16.0 * self.bob_time).sin()];
+            }
+        } else {
+            self.bob_time = 0.0;
+            let keep = 1.0 - (8.0 * dt).min(1.0);
+            self.walk_bob = scale(self.walk_bob, keep);
+        }
     }
 
     /// Advances by `dt` seconds.
@@ -394,6 +448,7 @@ impl Mover {
             self.stance.fall_duration = 0.0;
         }
         self.ease_eye(dt);
+        self.update_bob(dt);
         events
     }
 

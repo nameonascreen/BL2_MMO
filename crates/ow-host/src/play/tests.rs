@@ -212,7 +212,7 @@ fn the_field_of_view_is_the_record_s_default() {
     let v = vertical_fov_deg();
     // 2 atan(tan(35 deg) x 0.5625) = 42.996 degrees, 43.00 to two places (review r1 of PR #355 asked).
     assert!((v - 42.995_661).abs() < 1e-5, "{v}");
-    let view = ViewPose { eye: [0.0; 3], rotation: Rotator::default(), fly: false };
+    let view = ViewPose { eye: [0.0; 3], rotation: Rotator::default(), fly: false, bob: Default::default() };
     let m = view_projection(&view, 1280, 720).unwrap();
     let ahead = m.apply([500.0, 0.0, 0.0, 1.0]);
     assert!(ahead[3] > 0.0 && (ahead[0] / ahead[3]).abs() < 1e-6);

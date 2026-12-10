@@ -1170,7 +1170,7 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
             let view_frame = match &mut view_model {
                 Some(vm) => {
                     vm.snapshot(
-                        Some(crate::sim::ViewPose { eye, rotation: camera.rotation(), fly: true }),
+                        Some(crate::sim::ViewPose { eye, rotation: camera.rotation(), fly: true, bob: Default::default() }),
                         std::time::Duration::from_secs_f64(hands_t0 + FRAME_SECONDS * f64::from(index)),
                     );
                     let f = vm.frame(set.size, crate::camera::FOV_DEG)?;

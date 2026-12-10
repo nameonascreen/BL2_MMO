@@ -203,6 +203,7 @@ pub fn read_player(defs: &mut DefStore, space: &mut ObjectSpace, class_path: &st
                 let _ = defs.ensure_loaded(space, sprint);
                 let name = path_of(space, sprint);
                 p.can_sprint = true;
+                r.take("BobScalar", &name, float(space, sprint, "BobScalar"), &mut p.sprint_bob_scalar);
                 match foot_speed_scale(space, sprint) {
                     Ok((up, down, n, notes)) => {
                         r.lines.push(format!(
@@ -242,6 +243,8 @@ pub fn read_player(defs: &mut DefStore, space: &mut ObjectSpace, class_path: &st
     if let Some((o, path)) = pawn {
         r.take("BaseEyeHeight", &path, float(space, o, "BaseEyeHeight"), &mut p.base_eye_height);
         r.take("AccelRate", &path, float(space, o, "AccelRate"), &mut p.accel_rate);
+        r.take("Bob", &path, float(space, o, "Bob"), &mut p.bob);
+        r.take("BobBaseValue", &path, float(space, o, "BobBaseValue"), &mut p.bob_base_value);
         r.take("MaxStepHeight", &path, float(space, o, "MaxStepHeight"), &mut p.max_step_height);
         r.take("WalkableFloorZ", &path, float(space, o, "WalkableFloorZ"), &mut p.walkable_floor_z);
         let (mut radius, mut half) = match p.shape {

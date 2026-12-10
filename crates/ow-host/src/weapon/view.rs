@@ -183,8 +183,10 @@ pub struct ViewDefs {
     pub attach_socket: Option<String>,
     pub muzzle_socket: Option<String>,
     pub hidden_bones: Vec<String>,
-    /// The sway and bob fields the type sets, with their values as text (not applied).
+    /// The sway and bob fields the type sets, with their values as text (sway not applied; `BobDamping` is, below).
     pub sway: Vec<(String, String)>,
+    /// BL2_MMO fork: the type's `BobDamping`, for the arms' `WeaponBob`.
+    pub bob_damping: Option<f32>,
     pub parts: Vec<PartDef>,
     /// Where the parts came from (a weapon file, a balance's first entries, none).
     pub parts_from: String,
@@ -685,6 +687,7 @@ impl ViewDefs {
             out.muzzle_socket = r.name(t, "MuzzleFlashSocket");
             out.hidden_bones.extend(r.name(t, "BoneToHideOnMesh"));
             out.hidden_bones.extend(r.name(t, "AdditionalBoneToHideOnMesh"));
+            out.bob_damping = Reader::f32_of(r.value(t, "BobDamping")).filter(|d| d.is_finite());
             for f in SWAY_FIELDS {
                 if let Some(v) = r.value(t, f) {
                     let text = r.as_text(&v);
@@ -1555,7 +1558,12 @@ impl ViewModel {
         // arms by the bone's rotation too (`arms_placement_framed`); that is not what the live read measured and it
         // moved the gun left of the real frames, so it is not used.
         let camera = pose.model.get(self.arms.camera_bone).map_or(IDLE_CAMERA_OFFSET, |c| c.translation.map(|v| v as f32));
-        let arms_place = arms_placement(view.eye, view.rotation, self.defs.view_offset, camera)
+        // BL2_MMO fork: the arms sit at the eye without `WalkBob`, plus `WeaponBob(BobDamping)`
+        // (`NATIVE_PLAYER_MOVEMENT.md` section 16). Where the game adds it is the public UE3 weapon placement's
+        // (pawn eye plus weapon bob), UNVERIFIED for BL2. `BobDamping` is the weapon type's, else 1.
+        let wb = view.bob.weapon_bob(self.defs.bob_damping.unwrap_or(1.0));
+        let arms_eye = [0, 1, 2].map(|i| view.eye[i] - view.bob.walk[i] + wb[i]);
+        let arms_place = arms_placement(arms_eye, view.rotation, self.defs.view_offset, camera)
         .ok_or("the arms' placement is not finite")?;
         if size.0 == 0 || size.1 == 0 {
             return Err("a zero frame size".into());

@@ -34,7 +34,7 @@ fn make_loadout_hud(family: WeaponFamily) -> WeaponAudioHud {
 }
 
 fn make_view(eye: [f32; 3], fly: bool) -> ViewPose {
-    ViewPose { eye, rotation: Rotator::default(), fly }
+    ViewPose { eye, rotation: Rotator::default(), fly, bob: Default::default() }
 }
 
 fn build_pcm16_wav(sample_rate: u32, channels: u16, samples_i16: &[i16]) -> Vec<u8> {

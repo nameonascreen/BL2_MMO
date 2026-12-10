@@ -63,6 +63,7 @@ fn installed_gpu_matches_cpu() {
         eye: [1200.0, -3400.0, 250.0],
         rotation: Rotator::new(-1200, 21000, 0),
         fly: false,
+        bob: Default::default(),
     };
     let mut model_worst: f32 = 0.0;
     let mut world_worst: f32 = 0.0;
@@ -161,6 +162,7 @@ fn the_arms_projection_has_its_own_near_plane() {
         eye: [0.0; 3],
         rotation: Rotator::default(),
         fly: false,
+        bob: Default::default(),
     };
     let arms = ArmsLayer::view_projection(&view, (1280, 720)).unwrap();
     let scene = crate::play::view_projection(&view, 1280, 720).unwrap();

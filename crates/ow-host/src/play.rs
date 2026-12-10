@@ -1423,11 +1423,11 @@ impl PlayWorld {
     /// The view at `alpha` (0: the step before the last, 1: the last) of the way between the last two steps.
     fn view(&self, alpha: f64) -> ViewPose {
         if let Some(fly) = &self.fly {
-            return ViewPose { eye: fly.position, rotation: fly.rotation(), fly: true };
+            return ViewPose { eye: fly.position, rotation: fly.rotation(), fly: true, bob: Default::default() };
         }
         // Lane R3-MENUBG: the front end's menu camera while the menu Matinee plays (crate::menu::scene).
         if let Some(v) = crate::menu::scene::current_view() {
-            return ViewPose { eye: v.eye, rotation: v.rotation, fly: false };
+            return ViewPose { eye: v.eye, rotation: v.rotation, fly: false, bob: Default::default() };
         }
         let eye = self.mover.eye();
         let a = alpha.clamp(0.0, 1.0);
@@ -1435,7 +1435,11 @@ impl PlayWorld {
         let p = &self.mover.params;
         let pitch = self.mover.view.pitch.saturating_add(self.turn.1).clamp(p.view_pitch_min, p.view_pitch_max);
         let yaw = frame::normalize_axis(self.mover.view.yaw.wrapping_add(self.turn.0));
-        ViewPose { eye: [lerp(0), lerp(1), lerp(2)], rotation: Rotator::new(pitch, yaw, 0), fly: false }
+        let bob = crate::sim::BobPose {
+            walk: self.mover.walk_bob.map(|v| v as f32),
+            rise: self.mover.velocity[2] as f32,
+        };
+        ViewPose { eye: [lerp(0), lerp(1), lerp(2)], rotation: Rotator::new(pitch, yaw, 0), fly: false, bob }
     }
 
     fn finished(&self) -> bool {
