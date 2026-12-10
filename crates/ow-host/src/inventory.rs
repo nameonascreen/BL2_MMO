@@ -7,11 +7,19 @@
 //! from the running game or decoded with them, and nothing stands in for them. Every rule here is **UNVERIFIED** in
 //! the running game.
 
+pub mod actions; // Lane R9-INVENTORY: menu keys from headless play scripts
 pub mod feed;
 pub mod layer;
+pub mod list; // Lane R9-INVENTORY: the StatusMenu's backpack list natives
 pub mod model;
 pub mod status_menu;
+pub mod sync; // Lane R9-INVENTORY: the world's inventory back into the play loadout
 pub mod thumbs;
+pub mod natives; // Lane R9-INVENTORY: stand-ins for the natives the inventory's script paths stop at
+pub mod world_items; // Lane R9-INVENTORY: the loadout's weapons in the world's inventory manager
 
 /// The decision file of this lane.
 pub const RECORD: &str = "docs/decisions/2026-12/2026-12-09-10-port-upstream-inventory-ui-onto-the-game-s-statusmenu.md";
+
+/// Lane R9-INVENTORY: the decision file of the world inventory and the script-filled StatusMenu.
+pub const RECORD_R9: &str = "docs/decisions/2026-12/2026-12-10-01-the-world-s-inventory-manager-holds-the-loadout-s-weapons.md";

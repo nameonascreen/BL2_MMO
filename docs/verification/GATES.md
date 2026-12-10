@@ -59,6 +59,15 @@ moved out (2026-11-26). A newer row below wins. Whoever moves rows out brings ev
 A lane adds its row directly under the next line, above the newest row, in the form of the rows below.
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
+**R9-INVENTORY (2026-12-10, BL2_MMO fork Linux runner, llvmpipe, on visual/r9-inventory from kismet-runtime ed18e3bd):**
+AI-assisted (Claude Code). `cargo test --workspace --release --no-fail-fast`: 5,474 passed / 4 failed / 85 ignored: the 4 known
+Linux numeric-oracle failures (`ow-core` `num::tests` x3, `ow-attr` `pow_forms`). Headless `--play --play-script` Sanctuary_P
+with the world and `local/weapons/r9/loadout.txt`: bring-up `failures 0`; the world's `WillowInventoryManager` holds two
+readied `WillowWeapon`s (slots 1 and 2) and one in the backpack, made by the manager's own script
+(`ServerReadyWeaponFromBackpack`, `AddBackpackWeaponFromDefinitionData`); the StatusMenu card filled by the game's script
+(first seen open at tick 188); scripted keys moved slot 1's weapon out and play changed its held gun to slot 2's. The
+backpack list is not drawn. Decision `2026-12-10-01`.
+
 **R8-UPINV (2026-12-10, BL2_MMO fork Linux runner, llvmpipe, on visual/r8-upinv from kismet-runtime f1c10401):**
 AI-assisted (Claude Code). `cargo test --workspace --release --no-fail-fast`: 5,460 passed / 5 failed / 84 ignored: the 4 known
 Linux numeric-oracle failures (`ow-core` `num::tests` x3, `ow-attr` `pow_forms`) and this lane's

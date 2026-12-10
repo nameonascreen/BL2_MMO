@@ -570,12 +570,12 @@ fn play(
     }
     let loadout = match built {
         Some(b) => {
-            setup.slot_specs = b.specs;
+            setup.slot_specs = b.view_specs(); // Lane R9-INVENTORY: the backpack's weapons get view models too
             b.loadout
         }
         None => None,
     };
-    setup.held_slot = loadout.as_ref().map_or(0, |l| l.held_slot());
+    setup.held_slot = loadout.as_ref().map_or(0, |l| l.held_id()); // Lane R9-INVENTORY: the view model's id
     // Lane R5-MELEE-GRENADE hook: melee for the held weapon's hold, and the grenade (`--grenade`, else the stock mod).
     let actions_read = {
         let started = Instant::now();
