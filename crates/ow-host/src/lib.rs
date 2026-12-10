@@ -118,6 +118,7 @@ pub mod level_load; // Lane R6-TRAVEL: loading a level, and changing level in th
 pub mod loading_screen; // Lane R6-TRAVEL: the loading screen shown while a level loads
 pub mod movie_overlay;
 pub mod hud; // Lane V7-HUD
+pub mod inventory; // Lane R8-UPINV: the inventory screen (upstream INV/VP-INV ports, on the game's StatusMenu)
 // BL2_MMO fork, lane V0-VIEWS: named viewpoints and the headless `--capture` mode.
 pub mod capture;
 // BL2_MMO fork, lane V0-TEXFMT: the `--texture-census` mode.

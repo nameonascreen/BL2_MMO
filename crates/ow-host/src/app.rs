@@ -169,6 +169,8 @@ struct App<S> {
     gpu: Option<Gpu>,
     /// The fork's UI movies' overlay, made with the device (`crate::movie_overlay`).
     movies: Option<crate::movie_overlay::MovieOverlay>,
+    /// Lane R8-UPINV hook: the inventory's 3D weapon thumbnails, drawn over the movies (`crate::inventory::layer`).
+    inventory_thumbs: Option<crate::inventory::layer::ThumbOverlay>,
     /// The renderer plugged in by [`run_with`], if any.
     drawer: Option<Box<dyn Drawer>>,
     /// The play mode's input ([`run_play`]), and the grab it has now.
@@ -203,6 +205,7 @@ impl<S: Simulation> App<S> {
             gpu: None,
             drawer: None,
             movies: None,
+            inventory_thumbs: None, // Lane R8-UPINV hook
             input: None,
             grab: Grab::Released,
             cursor_fallback: CursorFallback::default(), // Lane R2-UPSTREAM
@@ -274,6 +277,7 @@ impl<S: Simulation> App<S> {
                         gpu.queue(),
                         gpu.format(),
                     ));
+                    self.inventory_thumbs = Some(crate::inventory::layer::ThumbOverlay::new(gpu.device(), gpu.format())); // Lane R8-UPINV hook
                 }
                 let size = window.inner_size();
                 if let Some(input) = self.input.as_mut() {
@@ -362,12 +366,17 @@ impl<S: Simulation> App<S> {
         }
         let Some(gpu) = self.gpu.as_mut() else { return };
         let movies = self.movies.as_ref();
+        let thumbs = self.inventory_thumbs.as_mut(); // Lane R8-UPINV hook
+        let mut thumbs = thumbs;
         let rendered = match self.drawer.as_mut() {
             Some(drawer) => gpu.render_with(&mut |device, queue, encoder, view, size| {
                 let r = drawer.encode(device, queue, encoder, view, size, dt);
                 if let Some(m) = movies {
                     let _p = crate::profile::scope("ui movies overlay (HUD) draw"); // Lane V7-HUD
                     m.encode(encoder, view);
+                }
+                if let Some(t) = thumbs.as_deref_mut() {
+                    t.encode(queue, encoder, view); // Lane R8-UPINV hook: the inventory's thumbnails over the movies
                 }
                 r
             }),

@@ -306,6 +306,13 @@ impl InputCollector {
                         }
                         true
                     }
+                    // Lane R8-UPINV hook: the inventory's actions run the game's ShowStatusMenu_Inventory (crate::inventory).
+                    "Inventory" | "StatusMenu" => {
+                        if press {
+                            crate::inventory::status_menu::request_open();
+                        }
+                        true
+                    }
                     // BL2_MMO fork: reload and crouch by their bound keys too.
                     "Reload" => {
                         if press {
@@ -381,6 +388,8 @@ impl InputCollector {
             KeyCode::KeyF if press => self.held.action_skill += 1,
             // Lane R5-MELEE-GRENADE hook: without the game's bindings, V melees and G throws.
             KeyCode::KeyV if press => self.held.melees += 1,
+            // Lane R8-UPINV hook: without the game's bindings, I and Tab open the inventory (crate::inventory).
+            KeyCode::KeyI | KeyCode::Tab if press => crate::inventory::status_menu::request_open(),
             KeyCode::KeyG if press => self.held.grenades += 1,
             KeyCode::Space if press => self.jump = true,
             // Lane R4-LOADOUT hook: without the game's bindings, 1 to 4 ask for the quick slots.
@@ -664,6 +673,7 @@ pub struct PlayWorld {
     action_skill: Option<crate::action_skill::ActionSkill>,
     action_skill_heard: u64,
     action_skill_segment: Option<usize>,
+    inventory_segment: Option<usize>, // Lane R8-UPINV hook
     /// Lane R5-MELEE-GRENADE hook: melee and grenade (`crate::melee`), the presses heard so far and the segment whose
     /// first tick was seen.
     actions: Option<crate::melee::PlayActions>,
@@ -723,6 +733,7 @@ impl PlayWorld {
             action_skill: None, // Lane R5-PHASELOCK
             action_skill_heard: 0,
             action_skill_segment: None,
+            inventory_segment: None, // Lane R8-UPINV hook
             actions: None, // Lane R5-MELEE-GRENADE
             actions_heard: (0, 0),
             actions_segment: None,
@@ -1149,6 +1160,15 @@ impl PlayWorld {
     /// segment named `phaselock`), the cast, lift and cooldown, then the trigger the weapon may see (none while the
     /// cast move holds the weapons). Without the skill the trigger passes unchanged.
     fn action_skill_step(&mut self, trigger: bool, segment: Option<usize>, dt: f64, step: u64) -> bool {
+        // Lane R8-UPINV hook: a script segment named `inventory` opens the inventory on its first tick.
+        if let (Some(s), Some(cursor)) = (segment, &self.script)
+            && self.inventory_segment != Some(s)
+        {
+            self.inventory_segment = Some(s);
+            if cursor.script().get(s).is_some_and(|seg| seg.name.split_whitespace().next() == Some("inventory")) {
+                crate::inventory::status_menu::request_open();
+            }
+        }
         if self.action_skill.is_none() {
             return trigger;
         }
@@ -2104,6 +2124,8 @@ pub struct PlayDrawer {
     /// Lane R2-UPSTREAM (upstream A3): the Wwise audio router, the held weapon's audio key, and the previous
     /// snapshot's simulated time (the router's frame delta).
     audio: Option<(crate::audio::cues::PlayAudioBridge, Option<crate::audio::cues::WeaponAudioHud>, Option<Duration>)>,
+    /// Lane R8-UPINV hook: the inventory's 3D weapon thumbnails (`crate::inventory::layer`).
+    inventory_thumbs: crate::inventory::layer::Thumbs,
 }
 
 impl PlayDrawer {
@@ -2256,6 +2278,7 @@ impl PlayDrawer {
             mover_source: None,
             movers_reported: false,
             audio: None, // Lane R2-UPSTREAM
+            inventory_thumbs: Default::default(), // Lane R8-UPINV hook
             emitter_flags: Vec::new(),
             streamer: None,
             levels: Default::default(),
@@ -2332,6 +2355,7 @@ impl PlayDrawer {
         rects.extend(crate::overlay::use_prompt(size.0, size.1, crate::world::touch::usable_nearby()));
         crate::overlay::paint(&mut rgba, size.0, size.1, &rects);
         crate::hud::composite_window_movie(&mut rgba, size.0, size.1); // Lane V7-HUD: the HUD movie, as the window shows it
+        self.inventory_thumbs.composite(&mut rgba, size.0, size.1); // Lane R8-UPINV hook: the thumbnails over the movie
         let png = ow_assets::png::encode(size.0, size.1, &rgba).map_err(|e| e.to_string())?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -2674,6 +2698,12 @@ impl Drawer for PlayDrawer {
         {
             fx.census().iter().chain([&fx.frame_line()]).for_each(|l| println!("play {l}"));
             *reported = true;
+        }
+        // Lane R8-UPINV hook: the inventory's thumbnails, made once the StatusMenu is open, laid at its cells.
+        {
+            let format = self.renderer.as_ref().map(|r| r.scene_format());
+            let held = (self.view_slot, self.view_model.as_mut());
+            self.inventory_thumbs.update(device, queue, format, held, &mut self.slot_views);
         }
         match self.start_shot.take() {
             Some((frame, path)) if start_shot_due(frame, self.presented, self.finished) => {

@@ -1,0 +1,280 @@
+//! Lane R8-UPINV (BL2_MMO fork, AI-assisted, Claude Code). What the host writes into the game's open StatusMenu movie:
+//! the selected item's card from the fork's loadout, and where the equipped cells are, for the 3D thumbnails.
+//!
+//! **Why the host writes at all.** In the game the StatusMenu's script fills the card and the cells from the inventory
+//! manager's items (`PrepareListOfAllInventory`, `InitCellData`, the item card's natives). The fork's world holds no
+//! items (the loadout is the play thread's, and the save's serials are not decoded), so the script finds none; the
+//! card the movie shows is written here instead, through the movie's own ActionScript card functions.
+//!
+//! **Ported from upstream BL2_ReBased** (MIT) `9b067ee6` (INV3), `4e8f96b6` (VP-INV1), `eb49a1c5` (P1) and `eeec438b`
+//! (P2), `crates/ow-host/src/inventory_movie.rs` (its header: "AI-assisted (Antigravity / Gemini 4 Neon)"): the card
+//! clips and functions it found in the movie (`inventory.mainCard` with `SetVisible_`, `SetBackgroundStyle`,
+//! `SetTitle(manufacturer, title, colour, type icon, element, equipped)`, `TurnOffAllTopStats`,
+//! `SetTopStat(index, label, value, arrow, aux, icon)`, `SetLevelRequirement`) and the equipped cells
+//! (`inventory.equippedPanel.cell1` to `cell4`). Upstream's own movie driver (its boot, frame stepping, 1.09
+//! composition scale, 11-degree tilt, panel placement, gold band, backpack rows, hit boxes and keys) is not taken: in
+//! the fork the game's script opens the movie, places its panels and takes its keys. All of it is **UNVERIFIED**
+//! against the running game.
+//!
+//! **Cells.** Each tick while the movie is open, the equipped cells' bounds (the cells' own `thumbnail` clips are empty
+//! here and have no bounds) in stage pixels (`getBounds(_level0)`) are
+//! read back and published ([`cell_rects`]); the play drawer draws each slot's thumbnail there.
+
+use std::sync::Mutex;
+
+use ow_object::ids::ObjRef;
+use ow_vm::api::Vm;
+use ruffle_core::external::Value as Ext;
+
+use super::model::{self, Inventory};
+
+/// The movie's root clip of the inventory screen.
+pub const INVENTORY: &str = "_level1.inventory";
+/// The selected item's card.
+pub const MAIN_CARD: &str = "_level1.inventory.mainCard";
+/// The equipped weapon cells, quick slots 1 to 4.
+pub const CELLS: [&str; 4] = [
+    "_level1.inventory.equippedPanel.cell1",
+    "_level1.inventory.equippedPanel.cell2",
+    "_level1.inventory.equippedPanel.cell3",
+    "_level1.inventory.equippedPanel.cell4",
+];
+
+/// A cell's rectangle in the movies' stage (x, y, width, height), px.
+pub type Rect = [f32; 4];
+
+static CELL_RECTS: Mutex<Vec<(u8, Rect)>> = Mutex::new(Vec::new());
+
+/// The equipped cells' stage rectangles at the last tick the movie was open, by quick slot; empty when closed.
+pub fn cell_rects() -> Vec<(u8, Rect)> {
+    CELL_RECTS.lock().map(|g| g.clone()).unwrap_or_default()
+}
+
+fn publish_rects(r: Vec<(u8, Rect)>) {
+    if let Ok(mut g) = CELL_RECTS.lock() {
+        *g = r;
+    }
+}
+
+/// Clears the published cells (the movie closed).
+pub fn closed() {
+    publish_rects(Vec::new());
+}
+
+fn get(vm: &mut Vm, movie: ObjRef, target: &str, member: &str) -> Option<Ext> {
+    let args = vec![Ext::String(target.into()), Ext::String("get".into()), Ext::String(member.into())];
+    crate::world::movies::call_movie(vm, movie, args).ok().flatten()
+}
+
+fn apply(vm: &mut Vm, movie: ObjRef, target: &str, function: &str, args: Vec<Ext>) -> bool {
+    let call = vec![Ext::String(target.into()), Ext::String("apply".into()), Ext::String(function.into()), Ext::List(args)];
+    crate::world::movies::call_movie(vm, movie, call).is_ok()
+}
+
+fn number(v: Option<&Ext>) -> Option<f64> {
+    match v? {
+        Ext::Number(n) if n.is_finite() => Some(*n),
+        _ => None,
+    }
+}
+
+/// Whether the inventory clip is there and the movie has streamed in whole.
+pub fn ready(vm: &mut Vm, movie: ObjRef) -> bool {
+    let loaded = number(get(vm, movie, "_level1", "_framesloaded").as_ref());
+    let total = number(get(vm, movie, "_level1", "_totalframes").as_ref());
+    let whole = matches!((loaded, total), (Some(l), Some(t)) if t >= 1.0 && l >= t);
+    if !whole || !matches!(get(vm, movie, INVENTORY, "_name"), Some(Ext::String(_))) {
+        return false;
+    }
+    // The card's functions are defined by the card clip's own frame script: wait until they are there.
+    let args = vec![Ext::String(MAIN_CARD.into()), Ext::String("typeof".into()), Ext::String("SetTitle".into())];
+    matches!(crate::world::movies::call_movie(vm, movie, args), Ok(Some(Ext::String(t))) if t == "function")
+}
+
+/// The equipped weapon cells' member writes for `inv`: (clip, member, value). In this movie a cell
+/// (`equippedPanel.cellN`) has no setter functions of its own (upstream's `SetSoldOut` / `SetEmptyCell` /
+/// `SetCellState` are undefined here, read back by `typeof`); it has the clips `soldOutLabel`, `emptyLabel`,
+/// `equipped`, `favorite`, `trash`, `thumbnail`, `rarity` and others, so their visibility is written: the sold-out and
+/// mark clips hidden, the empty label on an empty cell only, the equipped mark on a filled one only. Which clips the
+/// game's own cell code shows is not read (UNVERIFIED).
+pub fn cell_sets(inv: &Inventory) -> Vec<(String, &'static str, Ext)> {
+    let mut out = Vec::new();
+    for s in 1..=4u8 {
+        let cell = format!("_level1.inventory.equippedPanel.cell{s}");
+        let filled = inv.in_slot(s).is_some();
+        for (clip, shown) in [("soldOutLabel", false), ("favorite", false), ("trash", false), ("emptyLabel", !filled), ("equipped", filled)] {
+            out.push((format!("{cell}.{clip}"), "_visible", Ext::Bool(shown)));
+        }
+    }
+    out
+}
+
+/// The calls that put `card` on the card clip `target` (module documentation), `compare` giving the arrows.
+pub fn card_calls(card: &model::Card, compare: Option<&model::Card>) -> Vec<(&'static str, Vec<Ext>)> {
+    let mut out = vec![
+        ("SetVisible_", vec![Ext::Bool(true)]),
+        ("SetBackgroundStyle", vec![Ext::String("normal".into())]),
+        (
+            "SetTitle",
+            vec![
+                Ext::String(card.manufacturer.to_ascii_lowercase()),
+                Ext::String(escape_html(&card.title)),
+                Ext::Number(f64::from(card.rarity_colour)),
+                Ext::String(card.type_icon.into()),
+                Ext::String("none".into()),
+                Ext::Bool(card.equipped),
+            ],
+        ),
+        ("TurnOffAllTopStats", Vec::new()),
+        // No fun stats (red text) are read for the fork's weapons: the movie's placeholder lines are cleared.
+        ("SetFunStats", vec![Ext::String(String::new())]),
+    ];
+    for (i, row) in card.stats.iter().take(7).enumerate() {
+        let arrow = compare.map_or(model::CompareArrow::None, |c| model::compare(row, &c.stats));
+        out.push((
+            "SetTopStat",
+            vec![
+                Ext::Number(i as f64),
+                Ext::String(row.label.into()),
+                Ext::String(row.display.clone()),
+                Ext::String(arrow.label().into()),
+                Ext::String(String::new()),
+                Ext::String(row.icon.into()),
+            ],
+        ));
+    }
+    let show = card.level > 1;
+    out.push((
+        "SetLevelRequirement",
+        vec![
+            Ext::Bool(show),
+            Ext::Bool(true),
+            Ext::Bool(false),
+            Ext::String(if show { format!("LEVEL REQUIREMENT: {}", card.level) } else { String::new() }),
+        ],
+    ));
+    out
+}
+
+/// `&`, `<`, `>` and `"` escaped for a Flash `htmlText` (upstream's `escape_flash_html`).
+pub fn escape_html(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+/// The card and cells are written again this often, in ready ticks.
+pub const REWRITE_TICKS: u64 = 60;
+
+/// What the feed did to the open movie.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct Fed {
+    /// The movie (index, generation) whose card was written.
+    pub card_for: Option<(u32, u32)>,
+    /// Ready ticks seen.
+    pub ticks: u64,
+    pub calls: usize,
+    pub failed: usize,
+}
+
+/// One tick with the StatusMenu `movie` open: the card once per movie, then the cells' bounds.
+pub fn tick(vm: &mut Vm, movie: ObjRef, inv: Option<&Inventory>, fed: &mut Fed, counts: &mut dyn FnMut(String)) {
+    if !ready(vm, movie) {
+        counts("ticks while the StatusMenu streams in or has no inventory clip".into());
+        return;
+    }
+    let key = (movie.index(), movie.generation());
+    // Written once per movie, then again every REWRITE_TICKS (the movie's own frame scripts and the game's refresh
+    // timer may reset the card and cells to the movie's placeholders).
+    fed.ticks += 1;
+    if fed.card_for != Some(key) || fed.ticks % REWRITE_TICKS == 0 {
+        let first = fed.card_for != Some(key);
+        fed.card_for = Some(key);
+        match inv.and_then(|i| i.first().map(|f| (i, f))) {
+            Some((inv, item)) => {
+                let card = model::card(item);
+                // The arrows compare with the other equipped weapon, when there is one.
+                let other = inv.items.iter().find(|x| x.slot.is_some() && *x != item).map(model::card);
+                let (mut calls, mut failed) = (0, 0);
+                for (f, args) in card_calls(&card, other.as_ref()) {
+                    calls += 1;
+                    failed += usize::from(!apply(vm, movie, MAIN_CARD, f, args));
+                }
+                for (target, member, value) in cell_sets(inv) {
+                    calls += 1;
+                    let call = vec![Ext::String(target), Ext::String("set".into()), Ext::String(member.into()), value];
+                    failed += usize::from(crate::world::movies::call_movie(vm, movie, call).is_err());
+                }
+                fed.calls += calls;
+                fed.failed += failed;
+                if first {
+                    counts(format!("card and cells written ({}, {} stat rows; {calls} calls, {failed} failed)", card.title, card.stats.len()));
+                } else {
+                    counts("card and cells written again".into());
+                }
+            }
+            None => counts("no item to show (no loadout published)".into()),
+        }
+    }
+    let mut rects = Vec::new();
+    for (i, cell) in CELLS.iter().enumerate() {
+        let call = vec![
+            Ext::String((*cell).into()),
+            Ext::String("apply".into()),
+            Ext::String("getBounds".into()),
+            Ext::List(vec![Ext::String("\u{1}_level0".into())]),
+        ];
+        let b = match crate::world::movies::call_movie(vm, movie, call) {
+            Ok(Some(Ext::Object(b))) => b,
+            other => {
+                let what = match other {
+                    Ok(Some(v)) => format!("{v:?}").chars().take(60).collect::<String>(),
+                    Ok(None) => "no movie".into(),
+                    Err(e) => e.to_string().chars().take(60).collect(),
+                };
+                counts(format!("cell {} bounds not read: {what}", i + 1));
+                continue;
+            }
+        };
+        let f = |k: &str| number(b.get(k)).map(|v| v as f32);
+        if let (Some(x0), Some(y0), Some(x1), Some(y1)) = (f("xMin"), f("yMin"), f("xMax"), f("yMax"))
+            && x1 > x0
+            && y1 > y0
+        {
+            let visible = !matches!(get(vm, movie, cell, "_visible"), Some(Ext::Bool(false)));
+            if visible {
+                rects.push((i as u8 + 1, [x0, y0, x1 - x0, y1 - y0]));
+            }
+        }
+    }
+    if rects.is_empty() {
+        counts("ticks with no equipped cell bounds read".into());
+    }
+    publish_rects(rects);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn card_calls_follow_the_card() {
+        let item = model::Item {
+            slot: Some(1),
+            definition: "Invented.WT_SMG_Acme".into(),
+            balance: Some("Invented.Gun_3_Rare".into()),
+            manufacturer: Some("Invented.Acme".into()),
+            parts: Vec::new(),
+            level: 9,
+            numbers: Some(model::CardNumbers { damage: 10.0, projectiles: None, fire_interval: 0.5, clip_size: Some(8), reload_time: Some(2.0) }),
+        };
+        let calls = card_calls(&model::card(&item), None);
+        let names: Vec<&str> = calls.iter().map(|(f, _)| *f).collect();
+        assert_eq!(names, vec!["SetVisible_", "SetBackgroundStyle", "SetTitle", "TurnOffAllTopStats", "SetFunStats", "SetTopStat", "SetTopStat", "SetTopStat", "SetTopStat", "SetLevelRequirement"]);
+        assert_eq!(calls[2].1[1], Ext::String("Acme SMG".into()));
+        assert_eq!(calls[9].1[3], Ext::String("LEVEL REQUIREMENT: 9".into()));
+    }
+
+    #[test]
+    fn html_is_escaped() {
+        assert_eq!(escape_html("a<b>&\"c\""), "a&lt;b&gt;&amp;&quot;c&quot;");
+    }
+}
