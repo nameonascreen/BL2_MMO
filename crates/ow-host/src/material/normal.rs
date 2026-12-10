@@ -408,11 +408,20 @@ pub fn form_of(texture: &TextureAsset) -> Option<NormalForm> {
     match texture.format {
         PixelFormat::G8 => None,
         PixelFormat::Dxt5 => {
-            let mut px = mip.rgba.chunks_exact(4);
+            // Lane R8-UPRENDER hook: a texture holding blocks decodes its top mip for this test only.
+            let decoded;
+            let rgba = match texture.blocks {
+                Some(_) => {
+                    decoded = ow_assets::texture::dxt(&mip.blocks, mip.width, mip.height, true).ok()?;
+                    &decoded
+                }
+                None => &mip.rgba,
+            };
+            let mut px = rgba.chunks_exact(4);
             let first = px.next()?;
             let (r0, a0) = (first[0], first[3]);
             let (mut r_const, mut a_varies) = (true, false);
-            for p in mip.rgba.chunks_exact(4) {
+            for p in rgba.chunks_exact(4) {
                 r_const &= p[0] == r0;
                 a_varies |= p[3] != a0;
             }

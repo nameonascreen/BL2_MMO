@@ -535,6 +535,9 @@ pub struct UploadStats {
     /// had; `ow-host --texture-census` lists why), counted among [`UploadStats::textures`].
     pub textures_lower_mip: usize,
     pub texture_bytes: u64,
+    /// Lane R8-UPRENDER: textures uploaded as their BC1 / BC3 blocks ([`bc`]), counted among
+    /// [`UploadStats::textures`].
+    pub textures_bc: usize,
     /// Materials drawn with a later candidate because a better one failed.
     pub fallbacks: usize,
     /// Materials with candidates of which none decoded, drawn grey.
@@ -899,6 +902,13 @@ impl SceneRenderer {
         lighting: Lighting,
         textures: &mut dyn FnMut(&str) -> Result<TextureAsset, String>,
     ) -> Result<SceneRenderer, String> {
+        // Lane R8-UPRENDER: the source may keep PF_DXT1 / PF_DXT5 textures as blocks (`TextureAsset::blocks`).
+        // `kept` gives them as they came, to the uploads that take blocks (`bc::upload_texture`); `textures` decodes
+        // them for every other reader of pixels.
+        let source = RefCell::new(textures);
+        let mut kept = |p: &str| (source.borrow_mut())(p);
+        let mut textures = |p: &str| (source.borrow_mut())(p).and_then(|t| bc::decoded(p, t));
+        let textures = &mut textures;
         if capture_order(format).is_none() {
             return Err(format!(
                 "the renderer draws into 8-bit RGBA or BGRA targets, not {format:?}"
@@ -1256,17 +1266,10 @@ impl SceneRenderer {
         let normals = crate::material::normal::NormalMaps::new(
             device,
             plan,
-            textures,
+            &mut kept, // Lane R8-UPRENDER hook: blocks kept
             &mut |t: &TextureAsset| {
-                let chain = mip_chain(t, max_dimension);
-                if chain.is_empty() {
-                    return None;
-                }
-                let levels: Vec<(u32, u32, &[u8])> = chain
-                    .iter()
-                    .map(|&i| (t.mips[i].width, t.mips[i].height, t.mips[i].rgba.as_slice()))
-                    .collect();
-                Some(upload_rgba(device, queue, &levels, false).create_view(&Default::default()))
+                let up = bc::upload_texture(device, queue, t, false, max_dimension)?;
+                Some(up.texture.create_view(&Default::default()))
             },
             flat,
         );
@@ -1275,17 +1278,10 @@ impl SceneRenderer {
             .create_view(&Default::default());
         let emissive = crate::material::emissive::EmissiveMaps::new(
             plan,
-            textures,
+            &mut kept, // Lane R8-UPRENDER hook: blocks kept
             &mut |t: &TextureAsset, srgb: bool| {
-                let chain = mip_chain(t, max_dimension);
-                if chain.is_empty() {
-                    return None;
-                }
-                let levels: Vec<(u32, u32, &[u8])> = chain
-                    .iter()
-                    .map(|&i| (t.mips[i].width, t.mips[i].height, t.mips[i].rgba.as_slice()))
-                    .collect();
-                Some(upload_rgba(device, queue, &levels, srgb).create_view(&Default::default()))
+                let up = bc::upload_texture(device, queue, t, srgb, max_dimension)?;
+                Some(up.texture.create_view(&Default::default()))
             },
             emissive_black,
         );
@@ -1309,30 +1305,23 @@ impl SceneRenderer {
             if let Some(view) = uploaded.get(&key) {
                 return view.clone();
             }
-            let decoded = textures(path).ok();
-            let chain = decoded
-                .as_ref()
-                .map(|t| mip_chain(t, max_dimension))
-                .unwrap_or_default();
-            let view = match (&decoded, chain.is_empty()) {
-                (Some(t), false) => {
-                    let levels: Vec<(u32, u32, &[u8])> = chain
-                        .iter()
-                        .map(|&i| (t.mips[i].width, t.mips[i].height, t.mips[i].rgba.as_slice()))
-                        .collect();
-                    upload.texture_bytes += levels.iter().map(|l| l.2.len() as u64).sum::<u64>();
+            // Lane R8-UPRENDER hook: blocks kept, uploaded as BC where the device takes them (`bc::upload_texture`).
+            let decoded = kept(path).ok();
+            // Lane V0-COLOUR hook: the texture's own decode space.
+            let up = decoded.as_ref().and_then(|t| {
+                bc::upload_texture(device, queue, t, crate::colour::space_of(t).is_srgb(), max_dimension)
+            });
+            let view = match (&decoded, up) {
+                (Some(t), Some(up)) => {
+                    upload.texture_bytes += up.bytes;
                     upload.textures += 1;
+                    upload.textures_bc += usize::from(up.bc); // Lane R8-UPRENDER hook
                     // Lane V0-TEXFMT hook: drawn from a lower mip than the texture's top one.
                     upload.textures_lower_mip += usize::from(!t.has_top_mip());
-                    let opaque = levels
-                        .first()
-                        .is_some_and(|l| l.2.chunks_exact(4).all(|p| p[3] == 255));
-                    // Lane V0-COLOUR hook: the texture's own decode space, counted.
-                    let srgb = crate::colour::space_of(t).is_srgb();
-                    upload.colour.count(t);
-                    let view =
-                        upload_rgba(device, queue, &levels, srgb).create_view(&Default::default());
-                    staged += levels.iter().map(|l| l.2.len() as u64).sum::<u64>();
+                    let opaque = up.opaque;
+                    upload.colour.count(t); // Lane V0-COLOUR hook: counted
+                    let view = up.texture.create_view(&Default::default());
+                    staged += up.bytes;
                     if staged >= UPLOAD_FLUSH_BYTES {
                         queue.submit([]);
                         let _ = device.poll(wgpu::PollType::wait_indefinitely());
@@ -2748,6 +2737,9 @@ impl Drawer for SceneDrawer {
 
 // Lane V1-TRANSLUCENT hook: what blended materials show, and their census (crate::render::translucent).
 pub mod translucent;
+// Lane R8-UPRENDER: block-compressed texture upload (from upstream 4ddaf5ef).
+pub mod bc;
+pub use bc::bc_features;
 
 #[cfg(test)]
 mod tests;
