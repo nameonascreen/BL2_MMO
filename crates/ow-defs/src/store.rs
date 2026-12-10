@@ -544,10 +544,13 @@ impl Handles {
         if todo.len() < 2 {
             return;
         }
-        let read = parallel_map(&todo, |file| match FileIndex::read_with_package(file) {
-            Ok((index, package)) => {
+        // BL2_MMO fork: the index from the process-wide memo; the package itself is loaded only for a file that holds
+        // `path` (shared with any store that already holds it).
+        let read = parallel_map(&todo, |file| match FileIndex::read_shared(file) {
+            Ok(index) => {
                 let holds = matches!(index.find(path), Ok(Some(_)));
-                (Ok(index), holds.then_some(package))
+                let package = if holds { Package::load(file).ok() } else { None };
+                (Ok(index), package)
             }
             Err(e) => (Err(e), None),
         });
@@ -573,8 +576,9 @@ impl Handles {
         if let Some(index) = self.files.get(file) {
             return (index.clone(), self.held.remove(file));
         }
-        let (index, package) = match FileIndex::read_with_package(file) {
-            Ok((index, package)) => (Ok(Rc::new(index)), Some(package)),
+        // BL2_MMO fork: the index from the process-wide memo; the store loads the package itself when it needs it.
+        let (index, package) = match FileIndex::read_shared(file) {
+            Ok(index) => (Ok(Rc::new(index)), None),
             Err(e) => (Err(e), None),
         };
         self.files.insert(file.to_path_buf(), index.clone());
@@ -3030,7 +3034,34 @@ type FileListing = Result<(String, Vec<(String, String, String)>), PackageError>
 /// BL2_MMO fork: one file's listing (`build_census`): the whole listing or the first error (a file whose listing
 /// fails contributes nothing, as a failing `--exports`).
 fn list_file(file: &Path) -> FileListing {
-    let pkg = Package::load(file)?;
+    // BL2_MMO fork (AI-assisted, Claude Code): remembered for the process by path while the file's size and
+    // modification time stay the same; every store's census lists every file, and the listing is a pure function of
+    // the file's bytes.
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    type Memo = Mutex<HashMap<PathBuf, ((u64, std::time::SystemTime), FileListing)>>;
+    static MEMO: OnceLock<Memo> = OnceLock::new();
+    let memo = MEMO.get_or_init(|| Mutex::new(HashMap::new()));
+    let stamp = ow_package::package::file_stamp(file);
+    if let Some(stamp) = stamp
+        && let Ok(table) = memo.lock()
+        && let Some((held, listed)) = table.get(file)
+        && *held == stamp
+    {
+        return listed.clone();
+    }
+    let listed = list_file_fresh(file);
+    if let Some(stamp) = stamp
+        && let Ok(mut table) = memo.lock()
+    {
+        table.insert(file.to_path_buf(), (stamp, listed.clone()));
+    }
+    listed
+}
+
+/// [`list_file`] read from the file.
+fn list_file_fresh(file: &Path) -> FileListing {
+    let pkg = Package::load_tables(file)?;
     let listing = (1..=pkg.exports.len() as i32)
         .map(|i| {
             let class = pkg.object(i)?.class;

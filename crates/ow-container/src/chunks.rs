@@ -124,6 +124,16 @@ pub fn decode_container(input: &[u8]) -> Result<Vec<u8>, ContainerError> {
 /// Decodes a BL2 package (tag and 832/46 checked by the caller). A package without the compressed flag is returned
 /// unchanged; one with it is read through its partial compression table.
 pub fn decode_partial(input: &[u8]) -> Result<Vec<u8>, ContainerError> {
+    decode_partial_upto(input, usize::MAX)
+}
+
+/// BL2_MMO fork (AI-assisted, Claude Code): [`decode_partial`] that stops decompressing once the decoded bytes reach
+/// `upto`: the chunks after that are still checked against the table (every bound and the trailing-bytes check run
+/// as before), but not decompressed. The result has the full decode's length; it starts with the same bytes the full
+/// decode gives, at least `upto` of them, and every byte of a chunk left undecoded is zero. Used to read a package's
+/// summary and tables, which lie at its start, without decoding its export data (the table reader checks each
+/// export's bounds against the decoded length, so the length is kept).
+pub fn decode_partial_upto(input: &[u8], upto: usize) -> Result<Vec<u8>, ContainerError> {
     // Summary: tag, version, total header size, then the folder name (an FString: a negative length counts UTF-16
     // units), then the package flags.
     let length = i64::from(word(input, 12)? as i32);
@@ -189,6 +199,11 @@ pub fn decode_partial(input: &[u8]) -> Result<Vec<u8>, ContainerError> {
         if i == 0 {
             output.extend_from_slice(&input[..dest]);
         }
+        if output.len() >= upto {
+            previous_end = dest + size;
+            previous_disk_end = source + stored;
+            continue;
+        }
         let chunk = &input[source..source + stored];
         // Errors inside the chunk are in its own coordinates; name the table entry and the chunk's file offset.
         let in_chunk = |error| ContainerError::InPartialChunk {
@@ -213,6 +228,10 @@ pub fn decode_partial(input: &[u8]) -> Result<Vec<u8>, ContainerError> {
     }
     if previous_disk_end != input.len() {
         return Err(ContainerError::TrailingPartialBytes);
+    }
+    // BL2_MMO fork: chunks skipped past `upto` are left as zeros, so the length is the full decode's.
+    if output.len() < previous_end {
+        output.resize(previous_end, 0);
     }
     Ok(output)
 }
@@ -442,6 +461,20 @@ mod tests {
     fn partial_package_decodes() {
         let (partial, want) = partial();
         assert_eq!(decode_package(&partial).unwrap(), want);
+    }
+
+    /// BL2_MMO fork: a prefix decode gives the full decode's bytes when its limit falls inside the chunks, and the
+    /// summary bytes alone (no chunk decompressed) when the limit is already met before them.
+    #[test]
+    fn partial_package_decodes_up_to_a_limit() {
+        let (partial, want) = partial();
+        assert_eq!(crate::decode_package_upto(&partial, usize::MAX).unwrap(), want);
+        assert_eq!(crate::decode_package_upto(&partial, 129).unwrap(), want);
+        let head = crate::decode_package_upto(&partial, 1).unwrap();
+        let summary = 128; // the bytes before the first chunk's destination
+        assert_eq!(head.len(), want.len());
+        assert_eq!(head[..summary], want[..summary]);
+        assert!(head[summary..].iter().all(|&b| b == 0));
     }
 
     #[test]

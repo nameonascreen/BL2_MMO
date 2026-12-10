@@ -769,9 +769,7 @@ fn file_roots(files: &[PathBuf], fail_in_build: Option<&str>) -> Vec<Option<Fixe
         if seam {
             return None;
         }
-        Package::load(path)
-            .ok()
-            .and_then(|package| roots_of(&package))
+        roots_memo(path)
     };
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -1735,4 +1733,30 @@ mod tests {
             Err(StoreError::AmbiguousName(_))
         ));
     }
+}
+
+/// BL2_MMO fork (AI-assisted, Claude Code): [`roots_of`] for one file, remembered for the process by path while the
+/// file's size and modification time stay the same. Every store builds its global index from every file, so without
+/// this each store decoded the whole install again for the same answer (a pure function of the file's bytes).
+fn roots_memo(path: &PathBuf) -> Option<FixedHashSet<String>> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    type Memo = Mutex<HashMap<PathBuf, ((u64, std::time::SystemTime), Option<FixedHashSet<String>>)>>;
+    static MEMO: OnceLock<Memo> = OnceLock::new();
+    let memo = MEMO.get_or_init(|| Mutex::new(HashMap::new()));
+    let stamp = crate::package::file_stamp(path);
+    if let Some(stamp) = stamp
+        && let Ok(table) = memo.lock()
+        && let Some((held, roots)) = table.get(path)
+        && *held == stamp
+    {
+        return roots.clone();
+    }
+    let roots = Package::load_tables(path).ok().and_then(|package| roots_of(&package));
+    if let Some(stamp) = stamp
+        && let Ok(mut table) = memo.lock()
+    {
+        table.insert(path.clone(), (stamp, roots.clone()));
+    }
+    roots
 }

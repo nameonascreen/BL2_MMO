@@ -107,6 +107,21 @@ pub fn decode_package(input: &[u8]) -> Result<Vec<u8>, ContainerError> {
     }
 }
 
+/// BL2_MMO fork (AI-assisted, Claude Code): [`decode_package`] for a caller that needs only the first `upto` decoded
+/// bytes (a package's summary and tables): a partially compressed package stops decompressing past them
+/// ([`chunks::decode_partial_upto`]); every other form is decoded whole. The bytes returned are a prefix of what
+/// [`decode_package`] gives, at least `upto` long unless the package is shorter.
+pub fn decode_package_upto(input: &[u8], upto: usize) -> Result<Vec<u8>, ContainerError> {
+    if chunks::word(input, 0)? != chunks::PACKAGE_TAG {
+        return Err(ContainerError::BadMagic);
+    }
+    if chunks::word(input, 4)? == chunks::BL2_VERSION_WORD {
+        chunks::decode_partial_upto(input, upto)
+    } else {
+        chunks::decode_container(input)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

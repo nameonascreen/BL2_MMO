@@ -114,14 +114,52 @@ pub struct Package {
 
 impl Package {
     /// Reads, decodes and parses the package file at `path` (C++ `Package::load`).
+    ///
+    /// BL2_MMO fork (AI-assisted, Claude Code): a file already loaded and still held somewhere in the process (by any
+    /// store) is handed out again instead of being decoded a second time, while its size and modification time are
+    /// unchanged. The package is immutable behind its `Arc`, so a shared load gives the same bytes and tables a fresh
+    /// one would. The cache holds weak references only: it never keeps a package alive.
     pub fn load(path: &Path) -> Result<Arc<Package>, PackageError> {
+        let source = lexically_normal(&std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()));
+        let stamp = file_stamp(path);
+        if let Some(stamp) = stamp
+            && let Some(found) = shared::get(&source, stamp)
+        {
+            return Ok(found);
+        }
+        let raw = std::fs::read(path).map_err(|_| PackageError::Open)?;
+        let name = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let package = Arc::new(Package::from_bytes(source.clone(), name, &raw)?);
+        if let Some(stamp) = stamp {
+            shared::put(source, stamp, &package);
+        }
+        Ok(package)
+    }
+
+    /// BL2_MMO fork (AI-assisted, Claude Code): the package at `path` with its summary and three tables only: the
+    /// decoded bytes stop after the header (the summary's total header size, which holds the tables), so the export
+    /// data is not decompressed. For scans that list names, classes and paths. `data` has the full decode's length but
+    /// only its header is real (the rest is zeros past the chunks that hold the header); such a package must never be
+    /// read for an export's body, and it is never shared with [`Package::load`]'s callers.
+    pub fn load_tables(path: &Path) -> Result<Package, PackageError> {
         let raw = std::fs::read(path).map_err(|_| PackageError::Open)?;
         let source = lexically_normal(&std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf()));
         let name = path
             .file_stem()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_default();
-        Package::from_bytes(source, name, &raw).map(Arc::new)
+        // The total header size is the summary's third word; a value that does not read means a whole decode, whose
+        // own checks then say what is wrong.
+        let upto = raw
+            .get(8..12)
+            .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            .filter(|&n| n > 0)
+            .map_or(usize::MAX, |n| n as usize);
+        let data = ow_container::decode_package_upto(&raw, upto)?;
+        Package::from_decoded(source, name, data)
     }
 
     /// Decodes `raw` (a package file's bytes) with `ow_container::decode_package` and parses the result.
@@ -648,5 +686,46 @@ mod tests {
         fn check<T: Send + Sync>() {}
         check::<Package>();
         check::<Arc<Package>>();
+    }
+}
+
+/// BL2_MMO fork: a file's size and modification time, the key under which a shared load stays valid (`None` when
+/// either is unreadable: such a file is never shared).
+pub fn file_stamp(path: &Path) -> Option<(u64, std::time::SystemTime)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()?))
+}
+
+/// BL2_MMO fork: the process-wide table of packages loaded and still alive ([`Package::load`]), by normalised path.
+mod shared {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+    use super::Package;
+
+    type Stamp = (u64, std::time::SystemTime);
+
+    fn table() -> &'static Mutex<HashMap<PathBuf, (Stamp, Weak<Package>)>> {
+        static TABLE: OnceLock<Mutex<HashMap<PathBuf, (Stamp, Weak<Package>)>>> = OnceLock::new();
+        TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    pub(super) fn get(source: &PathBuf, stamp: Stamp) -> Option<Arc<Package>> {
+        let table = table().lock().ok()?;
+        let (held, weak) = table.get(source)?;
+        if *held != stamp {
+            return None;
+        }
+        weak.upgrade()
+    }
+
+    pub(super) fn put(source: PathBuf, stamp: Stamp, package: &Arc<Package>) {
+        let Ok(mut table) = table().lock() else { return };
+        // Dead entries are dropped now and then so the table stays as small as the live set.
+        if table.len() > 4096 {
+            table.retain(|_, (_, w)| w.strong_count() > 0);
+        }
+        table.insert(source, (stamp, Arc::downgrade(package)));
     }
 }

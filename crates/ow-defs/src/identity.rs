@@ -178,10 +178,11 @@ impl CensusEntry {
 /// fails at the first export whose path cannot be built (a broken outer chain): so only the exports before it are
 /// listed, a match among them is found, and a path not among them is the search's error (`find` gives it back), which
 /// the global fallback reads as "this file is no holder".
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct FileIndex {
     stem: String,
-    by_path: FixedHashMap<String, i32>,
+    /// BL2_MMO fork: shared, so the process-wide memo ([`FileIndex::read_shared`]) hands out cheap copies.
+    by_path: std::sync::Arc<FixedHashMap<String, i32>>,
     /// Why the walk stopped early: the first export whose path cannot be built.
     broken: Option<PackageError>,
 }
@@ -194,6 +195,16 @@ impl FileIndex {
         file: &Path,
     ) -> Result<(FileIndex, Arc<Package>), PackageError> {
         let package = Package::load(file)?;
+        Ok((FileIndex::of(&package), package))
+    }
+
+    /// BL2_MMO fork: the index of `file` read from its tables alone ([`Package::load_tables`]).
+    fn read_tables(file: &Path) -> Result<FileIndex, PackageError> {
+        Ok(FileIndex::of(&Package::load_tables(file)?))
+    }
+
+    /// The index of a loaded package's exports.
+    fn of(package: &Package) -> FileIndex {
         let mut by_path = FixedHashMap::default();
         let mut broken = None;
         for index in 1..=package.exports.len() as i32 {
@@ -207,12 +218,37 @@ impl FileIndex {
                 }
             }
         }
-        let index = FileIndex {
+        FileIndex {
             stem: package.name.to_ascii_lowercase(),
-            by_path,
+            by_path: std::sync::Arc::new(by_path),
             broken,
-        };
-        Ok((index, package))
+        }
+    }
+
+    /// BL2_MMO fork (AI-assisted, Claude Code): [`FileIndex::read_with_package`]'s index alone, remembered for the
+    /// process by path while the file's size and modification time stay the same. Every store's lookups index the
+    /// same candidate files; the index is a pure function of the file's bytes, so it is read once.
+    pub(crate) fn read_shared(file: &Path) -> Result<FileIndex, PackageError> {
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock};
+        type Memo = Mutex<HashMap<std::path::PathBuf, ((u64, std::time::SystemTime), Result<FileIndex, PackageError>)>>;
+        static MEMO: OnceLock<Memo> = OnceLock::new();
+        let memo = MEMO.get_or_init(|| Mutex::new(HashMap::new()));
+        let stamp = ow_package::package::file_stamp(file);
+        if let Some(stamp) = stamp
+            && let Ok(table) = memo.lock()
+            && let Some((held, index)) = table.get(file)
+            && *held == stamp
+        {
+            return index.clone();
+        }
+        let index = FileIndex::read_tables(file);
+        if let Some(stamp) = stamp
+            && let Ok(mut table) = memo.lock()
+        {
+            table.insert(file.to_path_buf(), (stamp, index.clone()));
+        }
+        index
     }
 
     /// The first export at `path` (already `.`-separated), as `Package::find_export` answers it.
