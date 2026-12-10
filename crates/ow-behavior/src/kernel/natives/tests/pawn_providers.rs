@@ -318,6 +318,22 @@ fn a_default_hit_region_in_the_list_is_the_repeat() {
     assert!(text.contains("a provider registered twice on one consumer"), "{text}");
 }
 
+// 7, lane R7-ENEMY (BL2_MMO fork): in a fork host a repeat is registered once, at its first place, and logged.
+#[test]
+fn a_fork_host_registers_a_repeated_definition_once() {
+    let mut x = pawns(ParityMode::Off, true, true);
+    x.t.vm.add_service(ow_world::fork_spawn::SpawnFallbacks::default()).unwrap();
+    let ok = x.def("TestPassOk", PASS_OK);
+    let region = x.holding(x.region, "HitRegion_Body", Some(ok));
+    let b = x.body_class();
+    x.set(b, "DefaultHitRegion", Value::Object(Some(region)));
+    x.list(b, "HitRegionList", &[Some(region)]);
+    let p = x.pawn(Some(b));
+    x.run(p).unwrap();
+    assert_eq!(x.providers(p), vec![x.path(ok)]);
+    assert!(x.t.vm.log.iter().any(|l| l.starts_with(crate::kernel::natives::pawn_providers::REPEAT_DROPPED)), "{:?}", x.t.vm.log);
+}
+
 // 8.
 #[test]
 fn a_default_hit_region_with_an_empty_list_is_not_registered() {

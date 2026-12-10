@@ -1049,6 +1049,14 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
         // Lane V2-PAWNS hook: the pawns skinned before and drawn inside the scene pass, their clock at
         // `FRAME_SECONDS` per frame from 0 at each view's first frame (module documentation, "Frames").
         pawns.reset_clock();
+        // Lane R7-ENEMY hook: the capture enemy's death move from the view's start, its pose clock past the clip's end.
+        let pawn_t0 = match pawns.capture_death.clone() {
+            Some(d) => {
+                println!("{}", crate::anim::pawns::enemy::play_capture_death(&mut pawns, &d));
+                pawns.clip_seconds_world(crate::anim::pawns::enemy::CAPTURE_PATH, &d.clip).map_or(0.0, |s| s / f64::from(d.rate.max(1e-3)) + 0.5)
+            }
+            None => 0.0,
+        };
         for i in 0..pawns.len() {
             pawns.set_status(i, Default::default()); // Lane V1-CHARMAT hook: no status carried across views
         }
@@ -1150,7 +1158,7 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
                          index: u32,
                          renderer: &mut SceneRenderer|
          -> Result<(), String> {
-            pawns.snapshot(std::time::Duration::from_secs_f64(FRAME_SECONDS * f64::from(index)));
+            pawns.snapshot(std::time::Duration::from_secs_f64(pawn_t0 + FRAME_SECONDS * f64::from(index))); // R7-ENEMY: t0
             // Lane V2-VIEWMODEL hook: the view model's pose and placements for this frame, and its muzzle for the shots.
             let view_frame = match &mut view_model {
                 Some(vm) => {
@@ -1382,6 +1390,9 @@ pub(crate) fn capture_pawns(defs: &mut DefStore, space: &mut ow_object::heap::Ob
         }
     }
     println!("capture pawns: {} placed in the levels' packages (the capture runs no world, so none spawned)", placed.len());
+    // Lane R7-ENEMY hook: `OW_CAPTURE_ENEMY` places the test enemy (crate::anim::pawns::enemy).
+    let (death, lines) = pawns::enemy::load_capture(defs, space, scene, &mut loaded);
+    lines.iter().for_each(|l| println!("{l}"));
     // Lane R3-MENUBG hook: on the front end's map, the primary stand-in's figure.
     if scene.map.eq_ignore_ascii_case("Menumap") {
         let (figure, lines) = crate::menu::scene::load_stand_in(defs, space, scene, &[]);
@@ -1390,6 +1401,7 @@ pub(crate) fn capture_pawns(defs: &mut DefStore, space: &mut ow_object::heap::Ob
     }
     let mut layer = pawns::PawnLayer::new(loaded);
     layer.not_drawn = not_drawn;
+    layer.capture_death = death; // Lane R7-ENEMY hook
     layer
 }
 

@@ -110,6 +110,11 @@ pub const SET_UP_SKELETAL: [&str; 4] = [
 ];
 /// BL2_MMO fork: first native classes taken as making no body (decision 2026-12-05-08).
 pub const SET_UP_STATIC_MESH: [&str; 1] = ["Engine.StaticMeshComponent"];
+/// Lane R7-ENEMY (BL2_MMO fork, decision 2026-12-09, the enemy in the world's actor list): first native classes taken
+/// as their parent `CylinderComponent` row (nothing). `WillowGame.BulletListenerComponent` extends `CylinderComponent`
+/// and declares one delegate (`OnBulletTouch`) and no shape of its own (read from the installed `WillowGame.upk`'s
+/// exports). Its own set-up is not read: UNVERIFIED.
+pub const SET_UP_AS_CYLINDER: [&str; 1] = ["WillowGame.BulletListenerComponent"];
 /// Any other first native class: `"<UNREAD_CLASS> <class>"` (`NotRead`).
 pub const UNREAD_CLASS: &str = "WillowPawn.InitializeRBPhysics: the rigid-body set-up of";
 /// The cloth step (`NotRead`).
@@ -275,6 +280,11 @@ fn plan(
     // a rigid body in a physics layer the host does not keep; any script-visible write it also makes is not read. It
     // is taken as making nothing (this walk is write-free, so it is not logged here). UNVERIFIED.
     if is(&SET_UP_STATIC_MESH) {
+        return Ok(());
+    }
+    // Lane R7-ENEMY (BL2_MMO fork): a cylinder subclass with no shape of its own makes what its parent row makes:
+    // nothing. Write-free, like the row above. UNVERIFIED.
+    if is(&SET_UP_AS_CYLINDER) {
         return Ok(());
     }
     if !is(&SET_UP_SKELETAL) {

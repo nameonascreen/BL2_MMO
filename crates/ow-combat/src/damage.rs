@@ -30,7 +30,7 @@ use ow_vm::api::{NativeCall, Vm};
 use ow_vm::error::VmError;
 
 use crate::hit::access::{
-    error, field, g5, get, integer, number, object, path_of, set_field, to_f32, truth,
+    error, field, g5, get, integer, number, object, object_of, path_of, set_field, to_f32, truth,
 };
 use crate::hit::{
     SOURCE_CLASSES, arg_object, attribute, bind_fn, call_method, evaluate_for, globals, hit_region,
@@ -382,6 +382,30 @@ fn protection_applies(vm: &Vm, victim: ObjRef, instigator: Option<ObjRef>) -> Re
     crate::shield_stage::has_protection_timer_victim(vm, victim)
 }
 
+/// Lane R7-ENEMY (BL2_MMO fork): stage 7's per-impact modifier from the region's physical-material table
+/// (NATIVE_DAMAGE_DEATH.md section 1, stage 7: "the entry of the region's physical-material impact response table that
+/// matches the pipeline's impact definition, else the region's `DefaultImpactResponse` value"). The record names no
+/// fields; they are read from the installed packages' declarations: the region's `PhysicalMaterial`, its
+/// `PhysicalMaterialProperty` (a `WillowPhysicalMaterialProperty`), whose `ImpactResponses` array holds
+/// `ImpactResponseData` entries of an `ImpactType` and a `ResponseEffect` with `DamageModifierPercent`. The first
+/// entry whose `ImpactType` is the pipeline's impact definition (the same object) answers; `None` (the default
+/// applies) where a link is None, the property is not that class, or no entry matches. The natives behind it
+/// (`BodyHitRegionDefinition.GetDamageModifierPercentForImpact`, `WillowPhysicalMaterialProperty.FindResponseIndex`)
+/// are not read: the walk and the identity match are UNVERIFIED.
+pub fn impact_table_modifier(vm: &mut Vm, region: ObjRef, impact: ObjRef) -> Result<Option<f32>, VmError> {
+    let Some(material) = object(vm, region, "PhysicalMaterial")? else { return Ok(None) };
+    let Some(property) = object(vm, material, "PhysicalMaterialProperty")? else { return Ok(None) };
+    let Some(Value::Array(entries)) = get(vm, property, "ImpactResponses")? else { return Ok(None) };
+    for entry in entries.iter() {
+        if field(vm, entry, "ImpactType").as_ref().and_then(object_of) != Some(impact) {
+            continue;
+        }
+        let percent = field(vm, entry, "ResponseEffect").and_then(|e| field(vm, &e, "DamageModifierPercent"));
+        return Ok(percent.map(|p| to_f32(number(&p))));
+    }
+    Ok(None)
+}
+
 /// `WillowDamagePipeline.AdjustDamage(out IncomingDamage, out DamageSeverityPercent, DamagedActor, DamageInstigator,
 /// HitLocation, DamageSource, out HitMomentum, out HitInfo)` returning the summary (module documentation). In Off the
 /// summary's declarations are checked ([`check_stage_fields`]) and the freshly reset summary is built in memory
@@ -687,19 +711,18 @@ fn adjust_damage_stages(
             store(vm, &mut summary, "bWasCrit", Value::Bool(true));
         }
         // The C++ reads DefaultImpactResponse whatever the pipeline carries; the rule reads the impact definition's
-        // per-material table first, which is not written: Off refuses a region hit with an impact definition.
-        if region.is_some()
-            && vm.parity == ParityMode::Off
-            && object(vm, pipeline, "ImpactDefinition")?.is_some()
-        {
-            left_out(
-                vm,
-                None,
-                "AdjustDamage stage 7: the impact definition's per-material damage modifier (only the region's DefaultImpactResponse is read)",
-                Gap::NotPorted,
-            )?;
-        }
-        if let Some(r) = region
+        // per-material table first. Lane R7-ENEMY (BL2_MMO fork): Off now reads it (`impact_table_modifier`), so a
+        // region hit with an impact definition takes the table's entry, else DefaultImpactResponse as before.
+        let table = match region {
+            Some(r) if vm.parity == ParityMode::Off => match object(vm, pipeline, "ImpactDefinition")? {
+                Some(impact) => impact_table_modifier(vm, r, impact)?,
+                None => None,
+            },
+            _ => None,
+        };
+        if let Some(percent) = table {
+            damage *= percent;
+        } else if let Some(r) = region
             && let Some(response) = get(vm, r, "DefaultImpactResponse")?
             && let Some(percent) = field(vm, &response, "DamageModifierPercent")
         {

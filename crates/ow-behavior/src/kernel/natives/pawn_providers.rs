@@ -58,6 +58,9 @@ use crate::provider::{self, PROVIDER_CLASSES, class_path_of, stock_path};
 pub const INITIALIZE_BEHAVIOR_PROVIDERS: &str = "WillowGame.WillowPawn.InitializeBehaviorProviders";
 /// The record of the rule.
 pub const RECORD_PAWN_PROVIDERS: &str = "docs/verification/NATIVE_INITIALIZE_BEHAVIOR_PROVIDERS.md (section 2)";
+/// Lane R7-ENEMY (BL2_MMO fork): the log line of a repeated definition a fork host registered once (preflight 7).
+pub const REPEAT_DROPPED: &str =
+    "harness input: InitializeBehaviorProviders met a provider definition again on one consumer and registered it once (fork host; the native's rule for a repeat is not read, UNVERIFIED):";
 /// An AI pawn receiver.
 pub const AI_PAWN: &str = "WillowPawn.InitializeBehaviorProviders on a WillowAIPawn: the AI pawn's own body \
                            (NATIVE_BEHAVIOR_POPULATION.md section F)";
@@ -188,6 +191,8 @@ struct Plan {
     handle: Value,
     handle_prop: PropId,
     definitions: Vec<ObjRef>,
+    /// Lane R7-ENEMY: repeated definitions a fork host dropped (their paths), logged at the commit.
+    repeats: Vec<String>,
 }
 
 /// The declarations of preflight step 2; answers the props of `ConsumerHandle`, `BodyClass`, `InstanceDataState` and
@@ -324,19 +329,33 @@ fn preflight_with(vm: &Vm, pawn: ObjRef, ai: bool, extra: &[ObjRef]) -> Result<O
         }
     }
     // 7.
+    // Lane R7-ENEMY (BL2_MMO fork, decision 2026-12-09): in a fork host (Off with `ow_world::fork_spawn::SpawnFallbacks`
+    // installed, as decision 2026-12-05-66 gates its own reading), a definition the list meets again is registered
+    // once, at its first place, and the repeat is dropped and logged: the stock bullymong body lists its death
+    // definition both as a hit region's `OverrideDeathDef` and as `DeathDef`. What the native does with a repeat is not
+    // read (section C); this keeps one provider per definition per consumer. UNVERIFIED. Elsewhere it is refused as
+    // before.
+    let fork = vm.parity == ow_core::ParityMode::Off && vm.service::<ow_world::fork_spawn::SpawnFallbacks>().is_some();
     let mut paths: Vec<String> = Vec::with_capacity(kept.len());
-    for (d, seqs) in &kept {
-        let path = stock_path(vm, *d).map_err(to_vm)?;
+    let mut repeats: Vec<String> = Vec::new();
+    let mut unique = Vec::with_capacity(kept.len());
+    for (d, seqs) in kept {
+        let path = stock_path(vm, d).map_err(to_vm)?;
         if paths.contains(&path) {
-            return Err(provider_twice());
+            if fork {
+                repeats.push(path);
+                continue;
+            }
+            return Err(provider_twice(&path));
         }
         // Pass 2's plan (NATIVE_BEHAVIOR_KERNEL_PASS2.md section 4, lane IMPL-BEHAVIOR-KERNEL-PASS2), read only: its
         // refusals come here, before any write. The commit plans again (the same reads, after the earlier
         // definitions' writes).
-        let _ = seqs;
-        super::pass2::plan(vm, pawn, *d)?;
+        super::pass2::plan(vm, pawn, d)?;
         paths.push(path);
+        unique.push((d, seqs));
     }
+    let kept = unique;
     // 8.
     let replicated = vm.space.read(pawn, PropAddr::scalar(replicated_prop))?;
     match struct_value(vm, replicated, "ReplicatedBehaviorConsumerState", "bNeedToApplyThisState")? {
@@ -344,7 +363,7 @@ fn preflight_with(vm: &Vm, pawn: ObjRef, ai: bool, extra: &[ObjRef]) -> Result<O
         Value::Bool(true) => return Err(NotYet::not_read(APPLY_REPLICATED, RECORD_PAWN_PROVIDERS).into()),
         other => return Err(bad(format!("bNeedToApplyThisState holds {}, not a bool", other.kind_name()))),
     }
-    Ok(Some(Plan { handle, handle_prop, definitions: kept.into_iter().map(|(d, _)| d).collect() }))
+    Ok(Some(Plan { handle, handle_prop, definitions: kept.into_iter().map(|(d, _)| d).collect(), repeats }))
 }
 
 /// #518's three counters.
@@ -434,6 +453,9 @@ fn commit(vm: &mut Vm, pawn: ObjRef, plan: Plan) -> Result<Value, VmError> {
     };
     let handle = with_pid(vm, plan.handle, pid)?;
     vm.space.write(pawn, PropAddr::scalar(plan.handle_prop), handle)?;
+    for path in &plan.repeats {
+        vm.log.push(format!("{REPEAT_DROPPED} {path}")); // Lane R7-ENEMY
+    }
     for d in plan.definitions {
         provider_into(vm, pid, d)?;
     }

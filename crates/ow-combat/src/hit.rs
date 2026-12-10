@@ -162,6 +162,71 @@ impl CombatState {
     }
 }
 
+/// Lane R7-ENEMY (BL2_MMO fork): records `archetype` as `pawn`'s archetype record (`CombatState::archetypes`), for a
+/// pawn a host spawned through the world's own `Spawn` with the store's archetype as template (which the spawn reads
+/// and never writes), as [`spawn_enemy`] records its untouched copy.
+pub fn record_archetype(vm: &mut Vm, pawn: ObjRef, archetype: ObjRef) -> Result<(), VmError> {
+    with_state(vm, |s| {
+        s.archetypes.insert(pawn, archetype);
+    })
+}
+
+/// Lane R7-ENEMY (BL2_MMO fork): what [`adopt`] adds around a pawn, for a pawn the world's own `Spawn` made and whose
+/// begin play already possessed it (`Pawn.PostBeginPlay` -> `SpawnDefaultController` -> `WillowMind.Possess`, which
+/// runs `InitializeCharacterClass` and `InitializeBehaviorProviders` itself): the experience multiplier
+/// (`crate::xp`), the death preparation once deaths are on (`crate::death`), and the targetable registration the
+/// combat run's harness makes. A pawn with no mind is adopted instead. UNVERIFIED as a model of the population spawn
+/// (the combat run's model, as `adopt`).
+pub fn settle_possessed(vm: &mut Vm, pawn: ObjRef, level: i32, game_stage: i32) -> Result<Enemy, VmError> {
+    let Some(mind) = object(vm, pawn, "MyWillowMind")? else {
+        return adopt(vm, pawn, level, game_stage);
+    };
+    let deaths = with_state(vm, |s| s.deaths)?;
+    crate::xp::apply_experience_multiplier(vm, pawn, mind)?;
+    if deaths {
+        crate::death::preload_body_for_death(vm, pawn)?;
+        crate::death::prepare_for_death(vm, pawn)?;
+    }
+    crate::reset_ai::harness_register_targetable(vm, pawn)?;
+    // The AI component's links adopt binds (lane IMPL-COMBAT-AWARENESS-WIRING's harness input, UNVERIFIED): its
+    // `MyWillowMind` and its `TargetingDef` from `AIClass.AIDef` when still unset (the native that binds them when the
+    // AI starts is not read); `AIDef` stays None, as adopt leaves it (NATIVE_AI_CLEAR_STATE.md section 1.6).
+    if vm.parity == ParityMode::Off
+        && let Some(component) = object(vm, mind, "AIComponent")?
+    {
+        if vm.space.prop(vm.space.heap.get(component)?.class, "MyWillowMind").is_some() && object(vm, component, "MyWillowMind")?.is_none() {
+            set(vm, component, "MyWillowMind", Value::Object(Some(mind)))?;
+        }
+        let class = match object(vm, mind, "AIClass")? {
+            Some(c) => Some(c),
+            None => object(vm, pawn, "AIClass")?,
+        };
+        let wants = vm.space.prop(vm.space.heap.get(component)?.class, "TargetingDef").is_some()
+            && object(vm, component, "TargetingDef")?.is_none();
+        let aidef = match class.filter(|_| wants) {
+            Some(c) => {
+                let c = loaded(vm, c)?;
+                object(vm, c, "AIDef")?
+            }
+            None => None,
+        };
+        let targeting = match aidef {
+            Some(d) => {
+                let d = loaded(vm, d)?;
+                object(vm, d, "TargetingDef")?
+            }
+            None => None,
+        };
+        if let Some(targeting) = targeting {
+            let targeting = loaded(vm, targeting)?;
+            set(vm, component, "TargetingDef", Value::Object(Some(targeting)))?;
+            let path = vm.defs.handle_path(targeting).unwrap_or_else(|| access::name_of(vm, targeting));
+            vm.log.push(format!("harness input: settle_possessed bound AIComponent.TargetingDef = {path} from AIDef (UNVERIFIED)"));
+        }
+    }
+    Ok(Enemy { pawn, mind })
+}
+
 /// The archetype record of `pawn` (`CombatState::archetypes`), if its spawn made one.
 pub fn archetype_of(vm: &Vm, pawn: ObjRef) -> Result<Option<ObjRef>, VmError> {
     with_state(vm, |s| s.archetypes.get(&pawn).copied())

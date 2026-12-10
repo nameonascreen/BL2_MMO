@@ -59,6 +59,21 @@ moved out (2026-11-26). A newer row below wins. Whoever moves rows out brings ev
 A lane adds its row directly under the next line, above the newest row, in the form of the rows below.
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
+**R7-ENEMY (2026-12-09, BL2_MMO fork Linux runner, llvmpipe, on visual/r7-enemy from kismet-runtime a984dfcf):**
+AI-assisted (Claude Code). `cargo test --workspace --release --no-fail-fast`: 5,438 passed / 5 failed / 84 ignored: the 4 known Linux numeric-oracle failures
+(`ow-core` `num::tests` x3, `ow-attr` `pow_forms`) and this lane's `pawn_providers::preflight_seven_takes_the_first_definition_that_refuses`,
+fixed after (the repeat is again refused at its place before a later definition's pass-2 plan); the rerun of `ow-behavior`,
+`ow-world`, `ow-combat` and `ow-host` after the fix: 2,579 passed / 0 failed / 53 ignored. Headless `--play-script`
+Sanctuary_P with the world: `idle20` bring-up `failures 0`, 0 "world bring-up failure" lines (then killed for memory,
+exit 137, the known limit here). Test enemy (`OW_SPAWN_ENEMY=adult`) made by the world's own `Spawn` (in the actor
+list, begin play run, possessed by its own mind): health 303 of 303 (its `ExpLevel` reads 0: the asked level is not
+applied). Gun (Maliwan pistol file): each shot met it (cylinder stand-in for the physics asset), 26.53 arriving and
+applied, 303.00 -> 276.47 -> 249.94 -> 223.41, chain to `NotifyAttackedBy` (last attacker the player's pawn). Gun kill:
+15 shots, the 12th 11.16 -> 0, state `Dying` through `HandleHealthDepleted`, `Died`, `PlayDying`, `PlayDeathAnim`;
+death move `AnimRandom_Death` -> `Anim_PrimalBeastShared_Death1` (clip `Death_Right_var1`); three shots below about a
+third of health stopped after `SetHealth` at `WillowAIPawn.CheckInjured` (not read), their damage applied; later hits
+apply 0. Captures `start_street`: without `OW_CAPTURE_ENEMY` fnv1a64 `d0d1c6b46148636a` (R6's), with the enemy standing
+`c83478c7f762b32a`, dead `39ec68a08f37d221`. Decision `2026-12-09-07`.
 
 **R6-TRAVEL (2026-12-09, BL2_MMO fork Linux runner, llvmpipe, on visual/r6-travel from kismet-runtime d4fe4355):**
 AI-assisted (Claude Code). `cargo test --workspace --release --no-fail-fast`: 5,419 passed / 4 failed / 84 ignored (the

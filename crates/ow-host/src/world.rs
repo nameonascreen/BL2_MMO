@@ -484,9 +484,16 @@ fn serve(
         }
     };
     let mut frame = WorldFrame::default();
+    // Lane R7-ENEMY hook: the test enemy is spawned before the load summary when the player's pawn already exists, so
+    // the summary's pawns hold it with its archetype and the play drawer loads its look with the placed pawns'.
+    let mut test_enemy = damage::TestEnemy::from_env(); // Lane R6-DAMAGE hook: `OW_SPAWN_ENEMY`
+    let mut early_notes = test_enemy.step(&mut world.vm);
     match pawns(&mut world.vm) {
         Ok((p, unplaced)) => {
             summary.pawns = p.clone();
+            // Lane R7-ENEMY hook: a test enemy not spawned yet (the player's pawn comes on the first tick) is listed
+            // under its fixed path with its archetype, so the drawer loads its look; the world places it once it spawns.
+            summary.pawns.extend(test_enemy.placeholder());
             summary.unplaced = unplaced.clone();
             frame.pawns = p;
             frame.unplaced = unplaced;
@@ -502,7 +509,6 @@ fn serve(
     let mut mover_reader = crate::draw::movers::MoverReader::default(); // Lane V2-MOVERS hook
     let mut emitter_reader = crate::particles::placed::EmitterReader::default(); // Lane V4-MAPFX hook
     let mut damage_world = damage::DamageWorld::default(); // Lane R6-DAMAGE hook
-    let mut test_enemy = damage::TestEnemy::from_env(); // Lane R6-DAMAGE hook: `OW_SPAWN_ENEMY`
     while let Ok(Request::Tick(dt, pose, hits)) = requests.recv() {
         frame.timings.clear();
         frame.profile_lines.clear();
@@ -511,7 +517,12 @@ fn serve(
         }
         // Lane R6-DAMAGE hook: the test enemy, once the player's pawn exists (a halted world spawns none).
         frame.damage_notes = if frame.halted.is_none() { test_enemy.step(&mut world.vm) } else { Vec::new() };
-        if let Some(p) = test_enemy.pawn.filter(|p| !damage_world.extra.contains(p)) {
+        if !early_notes.is_empty() {
+            early_notes.append(&mut frame.damage_notes); // Lane R7-ENEMY hook: the spawn before the summary
+            frame.damage_notes = std::mem::take(&mut early_notes);
+        }
+        // Lane R7-ENEMY: only R6's copy outside the actor list needs the damage side's own list.
+        if let Some(p) = test_enemy.pawn.filter(|p| !damage_world.extra.contains(p) && test_enemy.route == Some(damage::EnemyRoute::CombatCopy)) {
             damage_world.extra.push(p);
         }
         // Lane R6-DAMAGE hook: play's hits run the pawns' own TakeDamage before the tick (a halted world takes none).
@@ -980,8 +991,16 @@ fn pawns(vm: &mut Vm) -> Result<(Vec<PawnActor>, Vec<String>), VmError> {
                     .and_then(|a| pkg.path_of(a).ok());
                 (path, archetype)
             }
-            // Lane R6-DAMAGE hook: a spawned actor by its object path, so play can name it in a hit.
-            _ => (damage::actor_path(vm, o).unwrap_or_default(), None),
+            // Lane R6-DAMAGE hook: a spawned actor by its object path, so play can name it in a hit. Lane R7-ENEMY: and
+            // the template it was spawned from (the heap's archetype field), so the drawer can load its look.
+            _ => (
+                damage::actor_path(vm, o).unwrap_or_default(),
+                // Not the player's pawn: the play mode draws its own first-person view, not that body.
+                object
+                    .archetype
+                    .filter(|_| !ow_attr::eval::class_path(&vm.space, o).ends_with("WillowPlayerPawn"))
+                    .and_then(|a| vm.defs.handle_path(a).or_else(|| ow_vm::path_name::path_name(vm, a).ok())),
+            ),
         };
         let (location, rotation) = match transform(&vm.space, o) {
             Ok(t) => t,

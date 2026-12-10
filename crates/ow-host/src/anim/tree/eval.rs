@@ -152,6 +152,10 @@ pub enum Ending {
     OnAnimEnd,
     OnBlendOut,
     Loop,
+    /// Lane R7-ENEMY (BL2_MMO fork): a host ending, not one of the game's four: played once and held on its last frame
+    /// with no blend-out (the test enemy's death move, which in the game hands over to ragdoll or tear-off, neither
+    /// ported). Not a special move's `EndingCondition` value.
+    Hold,
 }
 
 /// A one-shot clip over a slot or special-move node.
@@ -303,7 +307,8 @@ impl Shot {
     }
 
     fn finished(&self) -> bool {
-        self.play.ending != Ending::Loop && self.time >= self.length
+        // Lane R7-ENEMY: `Hold` keeps its last frame.
+        !matches!(self.play.ending, Ending::Loop | Ending::Hold) && self.time >= self.length
     }
 }
 
@@ -497,7 +502,7 @@ impl<'a> Driver<'a> {
         let mut blend_in = f64::from(play.blend_in).max(0.0);
         let mut blend_out = f64::from(play.blend_out).max(0.0);
         if special {
-            if matches!(play.ending, Ending::StopOnLastFrame | Ending::OnAnimEnd) {
+            if matches!(play.ending, Ending::StopOnLastFrame | Ending::OnAnimEnd | Ending::Hold) {
                 blend_out = 0.0;
             }
             // The record's rule, on the play length in real seconds.
@@ -687,6 +692,9 @@ impl<'a> Driver<'a> {
                             if shot.play.ending == Ending::Loop && shot.length > 0.0 {
                                 wrapped = after >= shot.length;
                                 after = after.rem_euclid(shot.length);
+                            }
+                            if shot.play.ending == Ending::Hold && after > shot.length {
+                                after = shot.length; // Lane R7-ENEMY: held on the last frame
                             }
                             shot.time = after;
                             let clip = shot.play.clip.clone();

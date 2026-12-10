@@ -261,6 +261,13 @@ fn stored_box(vm: &Vm, owner: ObjRef, c: ObjRef, mesh: ObjRef) -> Result<([f32; 
         return Err(NotYet::layer_absent(SKELETAL_BOUNDS, STORED_LAYER, BOUNDS_RECORD).into());
     };
     let Some((s, translation)) = simple_transform(vm, owner, c)? else {
+        // Lane R7-ENEMY (BL2_MMO fork): a turned owner, under the fork switch.
+        if let Some(transform) = turned_owner_transform(vm, owner, c)? {
+            if space_bases(vm, c)? > 0 && list_len(vm, mesh, "PerPolyCollisionBones")? > 0 {
+                return Err(NotYet::not_read(PER_BONE, BOUNDS_RECORD).into());
+            }
+            return turned_box(vm, c, &bounds, transform);
+        }
         return Err(NotYet::not_read(WORLD_TRANSFORM, BOUNDS_RECORD).into());
     };
     if space_bases(vm, c)? > 0 && list_len(vm, mesh, "PerPolyCollisionBones")? > 0 {
@@ -274,6 +281,95 @@ fn stored_box(vm: &Vm, owner: ObjRef, c: ObjRef, mesh: ObjRef) -> Result<([f32; 
     let origin = [0, 1, 2].map(|k| location[k] + translation[k] + s * bounds.origin[k] + s * root[k]);
     let extent = bounds.extent.map(|e| e * s * scale);
     Ok((origin, extent))
+}
+
+/// Lane R7-ENEMY (BL2_MMO fork, decision 2026-12-09): the component's world transform when it or its owner is turned
+/// or the component is translated, only under the host's fork switch (`crate::fork_spawn::SpawnFallbacks` in Off, as
+/// `crate::fork_pose` is gated). The composition is the one the host's placement uses (`ow-host` `frame.rs`: component
+/// first, scale times each row of the rotation, row-vector points, translation last, then the actor's the same way),
+/// which reproduced the running engine's `_LocalToWorld` for 4209 static Sanctuary placements
+/// (docs/verification/BLCMM_DUMP_CROSSCHECK.md, "Actor placement"); that it holds for a pawn's skeletal component is
+/// UNVERIFIED. Conditions: the three Absolute flags clear, `owner` the component's `Owner`, a zero owner `PrePivot` (as
+/// the unturned rule). Answers the 3x3 linear part (rows) and the translation; `None` otherwise. Reads only.
+fn turned_owner_transform(vm: &Vm, owner: ObjRef, c: ObjRef) -> Result<Option<([[f64; 3]; 3], [f64; 3])>, VmError> {
+    let space = &vm.space;
+    if vm.parity != ow_core::ParityMode::Off || vm.service::<crate::fork_spawn::SpawnFallbacks>().is_none() {
+        return Ok(None);
+    }
+    let component_owner = object(space, c, "Owner")?;
+    let mut absolute = false;
+    for name in ["AbsoluteTranslation", "AbsoluteRotation", "AbsoluteScale"] {
+        absolute |= flag(space, c, name)?;
+    }
+    if absolute
+        || component_owner != Some(owner)
+        || vector(space, owner, &field(space, owner, "PrePivot")?, "PrePivot")? != [0.0; 3]
+    {
+        return Ok(None);
+    }
+    let rotation = |o: ObjRef| -> Result<Option<[[f64; 3]; 3]>, VmError> {
+        Ok(crate::fork_pose::rotation(&field(space, o, "Rotation")?).map(|(p, y, r)| crate::fork_pose::matrix(p, y, r)))
+    };
+    let (Some(rc), Some(ra)) = (rotation(c)?, rotation(owner)?) else { return Ok(None) };
+    let own = float(space, c, "Scale")?;
+    let own3 = vector(space, c, &field(space, c, "Scale3D")?, "Scale3D")?;
+    let draw = float(space, owner, "DrawScale")?;
+    let draw3 = vector(space, owner, &field(space, owner, "DrawScale3D")?, "DrawScale3D")?;
+    let translation = vector(space, c, &field(space, c, "Translation")?, "Translation")?;
+    let location = vector(space, owner, &field(space, owner, "Location")?, "Location")?;
+    let scaled = |m: [[f64; 3]; 3], s: [f64; 3]| -> [[f64; 3]; 3] { [0, 1, 2].map(|i| m[i].map(|x| x * s[i])) };
+    let mul = |a: [[f64; 3]; 3], b: [[f64; 3]; 3]| -> [[f64; 3]; 3] {
+        [0, 1, 2].map(|i| [0, 1, 2].map(|j| a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j]))
+    };
+    let mc = scaled(rc, own3.map(|v| f64::from(v * own)));
+    let ma = scaled(ra, draw3.map(|v| f64::from(v * draw)));
+    let linear = mul(mc, ma);
+    let t = translation.map(f64::from);
+    let offset = [0, 1, 2].map(|j| t[0] * ma[0][j] + t[1] * ma[1][j] + t[2] * ma[2][j] + f64::from(location[j]));
+    if linear.iter().flatten().chain(offset.iter()).any(|x| !x.is_finite()) {
+        return Ok(None);
+    }
+    Ok(Some((linear, offset)))
+}
+
+/// Lane R7-ENEMY (BL2_MMO fork): the stored box under [`turned_owner_transform`]: the root-adjusted local box
+/// (`origin` + `RootBoneTranslation`, `extent` × `BoundsScale`) through the transform; the extent is the transformed
+/// box's axis-aligned extent (each world axis takes the absolute matrix column times the local extent), the standard
+/// UE3 bounds transform. UNVERIFIED: the port's reading of the engine maths, as the unturned rule is.
+fn turned_box(
+    vm: &Vm,
+    c: ObjRef,
+    bounds: &crate::world::skeletal::MeshBounds,
+    (m, offset): ([[f64; 3]; 3], [f64; 3]),
+) -> Result<([f32; 3], [f32; 3]), VmError> {
+    let space = &vm.space;
+    let root = vector(space, c, &field(space, c, "RootBoneTranslation")?, "RootBoneTranslation")?;
+    let scale = float(space, c, "BoundsScale")?;
+    let local = [0, 1, 2].map(|k| f64::from(bounds.origin[k] + root[k]));
+    let extent = bounds.extent.map(|e| f64::from(e * scale));
+    Ok(transform_box(&m, offset, local, extent))
+}
+
+/// A box (origin, extent) through the row-vector transform `m` then `offset`: the origin transformed, the extent the
+/// axis-aligned extent of the transformed box.
+pub(crate) fn transform_box(m: &[[f64; 3]; 3], offset: [f64; 3], local: [f64; 3], extent: [f64; 3]) -> ([f32; 3], [f32; 3]) {
+    #[allow(clippy::cast_possible_truncation)]
+    let origin = [0, 1, 2].map(|j| (offset[j] + local[0] * m[0][j] + local[1] * m[1][j] + local[2] * m[2][j]) as f32);
+    #[allow(clippy::cast_possible_truncation)]
+    let turned = [0, 1, 2].map(|j| (extent[0] * m[0][j].abs() + extent[1] * m[1][j].abs() + extent[2] * m[2][j].abs()) as f32);
+    (origin, turned)
+}
+
+#[cfg(test)]
+mod r7_turned_tests {
+    // Lane R7-ENEMY: invented numbers (AGENTS.md rule 9).
+    #[test]
+    fn a_quarter_turn_swaps_the_extent_and_turns_the_origin() {
+        let m = crate::fork_pose::matrix(0, 16384, 0);
+        let (o, e) = super::transform_box(&m, [100.0, 200.0, 300.0], [10.0, 0.0, 5.0], [4.0, 2.0, 1.0]);
+        assert!((o[0] - 100.0).abs() < 1e-3 && (o[1] - 210.0).abs() < 1e-3 && (o[2] - 305.0).abs() < 1e-3, "{o:?}");
+        assert!((e[0] - 2.0).abs() < 1e-3 && (e[1] - 4.0).abs() < 1e-3 && (e[2] - 1.0).abs() < 1e-3, "{e:?}");
+    }
 }
 
 /// `Scale` × `Scale3D`, times the owner's `DrawScale` × `DrawScale3D` when there is an owner.

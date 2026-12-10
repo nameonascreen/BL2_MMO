@@ -2062,6 +2062,8 @@ pub struct PlayDrawer {
     combat: Option<(crate::particles::combat::CombatFx, Rc<RefCell<PlayStats>>, usize)>,
     /// Lane R5-PHASELOCK hook: the lifted pawn's special moves (`crate::action_skill::TargetAnimator`).
     target_anim: crate::action_skill::TargetAnimator,
+    /// Lane R7-ENEMY hook: each world pawn's death move, played once as its death begins.
+    death_anim: crate::anim::pawns::enemy::DeathAnimator,
     /// Lane V2-VIEWMODEL hook: the first-person arms and weapon from the packages (`crate::weapon::view`), and whether
     /// its census was printed.
     view_model: Option<crate::weapon::view::ViewModel>,
@@ -2243,6 +2245,7 @@ impl PlayDrawer {
             decals: None, // Lane V4-DECALS hook
             combat: None, // Lane V4-COMBATFX hook
             target_anim: Default::default(), // Lane R5-PHASELOCK hook
+            death_anim: Default::default(), // Lane R7-ENEMY hook
             view_model: None, // Lane V2-VIEWMODEL hook
             view_model_reported: false,
             slot_views: Vec::new(), // Lane R4-LOADOUT hook
@@ -2470,6 +2473,11 @@ impl Drawer for PlayDrawer {
             pawns.snapshot(snapshot.sim_time);
             if let Some(actors) = &snapshot.pawns {
                 pawns.place_world(actors);
+                // Lane R7-ENEMY hook: a world pawn whose death began plays its death move.
+                self.death_anim.update(actors, pawns);
+                for l in self.death_anim.lines.drain(..) {
+                    println!("{l}");
+                }
             }
             // Lane R5-PHASELOCK hook: the held pawn's lift, loop and drop moves.
             self.target_anim.update(snapshot.lifted.as_ref(), snapshot.sim_time.as_secs_f64(), pawns);
