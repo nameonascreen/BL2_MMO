@@ -319,3 +319,24 @@ fn the_hud_plan_drives_the_icon_and_the_emblem() {
     let none = crate::hud::plan(&crate::hud::HudInputs::default());
     assert!(!none.iter().any(|c| c.target.contains("activeAbility") || c.target.contains("cooldown")));
 }
+
+// Lane R7-POLISH: the cooldown carried over a level travel (invented numbers).
+#[test]
+fn a_travel_carries_the_cooldown_into_the_next_levels_skill() {
+    let mut old = ActionSkill::new(data(), 1, Vec::new(), Vec::new());
+    let foe = [seen("Foe_1", "Arch.Foe", [500.0, 0.0, 0.0])];
+    run(&mut old, &foe, 0.0, 5.0, true);
+    assert!(old.pool > 0.0);
+    let carried = old.carried();
+    let mut next = ActionSkill::new(data(), 1, Vec::new(), Vec::new());
+    assert_eq!(next.pool, 0.0);
+    next.carry_in(&carried);
+    assert_eq!(next.pool, carried.pool);
+    let ev = run(&mut next, &foe, 100.0, 0.1, true);
+    assert!(matches!(&ev[0].2, Event::Pressed(Outcome::Refused(w)) if w.starts_with("on cooldown")), "{ev:?}");
+    let ev = run(&mut next, &foe, 100.1, 20.0, false);
+    assert!(ev.iter().any(|(_, _, e)| *e == Event::Ready));
+    // A value above the next skill's maximum is kept within it.
+    next.carry_in(&Carried { pool: 1.0e6, pool_max: 1.0e6 });
+    assert_eq!(next.pool, next.pool_max);
+}

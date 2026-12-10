@@ -150,3 +150,18 @@ fn clips_without_input_are_hidden_whatever_the_inputs() {
         }
     }
 }
+
+// Lane R7-POLISH: the grenade panel from the grenade pool (invented counts).
+#[test]
+fn the_grenade_panel_shows_the_pool_and_hides_without_one() {
+    let calls = plan(&HudInputs { grenades: Some((2, 3.0)), ..Default::default() });
+    assert_eq!(set_value(&calls, GRENADES, "_visible"), Some(Ext::Bool(true)));
+    assert_eq!(find(&calls, GRENADES, "gotoAndStop")[0].a, Ext::Number(bar_frame(2.0 / 3.0)));
+    assert_eq!(set_value(&calls, &format!("{GRENADES}.grenadesDisp"), "text"), Some(Ext::String("2\u{a0}/\u{a0}3".into())));
+    for none in [None, Some((0, 0.0))] {
+        let calls = plan(&HudInputs { grenades: none, ..Default::default() });
+        assert_eq!(set_value(&calls, GRENADES, "_visible"), Some(Ext::Bool(false)), "{none:?}");
+        assert!(find(&calls, GRENADES, "gotoAndStop").is_empty());
+    }
+    assert_eq!(grenade_text(0, 5.9), "0\u{a0}/\u{a0}5");
+}

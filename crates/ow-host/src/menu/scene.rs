@@ -471,6 +471,105 @@ pub fn read_stand_in(defs: &mut DefStore, space: &mut ObjectSpace, scene: &crate
     Ok(StandIn { path, location, rotation, class, archetype, offset })
 }
 
+// ---------------------------------------------------------------------------------------------- the head (R7-POLISH)
+
+/// Lane R7-POLISH: the package that holds each class's default customizations (`GD_DefaultCustoms_MainGame.Siren.
+/// Head_Default` is the definition the installed `CD_Siren_Head_Default.Default` names as its `MyDefinition`).
+pub const DEFAULT_CUSTOMS: &str = "GD_DefaultCustoms_MainGame";
+
+fn class_values(v: Option<&Value>) -> Vec<ow_object::ids::ClassId> {
+    match v {
+        Some(Value::Array(a)) => a.iter().filter_map(|x| if let Value::Class(Some(c)) = x { Some(*c) } else { None }).collect(),
+        Some(Value::Class(Some(c))) => vec![*c],
+        _ => Vec::new(),
+    }
+}
+
+fn class_name(space: &ObjectSpace, c: ow_object::ids::ClassId) -> String {
+    space.classes.get_layout(c).map(|l| l.path().as_str().to_string()).unwrap_or_default()
+}
+
+/// A class's default object's string or name property (`Default__<Class>` in the class's package).
+fn default_text(defs: &mut DefStore, space: &mut ObjectSpace, class_path: &str, prop: &str) -> Option<String> {
+    let (pkg, name) = class_path.rsplit_once('.')?;
+    let path = ObjectPath::parse(&format!("{pkg}.Default__{name}")).ok()?;
+    let o = defs.find(space, &path).ok().flatten()?;
+    loaded(defs, space, o).ok()?;
+    read(space, o, prop).and_then(|v| text(space, &v))
+}
+
+/// Lane R7-POLISH: the stand-in's head, as read from the packages. The body composition's `CustomHead` entry holds a
+/// placeholder; the head the game shows is a customization applied by natives that were not read
+/// (`PlayerStandIn.GetDesiredCustomizationOfType`, `AllowFallbackToDefaultCustomizations`, `CustomizationData_Head.
+/// ApplyCustomizationToInstanceDataSet`). The save's applied customizations are not decoded (`ow_save::model` has no
+/// such field yet), so this takes the class's default head, the fallback's evident target: among the customization
+/// definitions of the defaults package, the one whose `CustomizationType` is the head type and whose `UsageFlags` hold
+/// one of the class's `EligibleUsage`, named `<type name>_Default` (`CustomizationType_Head.CustomizationTypeName`,
+/// "Head") when several agree. Which definition the native falls back to is not read: this choice is UNVERIFIED. Its
+/// data object is `<PackageName>.<CustomizationDataName>` (a
+/// `CustomizationData_Head`, streamed in its own `_SF` package), whose `HeadMesh` is the head; its
+/// `InstanceDataName` must be the body composition's `CustomHead`. Returns the mesh and a report line.
+pub fn default_head(defs: &mut DefStore, space: &mut ObjectSpace, class: &str) -> Result<(ObjRef, String), String> {
+    const HEAD_TYPE: &str = "WillowGame.CustomizationType_Head";
+    let def = defs
+        .find(space, &ObjectPath::parse(class).map_err(|e| format!("{class}: {e}"))?)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("{class} is not in the packages"))?;
+    loaded(defs, space, def)?;
+    let usages = class_values(read(space, def, "EligibleUsage").as_ref());
+    let type_name = default_text(defs, space, HEAD_TYPE, "CustomizationTypeName").ok_or("CustomizationType_Head names no CustomizationTypeName")?;
+    // Every customization definition of the defaults package (`DefStore::exports_of_class`: the install's class
+    // index), kept when it agrees: the head type, a usage flag of the class's.
+    let paths = defs.exports_of_class("WillowGame.CustomizationDefinition").map_err(|e| e.to_string())?;
+    let prefix = format!("{}.", DEFAULT_CUSTOMS.to_ascii_lowercase());
+    let wanted = format!("{type_name}_Default").to_ascii_lowercase();
+    let mut agreeing: Vec<(bool, String, ObjRef)> = Vec::new();
+    let mut looked = 0usize;
+    for p in paths {
+        let path = p.as_str().to_string();
+        if !path.to_ascii_lowercase().starts_with(&prefix) {
+            continue;
+        }
+        looked += 1;
+        let Some(cd) = defs.find(space, &p).ok().flatten() else { continue };
+        if loaded(defs, space, cd).is_err() {
+            continue;
+        }
+        let ty = class_values(read(space, cd, "CustomizationType").as_ref()).first().map(|c| class_name(space, *c)).unwrap_or_default();
+        let flags = class_values(read(space, cd, "UsageFlags").as_ref());
+        if ty.eq_ignore_ascii_case(HEAD_TYPE) && flags.iter().any(|f| usages.contains(f)) {
+            let named = path.rsplit('.').next().is_some_and(|n| n.eq_ignore_ascii_case(&wanted));
+            agreeing.push((named, path, cd));
+        }
+    }
+    // The one named `<type name>_Default`, else the only one.
+    let pick = match agreeing.iter().filter(|a| a.0).count() {
+        1 => agreeing.iter().find(|a| a.0),
+        _ if agreeing.len() == 1 => agreeing.first(),
+        _ => None,
+    };
+    if let Some((_, path, cd)) = pick {
+        let cd = *cd;
+        let package = read(space, cd, "PackageName").and_then(|v| text(space, &v)).unwrap_or_default();
+        let data_name = read(space, cd, "CustomizationDataName").and_then(|v| text(space, &v)).unwrap_or_default();
+        let data_path = format!("{package}.{data_name}");
+        let data = ObjectPath::parse(&data_path)
+            .ok()
+            .and_then(|p| defs.find(space, &p).ok().flatten())
+            .ok_or_else(|| format!("{path} names {data_path}, which is not in this install's packages"))?;
+        loaded(defs, space, data)?;
+        let slot = read(space, data, "InstanceDataName").and_then(|v| text(space, &v)).unwrap_or_default();
+        if !slot.eq_ignore_ascii_case("CustomHead") {
+            return Err(format!("{data_path}: InstanceDataName {slot}, not the body composition's CustomHead"));
+        }
+        let mesh = object(read(space, data, "HeadMesh").as_ref()).ok_or_else(|| format!("{data_path} names no HeadMesh"))?;
+        let mesh_path = ow_attr::eval::object_path(space, mesh);
+        return Ok((mesh, format!("{path} ({} agreeing of {looked} defaults) -> {data_path}, HeadMesh {mesh_path}", agreeing.len())));
+    }
+    let tried = format!("{} of {looked} defaults agree: {:?}", agreeing.len(), agreeing.iter().map(|a| a.1.as_str()).collect::<Vec<_>>());
+    Err(format!("no default head for {class} ({tried})"))
+}
+
 /// Loads the primary stand-in's figure as a pawn of the layer (`roots`: the `--world-pawns` clip folders), and the
 /// report lines. The figure stands at the stand-in moved by the body offset in the stand-in's frame.
 pub fn load_stand_in(
@@ -517,6 +616,23 @@ pub fn load_stand_in(
                 })
                 .unwrap_or_default();
             lines.push(format!("menu scene (R4-MENUFIX): the figure's tree has {} menu blend node(s), child 1 selected: {menu_nodes:?}", menu_nodes.len()));
+            // Lane R7-POLISH: the head, posed by the body's bones (`default_head`).
+            match default_head(defs, space, &s.class).and_then(|(mesh, line)| {
+                let extra = crate::anim::pawns::follower_extra(defs, space, scene, mesh, "CustomHead".into(), &pawn)?;
+                Ok((extra, line))
+            }) {
+                Ok((extra, line)) => {
+                    let map = extra.follow.as_deref().unwrap_or_default();
+                    let matched = map.iter().filter(|m| m.is_some()).count();
+                    lines.push(format!(
+                        "menu scene (R7-POLISH): head {line}: {} vertices, {matched} of {} bones follow the body's bones by name",
+                        extra.mesh.vertices.len(),
+                        map.len()
+                    ));
+                    pawn.extras.push(extra);
+                }
+                Err(e) => lines.push(format!("menu scene (R7-POLISH): no head drawn: {e}")),
+            }
             (Some(pawn), lines)
         }
         Err(e) => {

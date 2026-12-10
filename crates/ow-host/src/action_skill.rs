@@ -1326,6 +1326,18 @@ pub struct Counts {
     pub moves: u64,
 }
 
+/// Lane R7-POLISH: the action skill's state a level travel carries over (decision 2026-12-09 "menu, figure, travel
+/// and HUD polish"). The cooldown pool is the player controller's (`WillowPlayerController.SkillCooldownPool`, a
+/// `ResourcePoolReference`; the script reads and refills it there, never on the pawn), and public UE3 keeps the player
+/// controller across a seamless travel such as the one through the loader map; so the pool's value is taken to
+/// survive the travel. UNVERIFIED: not seen in the running game, and the pool's own native lifetime is not read.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Carried {
+    /// The pool's value (seconds of cooldown left) and its maximum when the old level was dropped.
+    pub pool: f64,
+    pub pool_max: f64,
+}
+
 /// The action skill in play (module documentation).
 #[derive(Debug, Clone)]
 pub struct ActionSkill {
@@ -1392,6 +1404,19 @@ impl ActionSkill {
             was_ready: true,
             key_reported: false,
         }
+    }
+
+    /// Lane R7-POLISH: what of the skill a level travel keeps ([`Carried`]).
+    pub fn carried(&self) -> Carried {
+        Carried { pool: self.pool, pool_max: self.pool_max }
+    }
+
+    /// Lane R7-POLISH: takes the cooldown left before a travel into the next level's skill: the pool's value, kept
+    /// within this skill's maximum. A skill still active when the old level was dropped ends with it (its target
+    /// belonged to that level), so its timers are not carried; the cooldown it had started is.
+    pub fn carry_in(&mut self, c: &Carried) {
+        self.pool = c.pool.clamp(0.0, self.pool_max.max(0.0));
+        self.was_ready = self.pool <= 0.0;
     }
 
     fn event(&mut self, step: u64, now: f64, e: Event) {

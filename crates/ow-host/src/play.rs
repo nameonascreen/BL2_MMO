@@ -680,6 +680,8 @@ pub struct PlayWorld {
     pawn_hits: Vec<crate::world::damage::PawnHit>,
     /// Lane R6-DAMAGE hook: the pawn the last Phaselock lifted, for its release line.
     phaselock_target: Option<String>,
+    /// Lane R7-POLISH: the action skill's cooldown carried over a travel (`crate::action_skill::Carried`).
+    skill_carried: Option<crate::action_skill::Carried>,
 }
 
 impl PlayWorld {
@@ -730,6 +732,7 @@ impl PlayWorld {
             travel_segment: None,
             pawn_hits: Vec::new(), // Lane R6-DAMAGE
             phaselock_target: None,
+            skill_carried: None, // Lane R7-POLISH
         }
     }
 
@@ -759,9 +762,13 @@ impl PlayWorld {
     pub fn leave_level(&mut self) {
         self.loaded = None;
         self.world = CollisionWorld::new(Vec::new());
+        // Lane R7-POLISH: the world thread's snapshot of the level collision goes with the level (it held the first
+        // level's for the rest of the run: memory, and the next level's line of sight traced the wrong level).
+        crate::world::damage::set_level_collision(&self.world);
         self.doors = None;
         self.door_cues.clear();
         self.level_collision = None;
+        self.skill_carried = self.action_skill.as_ref().map(|s| s.carried()); // Lane R7-POLISH
         self.action_skill = None;
         crate::action_skill::set_hud(None);
         self.labels = Vec::new();
@@ -800,6 +807,7 @@ impl PlayWorld {
         }
         self.level_map = map.to_string();
         self.world = world;
+        crate::world::damage::set_level_collision(&self.world); // Lane R7-POLISH: this level's, for the AI's line of sight
         self.prev_eye = mover.eye();
         self.mover = mover;
         self.labels = labels;
@@ -818,6 +826,10 @@ impl PlayWorld {
         if let Some(l) = level_collision {
             self.stats.borrow_mut().level_collision = Some(l.summary());
             self.level_collision = Some(l);
+        }
+        let mut skill = skill;
+        if let (Some(s), Some(c)) = (skill.as_mut(), self.skill_carried.take()) {
+            s.carry_in(&c); // Lane R7-POLISH
         }
         if let Some(s) = &skill {
             self.stats.borrow_mut().phaselock = Some(s.summary());
@@ -848,6 +860,7 @@ impl PlayWorld {
         }
         let a = crate::melee::PlayActions::new(read);
         self.stats.borrow_mut().actions = Some(a.summary());
+        crate::hud::set_play_grenades(grenade_hud(Some(&a))); // Lane R7-POLISH
         self.actions = Some(a);
         self
     }
@@ -901,6 +914,7 @@ impl PlayWorld {
         stats.actions = Some(summary);
         drop(stats);
         crate::hud::set_play_ammo(self.ammo.as_ref().map(crate::ammo::Ammo::hud));
+        crate::hud::set_play_grenades(grenade_hud(self.actions.as_ref())); // Lane R7-POLISH
         self.loadout_log(step);
         gate
     }
@@ -1660,6 +1674,14 @@ impl Simulation for PlayWorld {
             explosions: self.actions.as_mut().map_or_else(Vec::new, crate::melee::PlayActions::take_explosions), // Lane R5-MELEE-GRENADE
         })
     }
+}
+
+/// Lane R7-POLISH: the HUD's grenade count: the grenade pool's `GetAmmoCount` and maximum (`crate::hud`).
+fn grenade_hud(a: Option<&crate::melee::PlayActions>) -> Option<(i32, f64)> {
+    a.and_then(|a| a.pool.as_ref()).map(|p| {
+        let p = p.borrow();
+        (p.count(), p.max)
+    })
 }
 
 /// Lane R6-TRAVEL hook: the map a script segment named `travel <map>` asks for, if the name is one.
