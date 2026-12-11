@@ -444,6 +444,19 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     // WillowWeapon.UpdateVisibleAmmoBones(): shows the magazine's visible rounds by bone (cosmetic; the host draws a
     // gun from its own view model, not these bones). Not read: nothing is changed. Decision 2026-12-11-08.
     ow_combat::hit::bind_fn(vm, "WillowGame.WillowWeapon.UpdateVisibleAmmoBones", |_| Ok(Value::None))?;
+    // WillowLocalMessage.OpenFontColorTag(C) / CloseFontColorTag(): the colour tags of a message's HTML text, as
+    // Flash's HTML text writes them (`<font color="#RRGGBB">`, `</font>`; the alpha is not written). Not read from the
+    // native: the form is the text format's own, UNVERIFIED. Decision 2026-12-11-16.
+    ow_combat::hit::bind_fn(vm, "WillowGame.WillowLocalMessage.OpenFontColorTag", |c| {
+        let v = c.arg(0)?.clone();
+        let channel = |n: &str| match read_struct_field(c.vm, &v, n) {
+            Some(Value::Byte(b)) => b,
+            _ => 255,
+        };
+        let (r, g, b) = (channel("R"), channel("G"), channel("B"));
+        Ok(Value::string(&format!("<font color=\"#{r:02X}{g:02X}{b:02X}\">")))
+    })?;
+    ow_combat::hit::bind_fn(vm, "WillowGame.WillowLocalMessage.CloseFontColorTag", |_| Ok(Value::string("</font>")))?;
     ow_combat::hit::bind_fn(vm, "Engine.WillowInventoryDefinition.GetLocalizedInventoryName", |c| {
         let name = c.this.and_then(|me| read(c.vm, me, "ItemName"));
         Ok(match name {
@@ -786,6 +799,14 @@ fn world_body_attach(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         ow_world::actors::publish_attach(c.vm, component, owner)?;
     }
     Ok(Value::Bool(true))
+}
+
+/// Field `name` of struct value `v`, by its layout.
+fn read_struct_field(vm: &Vm, v: &Value, name: &str) -> Option<Value> {
+    let Value::Struct(sv) = v else { return None };
+    let layout = vm.space.classes.struct_layout(sv.ty)?;
+    let (i, _) = layout.fields().find(|(_, d)| vm.space.names.text(d.name).eq_ignore_ascii_case(name))?;
+    sv.fields.get(i as usize).cloned()
 }
 
 fn match_ref_bone(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
