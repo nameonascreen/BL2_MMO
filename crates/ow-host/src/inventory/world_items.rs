@@ -460,6 +460,14 @@ pub fn tick(vm: &mut Vm, pc: Option<ObjRef>) {
         let gear = super::gear::published();
         super::gear::give(vm, manager, &gear, &mut |n| notes.push(n));
         notes.extend(super::gear::item_lines(vm, manager).into_iter().map(|l| format!("after the gear was given: {l}")));
+        // BL2_MMO fork (decision 2026-12-11-09): the readying functions above take one off the backpack count for each
+        // item, as they do for an item that came from the backpack; these did not. The game's save-load path
+        // (`WillowPlayerController.ApplyInventorySaveGameData`) ends with the manager's `UpdateBackpackInventoryCount`,
+        // which sets the count to the backpack's length; it runs here for the same reason.
+        match call(vm, "WillowGame.WillowInventoryManager.UpdateBackpackInventoryCount", manager, Vec::new()) {
+            Ok(_) => notes.push("UpdateBackpackInventoryCount ran (the save-load path's last step)".into()),
+            Err(e) => notes.push(format!("UpdateBackpackInventoryCount stopped: {e}")),
+        }
         let after = manager_lines(vm, manager);
         let mut s = svc.borrow_mut();
         notes.into_iter().for_each(|n| s.count(n));
