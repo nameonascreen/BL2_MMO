@@ -1147,6 +1147,25 @@ pub fn placement_materials(scene: &Scene) -> Vec<Option<String>> {
 pub fn read_templates(cooked: &Path, paths: &BTreeSet<String>) -> (BTreeMap<String, Arc<ParticleSystemDef>>, Vec<String>) {
     let mut out = BTreeMap::new();
     let mut refused = Vec::new();
+    // BL2_MMO fork (load speed, decision 2026-12-11-12): the systems already read in this process (a level travel
+    // reads most of the same combat and screen systems again) are answered from a memo keyed by install and path.
+    // A system is a pure reading of the install's files, which do not change while the host runs.
+    let mut wanted = BTreeSet::new();
+    if let Ok(memo) = TEMPLATE_MEMO.lock() {
+        for path in paths {
+            match memo.get(&(cooked.to_path_buf(), path.clone())) {
+                Some(def) => {
+                    out.insert(path.clone(), Arc::clone(def));
+                }
+                None => {
+                    wanted.insert(path.clone());
+                }
+            }
+        }
+    } else {
+        wanted = paths.clone();
+    }
+    let paths = &wanted;
     if paths.is_empty() {
         return (out, refused);
     }
@@ -1173,13 +1192,21 @@ pub fn read_templates(cooked: &Path, paths: &BTreeSet<String>) -> (BTreeMap<Stri
         let mut r = Resolver::new(&mut store);
         match read_system(&mut r, id, index) {
             Ok(def) => {
-                out.insert(path.clone(), Arc::new(def));
+                let def = Arc::new(def);
+                if let Ok(mut memo) = TEMPLATE_MEMO.lock() {
+                    memo.insert((cooked.to_path_buf(), path.clone()), Arc::clone(&def));
+                }
+                out.insert(path.clone(), def);
             }
             Err(e) => refused.push(format!("{path}: {e}")),
         }
     }
     (out, refused)
 }
+
+/// [`read_templates`]' memo: the systems read in this process, by install and path (refusals are not kept).
+static TEMPLATE_MEMO: std::sync::LazyLock<std::sync::Mutex<BTreeMap<(std::path::PathBuf, String), Arc<ParticleSystemDef>>>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(BTreeMap::new()));
 
 // -------------------------------------------------------------------------------------------------- the runtime
 
