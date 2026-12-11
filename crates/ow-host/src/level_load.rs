@@ -343,11 +343,13 @@ pub fn load(spec: &LevelSpec) -> Result<(LevelParts, Option<TextureData>), LoadE
     // collision was built from them.
     let doors = spec.on_world.then(|| crate::doors::MoverCollision::from_scene(&scene, &collision.world));
     // The map as a world (lane H-WORLD), on its own thread, in Off: the slice gate counts only there.
+    let mut populated: Vec<crate::population::PopulatedObject> = Vec::new(); // Lane R12-POPULATION hook
     let world = if let Some(pending) = pending_world {
         match pending.wait() {
             Ok((link, summary)) => {
                 print!("{}", summary.text());
                 let pawns = summary.pawns.clone();
+                populated = summary.populated.clone(); // Lane R12-POPULATION hook
                 Some((link, pawns))
             }
             Err(e) => return Err(fail(1, format!("loading {map} as a world: {e}"))),
@@ -401,6 +403,10 @@ pub fn load(spec: &LevelSpec) -> Result<(LevelParts, Option<TextureData>), LoadE
         }
     }
     world_drawn.extend(skel_props); // Lane R11-SKELPROPS hook
+    // Lane R12-POPULATION hook: the spawned interactive objects' skeletal components join the pawn layer.
+    let (population_drawn, population_lines) = crate::population::draw::load(&mut defs, &mut space, &mut scene, &populated);
+    population_lines.iter().for_each(|l| println!("{l}"));
+    world_drawn.extend(population_drawn);
     let mut pawns = if window.pawns.is_empty() && world_drawn.is_empty() && world_not_drawn.is_empty() {
         None
     } else {

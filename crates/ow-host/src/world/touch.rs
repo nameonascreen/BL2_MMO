@@ -409,6 +409,15 @@ fn perform_use(vm: &mut Vm, pawn: ObjRef, at: [f32; 3]) {
             best = Some((d, a));
         }
     }
+    // R12-POPULATION: with nothing usable touched, the usable the player looks at, by `seen`'s stand-in (the nearest
+    // IUsable within PlayerInteractionDistance of the eye and in front of the facing; the engine's look-at trace is
+    // native and not read, UNVERIFIED). A spawned loot container has no trigger cylinder to touch: its mesh is used.
+    if best.is_none()
+        && let Ok(target) = seen(vm, pc, pawn, usable)
+    {
+        count(vm, format!("use: looked-at {} (stand-in)", ow_attr::eval::class_path(&vm.space, target)));
+        best = Some((0.0, target));
+    }
     let Some((_, target)) = best else {
         // R11-INVENTORY: a touched pickup (Engine.IPickupable) is picked up the game's way instead.
         if pick_up(vm, pc, pawn, at) {

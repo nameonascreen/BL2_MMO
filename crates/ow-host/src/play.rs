@@ -1577,6 +1577,10 @@ impl Simulation for PlayWorld {
                         }
                     }
                     self.mover.view.yaw = p.yaw;
+                    // R12-POPULATION: a headless test input beside it, `OW_SPAWN_YAW=<rotator units>`, the view's yaw.
+                    if let Some(y) = std::env::var("OW_SPAWN_YAW").ok().and_then(|y| y.trim().parse::<i32>().ok()) {
+                        self.mover.view.yaw = y;
+                    }
                     self.mover.velocity = [0.0; 3];
                     // BL2_MMO fork: the world's pawn stands where the player start is (the world places it without
                     // level geometry), which can be inside the floor: the spawn's own lift out of solid (host

@@ -59,6 +59,14 @@ moved out (2026-11-26). A newer row below wins. Whoever moves rows out brings ev
 A lane adds its row directly under the next line, above the newest row, in the form of the rows below.
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
+**R12-POPULATION (2026-12-11, BL2_MMO fork Linux runner, llvmpipe, on visual/r12-population from kismet-runtime 6a0efc7f):**
+AI-assisted (Claude Code). `cargo test --workspace --release --no-fail-fast`: 5,492 passed / 4 failed / 85 ignored: the 4 known
+Linux numeric-oracle failures (`ow-core` `num::tests` x3, `ow-attr` `pow_forms`). Headless `--play-script` Sanctuary_P with the
+world (`idle20.script`): bring-up `failures 0`; the population spawned 107 interactive objects through the factories' script
+(8 vending machines, 96 loot containers, 1 ammo box, 2 other), all 107 drawn in `--play`. SouthernShelf_P near den 18: 10 den
+pawns spawned through `SpawnAIPawn` and settled. Ice_P: 221 objects spawned; its bring-up shows 1 failure that also shows with
+this lane's natives unbound. Chest open not reached. Decision `2026-12-11-01`.
+
 **R10-INVENTORY (2026-12-10, BL2_MMO fork Linux runner, llvmpipe, on visual/r10-inventory from kismet-runtime 424fd2ed):**
 AI-assisted (Claude Code). `cargo test --workspace --release --no-fail-fast`: 5,477 passed / 5 failed / 85 ignored: the 4 known
 Linux numeric-oracle failures (`ow-core` `num::tests` x3, `ow-attr` `pow_forms`) and this lane's
