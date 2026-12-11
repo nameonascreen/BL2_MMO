@@ -288,6 +288,8 @@ pub struct Heap {
     order: Vec<ObjRef>,
     stale_in_order: usize,
     count: usize,
+    /// BL2_MMO fork: how many objects were ever freed (only grows; [`Heap::freed_total`]).
+    freed: u64,
 }
 
 /// Clears every reference for which `dead` is true held by `object`: its outer and its slots.
@@ -416,6 +418,12 @@ impl Heap {
     /// written again counts), an object made or freed, a destroy, and a caller's in-place change it reports through
     /// [`Heap::note_write`] (the VM's array operations, when an array's length changes). A read, a refused write and a
     /// mutable borrow ([`Heap::get_mut`], [`Heap::slot_mut`]) do not move it.
+    /// BL2_MMO fork: how many objects this heap has ever freed. A caller that keeps handles keyed by object can skip
+    /// sweeping out dead ones when this has not moved since its last sweep (no handle can have died).
+    pub fn freed_total(&self) -> u64 {
+        self.freed
+    }
+
     pub fn committed_writes(&self) -> u64 {
         self.writes.0
     }
@@ -778,6 +786,7 @@ impl Heap {
     /// retired if the generation would wrap. `o` must be current.
     fn take(&mut self, o: ObjRef) -> Object {
         self.writes.0 += 1;
+        self.freed += 1;
         let entry = &mut self.entries[o.index() as usize];
         let object = entry.object.take().expect("checked by the caller");
         if let Some(next) = entry.generation.checked_add(1) {

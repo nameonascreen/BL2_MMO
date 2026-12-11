@@ -270,11 +270,15 @@ pub fn bring_up(
         })
         .flatten();
     let input = GameInfoInput { options: "", default_game: default_game.as_deref() };
+    // BL2_MMO fork: the steps' end times, for diagnosing loads.
+    let bt = std::time::Instant::now();
+    let mut steps: Vec<(&str, u128)> = Vec::new();
     match set_world_info(world) {
         Ok(n) => report.lines.push(format!("bring-up: WorldInfo set on {n} placed actors (a const transient field)")),
         Err(e) => report.lines.push(format!("bring-up: WorldInfo not set on the placed actors: {e}")),
     }
     join_lists(world, levels, report);
+    steps.push(("world info and lists", bt.elapsed().as_millis()));
     // Every loaded class's interface table resolved now (a set-up step; `CodeIndex::resolve_interfaces` is a load,
     // which the natives that read the tables may not make). The player's classes are loaded first so theirs are too.
     // BL2_MMO fork (decision 2026-12-05-63): `Engine.MaterialInstanceConstant` too, which
@@ -306,6 +310,7 @@ pub fn bring_up(
         let resolved: usize = keys.into_iter().map(|k| code.resolve_interfaces(store, k)).sum();
         report.lines.push(format!("bring-up: {resolved} interface table entries resolved"));
     }
+    steps.push(("classes and interfaces", bt.elapsed().as_millis()));
     if let Ok(name) = ow_core::PackageName::parse(map) {
         let found = super::controller::find_game_sequence(&mut world.vm, &name);
         if let Err(why) = &found {
@@ -317,6 +322,7 @@ pub fn bring_up(
             }
         }
     }
+    steps.push(("game sequence", bt.elapsed().as_millis()));
     let up = match bring_up_map_for_play(world, &input, BringUpOptions { reset_time: true, mode: RouteMode::EveryActor }) {
         Ok(up) => up,
         Err(e) => {
@@ -324,6 +330,7 @@ pub fn bring_up(
             return;
         }
     };
+    steps.push(("begin play", bt.elapsed().as_millis()));
     let r = &up.bring_up.routed;
     report.lines.push(format!(
         "bring-up: game info {}; InitGame {}; init pass {}, PreBeginPlay {}, PostBeginPlay {}, SetInitialState {}, \
@@ -369,6 +376,8 @@ pub fn bring_up(
         net_id: NetIdAnswer::Empty,
         remote_role: Some(ROLE_SIMULATED_PROXY),
     };
+    steps.push(("character", bt.elapsed().as_millis()));
+    let steps_line = |steps: &Vec<(&str, u128)>| format!("bring-up steps (ms, end times): {}", steps.iter().map(|(n, t)| format!("{n} {t}")).collect::<Vec<_>>().join(", "));
     match spawn_play_actor(world, player, &given) {
         Ok(PlayActorOutcome::Spawned(c)) => {
             let class = ow_attr::eval::class_path(&world.vm.space, c.controller);
@@ -376,5 +385,6 @@ pub fn bring_up(
         }
         Ok(other) => report.lines.push(format!("bring-up: the local-player spawn answered {other:?}")),
         Err(e) => report.lines.push(format!("bring-up: the local-player spawn refused: {e}")),
-    }
+    }    steps.push(("player login", bt.elapsed().as_millis()));
+    report.lines.push(steps_line(&steps));
 }

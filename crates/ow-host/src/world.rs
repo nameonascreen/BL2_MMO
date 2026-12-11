@@ -1653,11 +1653,13 @@ pub fn build_installed(cooked: PathBuf, map: String, mode: ParityMode) -> Result
     if mode == ParityMode::Off {
         bringup::bring_up(&mut world, &cooked, &map, player, &report.levels, &mut bring);
     }
+    phases.push(("bring-up", started.elapsed()));
     let actors = world.actors().borrow().list().len();
     let mut summary = LoadSummary::from_report(&map, mode, &report, actors);
     summary.bringup = bring.lines;
     let packages = level_packages(&mut world.vm, &summary)?;
     let (bindings, graph) = scan_matinee_graph(&mut world.vm, &packages).map_err(|e| format!("{map}: {e}"))?;
+    phases.push(("matinee scan", started.elapsed()));
     if mode == ParityMode::Off {
         // The fork's Kismet runtime (`kismet`): the level-load events, the links, the Matinee playback.
         let k = kismet::Kismet::new(&mut world.vm, &graph, &packages, bindings.bound.clone());
@@ -1670,6 +1672,7 @@ pub fn build_installed(cooked: PathBuf, map: String, mode: ParityMode) -> Result
         // The fork's tick fast path: a bare-return script Tick is not called (`ow_world::World::skip_bare_ticks`).
         world.skip_bare_ticks();
     }
+    phases.push(("kismet", started.elapsed()));
     install_physics(&mut world, bindings)?;
     phases.push(("kismet and physics", started.elapsed()));
     println!(

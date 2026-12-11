@@ -486,6 +486,9 @@ enum Entry {
 struct Handles {
     /// How many handles went from unloaded to loaded or to failed ([`DefStore::load_transitions`]).
     transitions: u64,
+    /// BL2_MMO fork (load speed): the heap's `freed_total` at the last [`Handles::prune`]; while it has not moved, no
+    /// handle has died and the sweep is skipped (it walked every handle, on every failed load).
+    pruned_at: Option<u64>,
     /// Folded object path -> its object (in Off also the no-holder stand-ins).
     by_path: FixedHashMap<String, ObjRef>,
     /// Holder export (filed id, index) -> its object.
@@ -606,6 +609,11 @@ impl Handles {
     }
 
     fn prune(&mut self, space: &ObjectSpace) {
+        let freed = space.heap.freed_total();
+        if self.pruned_at == Some(freed) {
+            return;
+        }
+        self.pruned_at = Some(freed);
         let live = |o: &ObjRef| space.heap.contains(*o);
         self.by_path.retain(|_, o| live(o));
         self.by_target.retain(|_, o| live(o));
