@@ -35,6 +35,9 @@ pub struct WorldPickup {
     pub key: Option<String>,
     /// The inventory's class path, or "None".
     pub inventory: String,
+    /// The item's definition (`DefinitionData.ItemDefinition`) for an item that is not a weapon, as an object path;
+    /// empty when there is none (for the report and the item drawer).
+    pub definition: String,
     /// The floor below the pickup (a straight trace down [`FLOOR_REACH`] through play's level collision snapshot),
     /// None when nothing is hit or there is no snapshot.
     pub floor: Option<f32>,
@@ -104,7 +107,17 @@ pub fn scan(vm: &mut Vm) -> Vec<WorldPickup> {
             let c = vm.space.heap.get(i).ok()?.class;
             vm.space.classes.is_child_of(c, weapon).then(|| super::world_items::key_of_weapon(vm, i)).flatten()
         });
+        let definition = if key.is_none()
+            && let Some(i) = inv
+            && let Some(data) = read(vm, i, "DefinitionData")
+            && let Some(Value::Object(Some(d))) = field(vm, &data, "ItemDefinition")
+        {
+            ow_attr::eval::object_path(&vm.space, d)
+        } else {
+            String::new()
+        };
         out.push(WorldPickup {
+            definition,
             class: ow_attr::eval::class_path(&vm.space, a),
             location,
             rotation,
@@ -252,9 +265,10 @@ fn publish_scan(vm: &mut Vm) -> Option<String> {
             "world pickups: {}",
             now.iter()
                 .map(|p| format!(
-                    "{} holding {} at ({:.0}, {:.0}, {:.0}), floor {}, physics {}, velocity ({:.0}, {:.0}, {:.0}){}",
+                    "{} holding {}{} at ({:.0}, {:.0}, {:.0}), floor {}, physics {}, velocity ({:.0}, {:.0}, {:.0}){}",
                     p.class,
                     p.inventory,
+                    if p.definition.is_empty() { String::new() } else { format!(" ({})", p.definition) },
                     p.location[0],
                     p.location[1],
                     p.location[2],

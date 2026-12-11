@@ -507,9 +507,25 @@ fn pick_up(vm: &mut Vm, pc: ObjRef, pawn: ObjRef, at: [f32; 3]) -> bool {
         }
     }
     match vm.find_function("WillowGame.WillowPlayerController.PickupSomething") {
-        Ok(f) => match vm.call(f, Some(pc), vec![Value::Bool(false)]) {
-            Ok(_) => count(vm, format!("use: PickupSomething on {name}")),
-            Err(e) => count(vm, format!("use: PickupSomething on {name} stopped: {}", e.to_string().chars().take(200).collect::<String>())),
+        Ok(f) => match {
+            // The credits on hand before and after, for the report (a money pickup changes them).
+            let info = read(vm, pc, "PlayerReplicationInfo").and_then(|v| match v {
+                Value::Object(o) => o,
+                _ => None,
+            });
+            let credits = |vm: &mut Vm| info.and_then(|i| ow_combat::down::currency_on_hand(vm, i, 0).ok());
+            let before = credits(vm);
+            let r = vm.call(f, Some(pc), vec![Value::Bool(false)]);
+            (r, before, credits(vm))
+        } {
+            (Ok(_), before, after) => count(
+                vm,
+                match (before, after) {
+                    (Some(b), Some(a)) if a != b => format!("use: PickupSomething on {name} (credits {b} -> {a})"),
+                    _ => format!("use: PickupSomething on {name}"),
+                },
+            ),
+            (Err(e), ..) => count(vm, format!("use: PickupSomething on {name} stopped: {}", e.to_string().chars().take(200).collect::<String>())),
         },
         Err(_) => count(vm, "use: no WillowPlayerController.PickupSomething".into()),
     }
