@@ -42,5 +42,13 @@ So the shop's copy lacked the panels, and its class never ran the `onLoad` that 
   - The card's stat lines show the movie's placeholder.
   - The backpack counter reads -4/12.
   - Part of a second panel shows at the right edge (the 3D placement is drawn flat).
-- Buying was not tried.
+- **Buying (added the same day).** `InteractiveObjectDefinition.OnDispense(Handle, Buyer)` is now one of the
+  definition events (decision 2026-12-05-61's rule), with the buyer as the event's payload, like `OnUsedBy`.
+  - With `OW_TEST_CREDITS=5000`, two presses of Enter bought the first two guns. The shop played its `Buy` sound,
+    the stock list went from seven cells to five, and the credits fell from 5,000 to 4,523.
+  - Before that, with no credits, the same presses played `VendingNoMoney`.
+  - `OW_TEST_CREDITS=N` is a harness input for test runs only: it sets the local player's credits before the first
+    use and is logged as a harness input. Nothing in play sets it.
+  - Still stopping: the list refresh after a buy (`extSetRendererInfo`, "instancing a referenced component"), and a
+    bought weapon's tick at `WillowWeapon.UpdateVisibleAmmoBones`.
 - The timed screenshots taken during play did not show the movie; only the end-of-run one did. Why is not known.

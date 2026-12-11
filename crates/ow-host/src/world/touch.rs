@@ -382,6 +382,25 @@ pub fn request_use() {
     USE_REQUESTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// `OW_TEST_CREDITS=N`, a harness input for test runs only (decision 2026-12-11-08): before the first use, the local
+/// player's credits on hand are set to N, so a shop purchase can be tried without a save applied to the world.
+/// Logged as a harness input; nothing in play sets it.
+fn test_credits(vm: &mut Vm, pc: ObjRef) {
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let Some(n) = std::env::var("OW_TEST_CREDITS").ok().and_then(|v| v.trim().parse::<i64>().ok()) else { return };
+    if DONE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let info = match read(vm, pc, "PlayerReplicationInfo") {
+        Some(Value::Object(Some(i))) => i,
+        _ => return,
+    };
+    match ow_combat::down::set_currency_on_hand(vm, info, 0, n.clamp(0, 99_999_999)) {
+        Ok(()) => count(vm, format!("harness input: OW_TEST_CREDITS set the credits on hand to {n}")),
+        Err(e) => count(vm, format!("harness input: OW_TEST_CREDITS not applied: {e}")),
+    }
+}
+
 /// The use stand-in (module documentation): the nearest touched actor that implements `WillowGame.IUsable` becomes
 /// the controller's `CurrentUsableObject`, then the game's `WillowPlayerController.Use` runs on it.
 fn perform_use(vm: &mut Vm, pawn: ObjRef, at: [f32; 3]) {
@@ -389,6 +408,7 @@ fn perform_use(vm: &mut Vm, pawn: ObjRef, at: [f32; 3]) {
     else {
         return;
     };
+    test_credits(vm, pc);
     let touching: Vec<ObjRef> = vm.service::<Touches>().map(|t| t.borrow().touching.iter().copied().collect()).unwrap_or_default();
     let Ok(usable) = vm.find_class("WillowGame.IUsable") else {
         count(vm, "use: no IUsable interface".into());

@@ -1248,7 +1248,7 @@ pub fn definition_event(c: &mut NativeCall<'_>, event: &str) -> Result<Value, Vm
 }
 
 /// The definition events whose user or toucher is passed on as the event's payload ([`definition_event`]).
-const INSTIGATED_EVENTS: [&str; 4] = ["OnUsedBy", "OnSecondaryUsedBy", "OnTouch", "OnUnTouch"];
+const INSTIGATED_EVENTS: [&str; 5] = ["OnUsedBy", "OnSecondaryUsedBy", "OnTouch", "OnUnTouch", "OnDispense"];
 
 /// [`definition_event`]'s body on `definition` with the consumer `handle` (BL2_MMO fork): the event `event` fired on
 /// the provider of `definition`'s `BehaviorProviderDefinition` in the handle's kernel process, every slot holding it.
@@ -1328,7 +1328,9 @@ impl DefinitionEventCall<'_> {
 }
 
 /// The other definition events [`definition_event`] answers, with their event names (BL2_MMO fork).
-const DEFINITION_EVENTS: [(&str, &str); 16] = [
+const DEFINITION_EVENTS: [(&str, &str); 17] = [
+    // BL2_MMO fork (decision 2026-12-11-08): a shop's purchase raises it (`OnDispense(Handle, Buyer)`).
+    ("WillowGame.InteractiveObjectDefinition.OnDispense", "OnDispense"),
     ("WillowGame.ItemDefinition.OnCreate", "OnCreate"),
     ("WillowGame.ItemPartDefinition.OnCreate", "OnCreate"),
     ("WillowGame.ItemDefinition.OnPickupAssociated", "OnPickupAssociated"),
