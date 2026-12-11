@@ -434,6 +434,10 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     ] {
         ow_combat::hit::bind_fn(vm, path, move |c| item_event(c, event))?;
     }
+    // SkeletalMeshComponent.MatchRefBone(BoneName) (stock UE3: the index of the bone of that name in the component's
+    // mesh's reference skeleton, INDEX_NONE when there is no mesh or no such bone), through the world's skeletal mesh
+    // layer (`ow_world::world::skeletal::reference_skeleton`, its fitted reader: UNVERIFIED). Decision 2026-12-11-06.
+    ow_combat::hit::bind_fn(vm, "Engine.SkeletalMeshComponent.MatchRefBone", match_ref_bone)?;
     ow_combat::hit::bind_fn(vm, "Engine.WillowInventoryDefinition.GetLocalizedInventoryName", |c| {
         let name = c.this.and_then(|me| read(c.vm, me, "ItemName"));
         Ok(match name {
@@ -776,6 +780,23 @@ fn world_body_attach(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         ow_world::actors::publish_attach(c.vm, component, owner)?;
     }
     Ok(Value::Bool(true))
+}
+
+fn match_ref_bone(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    const NONE: i32 = -1;
+    let Some(me) = c.this else { return Ok(Value::Int(NONE)) };
+    let name = match c.arg(0)? {
+        Value::Name(n) => c.vm.space.names.text(*n).to_string(),
+        _ => return Ok(Value::Int(NONE)),
+    };
+    let Some(Value::Object(Some(mesh))) = read(c.vm, me, "SkeletalMesh") else { return Ok(Value::Int(NONE)) };
+    if c.vm.defs.is_unloaded(&c.vm.space, mesh) {
+        let _ = c.vm.defs.ensure_loaded(&mut c.vm.space, mesh);
+        let log = c.vm.defs.take_log();
+        c.vm.log.extend(log);
+    }
+    let skeleton = ow_world::world::skeletal::reference_skeleton(c.vm, mesh)?;
+    Ok(Value::Int(skeleton.bone_index(&name).and_then(|i| i32::try_from(i).ok()).unwrap_or(NONE)))
 }
 
 fn item_event(c: &mut NativeCall<'_>, event: &str) -> Result<Value, VmError> {
