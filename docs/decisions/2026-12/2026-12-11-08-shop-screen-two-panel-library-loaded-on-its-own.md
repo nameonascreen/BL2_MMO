@@ -49,6 +49,6 @@ So the shop's copy lacked the panels, and its class never ran the `onLoad` that 
   - Before that, with no credits, the same presses played `VendingNoMoney`.
   - `OW_TEST_CREDITS=N` is a harness input for test runs only: it sets the local player's credits before the first
     use and is logged as a harness input. Nothing in play sets it.
-  - Still stopping: the list refresh after a buy (`extSetRendererInfo`, "instancing a referenced component"), and a
-    bought weapon's tick at `WillowWeapon.UpdateVisibleAmmoBones`.
+  - Still stopping: the list refresh after a buy (`extSetRendererInfo`, "instancing a referenced component"), . A bought weapon's tick stopped at `WillowWeapon.UpdateVisibleAmmoBones`; that native is now bound as a
+    no-op (the magazine's visible rounds are cosmetic, and the host draws guns from its own view model).
 - The timed screenshots taken during play did not show the movie; only the end-of-run one did. Why is not known.

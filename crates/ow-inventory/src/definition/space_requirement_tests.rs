@@ -137,3 +137,13 @@ fn the_gap_note_rows() {
     let e = w.quiet(g).unwrap_err();
     assert!(!matches!(e, VmError::NotYet(_)), "a data error, not a NotYet: {e}");
 }
+
+/// `GetCappedCurrencyAmount`'s rule (NATIVE_INVENTORY_DEFINITION_GAPS.md section 3) on invented amounts.
+#[test]
+fn currency_amounts_are_capped_by_type() {
+    assert_eq!(capped_currency_amount(0, 123_456_789), CREDITS_CAP);
+    assert_eq!(capped_currency_amount(1, 501), ERIDIUM_CAP);
+    assert_eq!(capped_currency_amount(7, 1000), OTHER_CAP);
+    assert_eq!(capped_currency_amount(2, -5), -5);
+    assert_eq!(capped_currency_amount(13, 10), 0);
+}

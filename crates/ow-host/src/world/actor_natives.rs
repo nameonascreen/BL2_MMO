@@ -441,6 +441,9 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     // WillowPlayerController.GetMaximumPossiblePlayerLevelCap(): the static constant 80 (50 + 11 + 11 + 8, no DLC
     // ownership check; NATIVE_LOOT_MAYA9_EQUIP_LOCALIZE_AND_BMU_GAPS.md section 2). Decision 2026-12-11-08.
     ow_combat::hit::bind_fn(vm, "WillowGame.WillowPlayerController.GetMaximumPossiblePlayerLevelCap", |_| Ok(Value::Int(80)))?;
+    // WillowWeapon.UpdateVisibleAmmoBones(): shows the magazine's visible rounds by bone (cosmetic; the host draws a
+    // gun from its own view model, not these bones). Not read: nothing is changed. Decision 2026-12-11-08.
+    ow_combat::hit::bind_fn(vm, "WillowGame.WillowWeapon.UpdateVisibleAmmoBones", |_| Ok(Value::None))?;
     ow_combat::hit::bind_fn(vm, "Engine.WillowInventoryDefinition.GetLocalizedInventoryName", |c| {
         let name = c.this.and_then(|me| read(c.vm, me, "ItemName"));
         Ok(match name {

@@ -139,7 +139,6 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         return Ok(());
     }
     let natives: [(&str, NativeFn); 6] = [
-        (GET_CAPPED_CURRENCY_AMOUNT, Rc::new(get_capped_currency_amount)),
         (
             GENERATE_UNIQUE_ID,
             Rc::new(|c: &mut NativeCall<'_>| Ok(Value::Int(unique_id(c.vm.rng.crt(ID_STREAM))))),
@@ -148,6 +147,7 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         (GET_MANUFACTURER, Rc::new(get_manufacturer)),
         (GET_INVENTORY_DEFINITION, Rc::new(get_inventory_definition)),
         (GET_INVENTORY_SPACE_REQUIREMENT, Rc::new(get_inventory_space_requirement)),
+        (GET_CAPPED_CURRENCY_AMOUNT, Rc::new(get_capped_currency_amount)),
     ];
     for (path, f) in natives {
         let Some(id) = vm.find_function_if_any(path)? else {
