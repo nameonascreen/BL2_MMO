@@ -1750,6 +1750,18 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     bind_fn(vm, "GFxUI.GFxMoviePlayer.GetPC", |c| local_player_answer(c, false))?;
     bind_fn(vm, "GFxUI.GFxMoviePlayer.GetLP", |c| local_player_answer(c, true))?;
     bind_fn(vm, "GearboxFramework.GearboxGFxMovie.GetLocalPlayer", |c| local_player_answer(c, true))?;
+    // BL2_MMO fork (decision 2026-12-11-07): `GetInstanceContextObject()` (NATIVE_GFX_BRIDGE.md): the movie's
+    // `ContextObject` (what `SetOtherObject` stored, the object the movie was opened for) when set. The note's other
+    // branch (the first owner with a controller, through a virtual call it did not follow) is not ported: None.
+    bind_fn(vm, "GearboxFramework.GearboxGFxMovie.GetInstanceContextObject", |c| {
+        let me = this(c)?;
+        let class = c.vm.space.heap.get(me)?.class;
+        let Some(p) = c.vm.space.prop(class, "ContextObject") else { return Ok(Value::Object(None)) };
+        Ok(match c.vm.space.read(me, PropAddr::scalar(p))? {
+            v @ Value::Object(Some(_)) => v.clone(),
+            _ => Value::Object(None),
+        })
+    })?;
     for name in ["ActionScript", "ActionScriptVoid", "ActionScriptInt", "ActionScriptFloat", "ActionScriptString"] {
         bind_fn(vm, &format!("GFxUI.GFxMoviePlayer.{name}"), |c| action_script(c, false))?;
     }

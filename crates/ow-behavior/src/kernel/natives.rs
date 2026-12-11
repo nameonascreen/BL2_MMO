@@ -1227,16 +1227,46 @@ pub fn definition_event(c: &mut NativeCall<'_>, event: &str) -> Result<Value, Vm
             break;
         }
     }
-    fire_definition_event(c.vm, definition, &handle, event)?;
+    // BL2_MMO fork (decision 2026-12-11-07): an interactive object's use and touch events pass the user (or the
+    // toucher) and the component after the handle; they go to the event as its payload (the user first), as
+    // `AIDefinition.OnUsed` gives Marcus's chain (NATIVE_MARCUS_USE_CHAIN.md, "Event payload to named variable"), so
+    // the sequence's variable linked to the event's first output holds the user. UNVERIFIED for these events.
+    let mut payload = Vec::new();
+    if INSTIGATED_EVENTS.iter().any(|e| e.eq_ignore_ascii_case(event)) && !matches!(handle, Value::None) {
+        for i in 1..3 {
+            if !c.has(i) {
+                break;
+            }
+            payload.push(match c.arg(i)? {
+                Value::Object(o) => *o,
+                _ => None,
+            });
+        }
+    }
+    fire_definition_event_with(c.vm, definition, &handle, event, &payload)?;
     Ok(Value::None)
 }
+
+/// The definition events whose user or toucher is passed on as the event's payload ([`definition_event`]).
+const INSTIGATED_EVENTS: [&str; 4] = ["OnUsedBy", "OnSecondaryUsedBy", "OnTouch", "OnUnTouch"];
 
 /// [`definition_event`]'s body on `definition` with the consumer `handle` (BL2_MMO fork): the event `event` fired on
 /// the provider of `definition`'s `BehaviorProviderDefinition` in the handle's kernel process, every slot holding it.
 /// Nothing for a definition with no provider, a handle with no kernel process, or a provider not registered there.
 pub fn fire_definition_event(vm: &mut Vm, definition: ObjRef, handle: &Value, event: &str) -> Result<(), VmError> {
+    fire_definition_event_with(vm, definition, handle, event, &[])
+}
+
+/// [`fire_definition_event`] with the objects the raiser attached as the event's payload (`Provider::fire_event`).
+pub fn fire_definition_event_with(
+    vm: &mut Vm,
+    definition: ObjRef,
+    handle: &Value,
+    event: &str,
+    payload: &[Option<ObjRef>],
+) -> Result<(), VmError> {
     let mut c = DefinitionEventCall { vm };
-    c.run(definition, handle, event)
+    c.run(definition, handle, event, payload)
 }
 
 struct DefinitionEventCall<'a> {
@@ -1244,7 +1274,7 @@ struct DefinitionEventCall<'a> {
 }
 
 impl DefinitionEventCall<'_> {
-    fn run(&mut self, definition: ObjRef, handle: &Value, event: &str) -> Result<(), VmError> {
+    fn run(&mut self, definition: ObjRef, handle: &Value, event: &str, payload: &[Option<ObjRef>]) -> Result<(), VmError> {
     let c = self;
     let Some(pid) = handle_pid(c.vm, handle) else { return Ok(()) };
     let class = c.vm.space.heap.get(definition)?.class;
@@ -1286,7 +1316,7 @@ impl DefinitionEventCall<'_> {
                 }
             }
         }
-        let fired = lend(c.vm, pid, slot, |vm, p| p.fire_event(vm, event, &DetMap::new(), -1, &[]).map_err(to_vm));
+        let fired = lend(c.vm, pid, slot, |vm, p| p.fire_event(vm, event, &DetMap::new(), -1, payload).map_err(to_vm));
         match fired {
             Ok(()) => {}
             Err(VmError::NotYet(n)) if marks(c.vm) != before => return Err(n.after_partial_writes().into()),

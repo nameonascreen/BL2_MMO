@@ -265,6 +265,17 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     }
     // Lane R14-LOOT: the shelf fill from its own-words note (`super::vending`), in place of R12's empty shelf.
     ow_combat::hit::bind_fn(vm, super::vending::GENERATE, super::vending::native)?;
+    // The shop's prices and currency (decision 2026-12-11-07).
+    ow_combat::hit::bind_fn(vm, super::vending::SELLING_PRICE, super::vending::selling_price)?;
+    ow_combat::hit::bind_fn(vm, super::vending::CURRENCY_SOLD_IN, super::vending::currency_native)?;
+    // The shop movie's reset countdown text (`UpdateTimeRemaining`, the item-of-the-day panel's `SetTimeRemaining`):
+    // not read; nothing is shown (counted). The countdown itself is the game info's, not the movie's.
+    for path in ["WillowGame.VendingMachineExGFxMovie.UpdateTimeRemaining", "WillowGame.ItemOfTheDayPanelGFxObject.SetTimeRemaining"] {
+        ow_combat::hit::bind_fn(vm, path, move |c| {
+            count(c.vm, format!("stand-in: {path} (the countdown text is not shown)"));
+            Ok(Value::None)
+        })?;
+    }
     ow_combat::hit::bind_fn(vm, "WillowGame.WillowAnimNode_Simple.PlaySimpleAnim", |c| simple_anim(c, true))?;
     ow_combat::hit::bind_fn(vm, "WillowGame.WillowAnimNode_Simple.PlayingSimpleAnim", |c| simple_anim(c, false))?;
     ow_combat::hit::bind_fn(vm, "WillowGame.WillowAnimNode_Simple.StopSimpleAnim", |c| {

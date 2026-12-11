@@ -100,6 +100,18 @@ pub fn register_packs(world: &mut World) -> Result<(), VmError> {
     if world.vm.service::<ow_world::world::aim_profiles::AimProfiles>().is_none() {
         ow_world::world::aim_profiles::AimProfiles::install(&mut world.vm, Box::new(super::skeleton::AssetProfiles))?;
     }
+    // BL2_MMO fork (decision 2026-12-11-07): `Behavior_TriggerDialogEvent` through the dialog port
+    // (`ow_mission::dialog`, NATIVE_DIALOG.md) instead of its script, which stops at the unbound native. No line
+    // player is set, so a triggered line does not start and the behavior's Finished output fires at once, the note's
+    // rule for a line that cannot play (no audio for dialog yet).
+    let has_dialog = ow_behavior::registry::install(&mut world.vm)?
+        .try_borrow()
+        .map_err(|_| VmError::ServiceBorrowed("ow_behavior::registry::Registry"))?
+        .contains(ow_mission::dialog::BEHAVIOR_CLASS);
+    if !has_dialog {
+        let dialog = std::rc::Rc::new(std::cell::RefCell::new(ow_mission::dialog::DialogSystem::new(None)));
+        ow_mission::dialog::register(&mut world.vm, dialog)?;
+    }
     // No mission started yet: the behavior kernel's mission conditions answer from that (`ow_mission::conditions`).
     ow_mission::conditions::install_no_missions(&mut world.vm)?;
     // Upstream's harness setting for a world with no collision service: no touch begins or ends (hub ruling on

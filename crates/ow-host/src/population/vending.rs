@@ -196,3 +196,87 @@ pub(crate) fn native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     }
     Ok(Value::None)
 }
+
+// ------------------------------------------------------------------------------------------------- the shop's prices
+
+/// `WillowVendingMachine.GetSellingPriceForInventory(Item, WPC, optional Quantity)`
+/// (NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md section 3.2, decision 2026-12-11-07): the shop's price for one
+/// of its items. None is 0; the featured item's `FixedFeaturedItemCost`, or another item's `FixedItemCost`, when not
+/// negative; else the markup (`FeaturedItemCommerceMarkup` for the featured item, `CommerceMarkup` otherwise, evaluated
+/// with the item as the context source) times `MonetaryValue * Quantity` in single precision, truncated toward zero
+/// and capped at the currency's cap. The currency is credits (this shop's, [`currency_sold_in`]). UNVERIFIED in the
+/// game.
+pub fn selling_price(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let Some(me) = c.this else { return Ok(Value::Int(0)) };
+    let Some(item) = (match c.arg(0)? {
+        Value::Object(o) => *o,
+        _ => None,
+    }) else {
+        return Ok(Value::Int(0));
+    };
+    let quantity = if c.has(2) {
+        match c.arg(2)? {
+            Value::Int(q) => *q,
+            _ => 1,
+        }
+    } else {
+        1
+    };
+    let featured = matches!(read(c.vm, me, "FeaturedItem"), Some(Value::Object(Some(f))) if f == item);
+    let fixed = if featured { "FixedFeaturedItemCost" } else { "FixedItemCost" };
+    if let Some(Value::Int(cost)) = read(c.vm, me, fixed)
+        && cost >= 0
+    {
+        return Ok(Value::Int(cost));
+    }
+    let markup_field = if featured { "FeaturedItemCommerceMarkup" } else { "CommerceMarkup" };
+    let Some(data) = read(c.vm, me, markup_field) else {
+        return Err(VmError::Script {
+            function: SELLING_PRICE.into(),
+            message: format!("the machine declares no {markup_field}"),
+        });
+    };
+    let data = ow_attr::eval::init_data(&c.vm.space, &data).map_err(VmError::from)?;
+    let sys = c.vm.attrs.clone();
+    let markup = sys.evaluate_init(&data, Some(item), None, &mut ow_attr::api::EvalCx::new(c.vm)).map_err(VmError::from)?;
+    let value = match read(c.vm, item, "MonetaryValue") {
+        Some(Value::Int(v)) => v,
+        _ => 0,
+    };
+    let price = (markup * value.saturating_mul(quantity) as f32).trunc();
+    // Truncation toward zero to an int (out of range saturates: the note does not cover it).
+    let price = price as i32;
+    let form = currency_sold_in(c.vm, me);
+    Ok(Value::Int(capped(form, price)))
+}
+
+pub const SELLING_PRICE: &str = "WillowGame.WillowVendingMachine.GetSellingPriceForInventory";
+pub const CURRENCY_SOLD_IN: &str = "WillowGame.WillowVendingMachineBase.GetCurrencyTypeInventoryIsSoldIn";
+
+/// `GetCappedCurrencyAmount(currency, amount)` as the note gives it: 0 past type 12, else at most the type's cap.
+fn capped(form: u8, amount: i32) -> i32 {
+    match form {
+        0 => amount.min(99_999_999),
+        1 => amount.min(500),
+        2..=12 => amount.min(999),
+        _ => 0,
+    }
+}
+
+/// The currency a machine sells in: Eridium (1) for the Black Market, credits (0) otherwise. A host stand-in, not
+/// read (the Black Market's upgrades cost Eridium in the game; its own price native is not ported). UNVERIFIED.
+pub fn currency_sold_in(vm: &Vm, machine: ObjRef) -> u8 {
+    let black_market = vm
+        .space
+        .classes
+        .by_path("WillowGame.WillowVendingMachineBlackMarket")
+        .zip(vm.space.heap.get(machine).ok().map(|o| o.class))
+        .is_some_and(|(b, c)| vm.space.classes.is_child_of(c, b));
+    u8::from(black_market)
+}
+
+/// `GetCurrencyTypeInventoryIsSoldIn(Item)`: [`currency_sold_in`] of the machine (the item is not read).
+pub fn currency_native(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let Some(me) = c.this else { return Ok(Value::Byte(0)) };
+    Ok(Value::Byte(currency_sold_in(c.vm, me)))
+}
