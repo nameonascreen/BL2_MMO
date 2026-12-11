@@ -60,6 +60,7 @@
 //! once it spawns.
 
 pub mod draw;
+pub mod loot; // Lane R13-LOOT
 pub mod natives;
 pub mod world;
 
@@ -106,8 +107,24 @@ pub struct PopulatedObject {
     pub hidden: bool,
     /// The skeletal mesh components the spawn built, each by the object path of the template it was made from.
     pub skeletal: Vec<String>,
-    /// Static mesh components the spawn built (their mesh paths): not drawn by this lane (counted).
-    pub statics: Vec<String>,
+    /// Static mesh components the spawn built (lane R13-LOOT: drawn as placements, [`draw`]).
+    pub statics: Vec<SpawnedStatic>,
+}
+
+/// Lane R13-LOOT: one static mesh component a spawned object holds, as plain data for the drawer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpawnedStatic {
+    /// The mesh's object path.
+    pub mesh: String,
+    /// The component's `Translation`, `Rotation` (pitch, yaw, roll), `Scale` and `Scale3D`, relative to the object.
+    pub translation: [f32; 3],
+    pub rotation: [i32; 3],
+    pub scale: f32,
+    pub scale3d: [f32; 3],
+    /// Its `Materials` overrides by slot (object paths; `None` for an empty slot).
+    pub materials: Vec<Option<String>>,
+    /// Its `HiddenGame`.
+    pub hidden: bool,
 }
 
 /// What a population definition entry makes, by its factory class and target (the census's words).

@@ -261,6 +261,8 @@ pub(crate) fn fixture(broken_defaults: bool) -> Vec<u8> {
     d.prop("Struct", base, "Lists", listed);
     d.prop("Struct", base, "Other", scaled);
     d.prop("Struct", base, "Holder", scaled);
+    // Lane R13-LOOT: a struct both class default objects tag (structs read in place, Off).
+    d.prop("Struct", base, "Inherited", scaled);
     d.prop_with(&PropSpec {
         dim: 3,
         ..PropSpec::new("Int", base, "Count")
@@ -281,7 +283,15 @@ pub(crate) fn fixture(broken_defaults: bool) -> Vec<u8> {
     let static_mesh = d.p.add_import("Core", "Class", engine, "StaticMesh");
     let mesh = d.p.add_export(static_mesh, "Mesh", ints(&[0, 0]));
 
-    let tags = vec![d.p.int_tag("A", 3), d.p.float_tag("B", 1.5)];
+    let inherited_base = {
+        let scale = d.p.int_tag("Scale", 5);
+        body(&mut d, &[scale])
+    };
+    let tags = vec![
+        d.p.int_tag("A", 3),
+        d.p.float_tag("B", 1.5),
+        d.p.struct_tag("Inherited", "Scaled", &inherited_base),
+    ];
     let payload = stream(&mut d, 4, &tags);
     d.p.add_export(base, "Default__Base", payload);
 
@@ -318,6 +328,7 @@ pub(crate) fn fixture(broken_defaults: bool) -> Vec<u8> {
         d.p.str_tag("S", "bar"),
         d.p.bool_tag("C", true),
         d.p.struct_tag("Holder", "Scaled", &holder),
+        d.p.struct_tag("Inherited", "Scaled", &holder),
         d.p.tag_full("Count", 0, "IntProperty", 4, &[], &1i32.to_le_bytes()),
         d.p.tag_full("Count", 2, "IntProperty", 4, &[], &3i32.to_le_bytes()),
         d.p.tag_full("Count", 5, "IntProperty", 4, &[], &9i32.to_le_bytes()),
@@ -470,6 +481,24 @@ fn an_omitted_struct_field_takes_the_struct_default() {
         (field(s, &rows[1], "Base"), field(s, &rows[1], "Scale")),
         (Value::Int(0), Value::Int(4))
     );
+}
+
+#[test]
+fn a_struct_tag_is_read_over_the_slot_off_and_over_the_struct_defaults_in_the_reference_mode() {
+    // Lane R13-LOOT: Default__Base tags Inherited with Scale 5, Default__Leaf with Base 2 only. Off reads Leaf's tag
+    // over the slot (Scale stays 5, the UE3 in-place rule, UNVERIFIED for BL2); the C++ starts from Scaled's
+    // defaults (Scale 1).
+    for (mode, scale) in [(ParityMode::Off, 5), (ParityMode::Reference, 1)] {
+        let mut w = world(if scale == 5 { "in-place-off" } else { "in-place-ref" }, false);
+        let o = leaf_default(&mut w, mode);
+        let s = &w.space;
+        let inherited = get(s, o, "Inherited");
+        assert_eq!(
+            (field(s, &inherited, "Base"), field(s, &inherited, "Scale")),
+            (Value::Int(2), Value::Int(scale)),
+            "{mode:?}"
+        );
+    }
 }
 
 #[test]

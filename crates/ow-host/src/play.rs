@@ -1581,6 +1581,11 @@ impl Simulation for PlayWorld {
                     if let Some(y) = std::env::var("OW_SPAWN_YAW").ok().and_then(|y| y.trim().parse::<i32>().ok()) {
                         self.mover.view.yaw = y;
                     }
+                    // Lane R13-LOOT: a test input beside it, `OW_SPAWN_PITCH=<rotator units>`, the view's pitch (to look
+                    // down at a loot container below the eye in a screenshot).
+                    if let Some(p) = std::env::var("OW_SPAWN_PITCH").ok().and_then(|p| p.trim().parse::<i32>().ok()) {
+                        self.mover.view.pitch = p;
+                    }
                     self.mover.velocity = [0.0; 3];
                     // BL2_MMO fork: the world's pawn stands where the player start is (the world places it without
                     // level geometry), which can be inside the floor: the spawn's own lift out of solid (host
@@ -2560,6 +2565,11 @@ impl Drawer for PlayDrawer {
                 for l in self.death_anim.lines.drain(..) {
                     println!("{l}");
                 }
+            }
+            // Lane R13-LOOT hook: the simple anims the world asked (a loot container's lid) pose their objects.
+            for (actor, _tree, clip) in crate::population::natives::take_simple_anims() {
+                let n = pawns.play_simple(&actor, &clip);
+                println!("population simple anim {clip} on {actor}: {n} drawn component(s) posed");
             }
             // Lane R5-PHASELOCK hook: the held pawn's lift, loop and drop moves.
             self.target_anim.update(snapshot.lifted.as_ref(), snapshot.sim_time.as_secs_f64(), pawns);

@@ -668,13 +668,27 @@ fn resolve_provider_reference(c: &mut NativeCall<'_>) -> Result<Value, VmError> 
             .find(|(_, d)| c.vm.space.names.text(d.name).eq_ignore_ascii_case(n))
             .and_then(|(i, _)| path.fields.get(i as usize).cloned())
     };
-    let names: Vec<String> = match get("PathComponentNames") {
-        Some(Value::Array(list)) => list
-            .iter()
-            .filter_map(|v| if let Value::Name(n) = v { Some(c.vm.space.names.text(*n).to_string()) } else { None })
-            .collect(),
-        _ => Vec::new(),
+    // Lane R13-LOOT: the slots keep their index, and a slot that holds `None` is left out (the strong box's
+    // `Behavior_ChangeRemoteBehaviorSequenceState` paths fill slots 2 to 5 of 6 and leave 0 and 1 `None`).
+    // A static array field of a struct value holds one field slot per element (`array_dim` slots from its entry), so
+    // the elements are read from there; an array value is read as before.
+    let slots: Vec<Value> = match layout.fields().find(|(_, d)| c.vm.space.names.text(d.name).eq_ignore_ascii_case("PathComponentNames")) {
+        Some((i, d)) if d.array_dim > 1 => {
+            let (start, n) = (i as usize, usize::try_from(d.array_dim).unwrap_or(1));
+            path.fields.get(start..(start + n).min(path.fields.len())).map(<[Value]>::to_vec).unwrap_or_default()
+        }
+        _ => match get("PathComponentNames") {
+            Some(Value::Array(list)) => list.iter().cloned().collect(),
+            Some(v) => vec![v],
+            None => Vec::new(),
+        },
     };
+    let names: Vec<(usize, String)> = slots
+        .iter()
+        .enumerate()
+        .filter_map(|(i, v)| if let Value::Name(n) = v { Some((i, c.vm.space.names.text(*n).to_string())) } else { None })
+        .filter(|(_, n)| !n.is_empty() && n != "None")
+        .collect();
     if names.is_empty() {
         return Ok(Value::Object(None));
     }
@@ -682,14 +696,19 @@ fn resolve_provider_reference(c: &mut NativeCall<'_>) -> Result<Value, VmError> 
         Some(Value::Int(m)) => m as u32,
         _ => 0,
     };
-    let mut candidates = vec![names.join(".")];
+    let mut candidates = vec![names.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>().join(".")];
     if mask != 0 {
-        let mut s = names[0].clone();
-        for (i, n) in names.iter().enumerate().skip(1) {
-            s.push(if i < 32 && (mask >> i) & 1 == 1 { ':' } else { '.' });
-            s.push_str(n);
+        // Which slot a mask bit marks is not read: ":" before a slot whose own bit is set, then (R13-LOOT) before a
+        // slot whose predecessor's bit is set (the strong box's mask 16 with its sub-object in slot 5).
+        for shift in [0usize, 1] {
+            let mut s = names[0].1.clone();
+            for (i, n) in names.iter().skip(1) {
+                let bit = i.checked_sub(shift).filter(|b| *b < 32);
+                s.push(if bit.is_some_and(|b| (mask >> b) & 1 == 1) { ':' } else { '.' });
+                s.push_str(n);
+            }
+            candidates.push(s);
         }
-        candidates.push(s);
     }
     for text in candidates {
         let Ok(p) = ow_core::ObjectPath::parse(&text) else { continue };
@@ -700,6 +719,9 @@ fn resolve_provider_reference(c: &mut NativeCall<'_>) -> Result<Value, VmError> 
             return Ok(Value::Object(Some(o)));
         }
     }
+    // Lane R13-LOOT: a path that names nothing is logged (its slots), so a silent early return is visible.
+    let slots: Vec<String> = names.iter().map(|(i, n)| format!("{i}={n}")).collect();
+    c.vm.log.push(format!("ResolveBehaviorProviderDefinitionReference: nothing found for slots [{}] mask {mask}", slots.join(", ")));
     Ok(Value::Object(None))
 }
 

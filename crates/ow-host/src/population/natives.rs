@@ -187,7 +187,27 @@ static SIMPLE_SEEN: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::
 
 /// Takes the simple-anim requests made since the last call (for the play drawer).
 pub fn take_simple_anims() -> Vec<(String, String, String)> {
-    SIMPLE_ANIMS.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default()
+    // Lane R13-LOOT: a request made while the object was being spawned names it by its object before its host label
+    // was set; it is named by its label now. Both lists are taken under the requests' lock (the world pushes to both
+    // under it).
+    let Ok(mut g) = SIMPLE_ANIMS.lock() else { return Vec::new() };
+    let taken = std::mem::take(&mut *g);
+    let objects = SIMPLE_OBJECTS.lock().map(|mut o| std::mem::take(&mut *o)).unwrap_or_default();
+    drop(g);
+    taken
+        .into_iter()
+        .zip(objects.into_iter().map(Some).chain(std::iter::repeat(None)))
+        .map(|((p, t, n), o)| (o.flatten().and_then(super::label).unwrap_or(p), t, n))
+        .collect()
+}
+
+/// Lane R13-LOOT: the object of each request in [`SIMPLE_ANIMS`], in the same order.
+static SIMPLE_OBJECTS: std::sync::Mutex<Vec<Option<ObjRef>>> = std::sync::Mutex::new(Vec::new());
+
+fn push_object(o: Option<ObjRef>) {
+    if let Ok(mut g) = SIMPLE_OBJECTS.lock() {
+        g.push(o);
+    }
 }
 
 fn simple_anim(c: &mut NativeCall<'_>, play: bool) -> Result<Value, VmError> {
@@ -209,6 +229,7 @@ fn simple_anim(c: &mut NativeCall<'_>, play: bool) -> Result<Value, VmError> {
             && let Ok(mut g) = SIMPLE_ANIMS.lock()
         {
             g.push((p, tree, name));
+            push_object(player);
         }
         return Ok(Value::None);
     }
@@ -223,6 +244,7 @@ fn simple_anim(c: &mut NativeCall<'_>, play: bool) -> Result<Value, VmError> {
         if !seen.iter().any(|(a, n)| *a == p && *n == name) {
             seen.push((p.clone(), name.clone()));
             g.push((p, tree, name.clone()));
+            push_object(player);
             drop(seen);
             drop(g);
             count(c.vm, format!("simple anim asked: {name}"));

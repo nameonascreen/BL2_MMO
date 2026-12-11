@@ -207,6 +207,10 @@ impl SceneAssets {
     }
 }
 
+/// Lane R13-LOOT: the level index of [`ExportKey`]s that name no level, for placements the running world made
+/// ([`Scene::add_spawned_static`]); per-level reads that look the level up find none and skip them.
+pub const SPAWNED_LEVEL: u32 = u32::MAX;
+
 /// An export of one of the scene's levels: the level's place in [`Scene::levels`] and the export's index in its file.
 /// Ordered by level, then export index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -664,6 +668,80 @@ impl Scene {
             level_paths: DetMap::new(),
         };
         let read = loader.material(o);
+        *self = loader.scene;
+        read
+    }
+
+    /// Lane R13-LOOT (BL2_MMO fork) hook: places a static mesh the running world made (a spawned interactive object's
+    /// static mesh component) as a placement under `key` (the caller keeps keys apart from the levels' own, as with
+    /// [`SPAWNED_LEVEL`]), reading its mesh `mesh` and override materials `materials` (object paths; `None` for an
+    /// empty slot) exactly as a placed component's are read. `defs` and `space` must be the scene's own. Returns the
+    /// mesh's scene path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_spawned_static(
+        &mut self,
+        defs: &mut DefStore,
+        space: &mut ObjectSpace,
+        key: ExportKey,
+        path: &str,
+        owner_class: &str,
+        mesh: &str,
+        pose: Pose,
+        materials: &[Option<String>],
+    ) -> Result<String, SceneError> {
+        let find = |defs: &mut DefStore, space: &mut ObjectSpace, p: &str| -> Result<ObjRef, SceneError> {
+            let parsed = ow_core::ObjectPath::parse(p).map_err(|_| SceneError::Unreadable { object: p.to_string(), reason: "not an object path".into() })?;
+            defs.find(space, &parsed)?.ok_or_else(|| SceneError::Unreadable { object: p.to_string(), reason: "the scene's store does not hold it".into() })
+        };
+        // A static mesh is of an engine-native class, which the store keeps as a stand-in it never loads, so the mesh
+        // is located by its holder file and export, as a placed component's reference is, not through `find`.
+        let parsed = ow_core::ObjectPath::parse(mesh).map_err(|_| SceneError::Unreadable { object: mesh.to_string(), reason: "not an object path".into() })?;
+        let holder = defs
+            .owners(&parsed)?
+            .holders
+            .into_iter()
+            .find_map(|o| o.id.map(|id| (id, o.export)))
+            .ok_or_else(|| SceneError::Unreadable { object: mesh.to_string(), reason: "no installed file holds it".into() })?;
+        let mut material_objects = Vec::with_capacity(materials.len());
+        for m in materials {
+            material_objects.push(match m {
+                Some(m) => Some(find(defs, space, m)?),
+                None => None,
+            });
+        }
+        let scene = std::mem::replace(self, Scene::empty(&self.map, self.assets.clone()));
+        let mut loader = Loader {
+            defs,
+            space,
+            classes: DetMap::new(),
+            bases: DetMap::new(),
+            scene,
+            signatures: DetSet::new(),
+            resolved: DetMap::new(),
+            level_paths: DetMap::new(),
+        };
+        let read = (|| -> Result<String, SceneError> {
+            let mesh_path = loader.mesh(holder.0, holder.1)?;
+            let mut paths = Vec::with_capacity(material_objects.len());
+            for m in &material_objects {
+                paths.push(match m {
+                    Some(o) => Some(loader.material(*o)?),
+                    None => None,
+                });
+            }
+            loader.scene.placements.insert(
+                key,
+                Placement {
+                    path: path.to_string(),
+                    owner_class: owner_class.to_string(),
+                    mesh: mesh_path.clone(),
+                    pose,
+                    hidden: HiddenFlags::default(),
+                    materials: paths,
+                },
+            );
+            Ok(mesh_path)
+        })();
         *self = loader.scene;
         read
     }

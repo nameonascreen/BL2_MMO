@@ -764,7 +764,26 @@ pub fn populated(vm: &mut Vm) -> Vec<PopulatedObject> {
             } else if stat.is_some_and(|k| vm.space.classes.is_child_of(cc, k))
                 && let Some(Value::Object(Some(m))) = read(vm, c, "StaticMesh")
             {
-                statics.push(path_of(vm, m));
+                // Lane R13-LOOT: the component's pose and overrides, for the drawer.
+                let vec3 = |n: &str, d: [f32; 3]| {
+                    #[allow(clippy::cast_possible_truncation)]
+                    read(vm, c, n).and_then(|l| ow_world::fork_pose::vector(&l)).map_or(d, |v| v.map(|x| x as f32))
+                };
+                let rot = read(vm, c, "Rotation").and_then(|r| ow_world::fork_pose::rotation(&r)).unwrap_or((0, 0, 0));
+                let materials = match read(vm, c, "Materials") {
+                    Some(Value::Array(items)) => items.iter().map(|v| if let Value::Object(Some(x)) = v { Some(path_of(vm, *x)) } else { None }).collect(),
+                    _ => Vec::new(),
+                };
+                #[allow(clippy::cast_possible_truncation)]
+                statics.push(super::SpawnedStatic {
+                    mesh: path_of(vm, m),
+                    translation: vec3("Translation", [0.0; 3]),
+                    rotation: [rot.0, rot.1, rot.2],
+                    scale: number(vm, c, "Scale").unwrap_or(1.0) as f32,
+                    scale3d: vec3("Scale3D", [1.0; 3]),
+                    materials,
+                    hidden: flag(vm, c, "HiddenGame").unwrap_or(false),
+                });
             }
         }
         // The touch the use needs (`crate::world::touch`): the actor's flag and its cylinder, for the report.

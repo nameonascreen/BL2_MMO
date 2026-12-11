@@ -31,6 +31,16 @@
 //! (`ow_package::props`) knows but the C++ VM does not are read as tagged streams, fail, and are skipped and logged,
 //! as in the C++; their values stay at the declared defaults. Struct nesting deeper than [`MAX_STRUCT_DEPTH`] fails.
 //!
+//! **Structs read in place** (lane R13-LOOT, BL2_MMO fork, decision 2026-12-11-02). In [`ParityMode::Off`] a struct tag
+//! of an object's own tag stream starts from the value the slot already holds (the archetype's, the class default
+//! object's, or what an earlier class's default object tags wrote there), not from the struct's own defaults, and a
+//! struct field nested in it starts from that field's current value; a dynamic array's struct elements and the struct
+//! default streams still start from the struct's defaults. That is the public UE3 rule (a tagged struct is serialized
+//! into the object's memory, which was first initialised from its archetype), UNVERIFIED for BL2 in the running
+//! game; the installed data needs it: `Behavior_IncrementPlayerStat_4` of the strong box tags `Context` with only
+//! `BehaviorContext`, and `Default__BehaviorBase` sets `Context.bSupportsDefaultOutputLink` to 1 where the struct's
+//! own default is 0. Under [`ParityMode::Reference`] the C++ rule (struct defaults) stays.
+//!
 //! **Struct defaults.** A ScriptStruct export ends with a tagged stream of the struct's default values after a
 //! 52-byte header whose word at +44 is 0 (FITTED, `src/vm.cpp`; 1,275 of 1,275 ScriptStructs of the code packages).
 //! It is applied only when the whole stream is consumed exactly; otherwise the zero value stands. Native structs
@@ -894,8 +904,9 @@ impl<'a> ValueCx<'a> {
                         .ok_or(LayoutError::NotAProperty(prop))?;
                     let whole_slot = decl.array_dim <= 1 || matches!(decl.kind, PropKind::Array(_));
                     let prev_nested = std::mem::replace(&mut self.state.nested_field_skipped, false);
+                    let base = self.struct_base_of_slot(object, prop, &decl, h.index);
                     let res = self
-                        .value(&mut r, &pkg, package, &h, &decl, stream)
+                        .value(&mut r, &pkg, package, &h, &decl, stream, base)
                         .and_then(|v| {
                             if r.pos() == end {
                                 Ok(v)
@@ -983,6 +994,25 @@ impl<'a> ValueCx<'a> {
             })
     }
 
+    /// Lane R13-LOOT: the value a struct tag of `object`'s own stream is read over in `ParityMode::Off` (module
+    /// documentation, "Structs read in place"): what the slot holds now (the archetype's or class default object's
+    /// value, or an earlier class's default tags), for a struct property or one element of a static array of structs.
+    /// `None` for every other kind, under `ParityMode::Reference`, and for an index past a static array.
+    fn struct_base_of_slot(&self, object: ObjRef, prop: PropId, decl: &PropertyDecl, index: i32) -> Option<Value> {
+        if self.mode != ParityMode::Off || !matches!(decl.kind, PropKind::Struct(_)) {
+            return None;
+        }
+        let addr = if decl.array_dim > 1 {
+            if index >= decl.array_dim {
+                return None;
+            }
+            PropAddr::element(prop, index as u32)
+        } else {
+            PropAddr::scalar(prop)
+        };
+        self.space.read(object, addr).ok().cloned()
+    }
+
     /// One tag header, or `None` at the `None` tag. The C++ reads and checks it outside the per-value `try`, so a
     /// failure here ends the stream.
     fn header(&mut self, r: &mut Reader<'_>, pkg: &Package) -> Result<Option<Header>, DecodeError> {
@@ -1023,6 +1053,7 @@ impl<'a> ValueCx<'a> {
         h: &Header,
         decl: &PropertyDecl,
         stream: Stream,
+        base: Option<Value>,
     ) -> Result<Value, DecodeError> {
         Ok(match h.ty.as_str() {
             "IntProperty" => Value::Int(r.i32()?),
@@ -1070,7 +1101,7 @@ impl<'a> ValueCx<'a> {
                     });
                 };
                 let depth = if stream.top { 0 } else { stream.depth + 1 };
-                self.structure(r, pkg, package, &h.detail, s, depth, stream.defaults)?
+                self.structure(r, pkg, package, &h.detail, s, depth, stream.defaults, base)?
             }
             "ArrayProperty" => {
                 let length = r.i32()?;
@@ -1147,7 +1178,7 @@ impl<'a> ValueCx<'a> {
             PropKind::Bool => Value::Bool(byte(r)? != 0),
             PropKind::Struct(s) => {
                 let name = self.struct_name(*s);
-                self.structure(r, pkg, package, &name, *s, depth + 1, defaults)?
+                self.structure(r, pkg, package, &name, *s, depth + 1, defaults, None)?
             }
             other => return Err(DecodeError::UnsupportedElement(other.kind_name())),
         })
@@ -1173,6 +1204,7 @@ impl<'a> ValueCx<'a> {
         s: StructId,
         depth: u32,
         defaults: bool,
+        base: Option<Value>,
     ) -> Result<Value, DecodeError> {
         if depth > MAX_STRUCT_DEPTH {
             return Err(DecodeError::StructTooDeep);
@@ -1194,7 +1226,15 @@ impl<'a> ValueCx<'a> {
             return Ok(value);
         }
         self.ensure_struct_defaults(s)?;
-        let mut value = self.space.classes.struct_defaults(s)?;
+        // Lane R13-LOOT: in `ParityMode::Off` a struct tag of an object's own stream (or a struct field nested in one)
+        // is read over the value the slot already holds, the archetype's or the class default object's, so a field
+        // the tag omits keeps that value (module documentation, "Structs read in place"). Elsewhere, and always under
+        // `ParityMode::Reference` (the C++ `structure`), it starts from the struct's own defaults.
+        let in_place = base.filter(|b| self.mode == ParityMode::Off && matches!(b, Value::Struct(sv) if sv.ty == s));
+        let mut value = match in_place {
+            Some(b) => b,
+            None => self.space.classes.struct_defaults(s)?,
+        };
         let mut elem_skips = if self.mode == ParityMode::Off {
             self.struct_default_skips(s).cloned().unwrap_or_default()
         } else {
@@ -1260,9 +1300,20 @@ impl<'a> ValueCx<'a> {
                 .and_then(|n| self.space.classes.struct_layout(s)?.field(n))
                 .map(|(entry, decl)| (entry, decl.clone()));
             let (decoded, child_nested) = match &field {
-                Some((_, decl)) => {
+                Some((entry, decl)) => {
                     let prev_nested = std::mem::replace(&mut self.state.nested_field_skipped, false);
-                    let res = self.value(r, pkg, package, &h, decl, stream).and_then(|v| {
+                    // Lane R13-LOOT: a nested struct field is read over the field's current value (in place, Off only).
+                    let base = match (&decl.kind, self.mode) {
+                        (PropKind::Struct(_), ParityMode::Off) => {
+                            let at = if decl.array_dim > 1 { entry + h.index.max(0) as u32 } else { *entry };
+                            match &*value {
+                                Value::Struct(sv) if h.index < decl.array_dim.max(1) => sv.fields.get(at as usize).cloned(),
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    };
+                    let res = self.value(r, pkg, package, &h, decl, stream, base).and_then(|v| {
                         if r.pos() == end {
                             Ok(v)
                         } else {

@@ -59,6 +59,13 @@ moved out (2026-11-26). A newer row below wins. Whoever moves rows out brings ev
 A lane adds its row directly under the next line, above the newest row, in the form of the rows below.
 
 Update this file in the commit that changes a number. Paste real output in reports; do not copy these numbers.
+**R13-LOOT (2026-12-11, BL2_MMO fork Linux runner, llvmpipe, on visual/r13-loot from kismet-runtime 04136eb4):**
+AI-assisted (Claude Code). `cargo test --workspace --release --no-fail-fast`: 5,493 passed / 4 failed / 85 ignored: the 4 known
+Linux numeric-oracle failures (`ow-core` `num::tests` x3, `ow-attr` `pow_forms`). Headless `--play-script` Sanctuary_P
+(`idle20.script`): bring-up `failures 0`; 108 interactive objects spawned (the Black Market added). A strong box's use runs its
+chain to `Opened`; its loot roll stops at `WillowItem.ChooseRandomParts` (no pickup). Ice_P: 259 objects spawned (was 221), bring-up
+1 failure (R12's). Decision `2026-12-11-02` (a parsing change in Off: struct tags read in place).
+
 **R12-POPULATION (2026-12-11, BL2_MMO fork Linux runner, llvmpipe, on visual/r12-population from kismet-runtime 6a0efc7f):**
 AI-assisted (Claude Code). `cargo test --workspace --release --no-fail-fast`: 5,492 passed / 4 failed / 85 ignored: the 4 known
 Linux numeric-oracle failures (`ow-core` `num::tests` x3, `ow-attr` `pow_forms`). Headless `--play-script` Sanctuary_P with the
