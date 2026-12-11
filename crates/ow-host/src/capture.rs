@@ -1406,6 +1406,10 @@ pub(crate) fn capture_pawns(defs: &mut DefStore, space: &mut ow_object::heap::Ob
         lines.iter().for_each(|l| println!("{l}"));
         loaded.extend(figure);
     }
+    // Lane R11-SKELPROPS hook: the levels' placed SkeletalMeshActors join the layer (crate::skelprops).
+    let (props, _, lines) = crate::skelprops::read_all(defs, space, scene);
+    lines.iter().for_each(|l| println!("capture {l}"));
+    loaded.extend(props);
     let mut layer = pawns::PawnLayer::new(loaded);
     layer.not_drawn = not_drawn;
     layer.capture_death = death; // Lane R7-ENEMY hook

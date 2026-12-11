@@ -312,6 +312,12 @@ pub fn load(spec: &LevelSpec) -> Result<(LevelParts, Option<TextureData>), LoadE
         Some(Err(_)) => Some(crate::particles::PlacedParticles::read(cooked, &map)),
     };
     print!("{}", loaded.text);
+    // Lane R11-SKELPROPS hook: the levels' placed SkeletalMeshActors (crate::skelprops): their physics asset bodies
+    // join the collision before the spawn is placed; with a window they are drawn with the pawns below.
+    let (skel_props, skel_brushes, skel_lines) =
+        crate::skelprops::read_all(&mut loaded.defs, &mut loaded.space, &mut loaded.scene);
+    skel_lines.iter().for_each(|l| println!("{l}"));
+    loaded.collision.world = crate::skelprops::with_brushes(&loaded.collision.world, skel_brushes);
     // Lane R3-MOVE: the player's movement numbers (sprint, crouch, jump and the rest) read from the packages.
     let movement = crate::movement::pawn_data::read_player(
         &mut loaded.defs,
@@ -394,6 +400,7 @@ pub fn load(spec: &LevelSpec) -> Result<(LevelParts, Option<TextureData>), LoadE
             Err(e) => println!("menu scene (R3-MENUBG): the menu camera's rig did not read: {e}"),
         }
     }
+    world_drawn.extend(skel_props); // Lane R11-SKELPROPS hook
     let mut pawns = if window.pawns.is_empty() && world_drawn.is_empty() && world_not_drawn.is_empty() {
         None
     } else {

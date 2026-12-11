@@ -1,4 +1,4 @@
-## 2026-12-10: The player is lifted out of solid after taking the world pawn's place
+## 2026-12-10: Player lifted out of solid after taking the pawn's place
 
 AI-assisted (Claude Code).
 

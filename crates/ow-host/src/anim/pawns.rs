@@ -523,6 +523,91 @@ pub fn load_archetype(
     Ok(pawn)
 }
 
+/// Lane R11-SKELPROPS: the kind of a placed `SkeletalMeshActor` (`crate::skelprops`); the colour is a host choice
+/// for untextured sections.
+pub const PROP_KIND: PawnKind = PawnKind { name: "skeletal prop", archetype: "", color: [0.46, 0.44, 0.38] };
+
+/// Lane R11-SKELPROPS: the look of a placed actor's skeletal mesh component, read as [`read_pawn`] reads a pawn's
+/// `Mesh` (mesh, AnimSets, AnimTree, placement, material overrides, the actor's other mesh components, its light
+/// environment), with `actor` standing where the archetype stands. `label` names the actor in reports.
+pub fn read_component(
+    defs: &mut DefStore,
+    space: &mut ObjectSpace,
+    label: &str,
+    actor: ObjRef,
+    component: ObjRef,
+) -> Result<PawnDef, String> {
+    defs.ensure_loaded(space, component).map_err(|e| bad("the component", e))?;
+    let mesh = object(defs, space, component, "SkeletalMesh")?;
+    // Without an AnimTreeTemplate, the component's own `Animations` node (UE3's single-node set-up, public; UNVERIFIED
+    // for BL2) stands as the tree's root. It lives in the level's file, so its path takes the file's name in front.
+    let (tree, tree_error) = match object(defs, space, component, "AnimTreeTemplate") {
+        Ok(t) => (path_of(defs, space, t).unwrap_or_default(), None),
+        Err(e) => match object(defs, space, component, "Animations") {
+            Ok(a) => match space.heap.get(a).map(|h| h.origin) {
+                Ok(Origin::Export { package, index }) => {
+                    let pkg = defs.packages().get(package);
+                    match pkg.path_of(index) {
+                        Ok(p) if p.starts_with("TheWorld.") => (format!("{}.{p}", pkg.name), None),
+                        Ok(p) => (p, None),
+                        Err(e2) => (String::new(), Some(format!("{e}; Animations: {e2}"))),
+                    }
+                }
+                _ => (String::new(), Some(format!("{e}; Animations is not a package export"))),
+            },
+            Err(e2) => (String::new(), Some(format!("{e}; {e2}"))),
+        },
+    };
+    let mut anim_sets = Vec::new();
+    if let Some(Value::Array(items)) = read(space, component, "AnimSets") {
+        for item in items.iter() {
+            if let Value::Object(Some(r)) = item {
+                anim_sets.push(path_of(defs, space, *r).ok_or("an AnimSet has no export path")?);
+            }
+        }
+    }
+    let component_placement = component_placement(space, component)?;
+    let material_overrides = material_overrides(space, component);
+    let mut component_classes = Vec::new();
+    // A placed actor that tags no `Components` of its own shows its class's default list, whose mesh component is the
+    // class template of the one read above (`Default__...`), not a second mesh: it is left out.
+    let attachments: Vec<Attachment> = attachments(defs, space, actor, component, &mut component_classes)
+        .into_iter()
+        .filter(|a| !a.component.starts_with("Default__"))
+        .collect();
+    let light_environment = crate::lighting::environment::read_settings(defs, space, actor, component);
+    let name = |o| path_of(defs, space, o).unwrap_or_default();
+    Ok(PawnDef {
+        archetype: label.to_string(),
+        component: name(component),
+        mesh: name(mesh),
+        anim_sets,
+        tree,
+        tree_error,
+        component_placement,
+        mesh_ref: Some(mesh),
+        material_overrides,
+        attachments,
+        component_classes,
+        light_environment,
+    })
+}
+
+/// Lane R11-SKELPROPS: loads a look read by [`read_component`] at `actor` (the placed actor's own transform, draw
+/// scale included), as [`PROP_KIND`], with `path` as its world path.
+pub fn load_component(
+    defs: &mut DefStore,
+    space: &mut ObjectSpace,
+    scene: &mut crate::scene::Scene,
+    path: &str,
+    def: PawnDef,
+    actor: Placement,
+) -> Result<Pawn, String> {
+    let mut pawn = load_def(defs, space, scene, PROP_KIND, def, &[], actor)?;
+    pawn.world_path = Some(path.to_string());
+    Ok(pawn)
+}
+
 /// Lane V2-PAWNS: each material handle read into `scene`; its path, or `None` (empty, or the scene refused it).
 fn scene_materials(
     defs: &mut DefStore,

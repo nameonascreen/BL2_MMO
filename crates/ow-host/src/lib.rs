@@ -127,6 +127,7 @@ pub mod particle_census; // lane V4-PSYSREAD
 pub mod particles; // lane V4-PSYSSIM
 pub mod decals; // lane V4-DECALS
 pub mod water; // lane V2-WATER
+pub mod skelprops; // Lane R11-SKELPROPS: placed SkeletalMeshActors drawn and collided
 pub mod settings; // lane V7-OPTIONS: the host's own settings file
 pub mod menu; // lane V7-OPTIONS: the options menu's natives
 
