@@ -1121,6 +1121,18 @@ fn kernel_rule(c: &mut NativeCall<'_>, native: &'static str, pid: i32) -> Result
                 return Ok(Value::None);
             }
             if let Some(slot) = registered(c, pid)? {
+                // Lane R13-LOOT (BL2_MMO fork), in Off: a provider whose behavior is running (a sequence firing a
+                // custom event on a sibling sequence of its own provider, as the strong box's `SpawningLoot` fires
+                // `LootSpawned`) gets the event once it is back in its slot, through the deferred queue
+                // `broadcast_every_provider` uses (decision 2026-12-06-04), when no link filter is asked. UNVERIFIED.
+                if filter == -1
+                    && c.vm.parity == ParityMode::Off
+                    && let Some(binding_id) = lent_binding(c.vm, pid, slot)?
+                {
+                    let k = kernel(c.vm)?;
+                    borrow(&k)?.deferred.push((pid, binding_id, name.clone(), FIRE_EVENT.to_string()));
+                    return Ok(Value::None);
+                }
                 lend(c.vm, pid, slot, |vm, p| {
                     p.fire_event(vm, &name, &DetMap::new(), filter, &[])
                         .map_err(to_vm)
@@ -1168,6 +1180,13 @@ fn broadcast_every_provider(vm: &mut Vm, pid: i32, name: &str) -> Result<(), VmE
         lend(vm, pid, slot, |vm, p| p.fire_event(vm, name, &DetMap::new(), -1, &[]).map_err(to_vm))?;
     }
     Ok(())
+}
+
+/// Lane R13-LOOT: the binding id of slot `slot` of process `pid` when its provider is lent out (its behavior running).
+fn lent_binding(vm: &Vm, pid: i32, slot: usize) -> Result<Option<u64>, VmError> {
+    let k = kernel(vm)?;
+    let k = borrow(&k)?;
+    Ok(k.processes.get(&pid).and_then(|p| p.providers.get(slot)).and_then(|b| b.provider.is_none().then_some(b.binding_id)))
 }
 
 /// The deferred-queue action that fires an event instead of changing a sequence (BL2_MMO fork).

@@ -484,6 +484,9 @@ pub struct Pawn {
     pub select: Vec<(String, usize)>,
     /// Lane R5-PHASELOCK hook: special moves to start on the next pose (node name, play), as the arms' `pending`.
     pub pending: Vec<(String, crate::anim::tree::Play)>,
+    /// Lane R13-LOOT: the simple anim asked of this pawn (`WillowAnimNode_Simple.PlaySimpleAnim`, recorded by the
+    /// world: clip name, seconds since asked), which poses it in place of its tree (see [`Pawn::advance_steps`]).
+    pub simple: Option<(String, f64)>,
 }
 
 /// The driver's inputs for a pawn (module notes).
@@ -738,6 +741,7 @@ fn load_def(
         tangent_check, // Lane V1-CHARMAT hook
         select: Vec::new(), // Lane R4-MENUFIX
         pending: Vec::new(), // Lane R5-PHASELOCK
+        simple: None,        // Lane R13-LOOT
     };
     // Evaluate once at load, so a broken set-up shows here and not on the first frame; a tree that fails to evaluate
     // leaves the pawn in its bind pose (the reason kept).
@@ -788,6 +792,24 @@ impl Pawn {
 
     /// Ticks the tree `steps` times by `step` seconds and returns the pose (the bind pose without a tree).
     pub fn advance_steps(&mut self, steps: u32, step: f64) -> Result<Pose, String> {
+        // Lane R13-LOOT: a simple anim asked of the pawn (a loot container's lid) poses it: the clip of that name from
+        // its AnimSets, played once from the request and held on its last frame. A host stand-in for the
+        // `WillowAnimNode_Simple` node (`Style` `EC_StopOnLastFrame` in the lootables' tree), whose blend into its
+        // child sequence is not read: UNVERIFIED. A clip the AnimSets lack leaves the tree in charge.
+        if let Some((clip, t)) = &mut self.simple
+            && let Some((_, info)) = self.clips.find(clip)
+        {
+            let before = *t;
+            *t += f64::from(steps) * step;
+            let length = self.clips.clip_seconds(clip).unwrap_or(0.0).max(0.0);
+            if before < length && *t >= length {
+                println!("population simple anim {clip} on {}: held on its last frame at {:.2} s", self.world_path.as_deref().unwrap_or("?"), *t);
+            }
+            let at = t.min(length) / f64::from(info.rate_scale.max(1e-3));
+            let pose = self.skeleton.sample(&info.clip, at, crate::anim::pose::Wrap::Clamp).map_err(|e| e.to_string())?;
+            self.last_pose = Some(pose.clone());
+            return Ok(pose);
+        }
         let Some(tree) = &self.tree else {
             return Ok(self.skeleton.bind_pose());
         };
@@ -1070,6 +1092,53 @@ impl PawnLayer {
         };
         pawn.pending.push((node.clone(), play));
         Ok(node)
+    }
+
+    /// Lane R13-LOOT: the world asked simple anim `clip` of actor `world_path`: every pawn drawn for it (its label,
+    /// and `label#k` for its other components) is posed by that clip from now ([`Pawn::advance_steps`]). The number
+    /// of pawns that hold the clip.
+    pub fn play_simple(&mut self, world_path: &str, clip: &str) -> usize {
+        let mut n = 0;
+        for slot in &mut self.pawns {
+            let pawn = &mut slot.pawn;
+            let Some(w) = pawn.world_path.as_deref() else { continue };
+            let ours = w == world_path || w.strip_prefix(world_path).is_some_and(|rest| rest.starts_with('#'));
+            if ours && let Some((_, info)) = pawn.clips.find(clip) {
+                // The clip's reach, for the report: how far its first and last frames move any bone (uu).
+                let reach = (|| {
+                    let len = pawn.clips.clip_seconds(clip)? / f64::from(info.rate_scale.max(1e-3));
+                    let a = pawn.skeleton.sample(&info.clip, 0.0, crate::anim::pose::Wrap::Clamp).ok()?;
+                    let b = pawn.skeleton.sample(&info.clip, len, crate::anim::pose::Wrap::Clamp).ok()?;
+                    // The largest turn of a bone's local rotation (degrees) and move of its position (uu).
+                    let turn = a
+                        .locals
+                        .iter()
+                        .zip(&b.locals)
+                        .map(|(x, y)| {
+                            let dot = (0..4).map(|k| x.rotation[k] * y.rotation[k]).sum::<f64>().abs().min(1.0);
+                            2.0 * dot.acos().to_degrees()
+                        })
+                        .reduce(f64::max)?;
+                    let n = pawn.skeleton.bone_count();
+                    let moved = (0..n)
+                        .filter_map(|i| Some((a.bone_position(i)?, b.bone_position(i)?)))
+                        .map(|(p, q)| ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2) + (p[2] - q[2]).powi(2)).sqrt())
+                        .reduce(f64::max)?;
+                    Some((turn, moved))
+                })();
+                println!(
+                    "population simple anim {clip} on {w}: {} frames, {:.2} s, first to last frame: largest bone turn {:.1} deg, largest bone move {:.1} uu",
+                    info.clip.frame_count,
+                    pawn.clips.clip_seconds(clip).unwrap_or(0.0),
+                    reach.map_or(-1.0, |r| r.0),
+                    reach.map_or(-1.0, |r| r.1)
+                );
+                pawn.simple = Some((clip.to_string(), 0.0));
+                pawn.last_pose = None;
+                n += 1;
+            }
+        }
+        n
     }
 
     /// Lane R5-PHASELOCK hook: the length of clip `clip` in the world pawn `world_path`'s AnimSets, seconds.

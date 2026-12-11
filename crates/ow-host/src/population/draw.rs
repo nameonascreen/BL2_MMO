@@ -4,8 +4,9 @@
 //! made from (read through the drawer's own store: `crate::anim::pawns::read_component`, as lane R11-SKELPROPS reads
 //! a placed actor's component), at the object's own `Location`, `Rotation`, `DrawScale` and `DrawScale3D`. The
 //! template's own `Translation`, `Rotation` and scales compose under it (`frame::component_to_world`); that a body
-//! composition attachment sits at its template's relative pose is UNVERIFIED. Static mesh components are counted and
-//! not drawn (no run-time static placement path in the scene). A hidden object is not drawn (counted).
+//! composition attachment sits at its template's relative pose is UNVERIFIED. Static mesh components (lane R13-LOOT)
+//! become scene placements (`Scene::add_spawned_static`) drawn as placed static meshes are, at the object's pose with
+//! the component's own pose under it. A hidden object is not drawn (counted).
 
 use ow_core::units::Rotator;
 use ow_core::{DetMap, ObjectPath};
@@ -40,6 +41,7 @@ pub fn load(defs: &mut DefStore, space: &mut ObjectSpace, scene: &mut Scene, obj
         let d = |o: &PopulatedObject| (0..3).map(|i| (o.location[i] - a[i]).powi(2)).sum::<f32>();
         order.sort_by(|x, y| d(x).total_cmp(&d(y)));
     }
+    let next_static = &mut 0usize; // Lane R13-LOOT
     for (n, o) in order.into_iter().enumerate() {
         bump(&mut counts, format!("spawned {}", o.kind));
         if n >= cap {
@@ -50,8 +52,38 @@ pub fn load(defs: &mut DefStore, space: &mut ObjectSpace, scene: &mut Scene, obj
             bump(&mut counts, "not drawn: hidden (bHidden)");
             continue;
         }
-        if !o.statics.is_empty() {
-            bump(&mut counts, "static mesh components not drawn (no run-time static placement)");
+        // Lane R13-LOOT: each static mesh component becomes a scene placement at the object's pose with the
+        // component's own pose under it (`Pose::Attached`, as a placed actor's component), its mesh and materials read
+        // as a placed component's are. Keys under `SPAWNED_LEVEL`, numbered in order.
+        for (k, st) in o.statics.iter().enumerate() {
+            if st.hidden {
+                bump(&mut counts, "static mesh component not drawn: HiddenGame");
+                continue;
+            }
+            let pose = ow_assets::scene::Pose::Attached {
+                actor: ow_assets::scene::ActorPose {
+                    location: o.location,
+                    rotation: Rotator::new(o.rotation[0], o.rotation[1], o.rotation[2]),
+                    draw_scale: o.draw_scale,
+                    draw_scale3d: o.draw_scale3d,
+                },
+                component: ow_assets::scene::ComponentPose {
+                    translation: st.translation,
+                    rotation: Rotator::new(st.rotation[0], st.rotation[1], st.rotation[2]),
+                    scale: st.scale,
+                    scale3d: st.scale3d,
+                },
+            };
+            let key = ow_assets::scene::ExportKey { level: ow_assets::scene::SPAWNED_LEVEL, export: i32::try_from(*next_static).unwrap_or(i32::MAX) };
+            *next_static += 1;
+            let label = format!("{}.StaticMeshComponent#{k}", o.path);
+            match scene.add_spawned_static(defs, space, key, &label, &o.class, &st.mesh, pose, &st.materials) {
+                Ok(_) => bump(&mut counts, "static mesh component drawn (scene placement)"),
+                Err(e) => {
+                    bump(&mut counts, "static mesh component not drawn: its mesh or materials did not read");
+                    refusals.push(format!("population static not drawn {label} ({}): {e}", st.mesh));
+                }
+            }
         }
         if o.skeletal.is_empty() {
             bump(&mut counts, "not drawn: the spawn built no skeletal mesh component");
