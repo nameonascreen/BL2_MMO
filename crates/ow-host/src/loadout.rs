@@ -713,13 +713,18 @@ pub fn build(cooked: &Path, entries: &[LoadoutEntry]) -> Result<Built, String> {
     // and the pools' attribute evaluation.
     // The world (its engine globals) is what the pools' upgrade formula reads; at level 1 (the pools' numbers here
     // do not depend on the level).
+    let t0 = std::time::Instant::now();
     let defs = DefStore::open(cooked.to_path_buf(), IdentityPolicy::FirstInScanOrder, ParityMode::Off).map_err(|e| e.to_string())?;
+    let t_store = t0.elapsed().as_millis();
     let sys = Rc::new(AttributeSystem::standard().map_err(|e| e.to_string())?);
     let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::clone(&sys), ParityMode::Off);
     ow_vm::natives_core::register(&mut vm).map_err(|e| e.to_string())?;
     let balance = crate::weapon::snapshot(1).map_err(|e| e.to_string())?;
     let mut world = ow_world::world::World::new(vm, ow_world::world::BalanceState::new(balance), &[]).map_err(|e| e.to_string())?;
+    let t_world = t0.elapsed().as_millis();
     set_up_globals(&mut world).map_err(|e| format!("the world's globals: {e}"))?;
+    // BL2_MMO fork: the set-up's end times, for diagnosing loads.
+    lines.push(format!("loadout steps (ms, end times): store {t_store}, world {t_world}, globals {}", t0.elapsed().as_millis()));
     let vm = &mut world.vm;
     let ready_max = match save.as_ref().and_then(|s| s.weapon_ready_max) {
         Some(n) => {
