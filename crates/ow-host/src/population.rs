@@ -62,6 +62,7 @@
 pub mod draw;
 pub mod loot; // Lane R13-LOOT
 pub mod natives;
+pub mod vending; // Lane R14-LOOT
 pub mod world;
 
 use std::sync::Mutex;
