@@ -432,6 +432,34 @@ fn held_weapon_queries(vm: &mut Vm) -> Result<(), VmError> {
     Ok(())
 }
 
+/// A world weapon's card numbers from its own fields (`InstantHitDamage[0]`, `FireInterval[0]`,
+/// `ProjectilesPerShot`, `ReloadTime`, `ClipSize`); `None` without a damage or fire interval value.
+fn world_weapon_numbers(vm: &Vm, w: ObjRef) -> Option<super::model::CardNumbers> {
+    let first_float = |name: &str| match super::world_items::read(vm, w, name)? {
+        Value::Array(a) => match a.first()? {
+            Value::Float(f) => Some(f64::from(*f)),
+            _ => None,
+        },
+        Value::Float(f) => Some(f64::from(f)),
+        _ => None,
+    };
+    let number = |name: &str| match super::world_items::read(vm, w, name)? {
+        Value::Float(f) => Some(f64::from(f)),
+        Value::Int(i) => Some(f64::from(i)),
+        Value::Byte(b) => Some(f64::from(b)),
+        _ => None,
+    };
+    let damage = first_float("InstantHitDamage").filter(|d| d.is_finite() && *d > 0.0)?;
+    let fire_interval = first_float("FireInterval").filter(|f| f.is_finite() && *f > 0.0)?;
+    Some(super::model::CardNumbers {
+        damage,
+        projectiles: number("ProjectilesPerShot"),
+        fire_interval,
+        clip_size: number("ClipSize").map(|c| c as i32),
+        reload_time: number("ReloadTime"),
+    })
+}
+
 /// The item card's natives (`ItemCardGFxObject.SetItemCardEx` and the weapon's `IItemCardable` side).
 fn card(vm: &mut Vm) -> Result<(), VmError> {
     // `WillowWeapon.GetInventoryStatNumberData(out TopStats, CompareAgainst, WPC)` (not read): the card's stat rows.
@@ -446,9 +474,16 @@ fn card(vm: &mut Vm) -> Result<(), VmError> {
         let zero = c.vm.space.classes.zero_value(&inner);
         let inv = super::model::published();
         let card_of = |vm: &Vm, w: ObjRef| -> Option<super::model::Card> {
-            let key = super::world_items::key_of_weapon(vm, w)?;
-            let inv = inv.as_ref()?;
-            inv.items.iter().find(|i| super::world_items::key_of_item(i) == key).map(super::model::card)
+            let from_loadout = super::world_items::key_of_weapon(vm, w).and_then(|key| {
+                inv.as_ref()?.items.iter().find(|i| super::world_items::key_of_item(i) == key).map(super::model::card)
+            });
+            // BL2_MMO fork (decision 2026-12-11-14): a weapon the loadout does not hold (a shop's, a drop's) gets the
+            // same rows from its own initialized fields: `InstantHitDamage[0]`, `FireInterval[0]`,
+            // `ProjectilesPerShot`, `ReloadTime`, `ClipSize`. UNVERIFIED, as the rows themselves are.
+            from_loadout.or_else(|| {
+                let rows = super::model::stat_rows(&world_weapon_numbers(vm, w)?);
+                Some(super::model::Card { stats: rows, ..Default::default() })
+            })
         };
         let Some(card) = card_of(c.vm, me) else {
             note(c.vm, "WillowWeapon.GetInventoryStatNumberData: no loadout weapon with this definition data (no rows)");

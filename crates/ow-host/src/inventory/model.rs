@@ -84,7 +84,7 @@ pub struct StatRow {
 }
 
 /// A card: the title line and the stat rows.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct Card {
     pub manufacturer: String,
     pub title: String,
@@ -277,8 +277,25 @@ pub fn card(item: &Item) -> Card {
     let (type_label, type_icon) = weapon_type(&item.definition);
     let manufacturer = manufacturer_name(item.manufacturer.as_deref());
     let rarity = rarity(item.balance.as_deref());
+    let stats = item.numbers.map(|n| stat_rows(&n)).unwrap_or_default();
+    Card {
+        title: format!("{manufacturer} {type_label}"),
+        manufacturer,
+        type_label: type_label.to_string(),
+        type_icon,
+        rarity_colour: rarity_colour(&rarity),
+        rarity,
+        level: item.level,
+        equipped: item.slot.is_some(),
+        stats,
+    }
+}
+
+/// The card's stat rows for a weapon's numbers (upstream's rows and rounding; lane R8-UPINV).
+pub fn stat_rows(n: &CardNumbers) -> Vec<StatRow> {
+    let n = *n;
     let mut stats = Vec::new();
-    if let Some(n) = item.numbers {
+    {
         let damage = round_ceil(n.damage);
         let pellets = n.projectiles.filter(|p| p.is_finite() && *p > 1.5).map(|p| p.round() as u32);
         let display = match pellets {
@@ -298,17 +315,7 @@ pub fn card(item: &Item) -> Card {
             stats.push(StatRow { key: "magazine", label: "Magazine Size", display: fixed(c, 0), value: c, higher_is_better: true, icon: "weaponClipSize" });
         }
     }
-    Card {
-        title: format!("{manufacturer} {type_label}"),
-        manufacturer,
-        type_label: type_label.to_string(),
-        type_icon,
-        rarity_colour: rarity_colour(&rarity),
-        rarity,
-        level: item.level,
-        equipped: item.slot.is_some(),
-        stats,
-    }
+    stats
 }
 
 /// The arrow of `row` against the row of the same key in `other` (upstream's `compute_compare_arrow`): none when
