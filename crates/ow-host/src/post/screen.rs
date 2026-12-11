@@ -184,8 +184,9 @@ fn paths_of_class(defs: &mut DefStore, class_path: &str, scan: Scan, notes: &mut
                 let pkg = store.get(id as ow_package::package::PackageId);
                 for i in 1..=pkg.exports.len() as i32 {
                     let Ok(e) = pkg.object(i) else { continue };
-                    let class = pkg.path_of(e.class).unwrap_or_default();
-                    if !class.rsplit('.').next().is_some_and(|c| c.eq_ignore_ascii_case(short)) {
+                    // The class reference's own name is its path's last part (load speed: no path is built for the
+                    // other exports).
+                    if e.class == 0 || !pkg.object(e.class).is_ok_and(|c| c.name.eq_ignore_ascii_case(short)) {
                         continue;
                     }
                     if let Ok(p) = pkg.path_of(i)
