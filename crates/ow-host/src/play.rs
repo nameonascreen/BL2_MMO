@@ -1578,6 +1578,14 @@ impl Simulation for PlayWorld {
                     }
                     self.mover.view.yaw = p.yaw;
                     self.mover.velocity = [0.0; 3];
+                    // BL2_MMO fork: the world's pawn stands where the player start is (the world places it without
+                    // level geometry), which can be inside the floor: the spawn's own lift out of solid (host
+                    // stand-in, `Mover::lift_out_of_solid`) runs again here, or the mover starts stuck and cannot walk.
+                    if let Some(lift) = self.mover.lift_out_of_solid(&self.world)
+                        && lift > 0.0
+                    {
+                        println!("play: lifted {lift:.0} uu out of solid at the game's player pawn (host stand-in)");
+                    }
                     self.player_synced = true;
                     self.stats.borrow_mut().player_moved_to = Some(p.location);
                 }
