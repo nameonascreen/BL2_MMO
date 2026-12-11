@@ -45,6 +45,8 @@
 //!   item and part definitions' natives of those names (and `OnEquipped`/`OnUnequipped`) use the same rule.
 //!   `ClientInitializeFromItemDefinition` registers those definitions' providers before `OnCreate`. The `Providers`
 //!   argument and the pickup are not read (no behavior variable is set from them). UNVERIFIED.
+//!   `WillowUsableItem.OnUsed(User, optional Providers)` fires "OnUsed" by the same rule (decision 2026-12-11-04);
+//!   the user is not passed as the event's instigator. UNVERIFIED.
 //! - `ActorComponent.WorldBodyAttachComponent(Component, optional Translation, optional Rotation, optional BoneName)`
 //!   (BL2_MMO fork, decision 2026-12-05-65): the component attached for the receiver's owner. When the attached
 //!   component's `Owner` is None it becomes the receiver's `Owner`; then, with an owner, the pair goes into the attach
@@ -426,6 +428,9 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         ("WillowGame.WillowItem.OnCreate", "OnCreate"),
         ("WillowGame.WillowItem.OnPickupAssociated", "OnPickupAssociated"),
         ("WillowGame.WillowItem.OnPickupDisassociated", "OnPickupDisassociated"),
+        // The usable item's use (money, ammo, health): the same rule with "OnUsed" (NATIVE_INVENTORY_EQUIP.md, "Ammo
+        // pools and money": the change is in the definition's behavior data). The user argument is not read.
+        ("WillowGame.WillowUsableItem.OnUsed", "OnUsed"),
     ] {
         ow_combat::hit::bind_fn(vm, path, move |c| item_event(c, event))?;
     }

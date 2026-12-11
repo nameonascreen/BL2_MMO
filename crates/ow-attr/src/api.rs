@@ -372,6 +372,19 @@ pub trait AttrWorld {
         .into())
     }
 
+    /// `WillowPlayerReplicationInfo.SetCurrencyOnHand(form, amount)` on `info`, as a call of that function does it
+    /// (`CurrencyAttributeValueResolver`'s writes in `ParityMode::Off`, NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md
+    /// section 4.2). The default answers `NotYet { LayerAbsent("ow-vm") }`, as [`AttrWorld::currency_on_hand`] does.
+    fn set_currency_on_hand(&mut self, info: ObjRef, form: u8, amount: i32) -> Result<(), AttrError> {
+        let _ = (info, form, amount);
+        Err(NotYet::layer_absent(
+            "WillowPlayerReplicationInfo.SetCurrencyOnHand from an attribute",
+            "ow-vm",
+            "NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md section 4.2",
+        )
+        .into())
+    }
+
     /// The engine globals object, or `Ok(None)` when this world supports one but has none (review r1 of #458, item 6).
     /// The default cannot tell the two apart, so it is [`AttrWorld::globals`] as `Some`: a world without engine-globals
     /// support keeps its `NotYet { LayerAbsent }`. A world that can tell (the VM world, through its hooks) overrides
@@ -756,6 +769,11 @@ pub enum Storage {
         state: PropId,
         index: usize,
     },
+    /// A currency on hand (`CurrencyAttributeValueResolver` in Off mode, NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md
+    /// section 4.2): `Currency[form]` of the replication info `info`, written through its `SetCurrencyOnHand`
+    /// ([`AttrWorld::set_currency_on_hand`]). Add edits the amount in place (no stack entry is kept), remove answers
+    /// false, set-base sets it. The notification is the info's own `NotifyCurrencyDelegates`. UNVERIFIED in the game.
+    Currency { info: ObjRef, form: u8 },
 }
 
 // ---------------------------------------------------------------------------------------------------------------

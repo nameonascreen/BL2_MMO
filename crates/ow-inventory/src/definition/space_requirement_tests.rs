@@ -5,7 +5,6 @@
 use std::rc::Rc;
 
 use ow_attr::AttributeSystem;
-use ow_core::notyet::Missing;
 use ow_core::{ObjectPath, ParityMode};
 use ow_defs::DefStore;
 use ow_object::heap::{ObjectSpace, Origin};
@@ -42,7 +41,10 @@ fn world(mode: ParityMode) -> W {
     let item = space.classes.define("WillowGame.ItemDefinition", Some(definition), vec![]).unwrap();
     let equipable = space.classes.define("WillowGame.EquipableItemDefinition", Some(item), vec![]).unwrap();
     space.classes.define("WillowGame.ToyArtifactDefinition", Some(equipable), vec![]).unwrap();
-    space.classes.define(USABLE_ITEM_DEFINITION, Some(item), vec![]).unwrap();
+    let flags = ["bPlayerUseItemOnPickup", "bAIUseItemOnPickup"]
+        .map(|n| PropertyDecl::new(space.names.intern(n), PropKind::Bool))
+        .to_vec();
+    space.classes.define(USABLE_ITEM_DEFINITION, Some(item), flags).unwrap();
     let mut vm = Vm::new(space, DefStore::new_empty(), Rc::new(AttributeSystem::new_empty()), mode);
     vm.stub_policy = StubPolicy::refuse_all();
     for (path, key, kind) in [
@@ -90,16 +92,6 @@ impl W {
     }
 }
 
-fn not_read(r: Result<Value, VmError>) -> String {
-    match r {
-        Err(VmError::NotYet(n)) => {
-            assert_eq!(n.missing, Missing::NotRead);
-            n.to_string()
-        }
-        other => panic!("expected NotYet, got {other:?}"),
-    }
-}
-
 /// The row's two default classes answer 1, a mission item 0.
 #[test]
 fn the_read_definition_classes_answer_the_row() {
@@ -114,32 +106,34 @@ fn the_read_definition_classes_answer_the_row() {
     }
 }
 
-/// A usable item (its flag field not named), a subclass of a read class, and no definition are each `NotRead`.
+/// NATIVE_INVENTORY_DEFINITION_GAPS.md section 4 (decision 2026-12-11-04): no definition 1, a subclass of a default
+/// class 1, a usable item 0 when either use-on-pickup flag is set and 1 otherwise; a definition outside the inventory
+/// definitions is bad data.
 #[test]
-fn what_the_row_does_not_read_is_refused() {
+fn the_gap_note_rows() {
     let mut w = world(ParityMode::Off);
-    let g = w.weapon(Some(USABLE_ITEM_DEFINITION));
-    assert!(not_read(w.quiet(g)).contains("two low flag bits"));
-    let g = w.weapon(Some("WillowGame.ToyArtifactDefinition"));
-    assert!(not_read(w.quiet(g)).contains("WillowGame.ToyArtifactDefinition"));
-    let g = w.weapon(Some("WillowGame.ItemDefinition"));
-    assert!(not_read(w.quiet(g)).contains("whether it overrides the default"));
     let g = w.weapon(None);
-    assert!(not_read(w.quiet(g)).contains("no definition"));
-}
-
-/// The inventory side is `GetInventoryDefinition`'s: an inventory class it does not read refuses with its text.
-#[test]
-fn the_definition_lookup_comes_first() {
-    let mut w = world(ParityMode::Off);
-    let g = w.obj("Engine.Weapon");
-    assert!(not_read(w.quiet(g)).contains("GetInventoryDefinition on a Engine.Weapon"));
-}
-
-/// Reference binds nothing.
-#[test]
-fn reference_binds_nothing() {
-    let mut w = world(ParityMode::Reference);
-    let g = w.weapon(Some("WillowGame.WeaponTypeDefinition"));
-    assert!(w.call(g).is_err(), "unbound under Reference");
+    assert_eq!(w.quiet(g).unwrap(), Value::Int(1));
+    let g = w.weapon(Some("WillowGame.ToyArtifactDefinition"));
+    assert_eq!(w.quiet(g).unwrap(), Value::Int(1));
+    let g = w.weapon(Some(USABLE_ITEM_DEFINITION));
+    assert_eq!(w.quiet(g).unwrap(), Value::Int(1));
+    for flag in ["bPlayerUseItemOnPickup", "bAIUseItemOnPickup"] {
+        let g = w.weapon(Some(USABLE_ITEM_DEFINITION));
+        let Some(Value::Struct(data)) = w.vm.space.heap.get(g).ok().and_then(|_| {
+            let class = w.vm.space.heap.get(g).unwrap().class;
+            let p = w.vm.space.prop(class, "DefinitionData")?;
+            w.vm.space.read(g, PropAddr::scalar(p)).ok().cloned()
+        }) else {
+            panic!("no definition data")
+        };
+        let Value::Object(Some(d)) = data.fields[0] else { panic!("no definition") };
+        let class = w.vm.space.heap.get(d).unwrap().class;
+        let p = w.vm.space.prop(class, flag).unwrap();
+        w.vm.space.write(d, PropAddr::scalar(p), Value::Bool(true)).unwrap();
+        assert_eq!(w.quiet(g).unwrap(), Value::Int(0), "{flag}");
+    }
+    let g = w.weapon(Some("Core.Object"));
+    let e = w.quiet(g).unwrap_err();
+    assert!(!matches!(e, VmError::NotYet(_)), "a data error, not a NotYet: {e}");
 }

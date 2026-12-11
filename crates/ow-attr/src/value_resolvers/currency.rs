@@ -22,7 +22,10 @@
 //!
 //! [`AttrWorld::currency_on_hand`]: crate::api::AttrWorld::currency_on_hand
 //!
-//! **Writes** (add, remove, set-base): `NotYet` in both modes (`NotPorted` in Reference: the C++ has no write).
+//! **Writes** (add, remove, set-base): `NotPorted` in Reference (the C++ has no write). In Off, as
+//! NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md section 4.2 reads the native: on a replication info, add edits the
+//! amount on hand by the modifier and sets it back, set-base sets it, remove answers false ([`Storage::Currency`]); on
+//! anything else all three answer false. UNVERIFIED in the game.
 
 use ow_core::{NotYet, ParityMode};
 use ow_object::ids::{ObjRef, PropAddr};
@@ -33,6 +36,7 @@ use crate::eval::{byte, ensure_loaded, field, number, object, parity, property, 
 use crate::registry::AttributeSystem;
 
 /// The analyst note read by a fresh implementer of the Off rule.
+#[allow(dead_code)]
 pub(crate) const RECORD: &str = "NATIVE_ATTR_RESOLVERS.md (CurrencyAttributeValueResolver)";
 /// The C++ stand-in Reference mode follows.
 const CPP: &str = "src/progression.cpp (CurrencyAttributeValueResolver)";
@@ -135,17 +139,23 @@ impl ValueResolver for Currency {
     fn storage(
         &self,
         _sys: &AttributeSystem,
-        _resolver: ObjRef,
-        _context: ObjRef,
+        resolver: ObjRef,
+        context: ObjRef,
         cx: &mut EvalCx<'_>,
     ) -> Result<Option<Storage>, AttrError> {
-        Err(match parity(cx) {
-            ParityMode::Reference => NotYet::not_ported(
+        if parity(cx) == ParityMode::Reference {
+            return Err(NotYet::not_ported(
                 "CurrencyAttributeValueResolver add, remove or set-base: the C++ has no write for this class",
                 CPP,
-            ),
-            _ => NotYet::not_read("CurrencyAttributeValueResolver add, remove or set-base", RECORD),
+            )
+            .into());
         }
-        .into())
+        // NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md section 4.2: a context that is not a replication info
+        // answers false and changes nothing (no storage); on one, the writes go to its `SetCurrencyOnHand`.
+        if !crate::context_resolvers::is_a(cx.world.parts().space, context, REPLICATION_INFO)? {
+            return Ok(None);
+        }
+        let form = byte("FormOfCurrency", &required(cx, resolver, "FormOfCurrency")?)?;
+        Ok(Some(Storage::Currency { info: context, form }))
     }
 }

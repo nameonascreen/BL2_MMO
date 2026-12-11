@@ -427,28 +427,44 @@ fn space_not_read(what: String) -> VmError {
     NotYet::not_read(what, SPACE_RECORD).into()
 }
 
-/// `GetInventorySpaceRequirement()`'s answer for the inventory `me` (module documentation). Reads only.
+/// `GetInventorySpaceRequirement()`'s answer for the inventory `me`, by NATIVE_INVENTORY_DEFINITION_GAPS.md section 4
+/// (BL2_MMO fork, AI-assisted, Claude Code; high confidence, UNVERIFIED): no definition answers 1; a
+/// `MissionItemDefinition` (or descendant) 0; another `UsableItemDefinition` (or descendant) 0 when its
+/// `bPlayerUseItemOnPickup` or `bAIUseItemOnPickup` is set, else 1; any other `WillowInventoryDefinition` 1; a definition
+/// outside `WillowInventoryDefinition` is a data error. Reads only: a usable definition the store has not loaded is
+/// refused (the note hydrates it first; that write is the caller's).
 pub fn space_requirement_of(vm: &Vm, me: ObjRef) -> Result<i32, VmError> {
     const NATIVE: &str = "GetInventorySpaceRequirement";
     let Some(definition) = inventory_definition_of(vm, me)? else {
-        return Err(space_not_read(format!("{NATIVE} of an inventory with no definition (not read)")));
+        return Ok(1);
     };
     let classes = &vm.space.classes;
     let class = vm.space.heap.get(definition)?.class;
-    let is = |path: &str| classes.by_path(path) == Some(class);
-    if DEFAULT_SPACE_CLASSES.iter().any(|p| is(p)) {
-        return Ok(1);
-    }
-    if is(MISSION_ITEM_DEFINITION) {
+    let under = |path: &str| classes.by_path(path).is_some_and(|c| classes.is_child_of(class, c));
+    if under(MISSION_ITEM_DEFINITION) {
         return Ok(0);
     }
-    if is(USABLE_ITEM_DEFINITION) {
-        return Err(space_not_read(format!(
-            "{NATIVE} of a {USABLE_ITEM_DEFINITION}: which field holds its two low flag bits is not read"
-        )));
+    if under(USABLE_ITEM_DEFINITION) {
+        if vm.defs.is_unloaded(&vm.space, definition) {
+            return Err(space_not_read(format!("{NATIVE} of a {USABLE_ITEM_DEFINITION} the store has not loaded")));
+        }
+        let flag = |name: &str| -> Result<bool, VmError> {
+            let prop = vm
+                .space
+                .prop(class, name)
+                .ok_or_else(|| bad(NATIVE, format!("{USABLE_ITEM_DEFINITION} declares no {name}")))?;
+            match vm.space.read(definition, PropAddr::scalar(prop))? {
+                Value::Bool(b) => Ok(*b),
+                other => Err(bad(NATIVE, format!("{name} holds {}, not a bool", other.kind_name()))),
+            }
+        };
+        return Ok(if flag("bPlayerUseItemOnPickup")? || flag("bAIUseItemOnPickup")? { 0 } else { 1 });
+    }
+    if under("Engine.WillowInventoryDefinition") || DEFAULT_SPACE_CLASSES.iter().any(|p| under(p)) {
+        return Ok(1);
     }
     let path = classes.get_layout(class).map_or_else(|| format!("{class:?}"), |l| l.path().as_str().to_string());
-    Err(space_not_read(format!("{NATIVE} of a {path}: whether it overrides the default is not read")))
+    Err(bad(NATIVE, format!("the definition is a {path}, not a WillowInventoryDefinition")))
 }
 
 fn get_inventory_space_requirement(c: &mut NativeCall<'_>) -> Result<Value, VmError> {

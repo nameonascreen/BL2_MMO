@@ -284,6 +284,34 @@ pub(crate) fn register(vm: &mut Vm) -> Result<(), VmError> {
         },
     )?;
 
+    // WillowPlayerReplicationInfo.SetCurrencyOnHand(Type, NewAmount) (NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md
+    // section 4.2, UNVERIFIED in the game): a type outside the table or golden keys changes nothing; otherwise the
+    // amount, capped above at the type's cap and **not** raised to 0 when negative, becomes the amount on hand, then
+    // NotifyCurrencyDelegates fires on the info.
+    bind_fn(
+        vm,
+        "WillowGame.WillowPlayerReplicationInfo.SetCurrencyOnHand",
+        |c| {
+            let me = this(c, "SetCurrencyOnHand")?;
+            let ty = integer(c.arg(0)?);
+            let amount = integer(c.arg(1)?);
+            if !(0..CURRENCY_TYPES).contains(&ty) || ty == GOLDEN_KEYS {
+                return Ok(Value::None);
+            }
+            let cap = match ty {
+                0 => CREDITS_CAP,
+                1 => ERIDIUM_CAP,
+                _ => OTHER_CAP,
+            };
+            let before = currency_on_hand(c.vm, me, ty)?;
+            let after = amount.min(cap);
+            set_currency_on_hand(c.vm, me, ty, after)?;
+            note(c.vm, format!("SetCurrencyOnHand type {ty}: {before} -> {after}"))?;
+            call_method(c.vm, me, "NotifyCurrencyDelegates", Vec::new())?;
+            Ok(Value::None)
+        },
+    )?;
+
     // WillowPlayerController.NoFailSetPawnLocation(Pawn, Location): in Reference, the C++ stand-in puts the pawn at
     // the location whatever is there; Off binds the read far-move rule in `crate::bleed_natives` (lane
     // IMPL-LINK14-BLEED-NATIVES, NATIVE_RECENT_DAMAGE_AND_LINK14_BLEED.md §5.10).

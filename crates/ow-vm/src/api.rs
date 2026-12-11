@@ -2021,6 +2021,26 @@ impl AttrWorld for Vm {
         }
     }
 
+    /// Calls `SetCurrencyOnHand(form, amount)` on `info` the way [`AttrWorld::currency_on_hand`] calls the getter, so
+    /// the write is whatever the VM has bound for it (`ow_combat::down`). A class with no such function is
+    /// `NotYet { NotRead }`.
+    fn set_currency_on_hand(&mut self, info: ObjRef, form: u8, amount: i32) -> Result<(), AttrError> {
+        let (class, state) = {
+            let o = self.space.heap.get(info)?;
+            (o.class, o.state)
+        };
+        let Some(function) = self.find_method(class, "SetCurrencyOnHand", state)? else {
+            return Err(NotYet::not_read(
+                "SetCurrencyOnHand: the replication info's class has no such function",
+                "NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md section 4.2",
+            )
+            .into());
+        };
+        self.call(function, Some(info), vec![Value::Byte(form), Value::Int(amount)])
+            .map_err(|e| self.attr_boundary(e))?;
+        Ok(())
+    }
+
     /// The VM's own pair ([`Vm::global_slots`]).
     fn global_slots(&mut self) -> &mut GlobalSlots {
         &mut self.global_slots

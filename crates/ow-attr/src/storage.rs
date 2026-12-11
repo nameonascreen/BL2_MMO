@@ -236,7 +236,15 @@ fn notify_prop(s: Storage) -> Option<(ObjRef, PropId)> {
         Storage::Plain { owner, prop, .. } => Some((owner, prop)),
         // A noun is not a property: no notification (NATIVE_NOUN_ATTRIBUTES.md section 5).
         Storage::Noun { .. } => None,
+        // A currency notifies through its own `SetCurrencyOnHand` (`NotifyCurrencyDelegates`).
+        Storage::Currency { .. } => None,
     }
+}
+
+/// `trunc_i32` of a single-precision amount (the native's float-to-int conversion; out of range saturates, which the
+/// note does not cover: UNVERIFIED).
+fn trunc_i32(x: f32) -> i32 {
+    x.trunc() as i32
 }
 
 /// The notification after a success on `s`, where `s` has one.
@@ -259,6 +267,21 @@ pub(crate) fn add_to(
     cx: &mut EvalCx<'_>,
 ) -> Result<AddModifierOutcome, AttrError> {
     let forms = cx.forms;
+    if let Storage::Currency { info, form } = s {
+        // NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md section 4.2: the amount on hand, edited by the modifier's
+        // type (scale multiplies, pre- and post-add add, any other type leaves it), set back, true.
+        let m = read_modifier(cx.world.parts().space, modifier)?;
+        let amount = cx.world.currency_on_hand(info, form)?;
+        let edited = match m.map(|m| (m.kind, m.value)) {
+            Some((crate::stack::ModifierType::Scale, v)) => trunc_i32(amount as f32 * v),
+            Some((crate::stack::ModifierType::PreAdd | crate::stack::ModifierType::PostAdd, v)) => {
+                trunc_i32(amount as f32 + v)
+            }
+            _ => amount,
+        };
+        cx.world.set_currency_on_hand(info, form, edited)?;
+        return Ok(AddModifierOutcome::AppliedInPlace);
+    }
     let mut pending = None;
     let outcome = {
         let space: &mut ObjectSpace = cx.world.parts().space;
@@ -297,6 +320,7 @@ pub(crate) fn add_to(
                 pending = w;
                 outcome
             }
+            Storage::Currency { .. } => unreachable!("handled above"),
         }
     };
     // A noun write is planned and checked first, then signalled and made (NATIVE_NOUN_ATTRIBUTES.md section 10.5).
@@ -342,6 +366,8 @@ pub(crate) fn remove_from(
             }
             return Ok(outcome);
         }
+        // The native's remove is the shared constant-false stub (section 4.2): nothing changes.
+        Storage::Currency { .. } => return Ok(RemoveModifierOutcome::Refused(Refusal::NotWritable)),
     };
     let count = {
         let space: &mut ObjectSpace = cx.world.parts().space;
@@ -371,6 +397,9 @@ pub(crate) fn set_base_of(
     cx: &mut EvalCx<'_>,
 ) -> Result<(), AttrError> {
     let forms = cx.forms;
+    if let Storage::Currency { info, form } = s {
+        return cx.world.set_currency_on_hand(info, form, trunc_i32(v));
+    }
     let mut pending = None;
     {
         let space: &mut ObjectSpace = cx.world.parts().space;
@@ -397,6 +426,7 @@ pub(crate) fn set_base_of(
                 state,
                 index,
             } => pending = Some(noun::set_base(space, owner, state, index, v)?),
+            Storage::Currency { .. } => unreachable!("handled above"),
         }
     }
     if let Some(w) = pending {
@@ -530,7 +560,8 @@ pub(crate) fn attribute_value_by_name(
             state,
             index,
         }) => noun::entry_number(space, owner, state, index, "Value"),
-        None => Ok(0.0),
+        // A property name never finds a currency.
+        Some(Storage::Currency { .. }) | None => Ok(0.0),
     }
 }
 

@@ -416,7 +416,22 @@ fn perform_use(vm: &mut Vm, pawn: ObjRef, at: [f32; 3]) {
         && let Ok(target) = seen(vm, pc, pawn, usable)
     {
         count(vm, format!("use: looked-at {} (stand-in)", ow_attr::eval::class_path(&vm.space, target)));
-        best = Some((0.0, target));
+        let d = read(vm, target, "Location")
+            .and_then(|v| vector(vm, &v))
+            .map_or(0.0, |p| (p[0] - at[0]).powi(2) + (p[1] - at[1]).powi(2) + (p[2] - at[2]).powi(2));
+        best = Some((d, target));
+    }
+    // BL2_MMO fork: a pickup the player looks at (`seen`'s stand-in) no farther than the usable chosen above is
+    // picked up instead, so the loot lying in an opened chest is taken rather than the chest used again (the game
+    // decides this from its native look-at trace, not read: UNVERIFIED). Distances are from the pawn's location.
+    if let Some((usable_d, _)) = best
+        && let Ok(pickable) = vm.find_class("Engine.IPickupable")
+        && let Ok(pickup) = seen(vm, pc, pawn, pickable)
+        && let Some(p) = read(vm, pickup, "Location").and_then(|v| vector(vm, &v))
+        && (p[0] - at[0]).powi(2) + (p[1] - at[1]).powi(2) + (p[2] - at[2]).powi(2) <= usable_d.max(1.0)
+        && pick_up(vm, pc, pawn, at)
+    {
+        return;
     }
     let Some((_, target)) = best else {
         // R11-INVENTORY: a touched pickup (Engine.IPickupable) is picked up the game's way instead.

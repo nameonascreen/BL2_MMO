@@ -1150,15 +1150,19 @@ fn the_conditional_takes_the_first_entry_that_holds() {
 fn resolvers_without_their_layer_or_rule_say_what_is_missing() {
     let mut fx = Fx::new();
     let ctx = fx.no_context();
-    let cases: [(&str, Vec<(&str, Value)>, Missing); 3] = [
+    // `AttributeSlotEffectAttributeValueResolver` is implemented in Off (NATIVE_ATTR_RESOLVER_GAPS.md section 3.3,
+    // decision 2026-12-11-04) and left this list: without a context it answers 0.0.
+    {
+        let c = fx.by_path("WillowGame.AttributeSlotEffectAttributeValueResolver");
+        let r = fx.obj(c, "R", vec![("SlotProperty", Value::Byte(1))]);
+        let attr = fx.attr("A", vec![ctx], vec![r]);
+        let v = system().value_of(attr, None, None, &mut EvalCx::new(&mut fx.w)).unwrap();
+        assert_eq!(v.map_or(0.0, |a| a.value), 0.0);
+    }
+    let cases: [(&str, Vec<(&str, Value)>, Missing); 2] = [
         (
             "WillowGame.ResourcePoolStateAttributeValueResolver",
             vec![("PoolState", Value::Byte(1))],
-            Missing::NotRead,
-        ),
-        (
-            "WillowGame.AttributeSlotEffectAttributeValueResolver",
-            vec![("SlotProperty", Value::Byte(1))],
             Missing::NotRead,
         ),
         (
