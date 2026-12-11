@@ -2431,6 +2431,11 @@ fn draw_world(
     let lighting = &frame_lighting;
     // Lane R11-INVENTORY hook: the world's dropped pickups, each with its weapon's gun, in the world-object pass.
     let guns = crate::inventory::pickups::prepare_guns(queue, encoder, vp, lighting, world_guns.0, world_guns.1);
+    // BL2_MMO fork: the dropped items that are not weapons, with their own meshes.
+    {
+        let _p = crate::profile::scope("item pickups");
+        crate::inventory::item_draw::prepare(device, queue, encoder, renderer.scene_format(), vp, lighting);
+    }
     // Lane V2-VIEWMODEL hook: the view model drawn on the HDR image before the after-scene post entries.
     let mut view_model = view_model;
     // Lane V5-DOF hook: the view model's depth, for the depth of field.
@@ -2454,11 +2459,15 @@ fn draw_world(
             renderer.encode_with_foreground(device, queue, encoder, target, size, vp, eye, &mut |pass| {
                 pawns.draw(pass);
                 guns.iter().for_each(|g| g.draw_gun_in(pass)); // Lane R11-INVENTORY hook
+                crate::inventory::item_draw::draw_in(pass); // BL2_MMO fork
             }, &mut foreground);
         }
         None => {
             let _p = crate::profile::scope("scene encode");
-            renderer.encode_with_foreground(device, queue, encoder, target, size, vp, eye, &mut |pass| guns.iter().for_each(|g| g.draw_gun_in(pass)), &mut foreground)
+            renderer.encode_with_foreground(device, queue, encoder, target, size, vp, eye, &mut |pass| {
+                guns.iter().for_each(|g| g.draw_gun_in(pass));
+                crate::inventory::item_draw::draw_in(pass); // BL2_MMO fork
+            }, &mut foreground)
         }
     }
     if let Some(e) = fg_error {

@@ -285,6 +285,7 @@ pub fn beside(path: &Path, suffix: &str) -> PathBuf {
 pub fn load(spec: &LevelSpec) -> Result<(LevelParts, Option<TextureData>), LoadError> {
     use crate::movement::sanctuary;
     let cooked = &spec.cooked;
+    crate::inventory::item_draw::set_cooked(cooked.clone()); // BL2_MMO fork: the item pickups' own store
     let (map, map_file) = sanctuary::resolve_map(cooked, &spec.map).map_err(|e| fail(1, e.to_string()))?;
     // BL2_MMO fork (AI-assisted, Claude Code): the map as a world (lane H-WORLD) starts building on its own thread
     // first, and is waited for below, after the particles and the scene are read here (the two share no state).

@@ -38,6 +38,11 @@ pub struct WorldPickup {
     /// The item's definition (`DefinitionData.ItemDefinition`) for an item that is not a weapon, as an object path;
     /// empty when there is none (for the report and the item drawer).
     pub definition: String,
+    /// The item's own mesh (`WillowItem.Mesh`, set by `InitMeshes`) for an item that is not a weapon: the mesh
+    /// object's path, and whether it is a static mesh (else skeletal); None when there is none.
+    pub mesh: Option<(String, bool)>,
+    /// The pickup actor's `bHidden`.
+    pub hidden: bool,
     /// The floor below the pickup (a straight trace down [`FLOOR_REACH`] through play's level collision snapshot),
     /// None when nothing is hit or there is no snapshot.
     pub floor: Option<f32>,
@@ -116,8 +121,22 @@ pub fn scan(vm: &mut Vm) -> Vec<WorldPickup> {
         } else {
             String::new()
         };
+        let mesh = if key.is_none()
+            && let Some(i) = inv
+            && let Some(Value::Object(Some(c))) = read(vm, i, "Mesh")
+        {
+            match (read(vm, c, "StaticMesh"), read(vm, c, "SkeletalMesh")) {
+                (Some(Value::Object(Some(m))), _) => Some((crate::population::world::path_of(vm, m), true)),
+                (_, Some(Value::Object(Some(m)))) => Some((crate::population::world::path_of(vm, m), false)),
+                _ => None,
+            }
+        } else {
+            None
+        };
         out.push(WorldPickup {
             definition,
+            mesh,
+            hidden: matches!(read(vm, a, "bHidden"), Some(Value::Bool(true))),
             class: ow_attr::eval::class_path(&vm.space, a),
             location,
             rotation,
@@ -268,7 +287,11 @@ fn publish_scan(vm: &mut Vm) -> Option<String> {
                     "{} holding {}{} at ({:.0}, {:.0}, {:.0}), floor {}, physics {}, velocity ({:.0}, {:.0}, {:.0}){}",
                     p.class,
                     p.inventory,
-                    if p.definition.is_empty() { String::new() } else { format!(" ({})", p.definition) },
+                    match (&p.definition, &p.mesh) {
+                        (d, _) if d.is_empty() => String::new(),
+                        (d, Some((m, st))) => format!(" ({d}, {} mesh {m})", if *st { "static" } else { "skeletal" }),
+                        (d, None) => format!(" ({d}, no mesh)"),
+                    },
                     p.location[0],
                     p.location[1],
                     p.location[2],
