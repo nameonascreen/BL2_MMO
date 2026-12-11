@@ -700,8 +700,27 @@ pub fn read_matinee(defs: &mut DefStore, space: &mut ObjectSpace, scene: &Scene)
     });
     let interp_length = default_float(defs, space, INTERP_DATA, "InterpLength");
     let start = PropertyPrefix::Ordinary.bytes();
+    // BL2_MMO fork: the two op classes' defaults the op loop falls back to, read once before it, so the loop borrows
+    // each level's package instead of copying it (a level package is tens of megabytes; the copy cost seconds and
+    // memory). The values are the same class defaults the loop read before.
+    let mut op_defaults: BTreeMap<(&str, &str), (Option<bool>, Option<f32>)> = BTreeMap::new();
+    // Only when some level holds an op (the defaults' reads are not free; most scenes a store reads have none).
+    let any_op = scene.levels.iter().any(|level| {
+        let pkg = defs.packages().get(level.package);
+        let count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
+        (1..=count).any(|i| class_of(pkg, i).is_some_and(|c| c == MATINEE_OP || c == DAY_NIGHT_OP))
+    });
+    for class in if any_op { &[MATINEE_OP, DAY_NIGHT_OP][..] } else { &[][..] } {
+        for name in ["bLooping", "bForceStartPos"] {
+            op_defaults.insert((class, name), (default_bool(defs, space, class, name), None));
+        }
+        for name in ["ForceStartPosition", "PlayRate"] {
+            op_defaults.insert((class, name), (None, default_float(defs, space, class, name)));
+        }
+    }
+    let defs: &DefStore = defs;
     for level in &scene.levels {
-        let pkg = defs.packages().get(level.package).clone();
+        let pkg = defs.packages().get(level.package);
         let count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
         let classes: Vec<(i32, String)> = (1..=count).filter_map(|i| class_of(&pkg, i).map(|c| (i, c))).collect();
         let is_op = |c: &str| c == MATINEE_OP || c == DAY_NIGHT_OP;
@@ -721,18 +740,18 @@ pub fn read_matinee(defs: &mut DefStore, space: &mut ObjectSpace, scene: &Scene)
                 }
             };
             let mut op = Op { index: *index, path: path.clone(), ..Op::default() };
-            let flag = |name: &str, defs: &mut DefStore, space: &mut ObjectSpace| match entry(&fields, name) {
+            let flag = |name: &str| match entry(&fields, name) {
                 Some(PropValue::Bool(b)) => *b,
-                _ => default_bool(defs, space, class, name).unwrap_or(false),
+                _ => op_defaults.get(&(class.as_str(), name)).and_then(|d| d.0).unwrap_or(false),
             };
-            let looping = flag("bLooping", defs, space);
-            let force = flag("bForceStartPos", defs, space);
-            let float = |name: &str, defs: &mut DefStore, space: &mut ObjectSpace, fallback: f32| match entry(&fields, name) {
+            let looping = flag("bLooping");
+            let force = flag("bForceStartPos");
+            let float = |name: &str, fallback: f32| match entry(&fields, name) {
                 Some(PropValue::Float(f)) => *f,
-                _ => default_float(defs, space, class, name).unwrap_or(fallback),
+                _ => op_defaults.get(&(class.as_str(), name)).and_then(|d| d.1).unwrap_or(fallback),
             };
-            let mut start_pos = if force { float("ForceStartPosition", defs, space, 0.0) } else { 0.0 };
-            let mut play_rate = float("PlayRate", defs, space, 1.0);
+            let mut start_pos = if force { float("ForceStartPosition", 0.0) } else { 0.0 };
+            let mut play_rate = float("PlayRate", 1.0);
             if let Some(PropValue::Array(links)) = entry(&fields, "VariableLinks") {
                 for link in links {
                     let PropValue::Struct { fields: l, .. } = link else { continue };

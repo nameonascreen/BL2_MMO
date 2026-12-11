@@ -866,7 +866,9 @@ impl DynamicLights {
                 return out;
             }
         };
+        let t0 = std::time::Instant::now();
         out.read_primitive_channels(defs, space);
+        let t_channels = t0.elapsed().as_millis();
         let mut is_light: HashMap<String, bool> = HashMap::new();
         for level in &scene.levels {
             let package = level.package;
@@ -911,10 +913,19 @@ impl DynamicLights {
                 out.records.push(r);
             }
         }
+        let t_records = t0.elapsed().as_millis();
         out.scan_guids(defs, scene);
+        let t_guids = t0.elapsed().as_millis();
         out.read_toggles(defs, scene);
+        let t_toggles = t0.elapsed().as_millis();
         out.read_tracks(defs, space, scene);
+        let t_tracks = t0.elapsed().as_millis();
         out.classify(lights);
+        // BL2_MMO fork: the steps' end times, for diagnosing loads.
+        println!(
+            "dynamic lights steps (ms, end times): channels {t_channels}, records {t_records}, guids {t_guids}, toggles {t_toggles}, tracks {t_tracks}, classify {}",
+            t0.elapsed().as_millis()
+        );
         out
     }
 
@@ -1220,12 +1231,19 @@ impl DynamicLights {
         };
         let start = PropertyPrefix::Ordinary.bytes();
         let ops: Vec<&OpClock> = matinee.ops.iter().filter(|o| o.data.is_some()).collect();
+        // BL2_MMO fork: each package's export rows built once, not once per Matinee op (a level with many ops spent
+        // seconds rebuilding the same table).
+        let mut rows_of: HashMap<u32, std::rc::Rc<Vec<(i32, String, String, i32)>>> = HashMap::new();
         for op in ops {
             let Some(data) = op.data else { continue };
             let pkg = defs.packages().get(op.package);
-            let count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
-            let rows: Vec<(i32, String, String, i32)> =
-                (1..=count).filter_map(|i| export_row(pkg, i).map(|(c, p, o)| (i, c, p, o))).collect();
+            let rows = rows_of
+                .entry(op.package)
+                .or_insert_with(|| {
+                    let count = i32::try_from(pkg.exports.len()).unwrap_or(i32::MAX);
+                    std::rc::Rc::new((1..=count).filter_map(|i| export_row(pkg, i).map(|(c, p, o)| (i, c, p, o))).collect())
+                })
+                .clone();
             for (group, _, _, _) in rows.iter().filter(|r| r.3 == data && r.1 == "Engine.InterpGroup") {
                 let tracks: Vec<&(i32, String, String, i32)> =
                     rows.iter().filter(|r| r.3 == *group && PROP_TRACKS.contains(&r.1.as_str())).collect();

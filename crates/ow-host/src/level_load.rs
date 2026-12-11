@@ -438,8 +438,16 @@ pub fn load(spec: &LevelSpec) -> Result<(LevelParts, Option<TextureData>), LoadE
     };
     // Drawn with the materials and lights as `scene_window` draws them (lane H8); drawing never feeds the simulation.
     let read_started = Instant::now();
+    // BL2_MMO fork: each step's time, for diagnosing loads on the maintainer's machine.
+    let mut laps: Vec<(&str, u128)> = Vec::new();
+    let mut lap_at = Instant::now();
+    let mut lap = |name: &'static str, laps: &mut Vec<(&str, u128)>| {
+        laps.push((name, lap_at.elapsed().as_millis()));
+        lap_at = Instant::now();
+    };
     // Lane V4-DECALS hook: the placed decals, read before the library so their materials are read with the scene's.
     let decals_read = crate::decals::SceneDecals::read(&mut defs, &mut space, &mut scene);
+    lap("decals", &mut laps);
     // Lane V4-COMBATFX hook: the combat effects' table, read when a weapon is named; its decal materials read into
     // the scene before the library.
     let combat_read = combat_sources.weapon.is_some().then(|| {
@@ -455,11 +463,14 @@ pub fn load(spec: &LevelSpec) -> Result<(LevelParts, Option<TextureData>), LoadE
     if combat_read.is_none() {
         println!("combat fx: not read (no weapon: --weapon or OW_COMBAT_WEAPON)");
     }
+    lap("combat table", &mut laps);
     let library = MaterialLibrary::read(&mut defs, &mut space, &scene);
+    lap("material library", &mut laps);
     // Lane V4-PSYSSIM hook: the emitters' material looks, read through a scene and library of their own.
     if let Some(p) = &mut particles {
         p.choose_looks(&mut defs, &mut space, &scene);
     }
+    lap("particle looks", &mut laps);
     // Lane V4-COMBATFX hook: the systems the table names, read by a store of their own, and their looks.
     let (combat, combat_decals) = match combat_read {
         Some((table, decal_materials)) => {
@@ -471,28 +482,39 @@ pub fn load(spec: &LevelSpec) -> Result<(LevelParts, Option<TextureData>), LoadE
         }
         None => (None, Vec::new()),
     };
+    lap("combat templates", &mut laps);
     // Lane V5-SCREENFX hook: the screen overlays' definitions, their particle systems and looks; the census printed.
     let screen = crate::post::screen::load(cooked, &mut defs, &mut space, &scene, particles.as_mut().map(|p| &mut p.looks), crate::post::screen::Scan::Loaded);
     screen.census().iter().for_each(|l| println!("{l}"));
+    lap("screen fx", &mut laps);
     let lights = SceneLights::read(&mut defs, &mut space, &scene);
     let mut lighting = Lighting::from_scene(&lights);
+    lap("lights", &mut laps);
     // Lane V3-FOG hook: the levels' fog (crate::fog), its census printed.
     let fog = crate::fog::SceneFog::read(&mut defs, &mut space, &scene);
     for line in fog.census() {
         println!("{line}");
     }
     lighting.fog = fog.uniform().0;
+    lap("fog", &mut laps);
     // Lane V3-DYNLIGHTS hook: the lights, which run at run time, the light and fog tracks (crate::lighting::dynamic).
     let dynamic_lights = crate::lighting::dynamic::DynamicLights::read(&mut defs, &mut space, &scene, &lights, &fog);
     for line in dynamic_lights.census().iter().take(8) {
         println!("{line}");
     }
+    lap("dynamic lights", &mut laps);
     // Lane V4-FLARES hook: the lens flares and light shafts (crate::flares); the census's first lines.
     let flares = crate::flares::SceneFlares::read(&mut defs, &mut space, &scene, &lights, &dynamic_lights);
     for line in flares.census().iter().take(6) {
         println!("{line}");
     }
+    lap("flares", &mut laps);
     let baked = SceneLighting::read(&defs, &scene, lights.sun.as_ref().and_then(|s| s.light_guid));
+    lap("baked lighting", &mut laps);
+    println!(
+        "materials and lights steps (ms): {}",
+        laps.iter().map(|(n, t)| format!("{n} {t}")).collect::<Vec<_>>().join(", ")
+    );
     println!(
         "materials and lights read in {} ms: {} materials; exposure {}; {} components with baked lighting",
         millis(read_started.elapsed()),
