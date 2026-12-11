@@ -323,6 +323,12 @@ pub fn bring_up(
         }
     }
     steps.push(("game sequence", bt.elapsed().as_millis()));
+    // BL2_MMO fork (decision 2026-12-11-15): the pickups' set-up (lane R11-INVENTORY's harness inputs) before begin
+    // play, not at the population's start: the levels' own begin-play and load-time behaviors spawn items too (the
+    // Echo challenge pickups), and stopped at `SpawnPickupParticles`' missing preload, leaving those pickups unplaced.
+    for line in crate::inventory::natives_r11::pickup_world_setup(&mut world.vm) {
+        report.lines.push(format!("bring-up: {line}"));
+    }
     let up = match bring_up_map_for_play(world, &input, BringUpOptions { reset_time: true, mode: RouteMode::EveryActor }) {
         Ok(up) => up,
         Err(e) => {
