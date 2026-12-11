@@ -26,6 +26,15 @@ fn publish(image: Option<Arc<Vec<u8>>>) {
     }
 }
 
+/// Lane R11-INVENTORY: paints the last published thumbnail image over a `w` x `h` sRGB screenshot of the movies (the
+/// menu shots, `OW_MENU_SHOTS`), as the window draws it over them. False when none is published.
+pub fn paint_over(rgba: &mut [u8], w: u32, h: u32) -> bool {
+    let image = STAGE_IMAGE.lock().ok().and_then(|g| g.1.clone());
+    let Some(img) = image else { return false };
+    crate::hud::composite(rgba, w, h, &img, STAGE.0, STAGE.1);
+    true
+}
+
 /// The play drawer's thumbnails.
 #[derive(Debug, Default)]
 pub struct Thumbs {
@@ -38,6 +47,8 @@ pub struct Thumbs {
     laid_for: Vec<(u8, [f32; 4])>,
     /// Lane R9-INVENTORY: the slot table's generation it was laid out for (`crate::inventory::sync`).
     laid_generation: u64,
+    /// Lane R11-INVENTORY: the backpack cells it was laid out for (`crate::inventory::feed::backpack_rects`).
+    laid_backpack: Vec<([f32; 4], String)>,
 }
 
 /// Where a `tw` x `th` thumbnail goes inside `cell` (x, y, w, h): fitted whole, centred, inset.
@@ -65,8 +76,9 @@ impl Thumbs {
         others: &mut [(u8, Option<crate::weapon::view::ViewModel>)],
     ) {
         if !super::status_menu::is_open() {
-            if !self.laid_for.is_empty() {
+            if !self.laid_for.is_empty() || !self.laid_backpack.is_empty() {
                 self.laid_for.clear();
+                self.laid_backpack.clear(); // Lane R11-INVENTORY
                 publish(None);
             }
             return;
@@ -105,9 +117,15 @@ impl Thumbs {
         }
         let rects = super::feed::cell_rects();
         let generation = super::sync::generation(); // Lane R9-INVENTORY: re-laid when the slots moved
-        if rects != self.laid_for || generation != self.laid_generation {
+        let backpack = super::feed::backpack_rects(); // Lane R11-INVENTORY: the backpack cells too
+        if rects != self.laid_for || generation != self.laid_generation || backpack != self.laid_backpack {
+            if backpack.len() != self.laid_backpack.len() && !backpack.is_empty() {
+                let drawn = backpack.iter().filter(|(_, k)| super::sync::id_of_key(k).is_some_and(|id| self.made.iter().any(|(s, _)| *s == id))).count();
+                println!("inventory (R11-INVENTORY) backpack thumbnails: {drawn} of {} weapon cells have a thumbnail", backpack.len());
+            }
             self.laid_for = rects;
             self.laid_generation = generation;
+            self.laid_backpack = backpack;
             publish(Some(Arc::new(self.stage_image())));
         }
     }
@@ -124,13 +142,21 @@ impl Thumbs {
                 thumbs::blit(&mut img, w, h, t, x, y, fw, fh);
             }
         }
+        // Lane R11-INVENTORY: each backpack weapon cell gets its weapon's thumbnail (by its view-model id).
+        for (rect, key) in &self.laid_backpack {
+            let Some(id) = super::sync::id_of_key(key) else { continue };
+            let Some((_, t)) = self.made.iter().find(|(s, _)| *s == id) else { continue };
+            if let Some((x, y, fw, fh)) = fit(*rect, t.width, t.height) {
+                thumbs::blit(&mut img, w, h, t, x, y, fw, fh);
+            }
+        }
         img
     }
 
     /// Paints the laid-out thumbnails over a screenshot (`w` x `h`, sRGB), stretched from the stage as the movies are.
     /// False when nothing is laid out.
     pub fn composite(&self, rgba: &mut [u8], w: u32, h: u32) -> bool {
-        if self.laid_for.is_empty() || self.made.is_empty() || !super::status_menu::is_open() {
+        if (self.laid_for.is_empty() && self.laid_backpack.is_empty()) || self.made.is_empty() || !super::status_menu::is_open() {
             return false;
         }
         let img = self.stage_image();

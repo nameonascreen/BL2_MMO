@@ -340,6 +340,37 @@ fn picks(vm: &mut Vm, weapon: ObjRef) -> Result<Option<Picks>, VmError> {
     Ok(Some((prefix, title)))
 }
 
+/// R11-INVENTORY (BL2_MMO fork, AI-assisted, Claude Code; decision 2026-12-10, the inventory's gear slots): the item
+/// form of the native, `WillowItem.ChooseRandomNameParts()`. **No note reads the item body.** Stand-in: the weapon's
+/// rule above (sections 2 and 5.2) over the item's own fields, which have the weapon's shape in the packages
+/// (`ItemDefinition` and `ItemPartDefinition` declare `PrefixList` and `TitleList` of `ItemNamePartDefinition`, which
+/// declares `MinExpLevelRequirement`, `MaxExpLevelRequirement`, `Priority` and `Expressions`): the type is
+/// `DefinitionData.ItemDefinition`, the parts are [`super::ITEM_PART_FIELDS`] in that order, the picks are written to
+/// `PrefixItemNamePartDefinition` and `TitleItemNamePartDefinition`. Same level (`ExpLevel`), same ties, no random
+/// draw. That the item body is this rule is **UNVERIFIED**.
+pub fn choose_item_name_parts(vm: &mut Vm, item: ObjRef) -> Result<(), VmError> {
+    let data = super::required(vm, item, "DefinitionData", NATIVE)?;
+    let Some(item_type) = object_of(&field(vm, &data, "ItemDefinition")?, NATIVE)? else {
+        return Ok(());
+    };
+    let level = int_of(vm, item, "ExpLevel")?;
+    let mut prefix = best_of(vm, item, level, item_type, "PrefixList")?;
+    let mut title = best_of(vm, item, level, item_type, "TitleList")?;
+    for slot in super::ITEM_PART_FIELDS {
+        let Some(part) = object_of(&field(vm, &data, slot)?, NATIVE)? else {
+            continue;
+        };
+        let offered = best_of(vm, item, level, part, "PrefixList")?;
+        prefix = merged(vm, prefix, offered)?;
+        let offered = best_of(vm, item, level, part, "TitleList")?;
+        title = merged(vm, title, offered)?;
+    }
+    let mut data = data;
+    set(vm, &mut data, "PrefixItemNamePartDefinition", prefix)?;
+    set(vm, &mut data, "TitleItemNamePartDefinition", title)?;
+    write(vm, item, "DefinitionData", data, NATIVE)
+}
+
 fn set(vm: &Vm, data: &mut Value, name: &str, v: Option<ObjRef>) -> Result<(), VmError> {
     let Value::Struct(s) = data else {
         return Err(bad(NATIVE, "DefinitionData is not a struct"));

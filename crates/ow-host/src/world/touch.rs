@@ -410,6 +410,10 @@ fn perform_use(vm: &mut Vm, pawn: ObjRef, at: [f32; 3]) {
         }
     }
     let Some((_, target)) = best else {
+        // R11-INVENTORY: a touched pickup (Engine.IPickupable) is picked up the game's way instead.
+        if pick_up(vm, pc, pawn, at) {
+            return;
+        }
         count(vm, "use: nothing usable touched".into());
         return;
     };
@@ -428,6 +432,122 @@ fn perform_use(vm: &mut Vm, pawn: ObjRef, at: [f32; 3]) {
         },
         Err(_) => count(vm, "use: no WillowPlayerController.Use".into()),
     }
+}
+
+/// R11-INVENTORY (BL2_MMO fork, AI-assisted, Claude Code; decision 2026-12-10, the inventory's gear slots, drop and
+/// pick-up). **A host stand-in, UNVERIFIED.** In the game the use key on a pickup goes through the controller's
+/// `PickupSomething(bReadyAfterPickup)` (script), which takes `GetCurrentPickupable()`: the touched pickup the
+/// pickup's own `Touch` reported (`TouchedPickupable`, after `DroppedPickup.TouchPickupTrace`, which needs the world's
+/// collision service the play world does not install), else the one the player looks at, which the engine reports
+/// natively through the controller's `SawPickupable` event (the look-at trace is not read). Stand-in: the nearest
+/// touched actor that implements `Engine.IPickupable`, else the nearest one within the globals definition's
+/// `PlayerInteractionDistance` of the eye and in front of the controller's facing ([`seen`]), is reported through
+/// `SawPickupable(Pickup)`, then `PickupSomething(false)` runs (a tap: the script's own rule decides where it goes).
+fn pick_up(vm: &mut Vm, pc: ObjRef, pawn: ObjRef, at: [f32; 3]) -> bool {
+    let Ok(pickable) = vm.find_class("Engine.IPickupable") else { return false };
+    let touching: Vec<ObjRef> = vm.service::<Touches>().map(|t| t.borrow().touching.iter().copied().collect()).unwrap_or_default();
+    let mut best: Option<(f32, ObjRef)> = None;
+    for a in touching {
+        if a == pawn || ow_world::actors::is_destroyed(&vm.space, a).unwrap_or(true) {
+            continue;
+        }
+        let Ok(class) = vm.space.heap.get(a).map(|x| x.class) else { continue };
+        if !vm.implements(class, pickable) {
+            continue;
+        }
+        let Some(p) = read(vm, a, "Location").and_then(|v| vector(vm, &v)) else { continue };
+        let d = (p[0] - at[0]).powi(2) + (p[1] - at[1]).powi(2) + (p[2] - at[2]).powi(2);
+        if best.is_none_or(|(b, _)| d < b) {
+            best = Some((d, a));
+        }
+    }
+    // Else the one the player looks at: the engine reports it natively (the look-at trace, not read). Stand-in: the
+    // nearest live pickup within the globals definition's `PlayerInteractionDistance` of the pawn's eye
+    // (`Location + BaseEyeHeight`), in front of the view (a positive dot with the controller's facing).
+    let target = match best {
+        Some((_, t)) => t,
+        None => match seen(vm, pc, pawn, pickable) {
+            Ok(t) => t,
+            Err(why) => {
+                count(vm, format!("use: no pickup touched or seen ({why})"));
+                return false;
+            }
+        },
+    };
+    let name = ow_attr::eval::class_path(&vm.space, target);
+    match ow_world::actors::send_event(vm, pc, "SawPickupable", vec![Value::Interface(Some(target))]) {
+        Ok(_) => count(vm, format!("use: SawPickupable({name}) sent (stand-in for the native look-at report)")),
+        Err(e) => {
+            count(vm, format!("use: SawPickupable({name}) stopped: {}", e.to_string().chars().take(160).collect::<String>()));
+            return true;
+        }
+    }
+    match vm.find_function("WillowGame.WillowPlayerController.PickupSomething") {
+        Ok(f) => match vm.call(f, Some(pc), vec![Value::Bool(false)]) {
+            Ok(_) => count(vm, format!("use: PickupSomething on {name}")),
+            Err(e) => count(vm, format!("use: PickupSomething on {name} stopped: {}", e.to_string().chars().take(200).collect::<String>())),
+        },
+        Err(_) => count(vm, "use: no WillowPlayerController.PickupSomething".into()),
+    }
+    true
+}
+
+/// R11-INVENTORY: the pickup the player looks at, by the stand-in in [`pick_up`]; Err says why none.
+fn seen(vm: &mut Vm, pc: ObjRef, pawn: ObjRef, pickable: ow_object::ids::ClassId) -> Result<ObjRef, String> {
+    let reach = (|| {
+        let f = vm.find_function("WillowGame.WillowGlobals.GetWillowGlobals").ok()?;
+        let Value::Object(Some(globals)) = vm.call(f, None, Vec::new()).ok()?.ret else { return None };
+        let g = vm.find_function("WillowGame.WillowGlobals.GetGlobalsDefinition").ok()?;
+        let Value::Object(Some(def)) = vm.call(g, Some(globals), Vec::new()).ok()?.ret else { return None };
+        match read(vm, def, "PlayerInteractionDistance") {
+            Some(Value::Float(d)) if d.is_finite() && d > 0.0 => Some(d),
+            _ => None,
+        }
+    })()
+    .ok_or("the globals definition's PlayerInteractionDistance not read")?;
+    let at = read(vm, pawn, "Location").and_then(|v| vector(vm, &v)).ok_or("no pawn location")?;
+    let eye_z = match read(vm, pawn, "BaseEyeHeight") {
+        Some(Value::Float(h)) => h,
+        _ => 0.0,
+    };
+    let eye = [at[0], at[1], at[2] + eye_z];
+    let yaw = read(vm, pc, "Rotation").and_then(|r| match r {
+        Value::Struct(s) => vm.space.classes.struct_layout(s.ty).and_then(|l| {
+            let (i, _) = vm.space.names.find("Yaw").and_then(|id| l.field(id))?;
+            match s.fields.get(i as usize) {
+                Some(Value::Int(y)) => Some(*y),
+                _ => None,
+            }
+        }),
+        _ => None,
+    });
+    let facing = yaw.map(|y| {
+        let a = f64::from(y) * std::f64::consts::PI / 32768.0;
+        [a.cos() as f32, a.sin() as f32]
+    });
+    let actors: Vec<ObjRef> = vm.service::<ow_world::actors::Actors>().and_then(|a| a.try_borrow().ok().map(|a| a.list().to_vec())).unwrap_or_default();
+    let mut best: Option<(f32, ObjRef)> = None;
+    let mut nearest = f32::INFINITY;
+    for a in actors {
+        if ow_world::actors::is_destroyed(&vm.space, a).unwrap_or(true) {
+            continue;
+        }
+        let Ok(class) = vm.space.heap.get(a).map(|x| x.class) else { continue };
+        if !vm.implements(class, pickable) {
+            continue;
+        }
+        let Some(p) = read(vm, a, "Location").and_then(|v| vector(vm, &v)) else { continue };
+        let d = [p[0] - eye[0], p[1] - eye[1], p[2] - eye[2]];
+        let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        nearest = nearest.min(dist);
+        if dist > reach || facing.is_some_and(|f| f[0] * d[0] + f[1] * d[1] <= 0.0) {
+            continue;
+        }
+        if best.is_none_or(|(b, _)| dist < b) {
+            best = Some((dist, a));
+        }
+    }
+    best.map(|(_, a)| a).ok_or_else(|| format!("the nearest pickup is {nearest:.0} uu from the eye; PlayerInteractionDistance {reach:.0}"))
 }
 
 /// The step after a world tick (module documentation).

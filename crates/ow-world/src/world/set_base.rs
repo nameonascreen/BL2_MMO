@@ -169,6 +169,29 @@ fn chain_named(vm: &Vm, o: ObjRef, names: &[&str]) -> Result<bool, VmError> {
     Ok(false)
 }
 
+/// R11-INVENTORY (BL2_MMO fork, AI-assisted, Claude Code; decision 2026-12-10, the inventory's gear slots): a receiver
+/// on the `Inventory` chain whose first native class is not in [`READ_CLASSES`] (the item classes below `WillowItem`:
+/// `WillowEquipAbleItem`, `WillowShield`, `WillowGrenadeMod`, `WillowClassMod`, `WillowArtifact`, ...). The full
+/// census of NATIVE_SET_PHYSICS_GAPS.md section 3.2 puts every native `Actor` class outside the `Pawn` family on
+/// `Actor`'s body, the five forwarding overrides it names being none of the inventory's. So such a receiver takes the
+/// rule here. The `Pawn` family keeps the refusal (its `Floor` write is not ported here). UNVERIFIED in the running
+/// game.
+fn census_inventory(vm: &Vm, receiver: ObjRef) -> Result<bool, VmError> {
+    // The class chain by path (the leaf of each class's path), with no name-table lookup.
+    let (mut inventory, mut pawn) = (false, false);
+    let mut cursor = Some(vm.space.heap.get(receiver)?.class);
+    while let Some(c) = cursor {
+        let Some(layout) = vm.space.classes.get_layout(c) else { break };
+        match layout.path().as_str().rsplit('.').next().unwrap_or_default() {
+            "Inventory" => inventory = true,
+            "Pawn" => pawn = true,
+            _ => {}
+        }
+        cursor = layout.super_class();
+    }
+    Ok(inventory && !pawn)
+}
+
 fn struct_field(vm: &Vm, v: &Value, name: &str) -> Option<Value> {
     let s = v.as_struct()?;
     let id = vm.space.names.find(name)?;
@@ -375,7 +398,7 @@ pub(crate) fn commit_unbase(vm: &mut Vm, actor: ObjRef) -> Result<(), VmError> {
 /// The preflight (module documentation): `None` for nothing to do. Reads only.
 fn plan(vm: &Vm, receiver: ObjRef, new: Option<ObjRef>, skel: Option<ObjRef>, attach: &Value) -> Result<Option<Plan>, VmError> {
     let native = first_native(vm, receiver)?;
-    if !native.as_deref().is_some_and(|n| READ_CLASSES.iter().any(|c| c.eq_ignore_ascii_case(n))) {
+    if !native.as_deref().is_some_and(|n| READ_CLASSES.iter().any(|c| c.eq_ignore_ascii_case(n))) && !census_inventory(vm, receiver)? {
         return Err(NotYet::not_read(NOT_RESOLVED, RECORD).into());
     }
     check_receiver(vm, receiver)?;

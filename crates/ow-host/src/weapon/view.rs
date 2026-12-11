@@ -1808,6 +1808,36 @@ impl ViewModel {
         Ok(true)
     }
 
+    /// R11-INVENTORY (BL2_MMO fork, AI-assisted, Claude Code): the gun alone in its bind pose placed at `place` in the
+    /// world (a dropped pickup, `crate::inventory::pickups`), skinned and given the scene's view; draw it with
+    /// [`ViewModel::draw_gun_in`] inside the scene's world-object pass. False without a gun. Host presentation,
+    /// UNVERIFIED against the game's own pickup mesh (which is the item's gestalt mesh too, not read here).
+    pub fn prepare_gun_in_world(
+        &mut self,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        place: &Mat4,
+        view_proj: &Mat4,
+        lighting: &Lighting,
+    ) -> Result<bool, String> {
+        let (Some((_, Some(gpu))), Some(skeleton)) = (self.gpu.as_ref(), self.gun_skeleton.as_ref()) else { return Ok(false) };
+        let mut model = skeleton.bind_pose();
+        hide_bones(&mut model.model, &skeleton.parents, &self.gun_hidden);
+        let palette: Vec<Mat4> = skin_matrices(skeleton, &model).iter().map(Affine::to_engine).collect();
+        gpu.skin(queue, encoder, &palette, place)?;
+        gpu.set_view(queue, view_proj, lighting);
+        Ok(true)
+    }
+
+    /// R11-INVENTORY: draws the gun [`ViewModel::prepare_gun_in_world`] prepared into `pass`.
+    pub fn draw_gun_in(&self, pass: &mut wgpu::RenderPass<'_>) {
+        let Some((_, Some(gpu))) = self.gpu.as_ref() else { return };
+        gpu.draw_in(pass);
+        if let Some(look) = &self.gun_look {
+            look.draw_in(pass, gpu);
+        }
+    }
+
     /// The census: what was read, drawn and skipped, one line each.
     pub fn census_lines(&self) -> Vec<String> {
         let attach = self.defs.attach_socket.as_deref().and_then(|n| self.arms_piece.sockets.iter().find(|s| s.name == n));

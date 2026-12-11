@@ -41,6 +41,15 @@ pub struct ListThings {
     pub by_provider: BTreeMap<ObjRef, Vec<ObjRef>>,
     /// Elements made, for the report.
     pub made: u64,
+    /// Lane R11-INVENTORY: each list panel `SetList` filled, with its provider (the backpack cells' thumbnails).
+    pub panels: Vec<(ObjRef, ObjRef)>,
+}
+
+/// Lane R11-INVENTORY: the list panels `SetList` filled and the things each lists, in order.
+pub fn listed(vm: &Vm) -> Vec<(ObjRef, Vec<ObjRef>)> {
+    let Some(s) = vm.service::<ListThings>() else { return Vec::new() };
+    let Ok(s) = s.try_borrow() else { return Vec::new() };
+    s.panels.iter().map(|(panel, provider)| (*panel, s.by_provider.get(provider).cloned().unwrap_or_default())).collect()
 }
 
 fn things(vm: &Vm, provider: ObjRef) -> Vec<ObjRef> {
@@ -118,6 +127,13 @@ fn set_list(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         _ => Vec::new(),
     };
     empty(c.vm, provider);
+    // Lane R11-INVENTORY: the panel kept, for the backpack cells' thumbnails (crate::inventory::feed).
+    if let Some(s) = c.vm.service::<ListThings>()
+        && let Ok(mut s) = s.try_borrow_mut()
+        && !s.panels.contains(&(panel, provider))
+    {
+        s.panels.push((panel, provider));
+    }
     let movie = object(c.vm, provider, "BaseOwningMovie").or_else(|| object(c.vm, panel, "OwningMovie"));
     let Some(movie) = movie else {
         note(c.vm, "InventoryListPanelGFxObject.SetList: no owning movie (nothing listed)");

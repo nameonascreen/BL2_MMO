@@ -2349,7 +2349,11 @@ fn shots(svc: &Rc<RefCell<Movies>>, p: &mut Player) {
             .and_then(|r| r.capture_frame())
             .map(|img| (img.width(), img.height(), img.into_raw())),
     };
-    if let Some((w, h, px)) = pixels {
+    if let Some((w, h, mut px)) = pixels {
+        // Lane R11-INVENTORY hook: the inventory's 3D thumbnails over the shot, as the window draws them.
+        if crate::inventory::layer::paint_over(&mut px, w, h) {
+            s.count("screenshot with the inventory thumbnails painted over".to_string());
+        }
         let _ = std::fs::create_dir_all(&dir);
         let file = dir.join(format!("menu_{}.png", ow_core::fmt::fmt_f(at, 1)));
         let ok = ow_assets::png::encode(w, h, &px).ok().is_some_and(|bytes| std::fs::write(&file, bytes).is_ok());

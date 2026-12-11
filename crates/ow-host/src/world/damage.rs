@@ -814,6 +814,11 @@ pub fn set_level_collision(world: &crate::movement::collide::CollisionWorld) {
     }
 }
 
+/// R11-INVENTORY: the snapshot of play's level collision ([`LEVEL_COLLISION`]), for the dropped pickups' floor.
+pub fn level_collision() -> Option<std::sync::Arc<crate::movement::collide::CollisionWorld>> {
+    LEVEL_COLLISION.lock().ok().and_then(|s| s.clone())
+}
+
 fn eye_of(vm: &Vm, pawn: ObjRef) -> Option<[f64; 3]> {
     let l = ow_world::fork_pose::vector(&read(vm, pawn, "Location")?)?;
     let eye = number(vm, pawn, "BaseEyeHeight").unwrap_or(0.0);

@@ -23,6 +23,7 @@
 use std::sync::Mutex;
 
 use ow_object::ids::ObjRef;
+use ow_object::value::Value;
 use ow_vm::api::Vm;
 use ruffle_core::external::Value as Ext;
 
@@ -59,6 +60,84 @@ fn publish_rects(r: Vec<(u8, Rect)>) {
 /// Clears the published cells (the movie closed).
 pub fn closed() {
     publish_rects(Vec::new());
+    publish_backpack(Vec::new()); // Lane R11-INVENTORY
+}
+
+/// Lane R11-INVENTORY: the backpack list's visible cells (stage rectangle, the listed weapon's identity), from the last
+/// tick the movie was open.
+static BACKPACK_RECTS: Mutex<Vec<(Rect, String)>> = Mutex::new(Vec::new());
+
+/// Lane R11-INVENTORY: the backpack cells that show a weapon, with its identity (`world_items::key_of_weapon`).
+pub fn backpack_rects() -> Vec<(Rect, String)> {
+    BACKPACK_RECTS.lock().map(|g| g.clone()).unwrap_or_default()
+}
+
+fn publish_backpack(r: Vec<(Rect, String)>) {
+    if let Ok(mut g) = BACKPACK_RECTS.lock() {
+        *g = r;
+    }
+}
+
+/// The renderers the backpack list keeps (`InventoryListPanelGFxObject.InventoryCellsData` is sized 8 by the panel's
+/// `Init`, and `extOnNewBackpackRenderer` reads `container.mainRenderer<N>` below 8).
+const BACKPACK_RENDERERS: usize = 8;
+
+fn bounds(vm: &mut Vm, movie: ObjRef, target: &str) -> Option<Rect> {
+    let call = vec![
+        Ext::String(target.into()),
+        Ext::String("apply".into()),
+        Ext::String("getBounds".into()),
+        Ext::List(vec![Ext::String("\u{1}_level0".into())]),
+    ];
+    let Ok(Some(Ext::Object(b))) = crate::world::movies::call_movie(vm, movie, call) else { return None };
+    let f = |k: &str| number(b.get(k)).map(|v| v as f32);
+    let (x0, y0, x1, y1) = (f("xMin")?, f("yMin")?, f("xMax")?, f("yMax")?);
+    (x1 > x0 && y1 > y0).then_some([x0, y0, x1 - x0, y1 - y0])
+}
+
+/// Lane R11-INVENTORY: the backpack cells' rectangles and weapons. The game draws each backpack cell's item into a
+/// render texture the cell's `thumbnail` clip shows (`PrepareCell` attaches the linkage `exportbp<N>`, the script's
+/// `extOnNewBackpackRenderer` binds it with `SetExternalTexture` and `GearboxRenderTextureManager.SetThumbnailMesh`;
+/// both natives, not read). The fork has no render-texture path into the movie (Ruffle), so the host lays its own 3D
+/// thumbnails over the cells as it does for the equipped ones. Which item a renderer shows: the script's
+/// `InventoryCellsData[N].Inv` when `SetRendererInfo` wrote it, else the listed thing at the renderer's index (an
+/// unscrolled list's order; UNVERIFIED once scrolled). Only weapons get one (the fork has no item thumbnail renderer).
+fn backpack_cells(vm: &mut Vm, counts: &mut dyn FnMut(String)) {
+    let mut out = Vec::new();
+    let weapon = vm.space.classes.by_path("WillowGame.WillowWeapon");
+    for (panel, things) in super::list::listed(vm) {
+        let Some((owner, path)) = crate::world::movies::wrapper_target(vm, panel) else { continue };
+        let cells = super::world_items::read(vm, panel, "InventoryCellsData");
+        let cells: Vec<Value> = match cells {
+            Some(Value::Array(a)) => a.iter().cloned().collect(),
+            _ => Vec::new(),
+        };
+        for i in 0..BACKPACK_RENDERERS {
+            let renderer = format!("{path}.list.container.mainRenderer{i}");
+            if matches!(get(vm, owner, &renderer, "_visible"), Some(Ext::Bool(false)) | None) {
+                continue;
+            }
+            let from_cells = cells.get(i).and_then(|c| super::world_items::field(vm, c, "Inv")).and_then(|v| match v {
+                Value::Object(o) => o,
+                _ => None,
+            });
+            let Some(thing) = from_cells.or_else(|| things.get(i).copied()) else { continue };
+            let is_weapon = weapon.zip(vm.space.heap.get(thing).ok().map(|x| x.class)).is_some_and(|(w, c)| vm.space.classes.is_child_of(c, w));
+            if !is_weapon {
+                continue;
+            }
+            let Some(key) = super::world_items::key_of_weapon(vm, thing) else { continue };
+            let rect = bounds(vm, owner, &format!("{renderer}.cell.thumbnail")).or_else(|| bounds(vm, owner, &format!("{renderer}.cell")));
+            match rect {
+                Some(r) => out.push((r, key)),
+                None => counts(format!("backpack renderer {i} bounds not read")),
+            }
+        }
+    }
+    if !out.is_empty() {
+        counts(format!("backpack weapon cells laid out: {}", out.len()));
+    }
+    publish_backpack(out);
 }
 
 fn get(vm: &mut Vm, movie: ObjRef, target: &str, member: &str) -> Option<Ext> {
@@ -271,6 +350,7 @@ pub fn tick(vm: &mut Vm, movie: ObjRef, inv: Option<&Inventory>, fed: &mut Fed, 
         counts("ticks with no equipped cell bounds read".into());
     }
     publish_rects(rects);
+    backpack_cells(vm, counts); // Lane R11-INVENTORY
 }
 
 #[cfg(test)]
