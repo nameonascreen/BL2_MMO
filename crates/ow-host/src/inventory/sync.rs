@@ -30,6 +30,13 @@ pub fn key_of_spec(spec: &crate::weapon::WeaponSpec) -> String {
 }
 
 static SEEN: AtomicU64 = AtomicU64::new(0);
+/// Lane R11-INVENTORY: each loadout weapon's key and view-model id, as the last [`apply`] saw them.
+static KEY_IDS: Mutex<Vec<(String, u8)>> = Mutex::new(Vec::new());
+
+/// Lane R11-INVENTORY: the view-model id of the loadout weapon with `key` (a dropped pickup's gun).
+pub fn id_of_key(key: &str) -> Option<u8> {
+    KEY_IDS.lock().ok()?.iter().find(|(k, _)| k == key).map(|(_, id)| *id)
+}
 static SLOT_IDS: Mutex<Vec<(u8, u8)>> = Mutex::new(Vec::new());
 
 /// The view-model id ([`crate::loadout::SlotWeapon::id`]) of the weapon in quick slot `slot`, as the last
@@ -78,6 +85,9 @@ pub fn slots_for(keys: &[(String, u8)], world: &WorldInventory) -> Vec<u8> {
 
 /// Applies the world's inventory to `loadout` when it changed since the last call (module documentation).
 pub fn apply(loadout: &mut Loadout) -> Option<Applied> {
+    if let Ok(mut g) = KEY_IDS.lock() {
+        *g = loadout.weapons.iter().map(|w| (w.key.clone(), w.id)).collect(); // Lane R11-INVENTORY
+    }
     let world = super::world_items::world_inventory()?;
     if world.generation == SEEN.load(Ordering::Relaxed) {
         return None;

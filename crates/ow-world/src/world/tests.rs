@@ -855,6 +855,10 @@ fn package() -> Vec<u8> {
     void(&mut t, actor, "Attach", &[opt("Object", "Other", actor)], |_, a| note(a, &ids, 51));
     void(&mut t, actor, "BaseChange", &[], |_, a| note(a, &ids, 52));
     t.class("StaticMeshCollectionActor", actor);
+    // R11-INVENTORY: an item class under Inventory that is not one of SetBase's read tables (the census of
+    // NATIVE_SET_PHYSICS_GAPS.md section 3.2 gives it Actor's body).
+    let inventory = t.class("Inventory", actor);
+    t.class("ToyGearItem", inventory);
     // Review of #800, item 3: a base whose `Detach` is a native a test binds, to change the state the recheck reads.
     let hook = t.class("DetachHookActor", actor);
     native(&mut t, hook, "Detach", &[opt("Object", "Other", actor)], None, NATIVE);
@@ -4515,6 +4519,21 @@ mod link6 {
             let from = x.notes.borrow().len();
             set_base(&mut x, r, None).unwrap();
             assert_eq!(events(&x, from), [(b, 50), (r, 52)], "no Attach with no base");
+        });
+    }
+
+    // R11-INVENTORY: an Inventory-chain receiver outside the read tables takes Actor's body (census).
+    #[test]
+    fn an_inventory_item_outside_the_read_tables_takes_actors_body() {
+        run(|| {
+            let mut x = fx();
+            let (a, r) = (movable(&mut x, "Actor"), movable(&mut x, "ToyGearItem"));
+            let from = x.notes.borrow().len();
+            set_base(&mut x, r, Some(a)).unwrap();
+            assert_eq!(obj(&x, r, "Base"), Some(a));
+            assert_eq!(events(&x, from), [(a, 51), (r, 52)], "Attach on the base, then BaseChange");
+            set_base(&mut x, r, None).unwrap();
+            assert_eq!(obj(&x, r, "Base"), None);
         });
     }
 

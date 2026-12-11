@@ -2365,11 +2365,12 @@ impl PlayDrawer {
         let lighting = self.lighting;
         let (arms, pawns) = (&mut self.arms, &mut self.pawns);
         let view_model = &mut self.view_model; // Lane V2-VIEWMODEL hook
+        let (held_id, slot_views) = (self.view_slot, &mut self.slot_views); // Lane R11-INVENTORY hook
         let mut rgba = match self.format {
             Some(format) if arms.is_some() || pawns.is_some() || view_model.is_some() => {
                 crate::anim::arms::capture_with(device, queue, format, size, &mut |encoder, target| {
                     let vm = view_model.as_mut().and_then(|v| v.last.map(|f| (v, f)));
-                    draw_world(device, queue, encoder, target, size, &vp, eye, &lighting, renderer, arms, pawns, vm)
+                    draw_world(device, queue, encoder, target, size, &vp, eye, &lighting, renderer, arms, pawns, vm, (held_id, &mut slot_views[..]))
                 })?
             }
             _ => renderer.capture(device, queue, size, &vp, eye)?,
@@ -2406,6 +2407,7 @@ fn draw_world(
     arms: &mut Option<crate::anim::arms::ArmsLayer>,
     pawns: &mut Option<crate::anim::pawns::PawnLayer>,
     view_model: Option<(&mut crate::weapon::view::ViewModel, crate::weapon::view::ViewFrame)>, // Lane V2-VIEWMODEL hook
+    world_guns: (u8, &mut [(u8, Option<crate::weapon::view::ViewModel>)]), // Lane R11-INVENTORY hook: dropped pickups
 ) -> Result<(), String> {
     // Lane V3-SHADOWS hook: this frame's pawn casters, before the frame's lighting fits the map to them.
     renderer.shadows.pawns = {
@@ -2418,6 +2420,8 @@ fn draw_world(
         renderer.frame_lighting(vp, eye)
     };
     let lighting = &frame_lighting;
+    // Lane R11-INVENTORY hook: the world's dropped pickups, each with its weapon's gun, in the world-object pass.
+    let guns = crate::inventory::pickups::prepare_guns(queue, encoder, vp, lighting, world_guns.0, world_guns.1);
     // Lane V2-VIEWMODEL hook: the view model drawn on the HDR image before the after-scene post entries.
     let mut view_model = view_model;
     // Lane V5-DOF hook: the view model's depth, for the depth of field.
@@ -2438,11 +2442,14 @@ fn draw_world(
                 pawns.prepare_lit(queue, encoder, vp, lighting, Some((&renderer.dynamic_lights, renderer.clock())))?;
             }
             let _p = crate::profile::scope("scene encode");
-            renderer.encode_with_foreground(device, queue, encoder, target, size, vp, eye, &mut |pass| pawns.draw(pass), &mut foreground);
+            renderer.encode_with_foreground(device, queue, encoder, target, size, vp, eye, &mut |pass| {
+                pawns.draw(pass);
+                guns.iter().for_each(|g| g.draw_gun_in(pass)); // Lane R11-INVENTORY hook
+            }, &mut foreground);
         }
         None => {
             let _p = crate::profile::scope("scene encode");
-            renderer.encode_with_foreground(device, queue, encoder, target, size, vp, eye, &mut |_| {}, &mut foreground)
+            renderer.encode_with_foreground(device, queue, encoder, target, size, vp, eye, &mut |pass| guns.iter().for_each(|g| g.draw_gun_in(pass)), &mut foreground)
         }
     }
     if let Some(e) = fg_error {
@@ -2664,7 +2671,7 @@ impl Drawer for PlayDrawer {
         }
         let lighting = self.lighting;
         let vm = self.view_model.as_mut().zip(view_frame); // Lane V2-VIEWMODEL hook
-        draw_world(device, queue, encoder, target, size, &vp, view.eye, &lighting, renderer, &mut self.arms, &mut self.pawns, vm)?;
+        draw_world(device, queue, encoder, target, size, &vp, view.eye, &lighting, renderer, &mut self.arms, &mut self.pawns, vm, (self.view_slot, &mut self.slot_views[..]))?; // Lane R11-INVENTORY hook: the pickups' guns
         if let Some(overlay) = &self.overlay {
             // Lane R4-MENUFIX: no first-person placeholder (crosshair, weapon block) while the menu camera is the view.
             let mut rects = if crate::menu::scene::current_view().is_some() { Vec::new() } else { crate::overlay::rects(size.0, size.1, self.shot.as_ref(), &vp) };

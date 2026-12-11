@@ -17,6 +17,8 @@ pub mod status_menu;
 pub mod sync; // Lane R9-INVENTORY: the world's inventory back into the play loadout
 pub mod thumbs;
 pub mod natives_r10; // Lane R10-INVENTORY: the natives the R10 paths stop at
+pub mod natives_r11; // Lane R11-INVENTORY: the gear, drop and pick-up natives
+pub mod pickups; // Lane R11-INVENTORY: the world's dropped pickups drawn in play
 pub mod natives; // Lane R9-INVENTORY: stand-ins for the natives the inventory's script paths stop at
 pub mod world_items; // Lane R9-INVENTORY: the loadout's weapons in the world's inventory manager
 
@@ -26,5 +28,7 @@ pub const RECORD: &str = "docs/decisions/2026-12/2026-12-09-10-port-upstream-inv
 /// Lane R9-INVENTORY: the decision file of the world inventory and the script-filled StatusMenu.
 pub const RECORD_R9: &str = "docs/decisions/2026-12/2026-12-10-01-the-world-s-inventory-manager-holds-the-loadout-s-weapons.md";
 
+/// Lane R11-INVENTORY: the decision file of the gear slots, drop and pick-up.
+pub const RECORD_R11: &str = "docs/decisions/2026-12/2026-12-10-04-the-inventory-s-gear-slots-drop-and-pick-up.md";
 /// Lane R10-INVENTORY: the decision file of the backpack list, unequip, names, drop and pick-up, and gear.
 pub const RECORD_R10: &str = "docs/decisions/2026-12/2026-12-10-03-the-inventory-s-backpack-list-unequip-drop-names-and-gear.md";

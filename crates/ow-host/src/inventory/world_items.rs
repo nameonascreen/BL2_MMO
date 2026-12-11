@@ -449,6 +449,11 @@ pub fn tick(vm: &mut Vm, pc: Option<ObjRef>) {
         if let Err(e) = super::natives_r10::register(vm) {
             notes.push(format!("R10 natives not bound: {e}"));
         }
+        // Lane R11-INVENTORY: the gear, drop and pick-up natives.
+        if let Err(e) = super::natives_r11::register(vm) {
+            notes.push(format!("R11 natives not bound: {e}"));
+        }
+        notes.extend(super::natives_r11::pickup_world_setup(vm)); // Lane R11-INVENTORY: the drop's pickup
         give(vm, manager, &inv, &mut |n| notes.push(n));
         name_unnamed_weapons(vm, manager, &mut |n| notes.push(n)); // Lane R10-INVENTORY
         // Lane R10-INVENTORY: the loadout file's gear.
@@ -461,6 +466,11 @@ pub fn tick(vm: &mut Vm, pc: Option<ObjRef>) {
         after.into_iter().for_each(|l| s.count(format!("after the loadout was given: {l}")));
     }
     read_back(vm, pawn, manager);
+    // Lane R11-INVENTORY: the world's dropped pickups, for the play drawer.
+    for line in super::pickups::tick(vm) {
+        println!("inventory (R11-INVENTORY) {line}");
+        svc.borrow_mut().count(line);
+    }
 }
 
 #[cfg(test)]
