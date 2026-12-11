@@ -175,6 +175,10 @@ pub struct LoadSummary {
     pub unplaced: Vec<String>,
     /// How long opening the store and loading the map took.
     pub load_time: Duration,
+    /// Lane R12-POPULATION hook: the interactive objects the population spawned at the start (`crate::population`).
+    pub populated: Vec<crate::population::PopulatedObject>,
+    /// Lane R12-POPULATION hook: the population's start report.
+    pub population: Vec<String>,
 }
 
 impl LoadSummary {
@@ -239,6 +243,9 @@ impl LoadSummary {
         }
         for p in &self.unplaced {
             let _ = writeln!(out, "world pawn left out: {p}");
+        }
+        for l in &self.population {
+            let _ = writeln!(out, "world {l}"); // Lane R12-POPULATION hook
         }
         out
     }
@@ -509,6 +516,11 @@ fn serve(
     let mut frame = WorldFrame::default();
     // Lane R7-ENEMY hook: the test enemy is spawned before the load summary when the player's pawn already exists, so
     // the summary's pawns hold it with its archetype and the play drawer loads its look with the placed pawns'.
+    // Lane R12-POPULATION hook: the population's points spawn and its dens are planned before the summary.
+    crate::population::world::start(&mut world.vm);
+    summary.populated = crate::population::world::populated(&mut world.vm);
+    summary.population = crate::population::world::report(&world.vm);
+    crate::population::world::take_lines(&world.vm);
     let mut test_enemy = damage::TestEnemy::from_env(); // Lane R6-DAMAGE hook: `OW_SPAWN_ENEMY`
     let mut early_notes = test_enemy.step(&mut world.vm);
     match pawns(&mut world.vm) {
@@ -517,6 +529,7 @@ fn serve(
             // Lane R7-ENEMY hook: a test enemy not spawned yet (the player's pawn comes on the first tick) is listed
             // under its fixed path with its archetype, so the drawer loads its look; the world places it once it spawns.
             summary.pawns.extend(test_enemy.placeholder());
+            summary.pawns.extend(crate::population::world::placeholders(&world.vm)); // Lane R12-POPULATION hook
             summary.unplaced = unplaced.clone();
             frame.pawns = p;
             frame.unplaced = unplaced;
@@ -558,6 +571,14 @@ fn serve(
             Vec::new()
         };
         step(&mut world, &mut frame, dt);
+        // Lane R12-POPULATION hook: the dens' spawns (a halted world spawns none), their lines and the report.
+        if frame.halted.is_none() {
+            crate::population::world::tick(&mut world.vm);
+            frame.damage_notes.extend(crate::population::world::take_lines(&world.vm));
+            if report_tick(frame.ticks) {
+                frame.kismet.extend(crate::population::world::report(&world.vm));
+            }
+        }
         damage_world.append_extra_pawns(&world.vm, &mut frame.pawns); // Lane R6-DAMAGE hook: the test enemy
         let t = Instant::now();
         frame.movers = mover_reader.read(&world.vm); // Lane V2-MOVERS hook

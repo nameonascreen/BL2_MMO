@@ -501,6 +501,8 @@ pub fn actor_path(vm: &Vm, o: ObjRef) -> Option<String> {
         }
         // Lane R7-ENEMY: the test enemy by its fixed path ([`TEST_ENEMY_PATH`]), so the drawer can load it before it spawns.
         _ if TEST_ENEMY_OBJ.lock().ok().and_then(|g| *g) == Some(o) => Some(TEST_ENEMY_PATH.to_string()),
+        // Lane R12-POPULATION: a population actor by its host label (`crate::population::label`).
+        _ if crate::population::label(o).is_some() => crate::population::label(o),
         // Lane R7-ENEMY: an actor the world's `Spawn` made carries no name (it is made with an empty one), so its path
         // is empty; it is then named by its class and its heap slot (`<class>@<slot>`, a host label, unique while the
         // actor lives), so play can name it in a hit.
