@@ -135,6 +135,11 @@ fn main() -> ExitCode {
             Ok(()) => ow_host::material::masters::run(&m),
             Err(code) => code,
         },
+        // Hook (lane R11-SKELPROPS): the skeletal mesh actor census.
+        Command::SkelPropsCensus(s) => match check(&s.game) {
+            Ok(()) => ow_host::skelprops::run(&s),
+            Err(code) => code,
+        },
         // Hook (lane V3-DYNLIGHTS): the light census.
         Command::LightsCensus(l) => match check(&l.game) {
             Ok(()) => ow_host::lighting::dynamic::run(&l),
