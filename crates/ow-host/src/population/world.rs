@@ -401,6 +401,12 @@ pub fn start(vm: &mut Vm) -> Vec<String> {
     let Ok(base) = vm.find_class(OPPORTUNITY_CLASS) else {
         return vec![format!("population: no {OPPORTUNITY_CLASS} class")];
     };
+    // Lane R14-LOOT: the pickups a chest's loot or a death drop spawns need the play world's pickup set-up a drop
+    // gets (lane R11-INVENTORY's harness inputs, `crate::inventory::natives_r11::pickup_world_setup`), made here, after
+    // begin play (the globals definition exists by now) and before any spawned object is used. It runs once.
+    for line in crate::inventory::natives_r11::pickup_world_setup(vm) {
+        count(vm, format!("R14-LOOT {line}"));
+    }
     let actors: Vec<ObjRef> = match ow_world::actors::actors_of(vm) {
         Ok(a) => a.try_borrow().map(|a| a.list().to_vec()).unwrap_or_default(),
         Err(_) => return vec!["population: no actor list".into()],

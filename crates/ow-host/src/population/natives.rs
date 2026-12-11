@@ -25,8 +25,7 @@
 //!   `PlayingSimpleAnim` every 0.01 s until it answers false): the request is recorded for the play drawer
 //!   ([`take_simple_anims`]); `PlayingSimpleAnim` answers false at once, so the behaviour's chain goes on without
 //!   waiting for the clip (its length is not timed here); `StopSimpleAnim` does nothing.
-//! - `WillowVendingMachine.GenerateInventory()` (native, not read; `ow_mission::vendors` leaves it `NotRead` too):
-//!   nothing, so a spawned machine's shelf stays empty. Counted.
+//! - `WillowVendingMachine.GenerateInventory()`: lane R14-LOOT's [`super::vending`] (from its own-words note).
 
 use std::rc::Rc;
 
@@ -264,10 +263,8 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     ] {
         ow_combat::hit::bind(vm, path, f)?;
     }
-    ow_combat::hit::bind_fn(vm, "WillowGame.WillowVendingMachine.GenerateInventory", |c| {
-        count(c.vm, "stand-in: WillowVendingMachine.GenerateInventory left the shelf empty (the fill is native, not read)");
-        Ok(Value::None)
-    })?;
+    // Lane R14-LOOT: the shelf fill from its own-words note (`super::vending`), in place of R12's empty shelf.
+    ow_combat::hit::bind_fn(vm, super::vending::GENERATE, super::vending::native)?;
     ow_combat::hit::bind_fn(vm, "WillowGame.WillowAnimNode_Simple.PlaySimpleAnim", |c| simple_anim(c, true))?;
     ow_combat::hit::bind_fn(vm, "WillowGame.WillowAnimNode_Simple.PlayingSimpleAnim", |c| simple_anim(c, false))?;
     ow_combat::hit::bind_fn(vm, "WillowGame.WillowAnimNode_Simple.StopSimpleAnim", |c| {

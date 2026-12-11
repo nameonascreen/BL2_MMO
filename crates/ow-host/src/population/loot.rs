@@ -39,7 +39,7 @@ use ow_vm::error::VmError;
 use super::world::{count, loaded, number_of, read};
 
 pub const GET_ATTACHED_LOOT: &str = "WillowGame.WillowInteractiveObject.GetAttachedLoot";
-const FROM_POOL: &str = "WillowGame.ItemPool.SpawnBalancedInventoryFromPool";
+pub(crate) const FROM_POOL: &str = "WillowGame.ItemPool.SpawnBalancedInventoryFromPool";
 
 /// The answers already given, by container (the host keeps the first; module documentation).
 #[derive(Debug, Default)]
@@ -126,42 +126,58 @@ fn roll(vm: &mut Vm, o: ObjRef) -> Result<Vec<(ObjRef, Value)>, VmError> {
             count(vm, "stand-in: GetAttachedLoot: an attachment left out by its PoolProbability draw");
             continue;
         }
-        loaded(vm, pool);
         let point = field(vm, &a, "AttachmentPointName").unwrap_or(Value::None);
-        let params = vm.function(f).map(|d| d.params.clone()).unwrap_or_default();
-        let args: Vec<Value> = params
-            .iter()
-            .enumerate()
-            .map(|(i, prm)| match i {
-                0 => Value::Object(Some(pool)),
-                1 => Value::Int(stage),
-                2 => Value::Int(awesome),
-                3 => Value::Object(Some(o)),
-                _ => vm.space.classes.zero_value(&prm.kind),
-            })
-            .collect();
-        match vm.call(f, None, args) {
-            Ok(called) => {
-                let made: Vec<ObjRef> = called
-                    .outs
-                    .get(4)
-                    .and_then(Value::elements)
-                    .map(|e| e.iter().filter_map(|v| if let Value::Object(Some(x)) = v { Some(*x) } else { None }).collect())
-                    .unwrap_or_default();
+        match spawn_from_pool(vm, f, pool, stage, awesome, o) {
+            Ok(made) => {
                 count(vm, format!("stand-in: GetAttachedLoot: an item pool roll made {} inventories", made.len()));
                 out.extend(made.into_iter().map(|inv| (inv, point.clone())));
             }
-            Err(e) => {
-                let text: String = e.to_string().lines().next().unwrap_or_default().chars().take(150).collect();
-                count(vm, format!("stand-in: GetAttachedLoot: the item pool roll stopped: {text}"));
-            }
+            Err(text) => count(vm, format!("stand-in: GetAttachedLoot: the item pool roll stopped: {text}")),
         }
     }
     Ok(out)
 }
 
+/// Lane R14-LOOT (moved out of [`roll`]): one `ItemPool.SpawnBalancedInventoryFromPool` call (function `f`) of `pool`
+/// at `stage` and `awesome` with `context` as the context source; no `GameStageVarianceFormula` (its variance step is
+/// not ported, `ow_combat::loot`), `OuterPoolChance` 1.0 and `bInventoryMayDropOnDeath` true (the vending note's
+/// "scale 1.0, quantity/drop flag 1", NATIVE_MISSION_VENDORS_AND_ATTR_RESOLVER_GAPS.md section 3.1; for the chest's
+/// `GetAttachedLoot`, which is not read, the same values are a stand-in, UNVERIFIED). The inventories it made, or the
+/// refusal's first line.
+pub(crate) fn spawn_from_pool(vm: &mut Vm, f: ow_object::ids::FuncId, pool: ObjRef, stage: i32, awesome: i32, context: ObjRef) -> Result<Vec<ObjRef>, String> {
+    loaded(vm, pool);
+    let params = vm.function(f).map(|d| d.params.clone()).unwrap_or_default();
+    let args: Vec<Value> = params
+        .iter()
+        .enumerate()
+        .map(|(i, prm)| match (i, &prm.kind) {
+            (0, _) => Value::Object(Some(pool)),
+            (1, _) => Value::Int(stage),
+            (2, _) => Value::Int(awesome),
+            (3, _) => Value::Object(Some(context)),
+            (_, PropKind::Float) => Value::Float(1.0),
+            (_, PropKind::Bool) => Value::Bool(true),
+            _ => vm.space.classes.zero_value(&prm.kind),
+        })
+        .collect();
+    match vm.call(f, None, args) {
+        Ok(called) => Ok(called
+            .outs
+            .get(4)
+            .and_then(Value::elements)
+            .map(|e| e.iter().filter_map(|v| if let Value::Object(Some(x)) = v { Some(*x) } else { None }).collect())
+            .unwrap_or_default()),
+        Err(e) => Err(e.to_string().lines().next().unwrap_or_default().chars().take(150).collect()),
+    }
+}
+
 fn get_attached_loot(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let Some(o) = c.this else { return Ok(Value::Bool(false)) };
+    // Lane R14-LOOT: the pickup set-up runs once, at the population's start (`super::world::start`); a roll before
+    // it (none is expected) makes it here.
+    for line in crate::inventory::natives_r11::pickup_world_setup(c.vm) {
+        count(c.vm, format!("R14-LOOT {line}"));
+    }
     let known = c.vm.service::<Given>().and_then(|g| g.borrow().0.iter().find(|(k, _)| *k == o).map(|(_, v)| v.clone()));
     let entries = match known {
         Some(v) => v,
@@ -257,6 +273,35 @@ fn part_list_collection_native(c: &mut NativeCall<'_>) -> Result<Value, VmError>
     Ok(Value::Object(found))
 }
 
+/// Lane R14-LOOT: `BalanceModifierDefinition.GetCommonGearDropWeightBaseValue()`.
+pub const COMMON_GEAR_WEIGHT: &str = "WillowGame.BalanceModifierDefinition.GetCommonGearDropWeightBaseValue";
+
+/// Lane R14-LOOT: `GetCommonGearDropWeightBaseValue` from NATIVE_LOOT.md ("BalanceModifierDefinition natives": "same
+/// shape" as `GetUncommonChestItemPoolWeightMultiplier`, low confidence): on the first playthrough the modifier's
+/// `GearDrops_CommonWeightModifier_PT1_BaseValueOverride`, evaluated with no context; a result below 1e-8 in size, or
+/// no value, answers 1.0. **Stand-ins, UNVERIFIED:** the playthrough is taken as the first (the host has no other), and
+/// the modifier object is the receiver, else the class default object (the note's third-playthrough modifier lookup,
+/// NATIVE_ITEM_POOL_ROLL_GAPS.md section 4.1, finds none on the first playthrough's fields' owner here).
+fn common_gear_weight(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    const FIELD: &str = "GearDrops_CommonWeightModifier_PT1_BaseValueOverride";
+    let holder = match c.this {
+        Some(o) => Some(o),
+        None => {
+            let path = ow_core::ObjectPath::parse("WillowGame.Default__BalanceModifierDefinition").ok();
+            path.and_then(|p| c.vm.defs.find(&mut c.vm.space, &p).ok().flatten())
+        }
+    };
+    let value = holder.and_then(|h| read(c.vm, h, FIELD));
+    let v = match &value {
+        Some(Value::Float(x)) => f64::from(*x),
+        Some(v @ Value::Struct(_)) => ow_combat::hit::evaluate_for(c.vm, v, None).map(f64::from).unwrap_or(0.0),
+        _ => 0.0,
+    };
+    let answer = if v.abs() < 1e-8 { 1.0 } else { v };
+    count(c.vm, format!("R14-LOOT stand-in: GetCommonGearDropWeightBaseValue (first playthrough) answered {answer}"));
+    Ok(Value::Float(answer as f32))
+}
+
 /// Binds the stand-ins where the package set declares them native and nothing bound them.
 pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     if vm.service::<Given>().is_none() {
@@ -264,6 +309,22 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     }
     ow_combat::hit::bind_fn(vm, PART_LIST_COLLECTION, part_list_collection_native)?;
     ow_combat::hit::bind_fn(vm, GET_ATTACHED_LOOT, get_attached_loot)?;
+    // Lane R14-LOOT: the inventory stand-ins the item construction meets (`crate::inventory::natives*`, bound at the
+    // first inventory tick otherwise), bound now: the population rolls loot and stock before that tick. Each binds only
+    // what nothing bound yet, so the later call binds nothing new.
+    crate::inventory::natives::register(vm)?;
+    crate::inventory::natives_r10::register(vm)?;
+    crate::inventory::natives_r11::register(vm)?;
+    ow_combat::hit::bind_fn(vm, COMMON_GEAR_WEIGHT, common_gear_weight)?;
+    // Lane R14-LOOT: the part pick (`ow_inventory::random_parts`), each call counted in the population report.
+    let on: std::rc::Rc<dyn Fn(&Vm, ow_inventory::random_parts::Kind, &ow_inventory::random_parts::PartsReport)> =
+        std::rc::Rc::new(|vm: &Vm, kind, r: &ow_inventory::random_parts::PartsReport| {
+            count(vm, format!("R14-LOOT ChooseRandomParts ({kind:?}): {} slots filled, {} empty, {} absent", r.filled, r.empty, r.absent));
+            for s in &r.stand_ins {
+                count(vm, format!("R14-LOOT stand-in: {s}"));
+            }
+        });
+    ow_inventory::random_parts::register(vm, on)?;
     wrap_trace(vm)
 }
 

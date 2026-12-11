@@ -263,6 +263,17 @@ pub fn pickup_world_setup(vm: &mut Vm) -> Vec<String> {
             }
             None => out.push("pickup set-up (harness input): the pickup class default holds no particle component template".into()),
         }
+        // Lane R14-LOOT: the class default's own `PickupParticles` template too (the one `SpawnPickupParticles` sets on
+        // a chest's or a death drop's pickup), loaded the same way (a harness input, UNVERIFIED).
+        match object(vm, cdo, "PickupParticles") {
+            Some(template) => {
+                let loaded = vm.defs.ensure_loaded(&mut vm.space, template);
+                vm.log.extend(vm.defs.take_log());
+                let path = ow_attr::eval::class_path(&vm.space, template);
+                out.push(format!("pickup set-up (harness input): the pickup's PickupParticles template ({path}) {}", if loaded.is_ok() { "loaded (UNVERIFIED)" } else { "not loaded" }));
+            }
+            None => out.push("pickup set-up (harness input): the pickup class default holds no PickupParticles template".into()),
+        }
     }
     let class = match vm.find_class(pp::COMPONENT_CLASS) {
         Ok(c) => c,

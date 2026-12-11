@@ -21,6 +21,7 @@ pub mod pickup;
 pub mod pickup_cost;
 pub mod link6;
 pub mod pickup_take;
+pub mod random_parts; // Lane R14-LOOT
 pub mod pickup_targeting;
 pub mod hud_harness;
 pub mod sort;
