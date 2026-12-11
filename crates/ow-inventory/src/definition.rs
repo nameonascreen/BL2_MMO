@@ -93,6 +93,34 @@ pub const GET_INVENTORY_DEFINITION: &str = "Engine.WillowInventory.GetInventoryD
 pub const DEFINITION_RECORD: &str =
     "docs/verification/NATIVE_INVENTORY_DEFINITION.md (GetInventoryDefinition, the Off answers)";
 
+/// `Engine.WillowInventory.GetCappedCurrencyAmount(FormOfCurrency, Amount)` (NATIVE_INVENTORY_DEFINITION_GAPS.md
+/// section 3, the companion capper; BL2_MMO fork, decision 2026-12-11-08).
+pub const GET_CAPPED_CURRENCY_AMOUNT: &str = "Engine.WillowInventory.GetCappedCurrencyAmount";
+
+/// [`GET_CAPPED_CURRENCY_AMOUNT`]'s rule: 0 for a byte of 13 or above, else the smaller of `amount` and the type's
+/// cap (a negative amount is returned unchanged).
+pub fn capped_currency_amount(form: u8, amount: i32) -> i32 {
+    match form {
+        0 => amount.min(CREDITS_CAP),
+        1 => amount.min(ERIDIUM_CAP),
+        2..=12 => amount.min(OTHER_CAP),
+        _ => 0,
+    }
+}
+
+fn get_capped_currency_amount(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let form = match c.arg(0)? {
+        Value::Byte(b) => *b,
+        Value::Int(i) => u8::try_from(*i).unwrap_or(u8::MAX),
+        other => return Err(crate::equip::bad("GetCappedCurrencyAmount", format!("FormOfCurrency holds {}", other.kind_name()))),
+    };
+    let amount = match c.arg(1)? {
+        Value::Int(i) => *i,
+        other => return Err(crate::equip::bad("GetCappedCurrencyAmount", format!("Amount holds {}", other.kind_name()))),
+    };
+    Ok(Value::Int(capped_currency_amount(form, amount)))
+}
+
 /// The `FormOfCurrency` caps (the note's constants).
 pub const CREDITS_CAP: i32 = 99_999_999;
 pub const ERIDIUM_CAP: i32 = 500;
@@ -110,7 +138,8 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     if vm.parity != ParityMode::Off {
         return Ok(());
     }
-    let natives: [(&str, NativeFn); 5] = [
+    let natives: [(&str, NativeFn); 6] = [
+        (GET_CAPPED_CURRENCY_AMOUNT, Rc::new(get_capped_currency_amount)),
         (
             GENERATE_UNIQUE_ID,
             Rc::new(|c: &mut NativeCall<'_>| Ok(Value::Int(unique_id(c.vm.rng.crt(ID_STREAM))))),

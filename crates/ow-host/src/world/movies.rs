@@ -194,6 +194,8 @@ struct Slot {
     url: String,
     /// Whether `_level0.__ow` and `_level0.__owargs` are made.
     bridge: bool,
+    /// BL2_MMO fork: where the two-panel library fix-up stands for this movie ([`two_panel_fixup`]).
+    two_panel: u8,
 }
 
 /// The controllers whose initial storage device selection is done (`SetDoneInitialDeviceSelection`).
@@ -1223,7 +1225,7 @@ fn make_player(svc: &Rc<RefCell<Movies>>, gpu: &MovieGpu, owner: ObjRef, url: &s
     if !ready {
         s.count(format!("{url} not in _level1 after 60 frames"));
     }
-    s.slots.push(Slot { id, owner, player, paused, url: url.to_string(), bridge: false });
+    s.slots.push(Slot { id, owner, player, paused, url: url.to_string(), bridge: false, two_panel: 0 });
     Ok(())
 }
 
@@ -1386,6 +1388,91 @@ fn ensure_bridge(vm: &mut Vm, owner: ObjRef) -> Result<(), VmError> {
     }
     if let Some(s) = svc.borrow_mut().slots.iter_mut().find(|s| s.owner == owner) {
         s.bridge = true;
+    }
+    Ok(())
+}
+
+/// The movies that place the shared two-panel library's `two panel interface` (the shops), with where they place it.
+const TWO_PANEL_HOSTS: [(&str, &str, &str); 1] =
+    [("UI_VendingMachine/VendingMachineInterface.swf", "_level1", "twoPanelInterface")];
+/// The library, as the shop movies' own import names it (relative to them).
+const TWO_PANEL_URL: &str = "../UI_TwoPanelInterface/TwoPanelInterface.swf";
+
+/// BL2_MMO fork (decision 2026-12-11-08): **the two-panel library loaded as a movie of its own, a Ruffle workaround**.
+/// A shop movie imports `two panel interface` from `UI_TwoPanelInterface.TwoPanelInterface`, which itself imports the
+/// list panel, the item card and the button glyphs from three more libraries. Ruffle preloads an imported library
+/// once and stops at its first import (`ow_ui::gfx::defer_library_imports`), so the shop's copy lacks the list panels,
+/// and its class (`TwoPanelInterface`, whose `onLoad` sends `extInitMainPanel`) is not set up: the shop's lists never
+/// come up. As the retired page did (VENDORS.md section 10), the library is loaded with `loadMovie` into a clip of
+/// its own beside the shop's copy (a loaded movie preloads through all its imports), the panel is attached from it
+/// under the same instance name and at the copy's place, and the copy is hidden. The attached panel's own `onLoad`
+/// then calls `extInitMainPanel` with its path, as the game's does. Not a game rule; Scaleform resolves nested
+/// imports itself.
+fn two_panel_fixup(vm: &mut Vm) -> Result<(), VmError> {
+    let svc = service(vm)?;
+    let work: Vec<(ObjRef, u8, &str, &str)> = svc
+        .borrow()
+        .slots
+        .iter()
+        .filter(|s| s.bridge && s.two_panel < 3)
+        .filter_map(|s| {
+            TWO_PANEL_HOSTS.iter().find(|(u, _, _)| s.url.ends_with(u)).map(|(_, parent, name)| (s.owner, s.two_panel, *parent, *name))
+        })
+        .collect();
+    for (owner, state, parent, name) in work {
+        let copy = format!("{parent}.{name}");
+        let holder = format!("{parent}.owTwoPanel");
+        let next = match state {
+            // Wait for the shop's copy, then make the holder clip and load the library into it.
+            0 => {
+                let t = type_of(vm, owner, parent, name)?;
+                if t != "movieclip" {
+                    let keys = match ow(vm, owner, vec![Ext::String(parent.into()), Ext::String("keys".into()), Ext::Null, Ext::Null])? {
+                        Some(Ext::String(k)) => k.chars().take(300).collect::<String>(),
+                        _ => String::new(),
+                    };
+                    svc.borrow_mut().count(format!("two-panel library: waiting for {copy} (typeof {t:?}; {parent} holds {})", keys.chars().take(120).collect::<String>()));
+                    continue;
+                }
+                let s = |t: &str| Ext::String(t.into());
+                ow(vm, owner, vec![s(parent), s("apply"), s("createEmptyMovieClip"), Ext::List(vec![s("owTwoPanel"), Ext::Number(15999.0)])])?;
+                ow(vm, owner, vec![s(&holder), s("loadMovie"), s(TWO_PANEL_URL), Ext::Null])?;
+                svc.borrow_mut().count("two-panel library: loaded as a movie of its own (Ruffle workaround)");
+                1
+            }
+            // Loaded: attach the panel, put it where the copy is, hide the copy.
+            1 => {
+                let s = |t: &str| Ext::String(t.into());
+                let number = |r: Option<Ext>| match r {
+                    Some(Ext::Number(n)) => n,
+                    _ => -1.0,
+                };
+                let total = number(ow(vm, owner, vec![s(&holder), s("getBytesTotal"), Ext::Null, Ext::Null])?);
+                let loaded = number(ow(vm, owner, vec![s(&holder), s("getBytesLoaded"), Ext::Null, Ext::Null])?);
+                if total <= 0.0 || loaded < total {
+                    continue;
+                }
+                ow(vm, owner, vec![s(&holder), s("apply"), s("attachMovie"), Ext::List(vec![s("two panel interface"), s(name), Ext::Number(1.0)])])?;
+                if type_of(vm, owner, &holder, name)? != "movieclip" {
+                    svc.borrow_mut().count("two-panel library: the panel did not attach");
+                    3
+                } else {
+                    for member in ["_x", "_y", "_xscale", "_yscale", "_rotation"] {
+                        if let Some(v) = ow(vm, owner, vec![s(&copy), s("get"), s(member), Ext::Null])? {
+                            ow(vm, owner, vec![s(&holder), s("set"), s(member), v])?;
+                        }
+                    }
+                    ow(vm, owner, vec![s(&copy), s("set"), s("_visible"), Ext::Bool(false)])?;
+                    svc.borrow_mut().count("two-panel library: the panel attached in place of the shop's copy");
+                    3
+                }
+            }
+            n => n,
+        };
+        if let Some(slot) = svc.borrow_mut().slots.iter_mut().find(|s| s.owner == owner) {
+            slot.two_panel = next;
+        }
+        dispatch(vm)?;
     }
     Ok(())
 }
@@ -2251,6 +2338,7 @@ pub fn tick(vm: &mut Vm, dt: f64) -> Result<(), VmError> {
     }
     svc.borrow_mut().executor.run();
     dispatch(vm)?;
+    two_panel_fixup(vm)?;
     // Lane V7-HUD: every playing movie is drawn, in start order (the HUD under the menus and the scope), not only the
     // top one; each is rasterised only when Ruffle says it needs it (a frame ran, the viewport changed) or the set of
     // movies changed, and the layers are laid into the window's texture only then (`crate::hud::Layers`).

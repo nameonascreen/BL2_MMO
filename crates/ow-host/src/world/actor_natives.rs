@@ -438,6 +438,9 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     // mesh's reference skeleton, INDEX_NONE when there is no mesh or no such bone), through the world's skeletal mesh
     // layer (`ow_world::world::skeletal::reference_skeleton`, its fitted reader: UNVERIFIED). Decision 2026-12-11-06.
     ow_combat::hit::bind_fn(vm, "Engine.SkeletalMeshComponent.MatchRefBone", match_ref_bone)?;
+    // WillowPlayerController.GetMaximumPossiblePlayerLevelCap(): the static constant 80 (50 + 11 + 11 + 8, no DLC
+    // ownership check; NATIVE_LOOT_MAYA9_EQUIP_LOCALIZE_AND_BMU_GAPS.md section 2). Decision 2026-12-11-08.
+    ow_combat::hit::bind_fn(vm, "WillowGame.WillowPlayerController.GetMaximumPossiblePlayerLevelCap", |_| Ok(Value::Int(80)))?;
     ow_combat::hit::bind_fn(vm, "Engine.WillowInventoryDefinition.GetLocalizedInventoryName", |c| {
         let name = c.this.and_then(|me| read(c.vm, me, "ItemName"));
         Ok(match name {
