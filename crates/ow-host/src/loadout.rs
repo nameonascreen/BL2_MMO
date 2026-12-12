@@ -607,8 +607,13 @@ pub(crate) fn set_up_globals(world: &mut ow_world::world::World) -> Result<(), S
     let vm = &mut world.vm;
     let class = vm.find_class("WillowGame.WillowGlobals").map_err(|e| e.to_string())?;
     let globals = ow_vm::interp::instantiate_from_defaults(vm, class).map_err(|e| e.to_string())?;
+    let t = std::time::Instant::now();
     let definition = find(vm, GLOBALS_DEFINITION)?;
+    let t_find = t.elapsed().as_millis();
     ow_inventory::globals::globals_schemas(vm, globals, "the loadout's globals set-up").map_err(|e| e.to_string())?;
+    if std::env::var_os("OW_LOAD_TRACE").is_some() {
+        eprintln!("globals set-up: find {t_find} ms, schemas {} ms", t.elapsed().as_millis() - t_find);
+    }
     let p = vm.space.prop(class, "TheGlobalsDefinition").ok_or("WillowGlobals declares no TheGlobalsDefinition")?;
     vm.space.write(globals, ow_object::ids::PropAddr::scalar(p), Value::Object(Some(definition))).map_err(|e| e.to_string())?;
     world.query().try_borrow_mut().map_err(|_| "the world query is borrowed".to_string())?.set_globals(globals);
