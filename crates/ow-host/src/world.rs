@@ -746,6 +746,19 @@ fn step(world: &mut World, frame: &mut WorldFrame, dt: f32) {
                     }
                 }
             }
+            // BL2_MMO fork (decision 2026-12-12-04): the pawns' shield pools refill (`shield_regen`, a host stand-in).
+            if dt.is_finite() && dt > 0.0 {
+                let wi = world.actors().try_borrow().ok().and_then(|a| a.world_info());
+                let now = wi.and_then(|wi| float(&world.vm.space, wi, "TimeSeconds")).unwrap_or(0.0);
+                let pawn_class = world.vm.find_class(PAWN_CLASS).ok();
+                let list: Vec<ObjRef> = match (ow_world::actors::actors_of(&mut world.vm), pawn_class) {
+                    (Ok(actors), Some(pc)) => actors.try_borrow().map(|a| a.list().to_vec()).unwrap_or_default().into_iter().filter(|&o| {
+                        world.vm.space.heap.get(o).is_ok_and(|x| !x.destroyed && world.vm.space.classes.is_child_of(x.class, pc))
+                    }).collect(),
+                    _ => Vec::new(),
+                };
+                shield_regen::tick(&mut world.vm, &list, dt, now);
+            }
             // The VM's log (harness lines, script `log` statements) tallied by text and cleared, so a long session does
             // not grow it; past `LOG_KINDS` distinct texts the rest are counted together.
             let drained = std::mem::take(&mut world.vm.log);
@@ -1691,6 +1704,7 @@ pub mod fov;
 pub mod host_noops;
 pub mod kismet;
 pub mod pause_ticker;
+pub mod shield_regen; // BL2_MMO fork: shield pools refill (decision 2026-12-12-04)
 pub mod skeleton;
 pub mod matinee;
 pub mod movies;

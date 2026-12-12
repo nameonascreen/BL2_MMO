@@ -335,11 +335,9 @@ fn get_definition_finds_in_memory_then_loads_by_name() {
     assert!(not_read(
         &x.get_definition(Some(thing), "GearboxFramework.ToyClassDef")
     ));
+    // BL2_MMO fork (decision 2026-12-12-03): asked as a class it derives from, the object is found (UE3's IsA rule).
     let base = x.class("GBXDefinition");
-    assert!(
-        not_read(&x.get_definition(Some(base), "GearboxFramework.ToyClassDef")),
-        "a derived class"
-    );
+    assert_eq!(x.get_definition(Some(base), "GearboxFramework.ToyClassDef").unwrap(), Value::Object(Some(o)), "a derived class");
 }
 
 #[test]
@@ -514,7 +512,7 @@ fn a_duplicate_holder_the_policy_does_not_pick_does_not_refuse() {
 const NESTED: &str = "GearboxFramework.ToyGroup.NestedDefinition";
 
 /// Review of #431, item 2: a class this file exports under an outer group is compared as a class, not by its path
-/// text, so a definition of it is found; asked as its parent class, it is still refused before anything loads.
+/// text, so a definition of it is found; asked as its parent class, it is found too (BL2_MMO fork).
 #[test]
 fn a_class_under_an_outer_compares_as_the_class() {
     let mut x = fx(ParityMode::Off);
@@ -526,13 +524,13 @@ fn a_class_under_an_outer_compares_as_the_class() {
         panic!("{found:?}")
     };
     assert_eq!(x.vm.space.heap.get(o).unwrap().class, nested);
+    // BL2_MMO fork (decision 2026-12-12-03): asked as its parent class, it is found too (UE3's IsA rule).
     let mut x = fx(ParityMode::Off);
     let base = x.class("GBXDefinition");
     let nested = x.vm.find_class(NESTED).expect("the nested class");
-    assert!(not_read(
-        &x.get_definition(Some(base), "GearboxFramework.ToyNested")
-    ));
-    assert_eq!(x.vm.space.live(nested).count(), 0, "nothing was loaded");
+    let found = x.get_definition(Some(base), "GearboxFramework.ToyNested").unwrap();
+    let Value::Object(Some(o)) = found else { panic!("{found:?}") };
+    assert_eq!(x.vm.space.heap.get(o).unwrap().class, nested);
 }
 
 /// COLD-CLASS-AUDIT (lane COLD-CLASS-AUDIT-WORLD-INVENTORY): the not-implementing refusal of `LoadPlayerPawnDataAsync`

@@ -160,7 +160,9 @@ fn get_definition(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
                         class_name(c.vm, class)
                     )));
                 }
-                (Some(held), Some(wanted)) if held != wanted => {
+                // BL2_MMO fork (decision 2026-12-12-03): a holder whose class derives from the requested one is the
+                // object the load takes, as UE3's class-filtered loads keep an object that `IsA` the class.
+                (Some(held), Some(wanted)) if held != wanted && !c.vm.defs.code_mut().0.super_chain(held).any(|k| k == wanted) => {
                     return Err(not_read(format!(
                         "GBXDefinition.GetDefinition of {name:?}: the export the load would take is of another class than the requested {} (the lookup's class filter is not read; nothing was loaded)",
                         class_name(c.vm, class)
@@ -184,10 +186,12 @@ fn get_definition(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     }
 }
 
-/// `o` when its class is `class`; a derived or unrelated class is `NotYet` (the class filter is not read).
+/// `o` when its class is `class` or derives from it (BL2_MMO fork, decision 2026-12-12-03: UE3's class-filtered
+/// loads keep an object that `IsA` the class; the native lookup's own filter is not read); an unrelated class is
+/// `NotYet`.
 fn checked(vm: &Vm, o: ObjRef, class: ClassId, name: &str) -> Result<Value, VmError> {
     let found = vm.space.heap.get(o)?.class;
-    if found == class {
+    if found == class || vm.space.classes.is_child_of(found, class) {
         return Ok(Value::Object(Some(o)));
     }
     Err(not_read(format!(

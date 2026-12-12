@@ -482,6 +482,10 @@ pub fn pawn_vitals(vm: &Vm, pawn: ObjRef) -> PawnVitals {
         HitShape::None
     };
     let state = vm.space.heap.get(pawn).ok().and_then(|o| o.state).map(|s| vm.space.names.text(s).into_owned());
+    if std::env::var_os("OW_SHIELD_TRACE").is_some() {
+        let r = vm.space.heap.get(pawn).ok().map(|o| o.class).and_then(|c| vm.space.prop(c, "ShieldArmor")).and_then(|p| vm.space.read(pawn, ow_object::ids::PropAddr::scalar(p)).ok().cloned());
+        eprintln!("shield trace: {:?}; ShieldArmor {:?}", ow_combat::bcyl_tail::shield(vm, pawn), r);
+    }
     PawnVitals {
         cylinder,
         shape,
