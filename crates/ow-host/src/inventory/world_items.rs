@@ -285,6 +285,53 @@ pub fn name_unnamed_weapons(vm: &mut Vm, manager: ObjRef, count: &mut dyn FnMut(
     }
 }
 
+/// BL2_MMO fork (decision 2026-12-12-12): [`name_unnamed_weapons`] for items. The loadout's gear files name no
+/// `Prefix` / `Title` either, so a shield's or grenade mod's card title came out blank. Each item the manager holds
+/// (`ItemChain`, then the backpack's) with neither `PrefixItemNamePartDefinition` nor `TitleItemNamePartDefinition`
+/// gets `WillowItem.ChooseRandomNameParts` (the bound item form of the native, UNVERIFIED as the weapons' is) and its
+/// cached name dropped. The name parts' attribute effects are not applied, as for the weapons.
+pub fn name_unnamed_items(vm: &mut Vm, manager: ObjRef, count: &mut dyn FnMut(String)) {
+    const CHOOSE: &str = "WillowGame.WillowItem.ChooseRandomNameParts";
+    if vm.find_function(CHOOSE).is_err() {
+        return;
+    }
+    let Ok(item_class) = vm.find_class("WillowGame.WillowItem") else { return };
+    let mut things = Vec::new();
+    let mut cursor = object(vm, manager, "ItemChain");
+    while let Some(o) = cursor {
+        if things.contains(&o) || things.len() > 256 {
+            break;
+        }
+        things.push(o);
+        cursor = object(vm, o, "Inventory");
+    }
+    things.extend(manager_weapons(vm, manager).into_iter().map(|(o, _)| o).filter(|o| !things.contains(o)).collect::<Vec<_>>());
+    for o in things {
+        let Ok(class) = vm.space.heap.get(o).map(|x| x.class) else { continue };
+        if !vm.space.classes.is_child_of(class, item_class) {
+            continue;
+        }
+        let Some(data) = read(vm, o, "DefinitionData") else { continue };
+        let named = ["PrefixItemNamePartDefinition", "TitleItemNamePartDefinition"]
+            .iter()
+            .any(|f| matches!(field(vm, &data, f), Some(Value::Object(Some(_)))));
+        if named {
+            continue;
+        }
+        match call(vm, CHOOSE, o, Vec::new()) {
+            Ok(_) => {
+                let _ = write(vm, o, "bItemNameGenerated", Value::Bool(false));
+                let name = match super::natives::call_method(vm, o, "GetShortHumanReadableName", Vec::new()) {
+                    Some(Value::Str(s)) => s.to_string(),
+                    _ => String::new(),
+                };
+                count(format!("item ChooseRandomNameParts ran: short name {name:?}"));
+            }
+            Err(e) => count(format!("item ChooseRandomNameParts stopped: {e}")),
+        }
+    }
+}
+
 // ------------------------------------------------------------------------------------------------- read back
 
 /// One weapon the world's manager holds, as plain data (it crosses to the play thread).
@@ -540,6 +587,7 @@ pub fn tick(vm: &mut Vm, pc: Option<ObjRef>) {
         // Lane R10-INVENTORY: the loadout file's gear.
         let gear = super::gear::published();
         super::gear::give(vm, manager, &gear, &mut |n| notes.push(n));
+        name_unnamed_items(vm, manager, &mut |n| notes.push(n)); // BL2_MMO fork (decision 2026-12-12-12)
         notes.extend(super::gear::item_lines(vm, manager).into_iter().map(|l| format!("after the gear was given: {l}")));
         // BL2_MMO fork (decision 2026-12-11-09): the readying functions above take one off the backpack count for each
         // item, as they do for an item that came from the backpack; these did not. The game's save-load path

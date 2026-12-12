@@ -605,8 +605,13 @@ const GLOBALS_DEFINITION: &str = "GD_Globals.General.Globals";
 /// reads it).
 pub(crate) fn set_up_globals(world: &mut ow_world::world::World) -> Result<(), String> { // Lane R5-MELEE-GRENADE hook
     let vm = &mut world.vm;
+    let t_class = std::time::Instant::now();
     let class = vm.find_class("WillowGame.WillowGlobals").map_err(|e| e.to_string())?;
+    let class_ms = t_class.elapsed().as_millis();
     let globals = ow_vm::interp::instantiate_from_defaults(vm, class).map_err(|e| e.to_string())?;
+    if std::env::var_os("OW_LOAD_TRACE").is_some() {
+        eprintln!("globals set-up: class {class_ms} ms, instance {} ms", t_class.elapsed().as_millis() - class_ms);
+    }
     let t = std::time::Instant::now();
     let definition = find(vm, GLOBALS_DEFINITION)?;
     let t_find = t.elapsed().as_millis();
