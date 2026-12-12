@@ -165,3 +165,14 @@ fn the_grenade_panel_shows_the_pool_and_hides_without_one() {
     }
     assert_eq!(grenade_text(0, 5.9), "0\u{a0}/\u{a0}5");
 }
+
+#[test]
+fn the_level_is_zero_padded_and_the_xp_bar_takes_its_percent_frame() {
+    let calls = plan(&HudInputs { level: Some(7), xp: Some(0.5), ..Default::default() });
+    let text = format!("{calls:?}");
+    assert!(text.contains("levelClassMod.level") && text.contains("\"07\""), "{text}");
+    assert!(text.contains("xpbar"), "{text}");
+    assert_eq!(super::xp_frame(0.0), 1.0);
+    assert_eq!(super::xp_frame(0.504), 50.0);
+    assert_eq!(super::xp_frame(1.0), 100.0);
+}

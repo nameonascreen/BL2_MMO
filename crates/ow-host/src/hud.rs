@@ -126,6 +126,10 @@ pub struct HudInputs {
     pub action_skill: Option<crate::action_skill::ActionSkillHud>,
     /// Lane R7-POLISH: the grenade pool's (count, maximum); `None` (or a maximum of 0) hides the panel.
     pub grenades: Option<(i32, f64)>,
+    /// BL2_MMO fork (decision 2026-12-12-05): the pawn's `ExpLevel`, and how far the controller's experience pool is
+    /// through the level (0 to 1); `None` writes nothing.
+    pub level: Option<i32>,
+    pub xp: Option<f64>,
 }
 
 /// The held weapon's ammunition.
@@ -316,6 +320,14 @@ pub fn plan(i: &HudInputs) -> Vec<Call> {
             None => out.push(Call::goto(&format!("{P1}.activeAbility"), Ext::Number(1.0))),
         }
     }
+    // BL2_MMO fork (decision 2026-12-12-05): the level, zero-padded to two digits (`p1.levelClassMod.level`, read
+    // live: HUD_PARITY.md), and the XP bar's frame (`p1.xpbar`).
+    if let Some(level) = i.level {
+        out.push(Call::set(&format!("{P1}.levelClassMod.level"), "text", Ext::String(format!("{level:02}"))));
+    }
+    if let Some(x) = i.xp {
+        out.push(Call::goto(&format!("{P1}.xpbar"), Ext::Number(xp_frame(x))));
+    }
     // Lane R7-POLISH: the grenade panel, `p1.grenades` on the bar frame of count / max (frame 1 full, as the other
     // bars) and `grenades.grenadesDisp` `<count> / <max>`; hidden without a pool or with a maximum of 0 (the retired
     // host's rule, HUD_PARITY.md "Values the host pushes"). The mod's icon (`grenades.protean.payload`: none, standard,
@@ -386,8 +398,10 @@ impl HudDriver {
         let i = &self.last;
         let f = |v: Option<(f32, f32)>| v.map_or("no input".to_string(), |(c, m)| format!("{c:.1}/{m:.1}"));
         let mut out = vec![format!(
-            "hud: movie {}; health {}, shield {}, ammo {}, weapon type {}, view yaw {}",
+            "hud: movie {}; level {:?}, xp {:?}, health {}, shield {}, ammo {}, weapon type {}, view yaw {}",
             if self.movie.is_some() { "found" } else { "not open" },
+            i.level,
+            i.xp,
             f(i.health),
             f(i.shield),
             i.ammo.map_or("no input (hidden)".to_string(), |a| format!("{}/{} +{}", a.magazine, a.magazine_size, a.reserve)),
@@ -461,7 +475,38 @@ pub fn inputs(vm: &Vm, controller: ObjRef, pawn: Option<ObjRef>, vitals: Option<
         scale: Some(crate::settings::hud_scale().movie_scale()), // Lane R2-OPTIONS hook
         action_skill: crate::action_skill::hud_state(),            // Lane R5-PHASELOCK hook
         grenades: play_grenades(),                                  // Lane R7-POLISH hook
+        // A player pawn's level is its `PlayerReplicationInfo.ExpLevel` (`WillowPlayerPawn.GetExpLevel`, NATIVE_RESOURCE_
+        // POOL_GAPS.md section 4.1), else the pawn's own `ExpLevel`.
+        level: pawn.and_then(|p| {
+            let int = |o: ObjRef| match read(vm, o, "ExpLevel")? {
+                Value::Int(n) => Some(n),
+                _ => None,
+            };
+            object(vm, p, "PlayerReplicationInfo").and_then(int).or_else(|| int(p))
+        }),
+        xp: xp_fraction(vm, controller),
     }
+}
+
+/// BL2_MMO fork: how far the controller's `ExpPool` is through its level: (current - min) / (max - min), the pool's
+/// minimum and maximum being the level's bounds (as the game's experience pool keeps them; the HUD native that reads
+/// it is not read, UNVERIFIED). `None` without a pool or with an empty range.
+fn xp_fraction(vm: &Vm, controller: ObjRef) -> Option<f64> {
+    let reference = read(vm, controller, "ExpPool")?;
+    let r = ow_world::pools::read_ref(&vm.space, &reference).ok()?;
+    let (_, Some(pool)) = ow_world::pools::resolve(&vm.space, r).ok()? else { return None };
+    let f = |n: &str| match read(vm, pool, n)? {
+        Value::Float(x) => Some(f64::from(x)),
+        Value::Int(x) => Some(f64::from(x)),
+        _ => None,
+    };
+    let (current, min, max) = (f("CurrentValue")?, f("MinValue")?, f("MaxValue")?);
+    (max > min).then(|| ((current - min) / (max - min)).clamp(0.0, 1.0))
+}
+
+/// BL2_MMO fork: the XP bar's frame for `fraction` (frame N is N% full, read live: decision 2026-09-26-03), 1 to 100.
+pub fn xp_frame(fraction: f64) -> f64 {
+    (fraction * 100.0).round().clamp(1.0, 100.0)
 }
 
 /// Lane R2-OPTIONS hook: the root's writes for a movie scale `(sx, sy)`: `_xscale` / `_yscale` in percent and the
