@@ -160,6 +160,8 @@ pub struct PartDef {
     pub material: Option<String>,
     /// Lane V1-WEAPMAT hook: the part's `MaterialVectorParameterValues` (name, linear RGBA).
     pub vectors: Vec<(String, [f32; 4])>,
+    /// BL2_MMO fork (decision 2026-12-12-09): the part's `bIsGestaltMode`, when it reads ([`drawn_fragments`]).
+    pub gestalt_mode: Option<bool>,
 }
 
 /// The arms component.
@@ -610,6 +612,10 @@ impl Reader<'_> {
                 part.vectors.push((n, c));
             }
         }
+        part.gestalt_mode = match self.value(o, "bIsGestaltMode") {
+            Some(Value::Bool(b)) => Some(b),
+            _ => None,
+        };
         part.fragments.extend(self.name(o, "GestaltModeSkeletalMeshName"));
         // A fixed array: every element (WEAPON_VISUALS.md section 2: the old helper kept only the last).
         for v in self.static_array(o, "AdditionalGestaltModeSkeletalMeshNames") {
@@ -783,7 +789,12 @@ impl ViewDefs {
 pub fn drawn_fragments<'a>(parts: &[PartDef], table: &'a [FragmentDef]) -> (Vec<&'a FragmentDef>, Vec<String>) {
     let (mut drawn, mut missing) = (Vec::new(), Vec::new());
     for p in parts {
-        if p.path.ends_with("_None") {
+        // BL2_MMO fork (decision 2026-12-12-09): a part draws its fragments when its `bIsGestaltMode` is set, whatever
+        // its name (a shield's `Accessory0_None` sets it and names the Tediore body; `Body1_Tediore` clears it). On the
+        // guns read, the `*_None` parts clear it and the drawn parts set it, so both rules agree there. The name rule
+        // stays for a part whose flag does not read. UNVERIFIED (the compositing native is not read).
+        let draws = p.gestalt_mode.unwrap_or(!p.path.ends_with("_None"));
+        if !draws {
             continue;
         }
         for name in &p.fragments {
@@ -1111,6 +1122,13 @@ impl ViewModel {
                         notes.extend(r.notes);
                         s
                     };
+                    if std::env::var_os("OW_GESTALT_TRACE").is_some() {
+                        for (i, b) in read.mesh.bones.iter().enumerate() {
+                            eprintln!("gestalt bone {i} {} parent {:?} bind {:?}", b.name, b.parent, b.bind);
+                        }
+                        eprintln!("gestalt sockets {sockets:?}");
+                        eprintln!("gestalt drawn {drawn:?}");
+                    }
                     let skeleton = Skeleton::new(&read.mesh).map_err(|e| e.to_string())?;
                     gun_hidden = defs.hidden_bones.iter().filter_map(|b| read.mesh.bone_index(b)).collect();
                     let normals = bind_normals(&read.mesh);

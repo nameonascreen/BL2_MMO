@@ -386,6 +386,35 @@ pub fn spec_of_weapon(vm: &Vm, weapon: ObjRef) -> Option<GunSpec> {
     })
 }
 
+/// BL2_MMO fork (decision 2026-12-12-09): a composite item's description in [`GunSpec`]'s shape, for a thumbnail drawn
+/// as a gun's is: the item's `ItemDefinition` stands in the weapon type's place (it names the `GestaltMesh` as a
+/// weapon type does), and the parts are the item's part slots. `None` for an item whose definition does not composite
+/// its mesh (`bUseMeshCompositing` false) or names no gestalt mesh.
+pub fn spec_of_item(vm: &Vm, item: ObjRef) -> Option<GunSpec> {
+    let data = read(vm, item, "DefinitionData")?;
+    let obj = |n: &str| match field(vm, &data, n) {
+        Some(Value::Object(o)) => o,
+        _ => None,
+    };
+    let def = obj("ItemDefinition")?;
+    if !matches!(read(vm, def, "bUseMeshCompositing"), Some(Value::Bool(true))) {
+        return None;
+    }
+    if !matches!(read(vm, def, "GestaltMesh"), Some(Value::Object(Some(_)))) {
+        return None;
+    }
+    let parts = ow_inventory::equip::ITEM_PART_FIELDS
+        .iter()
+        .filter_map(|f| obj(f).map(|o| (f.trim_end_matches("ItemPartDefinition").to_string(), path_of(vm, Some(o)))))
+        .collect();
+    Some(GunSpec {
+        weapon_type: path_of(vm, Some(def)),
+        balance: obj("BalanceDefinition").map(|o| path_of(vm, Some(o))),
+        manufacturer: obj("ManufacturerDefinition").map(|o| path_of(vm, Some(o))),
+        parts,
+    })
+}
+
 fn byte(v: Option<Value>) -> u8 {
     match v {
         Some(Value::Byte(b)) => b,

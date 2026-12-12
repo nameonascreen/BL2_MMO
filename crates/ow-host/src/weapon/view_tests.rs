@@ -7,7 +7,7 @@ fn frag(name: &str, first: u32, n: u32) -> FragmentDef {
 }
 
 fn part(slot: &str, path: &str, frags: &[&str]) -> PartDef {
-    PartDef { slot: slot.into(), path: path.into(), fragments: frags.iter().map(|f| f.to_string()).collect(), material: None, vectors: Vec::new() }
+    PartDef { slot: slot.into(), path: path.into(), fragments: frags.iter().map(|f| f.to_string()).collect(), material: None, vectors: Vec::new(), gestalt_mode: None }
 }
 
 fn close(a: [f32; 3], b: [f32; 3], tol: f32) -> bool {

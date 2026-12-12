@@ -155,6 +155,20 @@ pub(crate) fn backpack_cells(vm: &mut Vm, counts: &mut dyn FnMut(String)) {
                     out.push((r, format!("mesh:{mesh}")));
                     continue;
                 }
+            } else if !is_weapon
+                && let Some(spec) = super::world_items::spec_of_item(vm, thing)
+            {
+                // BL2_MMO fork (decision 2026-12-12-09): a composite item (a shield, a grenade mod...) drawn from its
+                // gestalt mesh as a gun is, keyed by its definition and parts.
+                let rect = bounds(vm, owner, &format!("{renderer}.cell.thumbnail")).or_else(|| bounds(vm, owner, &format!("{renderer}.cell")));
+                if let Some(r) = rect {
+                    let key = format!("item|{}|{}", spec.weapon_type, spec.parts.iter().map(|(_, p)| p.as_str()).collect::<Vec<_>>().join("|"));
+                    remember_spec(&key, spec);
+                    let args = vec![Ext::String(format!("{renderer}.cell.thumbnail")), Ext::String("set".into()), Ext::String("_visible".into()), Ext::Bool(false)];
+                    let _ = crate::world::movies::call_movie(vm, owner, args);
+                    out.push((r, key));
+                    continue;
+                }
             } else if !is_weapon {
                 counts("listed item with no static mesh (no thumbnail)".into());
             }
