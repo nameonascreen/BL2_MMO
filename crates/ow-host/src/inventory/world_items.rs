@@ -37,6 +37,10 @@ use ow_vm::api::Vm;
 use super::model::{Inventory, Item};
 
 /// The manager's function that readies a weapon from its definition data into a quick slot.
+/// BL2_MMO fork (decision 2026-12-12-02): `PlayerMark.PM_Standard`, the mark of an item no one marked (the mark the
+/// script's own `AddBackpackWeaponFromDefinitionData` gives); the host passed 0, `PM_Trash`.
+pub const PM_STANDARD: i32 = 1;
+
 pub const READY_FUNCTION: &str = "WillowGame.WillowInventoryManager.ServerReadyWeaponFromBackpack";
 /// The manager's function that builds a backpack weapon from its definition data.
 pub const BACKPACK_FUNCTION: &str = "WillowGame.WillowInventoryManager.AddBackpackWeaponFromDefinitionData";
@@ -210,7 +214,7 @@ pub fn give(vm: &mut Vm, manager: ObjRef, inv: &Inventory, count: &mut dyn FnMut
         let slot = item.slot.unwrap_or(0);
         let label = super::model::card(item).title;
         match definition_data(vm, item) {
-            Ok(data) => match call(vm, READY_FUNCTION, manager, vec![Arg::V(data), Arg::I(i32::from(slot)), Arg::I(0)]) {
+            Ok(data) => match call(vm, READY_FUNCTION, manager, vec![Arg::V(data), Arg::I(i32::from(slot)), Arg::I(PM_STANDARD)]) {
                 Ok(_) => count(format!("ServerReadyWeaponFromBackpack ran (slot {slot}, {label})")),
                 Err(e) => count(format!("ServerReadyWeaponFromBackpack stopped (slot {slot}, {label}): {e}")),
             },
@@ -291,7 +295,8 @@ pub struct HeldItem {
     /// `QuickSelectSlot` (0 in the backpack).
     pub slot: u8,
     pub readied: bool,
-    /// `WillowInventory.GetMark` as stored (`Mark`): 0 none, 1 trash, 2 favourite (the enum's order; UNVERIFIED).
+    /// `WillowInventory.GetMark` as stored (`Mark`): `PlayerMark`, 0 `PM_Trash`, 1 `PM_Standard`, 2 `PM_Favorite` (the
+    /// enum's names in Engine; BL2_MMO fork, decision 2026-12-12-02).
     pub mark: u8,
     pub in_backpack: bool,
 }

@@ -252,7 +252,7 @@ pub fn give(vm: &mut Vm, manager: ObjRef, gear: &[GearItem], count: &mut dyn FnM
         let n = preload(vm, &data);
         count(format!("{label}: {n} definition(s) loaded before the script (preload)"));
         let (function, args) = if item.equipped {
-            (READY_ITEM_FUNCTION, vec![Arg::V(data), Arg::I(0)])
+            (READY_ITEM_FUNCTION, vec![Arg::V(data), Arg::I(super::world_items::PM_STANDARD)])
         } else {
             (BACKPACK_ITEM_FUNCTION, vec![Arg::V(data)])
         };

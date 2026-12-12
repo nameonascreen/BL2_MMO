@@ -156,9 +156,14 @@ fn set_list(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
             _ => String::new(),
         };
         let colour = rarity_colour(c.vm, thing);
+        // BL2_MMO fork (decision 2026-12-12-02): the movie's cell takes 0 none, 1 trash, 2 favourite (the earlier
+        // reading of its ActionScript, `SetTrashFavoriteMark`); `GetMark` answers `PlayerMark` (`PM_Trash` 0,
+        // `PM_Standard` 1, `PM_Favorite` 2, the enum's names in Engine). Passed through unchanged, every standard item
+        // drew the trash mark. The conversion is the host's (the game's native that fills the row is not read).
         let mark = match call_method(c.vm, thing, "GetMark", Vec::new()) {
-            Some(Value::Byte(b)) => f64::from(b),
-            _ => 1.0,
+            Some(Value::Byte(0)) => 1.0,
+            Some(Value::Byte(2)) => 2.0,
+            _ => 0.0,
         };
         set_member(c.vm, owner, &path, "label", Ext::String(label));
         set_member(c.vm, owner, &path, "color", Ext::Number(colour));
