@@ -49,6 +49,8 @@ pub struct WorldItems {
     pub counts: DetMap<String, u64>,
     /// Whether the loadout was given (once).
     pub given: bool,
+    /// The manager's backpack length, stored backpack count and buy-back length last seen (for the change report).
+    pub sizes: Option<(usize, i32, usize)>,
 }
 
 impl WorldItems {
@@ -429,6 +431,19 @@ pub fn manager_lines(vm: &Vm, manager: ObjRef) -> Vec<String> {
 }
 
 /// One world tick: gives the loadout once the pawn's manager exists, then reads the manager back.
+/// The manager's `Backpack` length, `BackpackInventoryCount` and `BuybackInventory` length.
+fn manager_sizes(vm: &Vm, manager: ObjRef) -> (usize, i32, usize) {
+    let len = |name: &str| match read(vm, manager, name) {
+        Some(Value::Array(a)) => a.len(),
+        _ => 0,
+    };
+    let count = match read(vm, manager, "BackpackInventoryCount") {
+        Some(Value::Int(n)) => n,
+        _ => -1,
+    };
+    (len("Backpack"), count, len("BuybackInventory"))
+}
+
 pub fn tick(vm: &mut Vm, pc: Option<ObjRef>) {
     if vm.service::<WorldItems>().is_none() && vm.add_service(WorldItems::default()).is_err() {
         return;
@@ -474,6 +489,17 @@ pub fn tick(vm: &mut Vm, pc: Option<ObjRef>) {
         after.into_iter().for_each(|l| s.count(format!("after the loadout was given: {l}")));
     }
     read_back(vm, pawn, manager);
+    // BL2_MMO fork: report each change of the backpack's length, its stored count and the buy-back list (selling and
+    // buying change them through the game's script).
+    let sizes = manager_sizes(vm, manager);
+    let last = svc.borrow().sizes;
+    if last.is_some_and(|l| l != sizes) {
+        svc.borrow_mut().count(format!(
+            "manager changed: backpack {} items, BackpackInventoryCount {}, buy-back {} items",
+            sizes.0, sizes.1, sizes.2
+        ));
+    }
+    svc.borrow_mut().sizes = Some(sizes);
     // Lane R11-INVENTORY: the world's dropped pickups, for the play drawer.
     for line in super::pickups::tick(vm) {
         println!("inventory (R11-INVENTORY) {line}");
