@@ -119,7 +119,12 @@ fn bounds(vm: &mut Vm, movie: ObjRef, target: &str) -> Option<Rect> {
 /// `InventoryCellsData[N].Inv` when `SetRendererInfo` wrote it, else the listed thing at the renderer's index (an
 /// unscrolled list's order; UNVERIFIED once scrolled). Only weapons get one (the fork has no item thumbnail renderer).
 pub(crate) fn backpack_cells(vm: &mut Vm, counts: &mut dyn FnMut(String)) {
-    let mut out = Vec::new();
+    backpack_cells_with(vm, Vec::new(), counts);
+}
+
+/// [`backpack_cells`] with `extra` keyed cells published beside the lists' (the equipped gear's).
+fn backpack_cells_with(vm: &mut Vm, extra: Vec<(Rect, String)>, counts: &mut dyn FnMut(String)) {
+    let mut out = extra;
     let weapon = vm.space.classes.by_path("WillowGame.WillowWeapon");
     for (panel, things) in super::list::listed(vm) {
         let Some((owner, path)) = crate::world::movies::wrapper_target(vm, panel) else { continue };
@@ -207,6 +212,13 @@ pub(crate) fn backpack_cells(vm: &mut Vm, counts: &mut dyn FnMut(String)) {
 }
 
 /// BL2_MMO fork: the static mesh of item `thing`'s `Mesh` component, as an object path.
+/// The overlap of two stage rectangles, `None` when they do not overlap.
+fn overlap(a: Rect, b: Rect) -> Option<Rect> {
+    let (x0, y0) = (a[0].max(b[0]), a[1].max(b[1]));
+    let (x1, y1) = ((a[0] + a[2]).min(b[0] + b[2]), (a[1] + a[3]).min(b[1] + b[3]));
+    (x1 > x0 && y1 > y0).then_some([x0, y0, x1 - x0, y1 - y0])
+}
+
 fn item_static_mesh(vm: &Vm, thing: ObjRef) -> Option<String> {
     let Some(Value::Object(Some(c))) = super::world_items::read(vm, thing, "Mesh") else { return None };
     match super::world_items::read(vm, c, "StaticMesh") {
@@ -436,7 +448,73 @@ pub fn tick(vm: &mut Vm, movie: ObjRef, inv: Option<&Inventory>, fed: &mut Fed, 
         counts("ticks with no equipped cell bounds read".into());
     }
     publish_rects(rects);
-    backpack_cells(vm, counts); // Lane R11-INVENTORY
+    let gear = gear_cells(vm, movie, counts); // BL2_MMO fork (decision 2026-12-12-10)
+    backpack_cells_with(vm, gear, counts); // Lane R11-INVENTORY
+}
+
+/// BL2_MMO fork (decision 2026-12-12-10): the equipped gear cells and the gear's identity. The movie's
+/// `SetEquippedCells` puts the shield in `cell5`, the grenade mod in `cell6`, the class mod in `cell7` and the relic
+/// in `cell8` (the movie's ActionScript, read locally). The item is the local player's equipped one of that class
+/// (the inventory manager's `ItemChain`). Each is keyed as a backpack item is (a static mesh, else a composite), so the
+/// same thumbnail drawer lays it over the cell; the cell's own placeholder is hidden then.
+fn gear_cells(vm: &mut Vm, movie: ObjRef, counts: &mut dyn FnMut(String)) -> Vec<(Rect, String)> {
+    const GEAR: [(&str, &str); 4] = [
+        ("cell5", "WillowGame.WillowShield"),
+        ("cell6", "WillowGame.WillowGrenadeMod"),
+        ("cell7", "WillowGame.WillowClassMod"),
+        ("cell8", "WillowGame.WillowArtifact"),
+    ];
+    let mut out = Vec::new();
+    let Some(pc) = crate::world::player_pawn(vm).map(|(pc, _)| pc) else { return out };
+    let Some((_, manager)) = super::world_items::pawn_and_manager(vm, pc) else { return out };
+    let mut equipped = Vec::new();
+    let mut cursor = match super::world_items::read(vm, manager, "ItemChain") {
+        Some(Value::Object(o)) => o,
+        _ => None,
+    };
+    while let Some(o) = cursor {
+        if equipped.contains(&o) || equipped.len() > 64 {
+            break;
+        }
+        equipped.push(o);
+        cursor = match super::world_items::read(vm, o, "Inventory") {
+            Some(Value::Object(n)) => n,
+            _ => None,
+        };
+    }
+    for (cell, class) in GEAR {
+        let Some(class) = vm.space.classes.by_path(class) else { continue };
+        let Some(item) = equipped.iter().copied().find(|&o| {
+            vm.space.heap.get(o).is_ok_and(|x| !x.destroyed && vm.space.classes.is_child_of(x.class, class))
+        }) else {
+            continue;
+        };
+        let key = if let Some(mesh) = item_static_mesh(vm, item) {
+            format!("mesh:{mesh}")
+        } else if let Some(spec) = super::world_items::spec_of_item(vm, item) {
+            let key = format!("item|{}|{}", spec.weapon_type, spec.parts.iter().map(|(_, p)| p.as_str()).collect::<Vec<_>>().join("|"));
+            remember_spec(&key, spec);
+            key
+        } else {
+            counts(format!("equipped gear in {cell} with no mesh to draw"));
+            continue;
+        };
+        let path = format!("_level1.inventory.equippedPanel.{cell}");
+        // The cell's `thumbnail` clip can reach past the cell's frame (a class mod spilled over): the overlap of the
+        // two, else whichever reads.
+        let thumb = bounds(vm, movie, &format!("{path}.thumbnail"));
+        let cell_box = bounds(vm, movie, &path);
+        let Some(r) = (match (thumb, cell_box) {
+            (Some(t), Some(c)) => overlap(t, c).or(Some(c)),
+            (t, c) => t.or(c),
+        }) else {
+            continue;
+        };
+        let args = vec![Ext::String(format!("{path}.thumbnail")), Ext::String("set".into()), Ext::String("_visible".into()), Ext::Bool(false)];
+        let _ = crate::world::movies::call_movie(vm, movie, args);
+        out.push((r, key));
+    }
+    out
 }
 
 #[cfg(test)]

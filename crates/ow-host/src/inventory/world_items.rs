@@ -397,10 +397,12 @@ pub fn spec_of_item(vm: &Vm, item: ObjRef) -> Option<GunSpec> {
         _ => None,
     };
     let def = obj("ItemDefinition")?;
-    if !matches!(read(vm, def, "bUseMeshCompositing"), Some(Value::Bool(true))) {
-        return None;
-    }
-    if !matches!(read(vm, def, "GestaltMesh"), Some(Value::Object(Some(_)))) {
+    // A composite (`bUseMeshCompositing` with a `GestaltMesh`), or one whole skeletal mesh (`NonCompositeSkeletalMesh`,
+    // a class mod; decision 2026-12-12-10).
+    let composite = matches!(read(vm, def, "bUseMeshCompositing"), Some(Value::Bool(true)))
+        && matches!(read(vm, def, "GestaltMesh"), Some(Value::Object(Some(_))));
+    let whole = matches!(read(vm, def, "NonCompositeSkeletalMesh"), Some(Value::Object(Some(_))));
+    if !composite && !whole {
         return None;
     }
     let parts = ow_inventory::equip::ITEM_PART_FIELDS

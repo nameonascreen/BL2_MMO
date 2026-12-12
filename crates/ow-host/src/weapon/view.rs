@@ -195,6 +195,9 @@ pub struct ViewDefs {
     pub gestalt: Option<String>,
     pub gestalt_mesh: Option<ObjRef>,
     pub gestalt_mesh_path: String,
+    /// BL2_MMO fork (decision 2026-12-12-10): the mesh is an item's `NonCompositeSkeletalMesh`, drawn whole (every
+    /// section), not a gestalt mesh's chosen fragments.
+    pub whole_mesh: bool,
     pub fragments: Vec<FragmentDef>,
     /// (fragment, original socket name, mangled socket name).
     pub socket_map: Vec<(String, String, String)>,
@@ -729,6 +732,12 @@ impl ViewDefs {
                         out.socket_map.push((f, o, g));
                     }
                 }
+            } else if let Some(m) = r.object(t, "NonCompositeSkeletalMesh").and_then(|m| r.loaded(m)) {
+                // BL2_MMO fork (decision 2026-12-12-10): an item definition (a class mod) whose mesh is one skeletal
+                // mesh, drawn whole.
+                out.gestalt_mesh = Some(m);
+                out.gestalt_mesh_path = r.path(m);
+                out.whole_mesh = true;
             } else {
                 r.notes.push("the weapon type names no GestaltMesh (a non-gestalt weapon is not drawn)".into());
             }
@@ -1102,7 +1111,23 @@ impl ViewModel {
                 .and_then(|p| defs_store.find(space, &p).ok().flatten());
             match read_package_mesh(defs_store, space, mesh_ref, &[material_override]) {
                 Ok(read) => {
-                    let (frags, miss) = drawn_fragments(&defs.parts, &defs.fragments);
+                    // BL2_MMO fork (decision 2026-12-12-10): a whole mesh draws every section as a fragment.
+                    let whole: Vec<FragmentDef> = if defs.whole_mesh {
+                        read.mesh
+                            .sections
+                            .iter()
+                            .enumerate()
+                            .map(|(i, sec)| FragmentDef {
+                                name: format!("section {i}"),
+                                material: sec.material,
+                                first_index: sec.first_index as u32,
+                                triangles: sec.triangle_count as u32,
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    let (frags, miss) = if defs.whole_mesh { (whole.iter().collect(), Vec::new()) } else { drawn_fragments(&defs.parts, &defs.fragments) };
                     missing = miss;
                     drawn = frags.iter().map(|f| f.name.clone()).collect();
                     if let Some(name) = &defs.muzzle_socket {
