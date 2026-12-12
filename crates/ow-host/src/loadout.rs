@@ -1032,9 +1032,16 @@ impl Loadout {
         })
     }
 
-    /// The held weapon's gun and ammunition, out of its slot (once, at the start).
+    /// The held weapon's gun and ammunition, out of its slot (once, at the start). BL2_MMO fork (decision
+    /// 2026-12-12-08): its ammunition is brought up again here (`InitializeAmmoAfterBringUp`), because the game brings
+    /// the held weapon up after the whole inventory is given, so its `AmmoNotInClip` counts the rounds every weapon of
+    /// the same pool added (two pistols: 6 / 54, not 6 / 24). UNVERIFIED order in the running game.
     pub fn take_held(&mut self) -> Option<(Gun, Option<Ammo>)> {
-        self.weapons.get_mut(self.held).and_then(|w| w.stash.take())
+        let mut held = self.weapons.get_mut(self.held).and_then(|w| w.stash.take());
+        if let Some((_, Some(a))) = held.as_mut() {
+            a.bring_up();
+        }
+        held
     }
 
     pub fn held(&self) -> usize {

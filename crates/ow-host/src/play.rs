@@ -1523,6 +1523,7 @@ impl Simulation for PlayWorld {
             }
             let step = stats.steps;
             drop(stats);
+            let ammo_counts = self.ammo_counts(); // BL2_MMO fork (`crate::world::ammo_mirror`)
             if let Some(world) = self.loaded.as_mut() {
                 // The fork's bridge (`crate::world::apply_player_pose`): once the game's own player pawn exists, the
                 // mover starts where it was placed, then drives it every step.
@@ -1533,6 +1534,8 @@ impl Simulation for PlayWorld {
                         pitch: self.mover.view.pitch,
                     });
                 }
+                // BL2_MMO fork: the play side's ammo pools go with this tick (`crate::world::ammo_mirror`).
+                world.set_ammo(ammo_counts);
                 // Lane R6-DAMAGE hook: last step's hits on world pawns go with this tick.
                 world.queue_hits(std::mem::take(&mut self.pawn_hits));
                 let frame = {
@@ -1727,6 +1730,22 @@ impl Simulation for PlayWorld {
             lifted: self.action_skill.as_ref().and_then(crate::action_skill::ActionSkill::lift_view), // Lane R5-PHASELOCK
             explosions: self.actions.as_mut().map_or_else(Vec::new, crate::melee::PlayActions::take_explosions), // Lane R5-MELEE-GRENADE
         })
+    }
+}
+
+impl PlayWorld {
+    /// BL2_MMO fork: `(resource path, GetAmmoCount)` of every ammo pool the play side owns: the loadout's and the
+    /// grenades' (`crate::world::ammo_mirror`).
+    fn ammo_counts(&self) -> Vec<(String, i32)> {
+        let loadout = self.loadout.iter().flat_map(|l| l.pools.iter());
+        let grenade = self.actions.as_ref().and_then(|a| a.pool.as_ref());
+        loadout
+            .chain(grenade)
+            .map(|p| {
+                let p = p.borrow();
+                (p.def.resource.clone(), p.count())
+            })
+            .collect()
     }
 }
 

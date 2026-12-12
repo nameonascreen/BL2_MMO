@@ -279,19 +279,24 @@ pub trait WorldTick {
     /// Lane R6-DAMAGE hook: play's hits on world pawns, applied on the world VM before the next tick
     /// (`world::damage`). The default drops them (a test world has no VM).
     fn queue_hits(&mut self, _hits: Vec<damage::PawnHit>) {}
+    /// BL2_MMO fork: the play side's ammo pools (resource path, `GetAmmoCount`), mirrored into the game's pools before
+    /// the next tick ([`ammo_mirror::apply`]). The default ignores them.
+    fn set_ammo(&mut self, _ammo: Vec<(String, i32)>) {}
 }
 
 /// What builds the world on its thread: the world with its map loaded, and the load's summary.
 pub type Builder = Box<dyn FnOnce() -> Result<(World, LoadSummary), String> + Send>;
 
 enum Request {
-    Tick(f32, Option<PlayerPose>, Vec<damage::PawnHit>), // Lane R6-DAMAGE: the hits
+    Tick(f32, Option<PlayerPose>, Vec<damage::PawnHit>, Vec<(String, i32)>), // Lane R6-DAMAGE: the hits; the fork: ammo
 }
 
 /// The world on its own thread (module notes).
 pub struct WorldLink {
     /// The host player's pose for the next tick (the fork's bridge).
     pose: Option<PlayerPose>,
+    /// BL2_MMO fork: the play side's ammo counts for the next tick (latest wins).
+    ammo: Vec<(String, i32)>,
     /// Lane R6-DAMAGE hook: hits queued for the next tick.
     hits: Vec<damage::PawnHit>,
     requests: Option<Sender<Request>>,
@@ -366,6 +371,7 @@ impl PendingWorld {
         Ok((
             WorldLink {
                 pose: None,
+                ammo: Vec::new(),
                 hits: Vec::new(), // Lane R6-DAMAGE
                 requests: Some(request_tx),
                 replies: reply_rx,
@@ -392,6 +398,10 @@ impl WorldTick for WorldLink {
         self.hits.extend(hits); // Lane R6-DAMAGE
     }
 
+    fn set_ammo(&mut self, ammo: Vec<(String, i32)>) {
+        self.ammo = ammo;
+    }
+
     fn tick(&mut self, dt: f32) -> WorldFrame {
         if self.last.halted.is_some() {
             return self.last.clone();
@@ -410,7 +420,8 @@ impl WorldTick for WorldLink {
         }
         let pose = self.pose.take();
         let hits = std::mem::take(&mut self.hits); // Lane R6-DAMAGE
-        let sent = self.requests.as_ref().is_some_and(|tx| tx.send(Request::Tick(dt, pose, hits)).is_ok());
+        let ammo = std::mem::take(&mut self.ammo);
+        let sent = self.requests.as_ref().is_some_and(|tx| tx.send(Request::Tick(dt, pose, hits, ammo)).is_ok());
         if self.pipelined && sent {
             self.in_flight = true;
             return self.last.clone();
@@ -545,11 +556,14 @@ fn serve(
     let mut mover_reader = crate::draw::movers::MoverReader::default(); // Lane V2-MOVERS hook
     let mut emitter_reader = crate::particles::placed::EmitterReader::default(); // Lane V4-MAPFX hook
     let mut damage_world = damage::DamageWorld::default(); // Lane R6-DAMAGE hook
-    while let Ok(Request::Tick(dt, pose, hits)) = requests.recv() {
+    while let Ok(Request::Tick(dt, pose, hits, ammo)) = requests.recv() {
         frame.timings.clear();
         frame.profile_lines.clear();
         if let Some(pose) = pose {
             apply_player_pose(&mut world.vm, pose);
+        }
+        if !ammo.is_empty() {
+            ammo_mirror::apply(&mut world.vm, &ammo);
         }
         // Lane R6-DAMAGE hook: the test enemy, once the player's pawn exists (a halted world spawns none).
         frame.damage_notes = if frame.halted.is_none() { test_enemy.step(&mut world.vm) } else { Vec::new() };
@@ -624,7 +638,7 @@ fn serve(
 }
 
 /// BL2_MMO fork: the local player's pawn (the first local controller's `Pawn`), if any.
-fn player_pawn(vm: &ow_vm::api::Vm) -> Option<(ObjRef, ObjRef)> {
+pub(crate) fn player_pawn(vm: &ow_vm::api::Vm) -> Option<(ObjRef, ObjRef)> {
     let pc = vm.service::<ow_world::actors::Actors>()?.try_borrow().ok()?.local_players().first().copied()?;
     let class = vm.space.heap.get(pc).ok()?.class;
     let p = vm.space.prop(class, "Pawn")?;
@@ -1716,6 +1730,7 @@ pub mod skill_effects;
 pub mod player_stats;
 pub mod region_stage;
 pub mod actor_natives;
+pub mod ammo_mirror; // BL2_MMO fork: play's ammo into the game's pools (decision 2026-12-12-08)
 pub mod intrinsic_props;
 pub mod touch;
 
