@@ -71,7 +71,10 @@ pub fn use_prompt(width: u32, height: u32, shown: bool) -> Vec<Rect> {
 }
 
 /// The overlay of a `width` x `height` frame (module documentation).
-pub fn rects(width: u32, height: u32, shot: Option<&ShotView>, view_proj: &Mat4) -> Vec<Rect> {
+///
+/// `weapon_drawn`: the real first-person gun is drawn (`crate::weapon::view`), so the weapon block and its flash, which
+/// stood in for it, are left out (BL2_MMO fork; before, they were drawn over the gun).
+pub fn rects(width: u32, height: u32, shot: Option<&ShotView>, view_proj: &Mat4, weapon_drawn: bool) -> Vec<Rect> {
     let (w, h) = (width as f32, height as f32);
     if width == 0 || height == 0 {
         return Vec::new();
@@ -82,12 +85,14 @@ pub fn rects(width: u32, height: u32, shot: Option<&ShotView>, view_proj: &Mat4)
         Rect::new(cx + 3.0, cy - 1.0, cx + 9.0, cy + 1.0, WHITE),
         Rect::new(cx - 1.0, cy - 9.0, cx + 1.0, cy - 3.0, WHITE),
         Rect::new(cx - 1.0, cy + 3.0, cx + 1.0, cy + 9.0, WHITE),
-        // The weapon placeholder: a body at the lower right and a barrel toward the centre.
-        Rect::new(0.62 * w, 0.80 * h, 0.82 * w, h, BODY),
-        Rect::new(0.58 * w, 0.76 * h, 0.66 * w, 0.82 * h, BARREL),
     ];
+    if !weapon_drawn {
+        // The weapon placeholder: a body at the lower right and a barrel toward the centre.
+        out.push(Rect::new(0.62 * w, 0.80 * h, 0.82 * w, h, BODY));
+        out.push(Rect::new(0.58 * w, 0.76 * h, 0.66 * w, 0.82 * h, BARREL));
+    }
     let Some(shot) = shot else { return out };
-    if shot.this_frame {
+    if shot.this_frame && !weapon_drawn {
         out.push(Rect::new(0.555 * w, 0.725 * h, 0.595 * w, 0.775 * h, FLASH));
     }
     if let Some(p) = shot.impact
@@ -272,24 +277,31 @@ mod tests {
 
     #[test]
     fn the_crosshair_and_the_placeholder_are_always_there() {
-        let r = rects(1280, 720, None, &vp());
+        let r = rects(1280, 720, None, &vp(), false);
         assert_eq!(r.len(), 6);
         assert!(r[0].x0 < 640.0 && r[1].x1 > 640.0 && r[2].y0 < 360.0);
-        assert!(rects(0, 720, None, &vp()).is_empty());
+        assert!(rects(0, 720, None, &vp(), false).is_empty());
+    }
+
+    #[test]
+    fn a_drawn_gun_leaves_out_the_block_and_its_flash() {
+        let r = rects(1280, 720, Some(&shot(None, 0, true, true)), &vp(), true);
+        assert_eq!(r.len(), 4);
+        assert!(!r.iter().any(|x| x.srgb == BODY || x.srgb == BARREL || x.srgb == FLASH));
     }
 
     #[test]
     fn a_fresh_shot_flashes_and_marks_its_impact_ahead() {
-        let r = rects(1280, 720, Some(&shot(Some([1000.0, 0.0, 0.0]), 0, true, true)), &vp());
+        let r = rects(1280, 720, Some(&shot(Some([1000.0, 0.0, 0.0]), 0, true, true)), &vp(), false);
         assert!(r.iter().any(|x| x.srgb == FLASH));
         let marker = r.iter().find(|x| x.srgb == HIT).expect("a marker");
         // Straight ahead of the eye: the centre of the screen.
         assert!(((marker.x0 + marker.x1) / 2.0 - 640.0).abs() < 0.01 && ((marker.y0 + marker.y1) / 2.0 - 360.0).abs() < 0.01);
         // NotYet damage is orange; behind the eye, or too old, no marker.
-        let r = rects(1280, 720, Some(&shot(Some([1000.0, 0.0, 0.0]), 5, false, false)), &vp());
+        let r = rects(1280, 720, Some(&shot(Some([1000.0, 0.0, 0.0]), 5, false, false)), &vp(), false);
         assert!(r.iter().any(|x| x.srgb == NOT_YET) && !r.iter().any(|x| x.srgb == FLASH));
-        assert_eq!(rects(1280, 720, Some(&shot(Some([-1000.0, 0.0, 0.0]), 0, false, true)), &vp()).len(), 6);
-        assert_eq!(rects(1280, 720, Some(&shot(Some([1000.0, 0.0, 0.0]), MARKER_STEPS, false, true)), &vp()).len(), 6);
+        assert_eq!(rects(1280, 720, Some(&shot(Some([-1000.0, 0.0, 0.0]), 0, false, true)), &vp(), false).len(), 6);
+        assert_eq!(rects(1280, 720, Some(&shot(Some([1000.0, 0.0, 0.0]), MARKER_STEPS, false, true)), &vp(), false).len(), 6);
     }
 
     #[test]
@@ -313,6 +325,6 @@ mod tests {
         let r = use_prompt(640, 360, true);
         assert_eq!(r.len(), 9);
         assert!(r.iter().all(|x| x.x0 >= 0.0 && x.x1 <= 640.0 && x.y0 >= 0.0 && x.y1 <= 360.0 && x.y0 > 180.0));
-        assert!(rects(640, 360, None, &vp()).len() + r.len() <= MAX_RECTS);
+        assert!(rects(640, 360, None, &vp(), false).len() + r.len() <= MAX_RECTS);
     }
 }

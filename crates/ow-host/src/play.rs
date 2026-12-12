@@ -2375,6 +2375,7 @@ impl PlayDrawer {
         let (arms, pawns) = (&mut self.arms, &mut self.pawns);
         let view_model = &mut self.view_model; // Lane V2-VIEWMODEL hook
         let (held_id, slot_views) = (self.view_slot, &mut self.slot_views); // Lane R11-INVENTORY hook
+        let weapon_drawn = view_model.as_ref().is_some_and(|v| v.last.is_some()); // BL2_MMO fork (overlay::rects)
         let mut rgba = match self.format {
             Some(format) if arms.is_some() || pawns.is_some() || view_model.is_some() => {
                 crate::anim::arms::capture_with(device, queue, format, size, &mut |encoder, target| {
@@ -2386,7 +2387,7 @@ impl PlayDrawer {
         };
         // The capture draws the scene (with the pawns and the arms) only: the overlay is painted onto it.
         // Lane R4-MENUFIX: no first-person placeholder (crosshair, weapon block) while the menu camera is the view.
-        let mut rects = if crate::menu::scene::current_view().is_some() { Vec::new() } else { crate::overlay::rects(size.0, size.1, self.shot.as_ref(), &vp) };
+        let mut rects = if crate::menu::scene::current_view().is_some() { Vec::new() } else { crate::overlay::rects(size.0, size.1, self.shot.as_ref(), &vp, weapon_drawn) };
         rects.extend(crate::overlay::use_prompt(size.0, size.1, crate::world::touch::usable_nearby()));
         crate::overlay::paint(&mut rgba, size.0, size.1, &rects);
         crate::hud::composite_window_movie(&mut rgba, size.0, size.1); // Lane V7-HUD: the HUD movie, as the window shows it
@@ -2694,10 +2695,11 @@ impl Drawer for PlayDrawer {
         }
         let lighting = self.lighting;
         let vm = self.view_model.as_mut().zip(view_frame); // Lane V2-VIEWMODEL hook
+        let weapon_drawn = vm.is_some(); // BL2_MMO fork: the overlay's weapon block only stands in for a missing gun
         draw_world(device, queue, encoder, target, size, &vp, view.eye, &lighting, renderer, &mut self.arms, &mut self.pawns, vm, (self.view_slot, &mut self.slot_views[..]))?; // Lane R11-INVENTORY hook: the pickups' guns
         if let Some(overlay) = &self.overlay {
             // Lane R4-MENUFIX: no first-person placeholder (crosshair, weapon block) while the menu camera is the view.
-            let mut rects = if crate::menu::scene::current_view().is_some() { Vec::new() } else { crate::overlay::rects(size.0, size.1, self.shot.as_ref(), &vp) };
+            let mut rects = if crate::menu::scene::current_view().is_some() { Vec::new() } else { crate::overlay::rects(size.0, size.1, self.shot.as_ref(), &vp, weapon_drawn) };
             rects.extend(crate::overlay::use_prompt(size.0, size.1, crate::world::touch::usable_nearby()));
             overlay.encode(queue, encoder, target, size, &rects);
         }
