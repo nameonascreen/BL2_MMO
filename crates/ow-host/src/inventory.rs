@@ -19,6 +19,7 @@ pub mod thumbs;
 pub mod natives_r10; // Lane R10-INVENTORY: the natives the R10 paths stop at
 pub mod natives_r11; // Lane R11-INVENTORY: the gear, drop and pick-up natives
 pub mod pickups; // Lane R11-INVENTORY: the world's dropped pickups drawn in play
+pub mod item_stats; // BL2_MMO fork: a shield's card rows (decision 2026-12-11-20)
 pub mod item_draw; // BL2_MMO fork: dropped items that are not weapons drawn with their own mesh
 pub mod natives; // Lane R9-INVENTORY: stand-ins for the natives the inventory's script paths stop at
 pub mod world_items; // Lane R9-INVENTORY: the loadout's weapons in the world's inventory manager

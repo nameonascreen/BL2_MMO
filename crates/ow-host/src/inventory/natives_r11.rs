@@ -160,9 +160,46 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     // `WillowItem.GetInventoryStatNumberData(out TopStats, CompareAgainst, WPC)` and `WillowClassMod`'s (no note): the
     // item card's stat rows. With the gear in the world, selecting or comparing stops here. Stand-in: no rows (the
     // out array left as it is; the card shows the item's name and no top stats). UNVERIFIED.
-    for path in ["WillowGame.WillowItem.GetInventoryStatNumberData", "WillowGame.WillowClassMod.GetInventoryStatNumberData"] {
-        bind(vm, path, "WillowItem.GetInventoryStatNumberData (stand-in: no stat rows)", |_| Ok(Value::None))?;
-    }
+    bind(vm, "WillowGame.WillowClassMod.GetInventoryStatNumberData", "WillowItem.GetInventoryStatNumberData (stand-in: no stat rows)", |_| Ok(Value::None))?;
+    // BL2_MMO fork (decision 2026-12-11-20): a shield gets Capacity, Recharge Rate and Recharge Delay from the item rule
+    // run on the world's item (`crate::inventory::item_stats`); other items keep the stand-in above (no rows).
+    bind(vm, "WillowGame.WillowItem.GetInventoryStatNumberData", "WillowItem.GetInventoryStatNumberData (a shield's rows; else none)", |c| {
+        let Some(me) = c.this else { return Ok(Value::None) };
+        if !super::item_stats::is_shield(c.vm, me) {
+            return Ok(Value::None);
+        }
+        let numbers = match super::item_stats::shield_numbers(c.vm, me) {
+            Ok(n) => n,
+            Err(e) => {
+                super::natives::note(c.vm, &format!("shield card rows not made: {e}"));
+                return Ok(Value::None);
+            }
+        };
+        let other = ow_combat::hit::arg_object(c, 1)?
+            .filter(|o| *o != me && super::item_stats::is_shield(c.vm, *o))
+            .and_then(|o| super::item_stats::shield_numbers(c.vm, o).ok());
+        let kind = c.vm.function(c.function).and_then(|d| d.params.first().map(|p| p.kind.clone()));
+        let Some(ow_object::layout::PropKind::Array(inner)) = kind else { return Ok(Value::None) };
+        let zero = c.vm.space.classes.zero_value(&inner);
+        let mut rows = Vec::new();
+        for (label, value) in &numbers {
+            let theirs = other.as_ref().and_then(|o| o.iter().find(|(l, _)| l == label).map(|(_, v)| *v));
+            let mut v = zero.clone();
+            for (name, x) in [
+                ("LabelText", Value::string(label)),
+                ("ValueText", Value::string(&super::item_stats::shown(label, *value))),
+                ("CompareArrow", Value::Byte(super::item_stats::arrow(label, *value, theirs))),
+                ("AuxText", Value::string("")),
+            ] {
+                if let Some(n) = super::natives::with_field(c.vm, &v, name, x) {
+                    v = n;
+                }
+            }
+            rows.push(v);
+        }
+        c.set_out(0, Value::Array(std::rc::Rc::new(rows)))?;
+        Ok(Value::None)
+    })?;
     socket_on_unposed_player_mesh(vm)?;
     pickup_audio(vm)?;
     bind(vm, "WillowGame.WillowPlayerPawn.SetMenuMeshVisibility", "WillowPlayerPawn.SetMenuMeshVisibility (no menu mesh drawn; counted, bLastMenuMeshHidden kept)", |c| {
