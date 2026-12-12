@@ -1778,6 +1778,9 @@ pub(crate) enum SetRotationPlan {
         prop: PropId,
         new_rot: Value,
         log_teleport: bool,
+        /// BL2_MMO fork: hard-attached children carried with the rotation (each child's `Rotation` property), see
+        /// [`carried_hard_attachments`].
+        carried: Vec<(ObjRef, PropId)>,
     },
 }
 
@@ -1824,9 +1827,13 @@ pub(crate) fn plan_set_rotation(vm: &Vm, actor: ObjRef, new_rot: Value) -> Resul
     if new_parts == cur_parts && !b_always_encroach {
         return Ok(SetRotationPlan::Unchanged);
     }
-    if !attached.is_empty()
-        || is_encroacher(vm, b_collide_actors, b_collide_encroacher, &phys_decl, phys_byte, WHAT)?
-    {
+    let encroacher = is_encroacher(vm, b_collide_actors, b_collide_encroacher, &phys_decl, phys_byte, WHAT)?;
+    let carried = if attached.is_empty() || encroacher {
+        Some(Vec::new())
+    } else {
+        carried_hard_attachments(vm, actor, &attached, &cur_parts, rot_sid, &new_rot, WHAT)?
+    };
+    let Some(carried) = carried.filter(|_| !encroacher) else {
         // BL2_MMO fork: the refusal names what is attached (classes), for diagnosing which attachments a rotation
         // would have to carry.
         let names: Vec<String> = attached
@@ -1834,17 +1841,31 @@ pub(crate) fn plan_set_rotation(vm: &Vm, actor: ObjRef, new_rot: Value) -> Resul
             .filter_map(|v| match v {
                 Some(o) => vm.space.heap.get(*o).ok().map(|x| {
                     let hard = read_bool(vm, *o, "bHardAttach", WHAT).map(|(_, b)| b).unwrap_or(false);
-                    format!("{}{}{}", ow_attr::eval::class_path(&vm.space, *o), if hard { " hard" } else { "" }, if x.destroyed { " (destroyed)" } else { "" })
+                    let at = read_struct(vm, *o, "Location", WHAT).map(|(_, _, v)| v).ok();
+                    let rot = read_struct(vm, *o, "Rotation", WHAT).ok().and_then(|(_, sid, v)| rotator_components(vm, &v, sid, WHAT).ok());
+                    format!(
+                        "{}{}{} at {:?} rot {:?}",
+                        ow_attr::eval::class_path(&vm.space, *o),
+                        if hard { " hard" } else { "" },
+                        if x.destroyed { " (destroyed)" } else { "" },
+                        at,
+                        rot
+                    )
                 }),
                 _ => None,
             })
             .collect();
         return Err(NotYet::not_read(
-            format!("Actor.SetRotation: attached actors or encroacher collision (attached: {})", names.join(", ")),
+            format!(
+                "Actor.SetRotation: attached actors or encroacher collision (encroacher {encroacher}; base at {:?} rot {:?}; attached: {})",
+                read_struct(vm, actor, "Location", WHAT).map(|(_, _, v)| v).ok(),
+                cur_parts,
+                names.join(", ")
+            ),
             RECORD,
         )
         .into());
-    }
+    };
 
     let mut log_teleport = false;
     if b_collide_actors {
@@ -1861,7 +1882,67 @@ pub(crate) fn plan_set_rotation(vm: &Vm, actor: ObjRef, new_rot: Value) -> Resul
         prop: p_rot,
         new_rot,
         log_teleport,
+        carried,
     })
+}
+
+/// Whether two `Vector` values are within 0.01 uu on every axis (a hard attachment's location is the base's up to
+/// float rounding: one observed pair differed in the fourth decimal).
+fn same_place(a: &Value, b: &Value) -> bool {
+    let parts = |v: &Value| match v {
+        Value::Struct(st) => st.fields.iter().map(|f| match f {
+            Value::Float(x) => Some(f64::from(*x)),
+            _ => None,
+        }).collect::<Option<Vec<f64>>>(),
+        _ => None,
+    };
+    match (parts(a), parts(b)) {
+        (Some(x), Some(y)) if x.len() == 3 && y.len() == 3 => x.iter().zip(&y).all(|(p, q)| (p - q).abs() < 0.01),
+        _ => false,
+    }
+}
+
+/// BL2_MMO fork (decision 2026-12-12-07), UNVERIFIED: the attached actors a rotation of `base` can carry, or `None`
+/// when any entry falls outside the one case handled. Handled: every entry is a live actor with `bHardAttach` set,
+/// standing at the base's own `Location` with the base's current rotation (`cur_parts`), and no `Attached` of its
+/// own. Rotating the base about its own origin then leaves such a child where it is and gives it the new rotation,
+/// whatever the composition rule for offset children is (not read). A `None` entry, a soft attachment, an offset
+/// child or a nested attachment keeps the refusal.
+fn carried_hard_attachments(
+    vm: &Vm,
+    base: ObjRef,
+    attached: &[Option<ObjRef>],
+    cur_parts: &[i32; 3],
+    rot_sid: StructId,
+    new_rot: &Value,
+    what: &str,
+) -> Result<Option<Vec<(ObjRef, PropId)>>, VmError> {
+    let Ok((_, _, base_loc)) = read_struct(vm, base, "Location", what) else { return Ok(None) };
+    let mut out = Vec::new();
+    for entry in attached {
+        let Some(child) = *entry else { return Ok(None) };
+        if vm.space.heap.get(child).map_or(true, |x| x.destroyed) {
+            return Ok(None);
+        }
+        // A child whose fields do not read (another class layout) keeps the refusal.
+        let (Ok((_, hard)), Ok((_, nested)), Ok((_, _, loc)), Ok((p_rot, sid, rot))) = (
+            read_bool(vm, child, "bHardAttach", what),
+            read_obj_array(vm, child, "Attached", what),
+            read_struct(vm, child, "Location", what),
+            read_struct(vm, child, "Rotation", what),
+        ) else {
+            return Ok(None);
+        };
+        if !hard || !nested.is_empty() || !same_place(&loc, &base_loc) || sid != rot_sid {
+            return Ok(None);
+        }
+        if &rotator_components(vm, &rot, sid, what)? != cur_parts {
+            return Ok(None);
+        }
+        check_write(vm, child, p_rot, new_rot, what)?;
+        out.push((child, p_rot));
+    }
+    Ok(Some(out))
 }
 
 /// Commits a preflighted [`SetRotationPlan`], returning `Actor.SetRotation`'s boolean result.
@@ -1874,9 +1955,13 @@ pub(crate) fn apply_set_rotation(vm: &mut Vm, plan: SetRotationPlan) -> Result<b
             prop,
             new_rot,
             log_teleport,
+            carried,
         } => {
             if log_teleport {
                 vm.log.push(SET_ROTATION_HEADLESS_LINE.to_string());
+            }
+            for (child, p) in carried {
+                vm.space.write(child, PropAddr::scalar(p), new_rot.clone())?;
             }
             vm.space.write(actor, PropAddr::scalar(prop), new_rot)?;
             Ok(true)

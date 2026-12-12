@@ -3851,3 +3851,42 @@ fn clear_all_status_effects_non_ai_owner_skips_live_den_def_reads_on_unloaded_ca
         );
     }
 }
+
+/// BL2_MMO fork (decision 2026-12-12-07): `SetRotation` carries a hard attachment standing at the base's location with
+/// the base's rotation (it takes the new rotation, both write), and still refuses write-free for a soft or offset one.
+#[test]
+fn set_rotation_carries_a_hard_attachment_at_the_base_origin() {
+    let mut a = fx(ParityMode::Off);
+    enable_headless_no_geometry_teleport(&mut a.vm).unwrap();
+    let base = make(&mut a.vm, a.willow_player_pawn, "Base");
+    let child = make(&mut a.vm, a.willow_player_pawn, "Proxy");
+    let at = vec_val(a.vector_sid, 10.0, 20.0, 30.0);
+    let rot0 = rot_val(a.rotator_sid, 0, 8192, 0);
+    let rot1 = rot_val(a.rotator_sid, 0, 16384, 0);
+    for o in [base, child] {
+        set(&mut a.vm, o, "bMovable", Value::Bool(true)).unwrap();
+        set(&mut a.vm, o, "Location", at.clone()).unwrap();
+        set(&mut a.vm, o, "Rotation", rot0.clone()).unwrap();
+    }
+    set(&mut a.vm, base, "Attached", Value::array(vec![Value::Object(Some(child))])).unwrap();
+
+    // A soft attachment: refused, nothing written.
+    let before = counters(&a.vm);
+    assert!(matches!(
+        a.vm.call(a.f_set_rot, Some(base), vec![rot1.clone()]),
+        Err(VmError::NotYet(n)) if n.missing == Missing::NotRead
+    ));
+    assert_eq!(counters(&a.vm), before);
+
+    // An offset hard attachment: refused, nothing written.
+    set(&mut a.vm, child, "bHardAttach", Value::Bool(true)).unwrap();
+    set(&mut a.vm, child, "Location", vec_val(a.vector_sid, 10.0, 25.0, 30.0)).unwrap();
+    assert!(a.vm.call(a.f_set_rot, Some(base), vec![rot1.clone()]).is_err());
+    assert_eq!(get(&mut a.vm, base, "Rotation").unwrap(), Some(rot0.clone()));
+
+    // At the base's origin (up to rounding): carried.
+    set(&mut a.vm, child, "Location", vec_val(a.vector_sid, 10.0003, 20.0, 30.0)).unwrap();
+    assert_eq!(a.vm.call(a.f_set_rot, Some(base), vec![rot1.clone()]).unwrap().ret, Value::Bool(true));
+    assert_eq!(get(&mut a.vm, base, "Rotation").unwrap(), Some(rot1.clone()));
+    assert_eq!(get(&mut a.vm, child, "Rotation").unwrap(), Some(rot1));
+}
