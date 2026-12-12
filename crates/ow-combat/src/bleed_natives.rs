@@ -1827,8 +1827,20 @@ pub(crate) fn plan_set_rotation(vm: &Vm, actor: ObjRef, new_rot: Value) -> Resul
     if !attached.is_empty()
         || is_encroacher(vm, b_collide_actors, b_collide_encroacher, &phys_decl, phys_byte, WHAT)?
     {
+        // BL2_MMO fork: the refusal names what is attached (classes), for diagnosing which attachments a rotation
+        // would have to carry.
+        let names: Vec<String> = attached
+            .iter()
+            .filter_map(|v| match v {
+                Some(o) => vm.space.heap.get(*o).ok().map(|x| {
+                    let hard = read_bool(vm, *o, "bHardAttach", WHAT).map(|(_, b)| b).unwrap_or(false);
+                    format!("{}{}{}", ow_attr::eval::class_path(&vm.space, *o), if hard { " hard" } else { "" }, if x.destroyed { " (destroyed)" } else { "" })
+                }),
+                _ => None,
+            })
+            .collect();
         return Err(NotYet::not_read(
-            "Actor.SetRotation: attached actors or encroacher collision",
+            format!("Actor.SetRotation: attached actors or encroacher collision (attached: {})", names.join(", ")),
             RECORD,
         )
         .into());

@@ -124,6 +124,50 @@ fn service(vm: &Vm) -> Result<std::rc::Rc<std::cell::RefCell<Saves>>, VmError> {
     vm.service::<Saves>().ok_or_else(|| VmError::Script { function: "saves".into(), message: "the saves service is not installed".into() })
 }
 
+/// BL2_MMO fork, HOST STAND-IN (decision 2026-12-12-06): the arrival at the starting station `def` (a travel station
+/// definition), from `FastTravelStationsLookup.GetStartingTravelStation`, which both load paths reach for the primary
+/// player before the first spawn's `ResurrectPlayer` (`LoadPlayerSaveGame` and the default save, both through
+/// `ApplyVisitedTeleporterData`). The level's station of that definition, else the level's fast-travel station (a save
+/// from another map: the host loads the map it was asked for), gets `SetStationActivatedState(true, true, false)`,
+/// which makes it the respawn checkpoint (`ReplacePreviouslyActivatedStation`). Observed live (SLICE_WORLD_PLACEMENT.md
+/// 1e, 2026-11-12): after a load the replication info's checkpoint was the saved station's destination and Maya stood
+/// on its first exit point. Which native does that at load is not read (UNVERIFIED). Without it the first spawn finds
+/// no active station and takes the nearest New-U, outside Sanctuary's gate. A station already active is left alone.
+fn arrive_at_starting_station(vm: &mut Vm, def: ObjRef) -> Result<(), VmError> {
+    let named = travel_stations(vm)
+        .into_iter()
+        .find(|&st| matches!(read(vm, st, "TravelDefinition"), Some(Value::Object(Some(d))) if d == def));
+    let Some(st) = named.or_else(|| level_fast_travel_station(vm)) else { return Ok(()) };
+    if matches!(read(vm, st, "bIsCurrentlyActive"), Some(Value::Bool(true))) {
+        return Ok(());
+    }
+    if std::env::var_os("OW_STATION_TRACE").is_some() {
+        eprintln!("station trace: arriving at the starting station {}", ow_attr::eval::class_path(&vm.space, st));
+    }
+    let f = vm.find_function("WillowGame.TravelStation.SetStationActivatedState")?;
+    vm.call(f, Some(st), vec![Value::Bool(true), Value::Bool(true), Value::Bool(false)])?;
+    Ok(())
+}
+
+/// The level's placed travel stations (`WillowGame.TravelStation` and its subclasses), in actor order.
+fn travel_stations(vm: &mut Vm) -> Vec<ObjRef> {
+    let Ok(ts) = vm.find_class("WillowGame.TravelStation") else { return Vec::new() };
+    let list = ow_world::actors::actors_of(vm)
+        .ok()
+        .and_then(|a| a.try_borrow().ok().map(|a| a.list().to_vec()))
+        .unwrap_or_default();
+    list.into_iter()
+        .filter(|&o| vm.space.heap.get(o).is_ok_and(|x| vm.space.classes.is_child_of(x.class, ts)))
+        .collect()
+}
+
+/// The level's first fast-travel station, if it places one (host stand-in for the saved station, decision
+/// 2026-12-12-06).
+fn level_fast_travel_station(vm: &mut Vm) -> Option<ObjRef> {
+    let ft = vm.find_class("WillowGame.FastTravelStation").ok()?;
+    travel_stations(vm).into_iter().find(|&o| vm.space.heap.get(o).is_ok_and(|x| vm.space.classes.is_child_of(x.class, ft)))
+}
+
 fn read(vm: &Vm, o: ObjRef, name: &str) -> Option<Value> {
     let class = vm.space.heap.get(o).ok()?.class;
     let p = vm.space.prop(class, name)?;
@@ -1237,13 +1281,42 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
                     if let Value::Object(Some(o)) = v
                         && c.vm.space.names.text(c.vm.space.heap.get(*o)?.name).eq_ignore_ascii_case(&want)
                     {
-                        return Ok(Value::Object(Some(*o)));
+                        let found = *o;
+                        if native == "GetStartingTravelStation" {
+                            arrive_at_starting_station(c.vm, found)?;
+                        }
+                        return Ok(Value::Object(Some(found)));
                     }
                 }
+            }
+            // BL2_MMO fork, HOST STAND-IN (decision 2026-12-12-06): with no saved station of that name (a fresh
+            // character, whose default save names none), the starting station is this level's fast-travel station,
+            // as the retired UE5 host did (SLICE_WORLD_PLACEMENT.md 1e: the observed save named Sanctuary's). What the
+            // game's native returns here is not read (UNVERIFIED).
+            if native == "GetStartingTravelStation"
+                && let Some(st) = level_fast_travel_station(c.vm)
+                && let Some(Value::Object(Some(d))) = read(c.vm, st, "TravelDefinition")
+            {
+                arrive_at_starting_station(c.vm, d)?;
+                return Ok(Value::Object(Some(d)));
             }
             Ok(Value::Object(None))
         })?;
     }
+    // BL2_MMO fork (decision 2026-12-12-06): `WillowPlayerController.ReloadDefaultSaveGame`, the new-character branch of
+    // `LoadCachedSaveGame` (no cached save). Ported so far: the station step, `ApplyVisitedTeleporterData` with a
+    // `PlayerSaveGame` at its class defaults, so the first spawn has its starting station (as `LoadPlayerSaveGame`
+    // does for a real save, before `ResurrectPlayer`). The rest of the default save (inventory, skills, missions) is
+    // not applied yet: the host's loadout gives the inventory. What the native does beyond this is not read
+    // (UNVERIFIED). It was a host no-op before.
+    bind_fn(vm, "WillowGame.WillowPlayerController.ReloadDefaultSaveGame", |c| {
+        let Some(me) = c.this else { return Ok(Value::None) };
+        let class = c.vm.find_class("WillowGame.PlayerSaveGame")?;
+        let save = ow_vm::interp::instantiate_from_defaults(c.vm, class)?;
+        let f = c.vm.find_function("WillowGame.WillowPlayerController.ApplyVisitedTeleporterData")?;
+        c.vm.call(f, Some(me), vec![Value::Object(Some(save))])?;
+        Ok(Value::None)
+    })?;
     // TravelStationIsSafe(Name): whether a station of that name is in the lookup (UNVERIFIED stand-in: the safety rule
     // is not read).
     bind_fn(vm, "WillowGame.FastTravelStationsLookup.TravelStationIsSafe", |c| {

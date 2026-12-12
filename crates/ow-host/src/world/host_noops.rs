@@ -287,12 +287,6 @@ pub const NOOPS: &[(&str, Guard, &str)] = &[
         "resets the network movement time margin (the speed-hack check for a remote client); a standalone world has none",
     ),
     (
-        "WillowGame.WillowPlayerController.ReloadDefaultSaveGame",
-        Guard::Always,
-        "the new-character branch of LoadCachedSaveGame (no cached save); the controller is fresh, at its defaults, and \
-         the host has no save system yet (D9); applying the default save is not read",
-    ),
-    (
         "GearboxFramework.GearboxPlayerController.GenerateNewSessionGuid",
         Guard::Always,
         "makes a new play-session id (telemetry; its one script use is a bare call in StartNewPlaySession); the host has \

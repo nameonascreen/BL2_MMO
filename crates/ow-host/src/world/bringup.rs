@@ -363,6 +363,27 @@ pub fn bring_up(
     for (key, (n, class)) in rows.iter().take(40) {
         report.lines.push(format!("bring-up failure x{n} (first on {class}): {key}"));
     }
+    // BL2_MMO fork, a diagnostic: `OW_STATION_TRACE=1` lists the level's travel stations (class, place, flags).
+    if std::env::var_os("OW_STATION_TRACE").is_some()
+        && let Ok(ts) = world.vm.find_class("WillowGame.TravelStation")
+    {
+        let list = ow_world::actors::actors_of(&mut world.vm).ok().and_then(|a| a.try_borrow().ok().map(|a| a.list().to_vec())).unwrap_or_default();
+        for o in list {
+            let Ok(x) = world.vm.space.heap.get(o) else { continue };
+            if !world.vm.space.classes.is_child_of(x.class, ts) {
+                continue;
+            }
+            let b = |n: &str| world.vm.space.prop(x.class, n).and_then(|p| world.vm.space.read(o, ow_object::ids::PropAddr::scalar(p)).ok().cloned());
+            report.lines.push(format!(
+                "station {} at {:?}: bIsCurrentlyActive {:?}, bShouldBeActive {:?}, TravelDefinition {:?}",
+                ow_attr::eval::class_path(&world.vm.space, o),
+                b("Location").map(|v| format!("{v:?}").chars().filter(|c| c.is_ascii_digit() || *c == '-' || *c == '.' || *c == ',').collect::<String>()),
+                b("bIsCurrentlyActive"),
+                b("bShouldBeActive"),
+                b("TravelDefinition").map(|v| match v { Value::Object(Some(d)) => ow_attr::eval::class_path(&world.vm.space, d), other => format!("{other:?}") })
+            ));
+        }
+    }
     let Some(player) = player else { return };
     // The script player's login runs by default; `OW_NO_SCRIPT_PLAYER=1` turns it off (a way back if it misbehaves on
     // a player's machine). Its pawn spawns and the host's mover drives it (docs/fork/FORK_NOTES.md).
