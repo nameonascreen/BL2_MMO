@@ -279,6 +279,9 @@ pub fn load_whole_package(vm: &mut Vm, o: ObjRef) {
 /// The most objects [`load_reachable`] loads (a Rust-only bound).
 const MAX_REACHABLE: usize = 50_000;
 
+/// BL2_MMO fork: classes (by the end of their path) whose objects [`load_reachable`] loads but does not walk.
+const NOT_WALKED: [&str; 2] = ["DialogGroup", "InteractiveObjectDefinition"];
+
 /// BL2_MMO fork: every definition reachable from `root` through object references (in slots, arrays and structs),
 /// loaded through the store, breadth first, at most [`MAX_REACHABLE`]: what the game has resident once a character's
 /// packages are loaded. A refused load is left as it is.
@@ -301,6 +304,15 @@ pub fn load_reachable(vm: &mut Vm, root: ObjRef) {
             let _ = vm.defs.ensure_loaded(&mut vm.space, o);
         }
         let Ok(x) = vm.space.heap.get(o) else { continue };
+        // BL2_MMO fork (decision 2026-12-11-23): a dialog group and an interactive object's definition are loaded
+        // but not walked. What they reach is other logic, not the body: an NPC's every dialog line and its sounds
+        // (31,207 of the 32,380 objects the generic NPC male's body reached), a mission's object and its graph
+        // (24,586 of Claptrap's 27,084). Nothing about the pawn's meshes reads them and the world loads them when they
+        // run. Host choice (when the game loads them is not read); the pawn checks are unchanged. Behavior providers
+        // stay walked: leaving them out changed the run (the player's end position and the digests).
+        if NOT_WALKED.iter().any(|end| class_name(vm, x.class).ends_with(end)) {
+            continue;
+        }
         let mut next = Vec::new();
         x.slots.iter().for_each(|v| refs(v, &mut next));
         for n in next {
@@ -308,6 +320,10 @@ pub fn load_reachable(vm: &mut Vm, root: ObjRef) {
                 queue.push_back(n);
             }
         }
+    }
+    if std::env::var_os("OW_LOAD_TRACE").is_some() {
+        let name = crate::world::pawn_meshes::handle_path(vm, root);
+        eprintln!("load_reachable {name}: {} objects walked", seen.len());
     }
     vm.log.extend(vm.defs.take_log());
 }

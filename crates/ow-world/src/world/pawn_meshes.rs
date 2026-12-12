@@ -136,12 +136,18 @@ pub fn initialize_pawn_meshes(c: &mut NativeCall<'_>) -> Result<Value, VmError> 
         let class = c.vm.space.heap.get(me)?.class;
         if let Some(p) = c.vm.space.prop(class, "BodyClass") {
             if let Value::Object(Some(body)) = c.vm.space.read(me, PropAddr::scalar(p))?.clone() {
+                let t = std::time::Instant::now();
                 crate::world::class_route::load_reachable(c.vm, body);
+                let t_reach = t.elapsed().as_millis();
                 // The interface tables of the classes those loads brought in, resolved now (a set-up step).
                 let (code, store) = c.vm.defs.code_mut();
                 let keys: Vec<_> = code.classes().map(|(k, _)| k).collect();
+                let n = keys.len();
                 for k in keys {
                     code.resolve_interfaces(store, k);
+                }
+                if std::env::var_os("OW_LOAD_TRACE").is_some() {
+                    eprintln!("pawn body {body:?}: reachable {t_reach} ms, interfaces of {n} classes {} ms", t.elapsed().as_millis() - t_reach);
                 }
             }
         }
