@@ -165,19 +165,24 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     // run on the world's item (`crate::inventory::item_stats`); other items keep the stand-in above (no rows).
     bind(vm, "WillowGame.WillowItem.GetInventoryStatNumberData", "WillowItem.GetInventoryStatNumberData (a shield's rows; else none)", |c| {
         let Some(me) = c.this else { return Ok(Value::None) };
-        if !super::item_stats::is_shield(c.vm, me) {
+        // BL2_MMO fork (decision 2026-12-11-21): a grenade mod gets its rows the same way, from its own side.
+        let grenade = super::item_stats::is_grenade_mod(c.vm, me);
+        if !grenade && !super::item_stats::is_shield(c.vm, me) {
             return Ok(Value::None);
         }
-        let numbers = match super::item_stats::shield_numbers(c.vm, me) {
+        let numbers_of = move |vm: &mut Vm, o: ow_object::ids::ObjRef| {
+            if grenade { super::item_stats::grenade_numbers(vm, o) } else { super::item_stats::shield_numbers(vm, o) }
+        };
+        let numbers = match numbers_of(c.vm, me) {
             Ok(n) => n,
             Err(e) => {
-                super::natives::note(c.vm, &format!("shield card rows not made: {e}"));
+                super::natives::note(c.vm, &format!("item card rows not made: {e}"));
                 return Ok(Value::None);
             }
         };
         let other = ow_combat::hit::arg_object(c, 1)?
-            .filter(|o| *o != me && super::item_stats::is_shield(c.vm, *o))
-            .and_then(|o| super::item_stats::shield_numbers(c.vm, o).ok());
+            .filter(|o| *o != me && if grenade { super::item_stats::is_grenade_mod(c.vm, *o) } else { super::item_stats::is_shield(c.vm, *o) })
+            .and_then(|o| numbers_of(c.vm, o).ok());
         let kind = c.vm.function(c.function).and_then(|d| d.params.first().map(|p| p.kind.clone()));
         let Some(ow_object::layout::PropKind::Array(inner)) = kind else { return Ok(Value::None) };
         let zero = c.vm.space.classes.zero_value(&inner);

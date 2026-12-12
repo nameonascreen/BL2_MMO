@@ -88,8 +88,39 @@ pub fn is_shield(vm: &Vm, item: ObjRef) -> bool {
     vm.space.heap.get(item).is_ok_and(|o| vm.space.classes.is_child_of(o.class, shield))
 }
 
+/// The grenade mod card's rows: label and the mod's own attribute (decision 2026-12-11-21; the attributes its
+/// definition's `ItemAttributeEffects` and internal slots modify, read from the packages; which rows the game's card
+/// shows is not read, UNVERIFIED).
+pub const GRENADE_STATS: [(&str, &str); 3] = [
+    ("Damage", "D_Attributes.GrenadeMod.GrenadeDamage"),
+    ("Blast Radius", "D_Attributes.GrenadeMod.BlastRadius"),
+    ("Fuse Time", "D_Attributes.GrenadeMod.FuseTime"),
+];
+
+/// Whether `item` is a `WillowGrenadeMod`.
+pub fn is_grenade_mod(vm: &Vm, item: ObjRef) -> bool {
+    let Some(class) = vm.space.classes.by_path("WillowGame.WillowGrenadeMod") else { return false };
+    vm.space.heap.get(item).is_ok_and(|o| vm.space.classes.is_child_of(o.class, class))
+}
+
 /// The shield card's numbers for `item` by label (module documentation), or why they could not be made.
 pub fn shield_numbers(vm: &mut Vm, item: ObjRef) -> Result<Vec<(&'static str, f64)>, String> {
+    let rows: Vec<(&'static str, &'static str)> = ow_items::stats::SHIELD_STATS.to_vec();
+    item_numbers(vm, item, true, &rows)
+}
+
+/// BL2_MMO fork (decision 2026-12-11-21): a grenade mod's card numbers: the same rule on the item's own side, its
+/// holders' `ItemAttributeEffects` and the internal slots (`bExternalSlot` false), each attribute folded over 0
+/// (the mod attributes' own bases are not read: UNVERIFIED).
+pub fn grenade_numbers(vm: &mut Vm, item: ObjRef) -> Result<Vec<(&'static str, f64)>, String> {
+    // A row that comes to exactly 0 is left out: its attribute's base is not read, so a 0 says "nothing modified it"
+    // rather than a value (Fuse Time read 0.00 on the test grenade; host choice).
+    Ok(item_numbers(vm, item, false, &GRENADE_STATS)?.into_iter().filter(|(_, v)| *v != 0.0).collect())
+}
+
+/// The item rule (module documentation) for `rows`: the external side (`ExternalAttributeEffects`, external slots)
+/// when `external`, else the item's own (`ItemAttributeEffects`, internal slots).
+fn item_numbers(vm: &mut Vm, item: ObjRef, external: bool, rows: &[(&'static str, &'static str)]) -> Result<Vec<(&'static str, f64)>, String> {
     let data = read(vm, item, "DefinitionData").ok_or("no DefinitionData")?;
     let definition = object(field(vm, &data, "ItemDefinition")).ok_or("no ItemDefinition")?;
     let mut holders = vec![definition];
@@ -101,7 +132,8 @@ pub fn shield_numbers(vm: &mut Vm, item: ObjRef) -> Result<Vec<(&'static str, f6
     }
     let mut stacks = ow_items::stats::Stacks::default();
     for &holder in &holders {
-        for effect in elements(read(vm, holder, "ExternalAttributeEffects")) {
+        let effects = if external { "ExternalAttributeEffects" } else { "ItemAttributeEffects" };
+        for effect in elements(read(vm, holder, effects)) {
             let Some(attribute) = object(field(vm, &effect, "AttributeToModify")) else { continue };
             let amount = init_value(vm, item, field(vm, &effect, "BaseModifierValue"))?;
             let kind = modifier_kind(field(vm, &effect, "ModifierType"));
@@ -133,7 +165,7 @@ pub fn shield_numbers(vm: &mut Vm, item: ObjRef) -> Result<Vec<(&'static str, f6
     for effect in elements(read(vm, definition, "AttributeSlotEffects")) {
         let slot = name_text(vm, field(vm, &effect, "SlotName"));
         let Some(attribute) = object(field(vm, &effect, "AttributeToModify")) else { continue };
-        if !active.contains(&slot) || !truthy(field(vm, &effect, "bExternalSlot")) || truthy(field(vm, &effect, "bRunEffectsAsSkill")) {
+        if !active.contains(&slot) || truthy(field(vm, &effect, "bExternalSlot")) != external || truthy(field(vm, &effect, "bRunEffectsAsSkill")) {
             continue;
         }
         let mut grade = (base_grade + 0.5).floor() + increases.iter().find(|(n, _)| *n == slot).map_or(0.0, |(_, v)| *v);
@@ -148,16 +180,13 @@ pub fn shield_numbers(vm: &mut Vm, item: ObjRef) -> Result<Vec<(&'static str, f6
         let kind = modifier_kind(field(vm, &effect, "ModifierType"));
         stacks.add(&path_of(vm, Some(attribute)), kind, ow_items::stats::slot_value(grade, base, per));
     }
-    Ok(ow_items::stats::SHIELD_STATS
-        .iter()
-        .map(|(label, attr)| (*label, stacks.fold(attr, f64::from(ow_items::stats::SHIELD_POOL_BASE), false)))
-        .collect())
+    Ok(rows.iter().map(|(label, attr)| (*label, stacks.fold(attr, f64::from(ow_items::stats::SHIELD_POOL_BASE), false))).collect())
 }
 
 /// A row's number as the card shows it: Capacity and Recharge Rate whole, Recharge Delay to two places, half up
 /// (host choice: the game's shield presentation rounding was not read, UNVERIFIED).
 pub fn shown(label: &str, value: f64) -> String {
-    if label == "Recharge Delay" {
+    if label == "Recharge Delay" || label == "Fuse Time" {
         format!("{:.2}", (value * 100.0 + 0.5).floor() / 100.0)
     } else {
         format!("{}", (value + 0.5).floor() as i64)
@@ -168,7 +197,7 @@ pub fn shown(label: &str, value: f64) -> String {
 /// 3 same); a lower recharge delay is the better one (host choice, UNVERIFIED).
 pub fn arrow(label: &str, mine: f64, other: Option<f64>) -> u8 {
     let Some(o) = other else { return 0 };
-    let better = if label == "Recharge Delay" { mine < o } else { mine > o };
+    let better = if label == "Recharge Delay" || label == "Fuse Time" { mine < o } else { mine > o };
     if (mine - o).abs() < 1e-6 {
         3
     } else if better {
