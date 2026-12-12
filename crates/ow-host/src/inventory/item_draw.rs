@@ -64,7 +64,7 @@ thread_local! {
     static DRAWER: RefCell<Drawer> = RefCell::new(Drawer::default());
 }
 
-fn open_store() -> Result<(DefStore, ObjectSpace, Scene), String> {
+pub(crate) fn open_store() -> Result<(DefStore, ObjectSpace, Scene), String> {
     let cooked = COOKED.get().ok_or("the install's cooked folder was not given")?.clone();
     let defs = DefStore::open(cooked.clone(), IdentityPolicy::FirstInScanOrder, ParityMode::Off).map_err(|e| e.to_string())?;
     let scene = Scene::empty("ItemPickups", crate::scene::SceneAssets::new(cooked));

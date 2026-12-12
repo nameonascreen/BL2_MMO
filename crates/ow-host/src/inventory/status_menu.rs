@@ -48,6 +48,9 @@ pub fn is_open() -> bool {
     OPEN.load(Ordering::Relaxed)
 }
 
+/// BL2_MMO fork: how often another movie's list cells are read, world ticks.
+const LIST_CELL_TICKS: u64 = 5;
+
 /// What happened, by kind (a VM service), for the run's report.
 #[derive(Debug, Default)]
 pub struct StatusMenu {
@@ -385,7 +388,18 @@ pub fn tick(vm: &mut Vm, controller: Option<ObjRef>) {
             s.fed = fed;
             notes.into_iter().for_each(|n| s.count(n));
         }
-        None => super::feed::closed(),
+        None => {
+            // BL2_MMO fork (decision 2026-12-11-18): another movie's inventory lists (a vending machine's) get the same
+            // cell thumbnails; the cells are read every few ticks while such a list is open (and kept in between).
+            if super::list::listed(vm).is_empty() {
+                super::feed::closed();
+            } else if ticks % LIST_CELL_TICKS == 0 {
+                let mut notes = Vec::new();
+                super::feed::backpack_cells(vm, &mut |n| notes.push(n));
+                let mut s = svc.borrow_mut();
+                notes.into_iter().for_each(|n| s.count(format!("other list: {n}")));
+            }
+        }
     }
     let mut s = svc.borrow_mut();
     if movie.is_some() && s.opened_at.is_none() {

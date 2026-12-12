@@ -49,6 +49,52 @@ pub struct Thumbs {
     laid_generation: u64,
     /// Lane R11-INVENTORY: the backpack cells it was laid out for (`crate::inventory::feed::backpack_rects`).
     laid_backpack: Vec<([f32; 4], String)>,
+    /// BL2_MMO fork: gun-only thumbnails by weapon identity (None when it could not be drawn).
+    by_key: Vec<(String, Option<Thumb>)>,
+    loader: GunLoader,
+}
+
+/// BL2_MMO fork (decision 2026-12-11-18): whether a list with cells to cover is open: the StatusMenu, or another
+/// movie's inventory list (a vending machine's) whose cells the world published.
+fn lists_open() -> bool {
+    super::status_menu::is_open() || !super::feed::backpack_rects().is_empty()
+}
+
+/// BL2_MMO fork: the gun-only thumbnails' own package store (as the item drawer opens one), opened on first use.
+#[derive(Default)]
+pub struct GunLoader {
+    store: Option<Result<(ow_defs::DefStore, ow_object::heap::ObjectSpace, crate::scene::Scene), String>>,
+}
+
+impl std::fmt::Debug for GunLoader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GunLoader")
+    }
+}
+
+impl GunLoader {
+    /// The thumbnail of the gun `spec` describes, drawn alone (`ViewModel::load_gun_only`).
+    fn thumb(
+        &mut self,
+        spec: &super::world_items::GunSpec,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+    ) -> Result<Option<Thumb>, String> {
+        let store = self.store.get_or_insert_with(super::item_draw::open_store);
+        let (defs, space, scene) = store.as_mut().map_err(|e| e.clone())?;
+        let sources = crate::weapon::view::ViewSources {
+            body_class: crate::weapon::view::BODY_CLASS.to_string(),
+            weapon_type: Some(spec.weapon_type.clone()),
+            parts: spec.parts.clone(),
+            balance: spec.balance.clone(),
+            manufacturer: spec.manufacturer.clone(),
+        };
+        let read = crate::weapon::view::ViewDefs::read(defs, space, &sources);
+        let mut view = crate::weapon::view::ViewModel::load_gun_only(defs, space, scene, read)?;
+        view.attach(device, queue, format)?;
+        thumbs::render(&mut view, device, queue, format)
+    }
 }
 
 /// Where a `tw` x `th` thumbnail goes inside `cell` (x, y, w, h): fitted whole, centred, inset.
@@ -75,7 +121,7 @@ impl Thumbs {
         held: (u8, Option<&mut crate::weapon::view::ViewModel>),
         others: &mut [(u8, Option<crate::weapon::view::ViewModel>)],
     ) {
-        if !super::status_menu::is_open() {
+        if !lists_open() {
             if !self.laid_for.is_empty() || !self.laid_backpack.is_empty() {
                 self.laid_for.clear();
                 self.laid_backpack.clear(); // Lane R11-INVENTORY
@@ -115,10 +161,42 @@ impl Thumbs {
             }
             self.notes.iter().for_each(|n| println!("inventory (R8-UPINV) thumbnail {n}"));
         }
+        // BL2_MMO fork: a listed weapon that is not one of the loadout's view models gets a gun-only thumbnail, one a
+        // frame (each is a load from the packages), kept by its identity.
+        let mut drew_new = false;
+        if let Some(format) = scene_format {
+            let wanted = super::feed::backpack_rects().into_iter().map(|(_, k)| k).find(|k| {
+                let made = super::sync::id_of_key(k).is_some_and(|id| self.made.iter().any(|(s, _)| *s == id));
+                !made && !self.by_key.iter().any(|(b, _)| b == k)
+            });
+            if let Some(key) = wanted {
+                let started = std::time::Instant::now();
+                let result = match super::feed::gun_spec(&key) {
+                    Some(spec) => self.loader.thumb(&spec, device, queue, format),
+                    None => Err("no gun description published".into()),
+                };
+                let short = key.split('|').nth(1).unwrap_or(&key).rsplit('.').next().unwrap_or("").to_string();
+                match result {
+                    Ok(Some(t)) => {
+                        println!("inventory (R11-INVENTORY) gun-only thumbnail {short}: {} x {}, {} ms", t.width, t.height, started.elapsed().as_millis());
+                        self.by_key.push((key, Some(t)));
+                        drew_new = true;
+                    }
+                    Ok(None) => {
+                        println!("inventory (R11-INVENTORY) gun-only thumbnail {short}: no gun to draw");
+                        self.by_key.push((key, None));
+                    }
+                    Err(e) => {
+                        println!("inventory (R11-INVENTORY) gun-only thumbnail {short}: {e}");
+                        self.by_key.push((key, None));
+                    }
+                }
+            }
+        }
         let rects = super::feed::cell_rects();
         let generation = super::sync::generation(); // Lane R9-INVENTORY: re-laid when the slots moved
         let backpack = super::feed::backpack_rects(); // Lane R11-INVENTORY: the backpack cells too
-        if rects != self.laid_for || generation != self.laid_generation || backpack != self.laid_backpack {
+        if drew_new || rects != self.laid_for || generation != self.laid_generation || backpack != self.laid_backpack {
             if backpack.len() != self.laid_backpack.len() && !backpack.is_empty() {
                 let drawn = backpack.iter().filter(|(_, k)| super::sync::id_of_key(k).is_some_and(|id| self.made.iter().any(|(s, _)| *s == id))).count();
                 println!("inventory (R11-INVENTORY) backpack thumbnails: {drawn} of {} weapon cells have a thumbnail", backpack.len());
@@ -144,8 +222,10 @@ impl Thumbs {
         }
         // Lane R11-INVENTORY: each backpack weapon cell gets its weapon's thumbnail (by its view-model id).
         for (rect, key) in &self.laid_backpack {
-            let Some(id) = super::sync::id_of_key(key) else { continue };
-            let Some((_, t)) = self.made.iter().find(|(s, _)| *s == id) else { continue };
+            let from_view = super::sync::id_of_key(key).and_then(|id| self.made.iter().find(|(s, _)| *s == id)).map(|(_, t)| t);
+            // BL2_MMO fork: else its gun-only thumbnail.
+            let from_key = || self.by_key.iter().find(|(k, _)| k == key).and_then(|(_, t)| t.as_ref());
+            let Some(t) = from_view.or_else(from_key) else { continue };
             if let Some((x, y, fw, fh)) = fit(*rect, t.width, t.height) {
                 thumbs::blit(&mut img, w, h, t, x, y, fw, fh);
             }
@@ -156,7 +236,7 @@ impl Thumbs {
     /// Paints the laid-out thumbnails over a screenshot (`w` x `h`, sRGB), stretched from the stage as the movies are.
     /// False when nothing is laid out.
     pub fn composite(&self, rgba: &mut [u8], w: u32, h: u32) -> bool {
-        if (self.laid_for.is_empty() && self.laid_backpack.is_empty()) || self.made.is_empty() || !super::status_menu::is_open() {
+        if (self.laid_for.is_empty() && self.laid_backpack.is_empty()) || (self.made.is_empty() && self.by_key.is_empty()) || !lists_open() {
             return false;
         }
         let img = self.stage_image();
@@ -294,7 +374,7 @@ impl ThumbOverlay {
                 );
             }
         }
-        if !self.shown || !super::status_menu::is_open() {
+        if !self.shown || !lists_open() {
             return;
         }
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {

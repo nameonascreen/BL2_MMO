@@ -351,6 +351,36 @@ pub fn key_of_weapon(vm: &Vm, weapon: ObjRef) -> Option<String> {
     Some(format!("{}|{}|{}", path_of(vm, obj("WeaponTypeDefinition")), path_of(vm, obj("BalanceDefinition")), parts.join("|")).to_ascii_lowercase())
 }
 
+/// BL2_MMO fork: what a gun-only thumbnail is drawn from (`crate::inventory::layer`), in the paths' own case.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct GunSpec {
+    pub weapon_type: String,
+    pub balance: Option<String>,
+    pub manufacturer: Option<String>,
+    /// (slot as a weapon file names it, part path).
+    pub parts: Vec<(String, String)>,
+}
+
+/// [`GunSpec`] read from a world weapon's `DefinitionData` (the same fields as [`key_of_weapon`]).
+pub fn spec_of_weapon(vm: &Vm, weapon: ObjRef) -> Option<GunSpec> {
+    let data = read(vm, weapon, "DefinitionData")?;
+    let obj = |n: &str| match field(vm, &data, n) {
+        Some(Value::Object(o)) => o,
+        _ => None,
+    };
+    let weapon_type = path_of(vm, Some(obj("WeaponTypeDefinition")?));
+    let parts = ow_inventory::equip::WEAPON_PART_FIELDS
+        .iter()
+        .filter_map(|f| obj(f).map(|o| (f.trim_end_matches("PartDefinition").to_string(), path_of(vm, Some(o)))))
+        .collect();
+    Some(GunSpec {
+        weapon_type,
+        balance: obj("BalanceDefinition").map(|o| path_of(vm, Some(o))),
+        manufacturer: obj("ManufacturerDefinition").map(|o| path_of(vm, Some(o))),
+        parts,
+    })
+}
+
 fn byte(v: Option<Value>) -> u8 {
     match v {
         Some(Value::Byte(b)) => b,

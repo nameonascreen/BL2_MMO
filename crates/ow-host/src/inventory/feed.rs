@@ -72,6 +72,22 @@ pub fn backpack_rects() -> Vec<(Rect, String)> {
     BACKPACK_RECTS.lock().map(|g| g.clone()).unwrap_or_default()
 }
 
+/// BL2_MMO fork: each listed weapon's [`super::world_items::GunSpec`], by its identity (for the gun-only thumbnails).
+static GUN_SPECS: Mutex<Vec<(String, super::world_items::GunSpec)>> = Mutex::new(Vec::new());
+
+/// The gun description published for weapon identity `key`, if any.
+pub fn gun_spec(key: &str) -> Option<super::world_items::GunSpec> {
+    GUN_SPECS.lock().ok()?.iter().find(|(k, _)| k == key).map(|(_, s)| s.clone())
+}
+
+fn remember_spec(key: &str, spec: super::world_items::GunSpec) {
+    if let Ok(mut g) = GUN_SPECS.lock()
+        && !g.iter().any(|(k, _)| k == key)
+    {
+        g.push((key.to_string(), spec));
+    }
+}
+
 fn publish_backpack(r: Vec<(Rect, String)>) {
     if let Ok(mut g) = BACKPACK_RECTS.lock() {
         *g = r;
@@ -102,11 +118,16 @@ fn bounds(vm: &mut Vm, movie: ObjRef, target: &str) -> Option<Rect> {
 /// thumbnails over the cells as it does for the equipped ones. Which item a renderer shows: the script's
 /// `InventoryCellsData[N].Inv` when `SetRendererInfo` wrote it, else the listed thing at the renderer's index (an
 /// unscrolled list's order; UNVERIFIED once scrolled). Only weapons get one (the fork has no item thumbnail renderer).
-fn backpack_cells(vm: &mut Vm, counts: &mut dyn FnMut(String)) {
+pub(crate) fn backpack_cells(vm: &mut Vm, counts: &mut dyn FnMut(String)) {
     let mut out = Vec::new();
     let weapon = vm.space.classes.by_path("WillowGame.WillowWeapon");
     for (panel, things) in super::list::listed(vm) {
         let Some((owner, path)) = crate::world::movies::wrapper_target(vm, panel) else { continue };
+        // BL2_MMO fork (decision 2026-12-11-18): a panel the movie does not draw (it or a parent hidden or fully
+        // transparent: the shop movie keeps a second, hidden copy of its panels) gets no thumbnails.
+        if !drawn(vm, owner, &path) {
+            continue;
+        }
         let cells = super::world_items::read(vm, panel, "InventoryCellsData");
         let cells: Vec<Value> = match cells {
             Some(Value::Array(a)) => a.iter().cloned().collect(),
@@ -124,12 +145,29 @@ fn backpack_cells(vm: &mut Vm, counts: &mut dyn FnMut(String)) {
             let Some(thing) = from_cells.or_else(|| things.get(i).copied()) else { continue };
             let is_weapon = weapon.zip(vm.space.heap.get(thing).ok().map(|x| x.class)).is_some_and(|(w, c)| vm.space.classes.is_child_of(c, w));
             if !is_weapon {
+                // BL2_MMO fork: no host thumbnail here, so the movie's own placeholder stays (see below).
+                let args = vec![Ext::String(format!("{renderer}.cell.thumbnail")), Ext::String("set".into()), Ext::String("_visible".into()), Ext::Bool(true)];
+                let _ = crate::world::movies::call_movie(vm, owner, args);
                 continue;
             }
             let Some(key) = super::world_items::key_of_weapon(vm, thing) else { continue };
+            if let Some(spec) = super::world_items::spec_of_weapon(vm, thing) {
+                remember_spec(&key, spec); // BL2_MMO fork: for a gun-only thumbnail
+            }
             let rect = bounds(vm, owner, &format!("{renderer}.cell.thumbnail")).or_else(|| bounds(vm, owner, &format!("{renderer}.cell")));
+            if std::env::var_os("OW_CELL_TRACE").is_some() {
+                eprintln!("cell {path} #{i} {rect:?} {key:.60}");
+            }
             match rect {
-                Some(r) => out.push((r, key)),
+                Some(r) => {
+                    // BL2_MMO fork (decision 2026-12-11-18): the cell's `thumbnail` clip holds the movie's placeholder
+                    // ("(OFFLINE)") for the picture the game supplies by render texture; where the host lays its own
+                    // thumbnail over the cell, the placeholder is hidden (it showed through).
+                    let clip = format!("{renderer}.cell.thumbnail");
+                    let args = vec![Ext::String(clip), Ext::String("set".into()), Ext::String("_visible".into()), Ext::Bool(false)];
+                    let _ = crate::world::movies::call_movie(vm, owner, args);
+                    out.push((r, key));
+                }
                 None => counts(format!("backpack renderer {i} bounds not read")),
             }
         }
@@ -138,6 +176,17 @@ fn backpack_cells(vm: &mut Vm, counts: &mut dyn FnMut(String)) {
         counts(format!("backpack weapon cells laid out: {}", out.len()));
     }
     publish_backpack(out);
+}
+
+/// Whether clip `path` and each clip above it (below `_level1`) is visible with some alpha.
+fn drawn(vm: &mut Vm, movie: ObjRef, path: &str) -> bool {
+    let parts: Vec<&str> = path.split('.').collect();
+    (2..=parts.len()).all(|n| {
+        let clip = parts[..n].join(".");
+        let hidden = matches!(get(vm, movie, &clip, "_visible"), Some(Ext::Bool(false)));
+        let clear = matches!(number(get(vm, movie, &clip, "_alpha").as_ref()), Some(a) if a <= 0.0);
+        !hidden && !clear
+    })
 }
 
 fn get(vm: &mut Vm, movie: ObjRef, target: &str, member: &str) -> Option<Ext> {

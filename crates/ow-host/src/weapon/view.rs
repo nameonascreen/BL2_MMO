@@ -1022,11 +1022,32 @@ impl ViewModel {
         defs: ViewDefs,
         roots: &[PathBuf],
     ) -> Result<ViewModel, String> {
+        Self::load_with(defs_store, space, scene, defs, roots, false)
+    }
+
+    /// BL2_MMO fork (decision 2026-12-11-18): [`Self::load`] for a still picture of the gun alone (an inventory
+    /// thumbnail): no animation sets are read for the arms or the gun, which is most of a view model's load. The
+    /// model is only for `encode_gun_alone`; it is not posed or played.
+    pub fn load_gun_only(defs_store: &mut DefStore, space: &mut ObjectSpace, scene: &mut Scene, defs: ViewDefs) -> Result<ViewModel, String> {
+        Self::load_with(defs_store, space, scene, defs, &[], true)
+    }
+
+    fn load_with(
+        defs_store: &mut DefStore,
+        space: &mut ObjectSpace,
+        scene: &mut Scene,
+        defs: ViewDefs,
+        roots: &[PathBuf],
+        gun_only: bool,
+    ) -> Result<ViewModel, String> {
         use crate::anim::pawns::mesh::read_package_mesh;
         let hands = defs.hands.mesh.ok_or("the arms component names no mesh")?;
         let arms_read = read_package_mesh(defs_store, space, hands, &defs.hands.materials)
             .map_err(|e| format!("the arms mesh {}: {e}", defs.hands.mesh_path))?;
-        let (clips, census) = crate::anim::package_clips::package_library(
+        let (clips, census) = if gun_only {
+            (crate::anim::tree::ClipLibrary::new(), Default::default())
+        } else {
+            crate::anim::package_clips::package_library(
             defs_store,
             space,
             &arms_read.mesh,
@@ -1041,7 +1062,8 @@ impl ViewModel {
                 sets
             },
             roots,
-        )?;
+        )?
+        };
         let mut notes = Vec::new();
         notes.push(format!("arms clips: {}", census.line()));
         let arms_sockets = {
@@ -1095,7 +1117,7 @@ impl ViewModel {
                     let (tangents, tangent_check) = crate::anim::materials::tangents_of(&read.packed, &normals); // Lane V1-CHARMAT hook
                     gun_skeleton = Some(skeleton);
                     // BL2_MMO fork: the gun mesh's own clips (`ViewDefs::gun_anim_set`).
-                    if let Some(set) = defs.gun_anim_set.as_deref() {
+                    if let Some(set) = defs.gun_anim_set.as_deref().filter(|_| !gun_only) {
                         match crate::anim::package_clips::package_library(defs_store, space, &read.mesh, &[set], roots) {
                             Ok((lib, census)) => {
                                 notes.push(format!("gun clips ({set}): {}", census.line()));
