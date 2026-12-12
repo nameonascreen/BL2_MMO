@@ -1,4 +1,4 @@
-## 2026-12-12: Pawn body loads skip dialog and other objects' definitions
+## 2026-12-11: Pawn body loads skip dialog and other objects' definitions
 
 AI-assisted (Claude Code).
 

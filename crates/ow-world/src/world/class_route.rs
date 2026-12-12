@@ -304,7 +304,7 @@ pub fn load_reachable(vm: &mut Vm, root: ObjRef) {
             let _ = vm.defs.ensure_loaded(&mut vm.space, o);
         }
         let Ok(x) = vm.space.heap.get(o) else { continue };
-        // BL2_MMO fork (decision 2026-12-11-23): a dialog group and an interactive object's definition are loaded
+        // BL2_MMO fork (decision 2026-12-11-22): a dialog group and an interactive object's definition are loaded
         // but not walked. What they reach is other logic, not the body: an NPC's every dialog line and its sounds
         // (31,207 of the 32,380 objects the generic NPC male's body reached), a mission's object and its graph
         // (24,586 of Claptrap's 27,084). Nothing about the pawn's meshes reads them and the world loads them when they
