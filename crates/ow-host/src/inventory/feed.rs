@@ -144,6 +144,20 @@ pub(crate) fn backpack_cells(vm: &mut Vm, counts: &mut dyn FnMut(String)) {
             });
             let Some(thing) = from_cells.or_else(|| things.get(i).copied()) else { continue };
             let is_weapon = weapon.zip(vm.space.heap.get(thing).ok().map(|x| x.class)).is_some_and(|(w, c)| vm.space.classes.is_child_of(c, w));
+            // BL2_MMO fork (decision 2026-12-11-19): an item that is not a weapon is drawn from its own static mesh
+            // (`WillowItem.Mesh`, as a dropped pickup's), keyed `mesh:<path>`.
+            let item_mesh = (!is_weapon).then(|| item_static_mesh(vm, thing)).flatten();
+            if let Some(mesh) = item_mesh {
+                let rect = bounds(vm, owner, &format!("{renderer}.cell.thumbnail")).or_else(|| bounds(vm, owner, &format!("{renderer}.cell")));
+                if let Some(r) = rect {
+                    let args = vec![Ext::String(format!("{renderer}.cell.thumbnail")), Ext::String("set".into()), Ext::String("_visible".into()), Ext::Bool(false)];
+                    let _ = crate::world::movies::call_movie(vm, owner, args);
+                    out.push((r, format!("mesh:{mesh}")));
+                    continue;
+                }
+            } else if !is_weapon {
+                counts("listed item with no static mesh (no thumbnail)".into());
+            }
             if !is_weapon {
                 // BL2_MMO fork: no host thumbnail here, so the movie's own placeholder stays (see below).
                 let args = vec![Ext::String(format!("{renderer}.cell.thumbnail")), Ext::String("set".into()), Ext::String("_visible".into()), Ext::Bool(true)];
@@ -176,6 +190,15 @@ pub(crate) fn backpack_cells(vm: &mut Vm, counts: &mut dyn FnMut(String)) {
         counts(format!("backpack weapon cells laid out: {}", out.len()));
     }
     publish_backpack(out);
+}
+
+/// BL2_MMO fork: the static mesh of item `thing`'s `Mesh` component, as an object path.
+fn item_static_mesh(vm: &Vm, thing: ObjRef) -> Option<String> {
+    let Some(Value::Object(Some(c))) = super::world_items::read(vm, thing, "Mesh") else { return None };
+    match super::world_items::read(vm, c, "StaticMesh") {
+        Some(Value::Object(Some(m))) => Some(crate::population::world::path_of(vm, m)),
+        _ => None,
+    }
 }
 
 /// Whether clip `path` and each clip above it (below `_level1`) is visible with some alpha.

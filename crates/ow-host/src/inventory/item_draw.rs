@@ -276,6 +276,73 @@ pub fn prepare(
     });
 }
 
+/// BL2_MMO fork (decision 2026-12-11-19): a list cell's thumbnail of the item whose static mesh is `path`, drawn alone
+/// at the origin as [`prepare`] places a pickup's (the same store and mesh cache), framed by its bounds with the
+/// inventory thumbnails' camera (`super::thumbs::camera`). `Ok(None)` when it has nothing to draw.
+pub fn thumbnail(
+    path: &str,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    format: wgpu::TextureFormat,
+) -> Result<Option<super::thumbs::Thumb>, String> {
+    DRAWER.with(|d| {
+        let mut d = d.borrow_mut();
+        let d = &mut *d;
+        if !d.meshes.contains_key(path) {
+            let store = d.store.get_or_insert_with(open_store);
+            let read = match store {
+                Ok(store) => {
+                    d.next_key += 1;
+                    read_mesh(store, d.next_key, path)
+                }
+                Err(e) => Err(format!("the drawer's store did not open: {e}")),
+            };
+            d.meshes.insert(path.to_string(), read);
+        }
+        let m = match d.meshes.get_mut(path) {
+            Some(Ok(m)) => m,
+            Some(Err(e)) => return Err(e.clone()),
+            None => return Ok(None),
+        };
+        m.upload_textures(device, queue);
+        let place = item_placement([0.0; 3], [0, 0, 0]).ok_or("no finite placement")?;
+        // The bounds of the placed vertices (the frame the camera works in).
+        let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+        for v in &m.mesh.vertices {
+            let p = place.apply([v.position[0], v.position[1], v.position[2], 1.0]);
+            for i in 0..3 {
+                lo[i] = lo[i].min(p[i]);
+                hi[i] = hi[i].max(p[i]);
+            }
+        }
+        if m.mesh.vertices.is_empty() {
+            return Ok(None);
+        }
+        let g = m.new_instance(device, format)?;
+        super::thumbs::render_with(device, queue, format, lo, hi, &mut |queue, encoder, cv, dv, vp| {
+            g.skin(queue, encoder, &[Mat4::IDENTITY], &place)?;
+            g.set_view(queue, vp, &crate::render::Lighting::viewer());
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("inventory thumbnail item"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: cv,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store },
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: dv,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0.0), store: wgpu::StoreOp::Store }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            g.draw_in(&mut pass);
+            Ok(true)
+        })
+    })
+}
+
 thread_local! {
     /// How many instances of each mesh [`prepare`] placed this frame.
     static FRAME: RefCell<DetMap<String, usize>> = RefCell::new(DetMap::new());

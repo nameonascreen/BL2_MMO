@@ -144,10 +144,30 @@ pub fn downsample(src: &[[f32; 4]], w: u32, h: u32, s: u32) -> Thumb {
 /// Draws `view`'s gun into a thumbnail on `device` (its own submission; blocks until read back). `format` is the
 /// format the view model was attached for (the scene's HDR format, `Rgba16Float`). `Ok(None)` without a gun.
 pub fn render(view: &mut ViewModel, device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Result<Option<Thumb>, String> {
+    let Some((lo, hi)) = view.gun_bounds() else { return Ok(None) };
+    render_with(device, queue, format, lo, hi, &mut |queue, encoder, cv, dv, view_proj| {
+        view.encode_gun_alone(queue, encoder, cv, dv, view_proj, &Lighting::viewer())
+    })
+}
+
+/// The encode step of [`render_with`]: draws into the colour and depth views with the thumbnail camera's matrix;
+/// false when there was nothing to draw.
+pub type EncodeThumb<'a> =
+    dyn FnMut(&wgpu::Queue, &mut wgpu::CommandEncoder, &wgpu::TextureView, &wgpu::TextureView, &Mat4) -> Result<bool, String> + 'a;
+
+/// BL2_MMO fork: a thumbnail of whatever `encode` draws inside the bounds `lo`..`hi` (model space), with the
+/// thumbnail camera ([`camera`]); `format` must be `Rgba16Float` (the read-back below).
+pub fn render_with(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    format: wgpu::TextureFormat,
+    lo: [f32; 3],
+    hi: [f32; 3],
+    encode: &mut EncodeThumb<'_>,
+) -> Result<Option<Thumb>, String> {
     if format != wgpu::TextureFormat::Rgba16Float {
         return Err(format!("thumbnails read back Rgba16Float targets, not {format:?}"));
     }
-    let Some((lo, hi)) = view.gun_bounds() else { return Ok(None) };
     let (w, h) = (WIDTH * SUPERSAMPLE, HEIGHT * SUPERSAMPLE);
     let (view_proj, _) = camera(lo, hi, w, h).ok_or("the thumbnail camera is refused")?;
     let make = |label: &'static str, format: wgpu::TextureFormat, usage: wgpu::TextureUsages| {
@@ -166,7 +186,7 @@ pub fn render(view: &mut ViewModel, device: &wgpu::Device, queue: &wgpu::Queue, 
     let depth = make("inventory thumbnail depth", DEPTH_FORMAT, wgpu::TextureUsages::RENDER_ATTACHMENT);
     let (cv, dv) = (colour.create_view(&Default::default()), depth.create_view(&Default::default()));
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("inventory thumbnail") });
-    if !view.encode_gun_alone(queue, &mut encoder, &cv, &dv, &view_proj, &Lighting::viewer())? {
+    if !encode(queue, &mut encoder, &cv, &dv, &view_proj)? {
         return Ok(None);
     }
     let row = w * 8; // a multiple of 256 for these sizes

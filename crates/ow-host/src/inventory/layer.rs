@@ -171,11 +171,13 @@ impl Thumbs {
             });
             if let Some(key) = wanted {
                 let started = std::time::Instant::now();
-                let result = match super::feed::gun_spec(&key) {
-                    Some(spec) => self.loader.thumb(&spec, device, queue, format),
-                    None => Err("no gun description published".into()),
+                let result = match (key.strip_prefix("mesh:"), super::feed::gun_spec(&key)) {
+                    // BL2_MMO fork (decision 2026-12-11-19): an item drawn from its static mesh.
+                    (Some(mesh), _) => super::item_draw::thumbnail(mesh, device, queue, format),
+                    (None, Some(spec)) => self.loader.thumb(&spec, device, queue, format),
+                    (None, None) => Err("no gun description published".into()),
                 };
-                let short = key.split('|').nth(1).unwrap_or(&key).rsplit('.').next().unwrap_or("").to_string();
+                let short = key.strip_prefix("mesh:").unwrap_or_else(|| key.split('|').nth(1).unwrap_or(&key)).rsplit('.').next().unwrap_or("").to_string();
                 match result {
                     Ok(Some(t)) => {
                         println!("inventory (R11-INVENTORY) gun-only thumbnail {short}: {} x {}, {} ms", t.width, t.height, started.elapsed().as_millis());
