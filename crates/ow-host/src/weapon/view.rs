@@ -1153,6 +1153,11 @@ impl ViewModel {
                         }
                         eprintln!("gestalt sockets {sockets:?}");
                         eprintln!("gestalt drawn {drawn:?}");
+                        eprintln!(
+                            "gestalt materials {:?} unresolved {:?}",
+                            read.materials.iter().map(|m| m.map(|o| ow_attr::eval::object_path(space, o))).collect::<Vec<_>>(),
+                            read.unresolved
+                        );
                     }
                     let skeleton = Skeleton::new(&read.mesh).map_err(|e| e.to_string())?;
                     gun_hidden = defs.hidden_bones.iter().filter_map(|b| read.mesh.bone_index(b)).collect();
@@ -1190,8 +1195,19 @@ impl ViewModel {
         let mut decode = |p: &str| crate::material::decode_texture(defs_ref, scene, &library, p);
         let arms_list = mesh_sections(&arms.mesh, &arms_materials);
         let arms_sections = look::choose(&arms_list, scene, &library, flat, &mut textures, &mut decode);
+        // BL2_MMO fork (decision 2026-12-12-11): a drawn part's `p_EmissiveColor` (a relic body's) tints the gun
+        // piece's untextured sections. Mat_ItemArtifact names no texture and leaves its colour to two vector parameters
+        // set from the parts; a flat tint of that colour approximates its emissive look (UNVERIFIED shading).
+        let emissive = defs.parts.iter().find_map(|p| {
+            p.vectors.iter().find(|(n, _)| n.eq_ignore_ascii_case("p_EmissiveColor")).map(|(_, c)| [c[0].clamp(0.0, 1.0), c[1].clamp(0.0, 1.0), c[2].clamp(0.0, 1.0)])
+        });
         let gun = gun.map(|(mut piece, list)| {
             piece.sections = look::choose(&list, scene, &library, [0.5; 3], &mut textures, &mut decode);
+            if let Some(c) = emissive {
+                for sec in piece.sections.iter_mut().filter(|s| s.texture.is_none()) {
+                    sec.tint = c;
+                }
+            }
             piece.section_materials = list.iter().map(|(m, _, _)| m.clone()).collect(); // Lane V1-CHARMAT hook
             piece
         });
