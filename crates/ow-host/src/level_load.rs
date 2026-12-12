@@ -280,6 +280,34 @@ pub fn beside(path: &Path, suffix: &str) -> PathBuf {
     path.with_file_name(format!("{stem}_{suffix}.png"))
 }
 
+/// BL2_MMO fork (decision 2026-12-12-01): a world started before the level load, by install and resolved map.
+static PRESTARTED: std::sync::Mutex<Option<(PathBuf, String, crate::world::PendingWorld)>> = std::sync::Mutex::new(None);
+
+/// Starts building `map` as a world on its own thread now, for the next [`load`] of that map to take over: `main`
+/// calls it before it builds the loadout, which the world's build does not read (the world gives the loadout when
+/// it starts ticking). A map that does not resolve is left for [`load`] to report.
+pub fn prestart_world(cooked: &Path, map: &str) {
+    let Ok((name, _)) = crate::movement::sanctuary::resolve_map(cooked, map) else { return };
+    let (c, n) = (cooked.to_path_buf(), name.clone());
+    let build: crate::world::Builder = Box::new(move || crate::world::build_installed(c, n, ow_core::ParityMode::Off));
+    if let Ok(pending) = crate::world::WorldLink::start(build)
+        && let Ok(mut slot) = PRESTARTED.lock()
+    {
+        *slot = Some((cooked.to_path_buf(), name, pending));
+    }
+}
+
+fn take_prestarted(cooked: &Path, map: &str) -> Option<crate::world::PendingWorld> {
+    let mut slot = PRESTARTED.lock().ok()?;
+    match slot.take() {
+        Some((c, m, p)) if c == cooked && m == map => Some(p),
+        other => {
+            *slot = other; // a different map's: kept (not expected: `main` starts only the map it loads)
+            None
+        }
+    }
+}
+
 /// Loads `spec`'s level (module notes): what `main.rs`'s play setup did for its `--map`, in the same order, with the
 /// same printed lines. With a window, the textures decode from the [`TextureData`] that comes back with the parts.
 pub fn load(spec: &LevelSpec) -> Result<(LevelParts, Option<TextureData>), LoadError> {
@@ -289,10 +317,16 @@ pub fn load(spec: &LevelSpec) -> Result<(LevelParts, Option<TextureData>), LoadE
     let (map, map_file) = sanctuary::resolve_map(cooked, &spec.map).map_err(|e| fail(1, e.to_string()))?;
     // BL2_MMO fork (AI-assisted, Claude Code): the map as a world (lane H-WORLD) starts building on its own thread
     // first, and is waited for below, after the particles and the scene are read here (the two share no state).
+    // BL2_MMO fork (decision 2026-12-12-01): a world [`prestart_world`] already started for this map is taken over.
     let pending_world = if spec.on_world {
-        let (cooked, name) = (cooked.clone(), map.clone());
-        let build: crate::world::Builder = Box::new(move || crate::world::build_installed(cooked, name, ow_core::ParityMode::Off));
-        Some(crate::world::WorldLink::start(build).map_err(|e| fail(1, format!("loading {map} as a world: {e}")))?)
+        match take_prestarted(cooked, &map) {
+            Some(p) => Some(p),
+            None => {
+                let (cooked, name) = (cooked.clone(), map.clone());
+                let build: crate::world::Builder = Box::new(move || crate::world::build_installed(cooked, name, ow_core::ParityMode::Off));
+                Some(crate::world::WorldLink::start(build).map_err(|e| fail(1, format!("loading {map} as a world: {e}")))?)
+            }
+        }
     } else {
         None
     };

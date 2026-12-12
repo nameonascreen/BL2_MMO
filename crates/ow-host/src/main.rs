@@ -504,6 +504,10 @@ fn play(
     let Ok(install) = ow_host::find_install(game) else {
         return ExitCode::from(1);
     };
+    // BL2_MMO fork (decision 2026-12-12-01): the map's world starts building now, alongside the loadout below.
+    if on_world {
+        level_load::prestart_world(&install.cooked, map);
+    }
     // Lane V7-OPTIONS: the host's own settings file (ow_host::settings): every window run; a headless run only when
     // its folder is named, so scripted runs keep their own defaults.
     if window.is_some() || std::env::var_os(ow_host::settings::DIR_ENV).is_some() {
