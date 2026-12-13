@@ -871,6 +871,10 @@ impl<'a> ValueCx<'a> {
         let pkg = self.store.shared(package);
         let exported = pkg.object(export)?;
         let size = usize::try_from(exported.size).map_err(|_| DecodeError::PrefixOutsideExport)?;
+        // BL2_MMO fork (decision 2026-12-13-05): a class with a leading native array reads its prefix after it.
+        let prefix = crate::prefix::leading_bytes(&pkg, exported)
+            .and_then(|lead| lead.checked_add(prefix))
+            .ok_or(DecodeError::PrefixOutsideExport)?;
         if prefix > size || size - prefix < 8 {
             return Err(DecodeError::PrefixOutsideExport);
         }

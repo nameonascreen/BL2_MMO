@@ -45,6 +45,32 @@ impl PropertyPrefix {
     }
 }
 
+/// BL2_MMO fork (decision 2026-12-13-05): the classes whose exports start with a native array of 16-bit values (a count,
+/// then that many 2-byte entries: the dominant light's shadow map) before the object's own prefix. A census of the
+/// installed packages: all 41 `DominantDirectionalLightComponent` exports (39 placed, whose tags then start 8 bytes
+/// later and end exactly at the export's end; 2 class-default templates, an empty array then the 16-byte template)
+/// and the one `DominantSpotLightComponent` (a class-default template, the same). `DominantPointLightComponent` has no
+/// such array. A fit to the packages, UNVERIFIED as the game's native serializer.
+pub const LEADING_U16_ARRAY_CLASSES: &[&str] = &["DominantDirectionalLightComponent", "DominantSpotLightComponent"];
+
+/// The bytes before the prefix of export `entry` of `pkg`: 0 for most classes; for a class in
+/// [`LEADING_U16_ARRAY_CLASSES`], 4 plus twice the leading count. `None` when that count is negative or the array
+/// would not fit inside the export.
+pub fn leading_bytes(pkg: &ow_package::package::Package, entry: &ow_package::tables::ObjectEntry) -> Option<usize> {
+    if entry.class == 0 {
+        return Some(0);
+    }
+    let class = pkg.object(entry.class).ok()?;
+    if !LEADING_U16_ARRAY_CLASSES.iter().any(|c| class.name.eq_ignore_ascii_case(c)) {
+        return Some(0);
+    }
+    let (start, size) = (usize::try_from(entry.offset).ok()?, usize::try_from(entry.size).ok()?);
+    let word = pkg.data.get(start..start.checked_add(4)?)?;
+    let count = usize::try_from(i32::from_le_bytes(word.try_into().ok()?)).ok()?;
+    let lead = count.checked_mul(2)?.checked_add(4)?;
+    (lead <= size).then_some(lead)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -67,5 +93,32 @@ mod tests {
         for other in [0, 1, 3, 5, 12, 25, 27, usize::MAX] {
             assert_eq!(PropertyPrefix::from_bytes(other), None);
         }
+    }
+
+    /// BL2_MMO fork (decision 2026-12-13-05), on an invented package (AGENTS.md rule 9): a class in
+    /// `LEADING_U16_ARRAY_CLASSES` leads with 4 + 2 x count bytes (counts 0 and 3); another class leads with none; a
+    /// negative count, or an array longer than the export, gives `None`.
+    #[test]
+    fn leading_u16_arrays_are_counted_for_their_classes_only() {
+        use ow_package::testkit::PackageBuilder;
+        let mut p = PackageBuilder::new_empty();
+        let pkg_ref = p.add_import("Core", "Package", 0, "Engine");
+        let dominant = p.add_import("Core", "Class", pkg_ref, "DominantDirectionalLightComponent");
+        let point = p.add_import("Core", "Class", pkg_ref, "DominantPointLightComponent");
+        let word = |v: i32| v.to_le_bytes().to_vec();
+        let three = [word(3), vec![1, 0, 2, 0, 3, 0], vec![0; 12]].concat();
+        let a = p.add_export(dominant, "A", three);
+        let b = p.add_export(dominant, "B", [word(0), vec![0; 20]].concat());
+        let c = p.add_export(point, "C", [word(7), vec![0; 20]].concat());
+        let d = p.add_export(dominant, "D", [word(-1), vec![0; 20]].concat());
+        let e = p.add_export(dominant, "E", [word(100), vec![0; 8]].concat());
+        let raw = p.build();
+        let pkg = ow_package::package::Package::from_bytes(std::path::PathBuf::new(), "Invented".into(), &raw).unwrap();
+        let lead = |r: i32| leading_bytes(&pkg, pkg.object(r).unwrap());
+        assert_eq!(lead(a), Some(10));
+        assert_eq!(lead(b), Some(4));
+        assert_eq!(lead(c), Some(0));
+        assert_eq!(lead(d), None);
+        assert_eq!(lead(e), None);
     }
 }

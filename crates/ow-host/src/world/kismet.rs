@@ -390,6 +390,29 @@ pub fn matinee_driven(o: ObjRef) -> bool {
     MATINEE_DRIVEN.with(|m| m.borrow().contains(&o))
 }
 
+/// Whether `actor` is a dominant directional light (decision 2026-12-13-05).
+fn is_dominant_sun(vm: &mut Vm, actor: ObjRef) -> bool {
+    vm.find_class("Engine.DominantDirectionalLight")
+        .ok()
+        .zip(vm.space.heap.get(actor).ok())
+        .is_some_and(|(c, o)| vm.space.classes.is_child_of(o.class, c))
+}
+
+/// A light actor's component colour times brightness, linear: each `LightColor` byte over 255 to the power 2.2, as
+/// `crate::lighting` reads the sun at load (decision 2026-12-13-05).
+fn sun_light(vm: &mut Vm, actor: ObjRef) -> Option<[f32; 3]> {
+    let Some(Value::Object(Some(c))) = read(&vm.space, actor, "LightComponent") else { return None };
+    let _ = vm.defs.ensure_loaded(&mut vm.space, c);
+    let brightness = read_float(&vm.space, c, "Brightness").unwrap_or(1.0);
+    let colour = read(&vm.space, c, "LightColor")?;
+    let byte = |n: &str| match field(&vm.space, &colour, n) {
+        Some(Value::Byte(b)) => Some(*b),
+        _ => None,
+    };
+    let rgb = crate::lighting::linear_color([byte("R")?, byte("G")?, byte("B")?]);
+    Some(rgb.map(|v| v * brightness))
+}
+
 /// The world's WorldInfo (decision 2026-12-13-04).
 fn world_info(vm: &Vm) -> Option<ObjRef> {
     vm.service::<ow_world::actors::Actors>().and_then(|a| a.try_borrow().ok().and_then(|a| a.world_info()))
@@ -1831,7 +1854,7 @@ impl Kismet {
                 self.report.matinee_finished += 1;
             }
         }
-        // Decision 2026-12-13-02: the director lets the view and the fade go.
+        // Decision 2026-12-13-02: the director lets the view and the fade go (and, 2026-12-13-05, the sun).
         super::cinematic::release_director(op);
         // Decision 2026-12-13-04: the slomo track puts the time dilation back.
         if let Some(old) = self.slomo_saved.remove(&op)
@@ -1909,6 +1932,8 @@ impl Kismet {
         let length = st.length;
         let mut groups = std::mem::take(&mut st.groups);
         groups.retain(|g| g.actor.is_none_or(|a| vm.space.heap.get(a).is_ok_and(|o| !o.destroyed)));
+        // Decision 2026-12-13-05: a dominant directional light a property track wrote this update.
+        let mut sun_actor: Option<ObjRef> = None;
         // Decision 2026-12-13-02: what the director group asks this update (`None`: no director track).
         let mut cut: Option<Option<String>> = None;
         let mut fade: Option<f32> = None;
@@ -1957,6 +1982,7 @@ impl Kismet {
                         if let Some(actor) = g.actor {
                             let v = curve.eval(new);
                             self.apply_prop(vm, actor, path, v, *kind);
+                            sun_actor = sun_actor.or_else(|| is_dominant_sun(vm, actor).then_some(actor));
                         }
                     }
                     TrackKind::MatParam { param, materials, curve, vector } => {
@@ -2013,6 +2039,15 @@ impl Kismet {
                     TrackKind::Other => {}
                 }
             }
+        }
+        // Decision 2026-12-13-05: the sun's colour times brightness as the tracks left its component.
+        if let Some(sun) = sun_actor
+            && let Some(rgb) = sun_light(vm, sun)
+        {
+            if std::env::var_os("OW_CINEMATIC_TRACE").is_some() && super::cinematic::sun() != Some(rgb) {
+                eprintln!("matinee sun at {new:.2}: {rgb:?}");
+            }
+            super::cinematic::set_sun(op, rgb);
         }
         // Decision 2026-12-13-02: the director's camera, read after this update moved it, is the view; the fade
         // track's value is the screen fade.

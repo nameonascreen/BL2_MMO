@@ -1815,6 +1815,14 @@ impl SceneRenderer {
     /// (`crate::lighting::dynamic::DynamicLights::apply`). Pawns drawn in the scene pass take the same.
     pub fn frame_lighting(&self, view_proj: &Mat4, eye: [f32; 3]) -> (Lighting, crate::lighting::dynamic::FrameStats) {
         let (mut lit, stats) = self.dynamic_lights.apply(&self.lighting, self.time, view_proj, eye);
+        // BL2_MMO fork (decision 2026-12-13-05): while a cutscene's director camera is the view, the sun its Matinee's
+        // property tracks drive (as the world's Kismet plays it: mission-started scenes, which the load-time tracks
+        // above never see) wins. Ambient light Matinees outside cutscenes stay with the load-time tracks.
+        if let Some(sun) = crate::world::cinematic::sun()
+            && crate::world::cinematic::current_camera().is_some()
+        {
+            lit.sun = sun;
+        }
         lit.shadow = self.shadows.frame(eye, lit.sun_direction).0; // Lane V3-SHADOWS hook
         (lit, stats)
     }

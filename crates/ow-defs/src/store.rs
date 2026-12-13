@@ -1904,10 +1904,15 @@ fn template_fits(pkg: &Package, entry: &ObjectEntry) -> bool {
     let Some(payload) = start.checked_add(size).and_then(|end| pkg.data.get(start..end)) else {
         return false;
     };
-    if payload.len() < PropertyPrefix::Template.bytes() {
+    // BL2_MMO fork (decision 2026-12-13-05): the template header follows a leading native array, if the class has one.
+    let Some(lead) = leading_bytes_of(pkg, entry) else {
+        return false;
+    };
+    if payload.len() < lead + PropertyPrefix::Template.bytes() {
         return false;
     }
     let mut r = Reader::new(payload);
+    r.set_pos(lead);
     let header = r.i32().is_ok_and(|w| w == 0)
         && tables::read_name(&mut r, &pkg.names).is_ok_and(|n| n == entry.name);
     if !header {
@@ -1918,6 +1923,11 @@ fn template_fits(pkg: &Package, entry: &ObjectEntry) -> bool {
         Some(end) => size - end == 4 && payload[end..] == [0, 0, 0, 0],
         None => false,
     }
+}
+
+/// BL2_MMO fork (decision 2026-12-13-05): [`ow_object::prefix::leading_bytes`].
+fn leading_bytes_of(pkg: &Package, entry: &ObjectEntry) -> Option<usize> {
+    ow_object::prefix::leading_bytes(pkg, entry)
 }
 
 /// Where export `entry`'s tag stream from `prefix` bytes in ends (just past its `None` tag, from the payload start),
@@ -1946,6 +1956,8 @@ fn walk_tags(pkg: &Package, entry: &ObjectEntry, prefix: usize) -> Option<(Vec<S
     let payload = start
         .checked_add(size)
         .and_then(|end| pkg.data.get(start..end))?;
+    // BL2_MMO fork (decision 2026-12-13-05): a class with a leading native array has its prefix after it.
+    let prefix = prefix.checked_add(leading_bytes_of(pkg, entry)?)?;
     if prefix > payload.len() {
         return None;
     }

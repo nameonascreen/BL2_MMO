@@ -117,6 +117,21 @@ pub fn set_colour_scale(op: ObjRef, scale: [f32; 3]) {
     }
 }
 
+/// A Matinee's sun (decision 2026-12-13-05): (op, linear colour times brightness).
+static SUN: std::sync::Mutex<Option<(ObjRef, [f32; 3])>> = std::sync::Mutex::new(None);
+
+/// Matinee op `op`'s property tracks left the dominant directional light at `rgb`.
+pub fn set_sun(op: ObjRef, rgb: [f32; 3]) {
+    if let Ok(mut s) = SUN.lock() {
+        *s = Some((op, rgb));
+    }
+}
+
+/// The sun a Matinee drives now, if any (the scene's own otherwise).
+pub fn sun() -> Option<[f32; 3]> {
+    SUN.lock().ok().and_then(|s| s.map(|(_, v)| v))
+}
+
 /// The colour scale now (none: 1).
 pub fn colour_scale() -> Option<[f32; 3]> {
     COLOUR_SCALE.lock().ok().and_then(|c| c.map(|(_, s)| s))
@@ -151,6 +166,11 @@ pub fn set_director(op: ObjRef, view: Option<CameraView>, fade: Option<f32>) {
 
 /// Matinee op `op` stopped: its director's view and fade go (another op's stay), and its colour scale.
 pub fn release_director(op: ObjRef) {
+    if let Ok(mut s) = SUN.lock()
+        && s.as_ref().is_some_and(|(o, _)| *o == op)
+    {
+        *s = None;
+    }
     if let Ok(mut c) = COLOUR_SCALE.lock()
         && c.as_ref().is_some_and(|(o, _)| *o == op)
     {
@@ -165,6 +185,9 @@ pub fn release_director(op: ObjRef) {
 
 /// The level changed: no director carries over.
 pub fn clear_director() {
+    if let Ok(mut s) = SUN.lock() {
+        *s = None;
+    }
     if let Ok(mut c) = COLOUR_SCALE.lock() {
         *c = None;
     }
