@@ -151,7 +151,8 @@ struct Globals {
 
 struct Section {
     tint: vec4<f32>,
-    // x: 1 when the section has a texture; y: the opacity-mask clip (0 for none).
+    // x: 1 when the section has a texture; y: the opacity-mask clip (0 for none); z: 1 for an unlit material
+    // (BL2_MMO fork, decision 2026-12-13-03).
     flags: vec4<f32>,
     // Lane V1-SPEC hook: rgb the specular colour, w the power (crate::material::specular).
     spec: vec4<f32>,
@@ -268,6 +269,11 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     // the status glow are added (times the exposure, as the lit terms).
     let base = globals.color.rgb * section.tint.rgb * texel.rgb * zone.rgb
         * mix(vec3<f32>(1.0), globals.status_tint.rgb, globals.status_tint.w);
+    // BL2_MMO fork (decision 2026-12-13-03): an unlit material's colour is its output, as the scene shader draws
+    // one (light 1, no exposure, fog applied).
+    if (section.flags.z > 0.5) {
+        return colour_output(vec4<f32>(fog_apply(base, in.world, 0.0), 1.0));
+    }
     let glow = (base * zone.a + globals.status_glow.rgb) * globals.params.x;
     let lit = (base * light + specular) * shadow_factor + glow; // Lane V3-SHADOWS hook
     return colour_output(vec4<f32>(fog_apply(lit, in.world, 0.0), 1.0));
@@ -318,6 +324,8 @@ pub struct SectionLook<'a> {
     pub specular_texture: Option<&'a wgpu::TextureView>,
     /// Lane V1-CHARMAT hook: the character block (normal map, colour zones) and its textures (`None`: none).
     pub character: Option<CharLook<'a>>,
+    /// BL2_MMO fork (decision 2026-12-13-03): an unlit material: drawn in its colour without lighting.
+    pub unlit: bool,
 }
 
 /// Lane V1-CHARMAT hook: a section's character look (`crate::anim::materials::CharSection::floats` and the uploaded
@@ -800,7 +808,7 @@ impl SkinnedMesh {
         };
         mesh.set_sections(
             device,
-            &[SectionLook { first_index: 0, index_count, texture: None, tint: [1.0; 3], clip: 0.0, specular: [0.0; 4], specular_texture: None, character: None }],
+            &[SectionLook { first_index: 0, index_count, texture: None, tint: [1.0; 3], clip: 0.0, specular: [0.0; 4], specular_texture: None, character: None, unlit: false }],
         )?;
         Ok(mesh)
     }
@@ -823,7 +831,7 @@ impl SkinnedMesh {
                     1.0,
                     if look.texture.is_some() { 1.0 } else { 0.0 },
                     look.clip,
-                    0.0,
+                    if look.unlit { 1.0 } else { 0.0 },
                     0.0,
                     // Lane V1-SPEC hook.
                     look.specular[0],

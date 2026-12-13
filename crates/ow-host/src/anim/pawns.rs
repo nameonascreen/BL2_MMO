@@ -1041,6 +1041,7 @@ impl PawnLayer {
                     // Lane V1-SPEC hook.
                     specular: c.specular,
                     specular_texture: c.specular_texture.and_then(|i| views.get(i)).and_then(Option::as_ref),
+                    unlit: c.unlit, // decision 2026-12-13-03
                     // Lane V1-CHARMAT hook.
                     character: Some(crate::anim::materials::char_look(&c.character, &views)),
                 })

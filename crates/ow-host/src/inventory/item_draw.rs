@@ -168,6 +168,7 @@ impl ItemMesh {
                 clip: c.clip,
                 specular: c.specular,
                 specular_texture: c.specular_texture.and_then(|i| self.views.get(i)).and_then(Option::as_ref),
+                unlit: c.unlit, // decision 2026-12-13-03
                 character: None,
             })
             .collect();

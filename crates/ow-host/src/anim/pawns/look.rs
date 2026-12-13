@@ -33,6 +33,8 @@ pub struct SectionChoice {
     pub specular_texture: Option<usize>,
     /// Lane V1-CHARMAT hook: the normal map and colour zones (`crate::anim::materials::choose`).
     pub character: crate::anim::materials::CharSection,
+    /// BL2_MMO fork (decision 2026-12-13-03): the material is unlit (`MLM_Unlit`): its colour is drawn as is.
+    pub unlit: bool,
 }
 
 /// Why a section looks as it does (the report counts these).
@@ -45,6 +47,9 @@ pub enum Outcome {
     Blended,
     /// Drawn in the flat colour: why.
     Untextured(String),
+    /// BL2_MMO fork (decision 2026-12-13-03): an unlit material with no texture, drawn in its named colour
+    /// parameter.
+    UnlitColour(String),
 }
 
 impl Outcome {
@@ -54,6 +59,7 @@ impl Outcome {
             Outcome::Constant => "diffuse constant".into(),
             Outcome::Blended => "not drawn (blended material)".into(),
             Outcome::Untextured(why) => format!("flat colour ({why})"),
+            Outcome::UnlitColour(name) => format!("unlit colour ({name})"),
         }
     }
 }
@@ -99,6 +105,12 @@ impl TextureCache {
     }
 }
 
+/// BL2_MMO fork (decision 2026-12-13-03): the vector parameters that give an untextured unlit material its colour,
+/// first found wins. `p_EyeColorA` is the first and brightest of `Master_HyperionEye`'s five eye colours (the
+/// robots' eye lenses); the master's graph is stripped, so how the five and its gradient textures combine is not
+/// read: a reading of the parameter name, UNVERIFIED.
+pub const UNLIT_COLOURS: &[&str] = &["p_EyeColorA"];
+
 /// The choice for each of `sections` (`(material path, first index, index count)`), `flat` the pawn's own colour.
 pub fn choose(
     sections: &[(Option<String>, u32, u32)],
@@ -121,6 +133,7 @@ pub fn choose(
                 specular: [0.0; 4],
                 specular_texture: None,
                 character: Default::default(),
+                unlit: false,
             };
             let Some(path) = material else {
                 c.outcome = Outcome::Untextured("no material".into());
@@ -152,7 +165,23 @@ pub fn choose(
                 c.outcome = Outcome::Constant;
                 return c;
             }
+            c.unlit = slot.unlit;
             if slot.diffuse.is_empty() {
+                // Decision 2026-12-13-03: an unlit material with no texture takes its colour from a named vector
+                // parameter of its chain ([`UNLIT_COLOURS`]).
+                if slot.unlit
+                    && let Some(chain) = library.params.materials.get(path.as_str())
+                    && let Some((name, v)) = UNLIT_COLOURS.iter().find_map(|n| chain.vector(n).map(|v| (*n, v)))
+                {
+                    c.tint = [v[0], v[1], v[2]];
+                    c.outcome = Outcome::UnlitColour(name.to_string());
+                    return c;
+                }
+                if std::env::var_os("OW_MATERIAL_TRACE").is_some() {
+                    eprintln!("material {path}: no diffuse candidate; read {read:?}");
+                    eprintln!("material {path}: info {:?}", library.materials.get(path.as_str()));
+                    eprintln!("material {path}: chain {:?}", library.params.materials.get(path.as_str()));
+                }
                 c.outcome = Outcome::Untextured("no diffuse candidate".into());
                 return c;
             }
