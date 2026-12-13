@@ -2008,6 +2008,7 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         Ok(Value::Int(-1))
     })?;
     super::kismet::register(vm)?;
+    super::cinematic::register(vm)?; // BL2_MMO fork: the HUD fade and cinematic stand-ins (decision 2026-12-12-14)
     for &(getter, field) in GEARBOX_GLOBALS_GETTERS {
         bind_fn(vm, &format!("GearboxFramework.GearboxGlobals.{getter}"), move |c| {
             let err = |m: String| VmError::Script { function: format!("GearboxGlobals.{getter}"), message: m };

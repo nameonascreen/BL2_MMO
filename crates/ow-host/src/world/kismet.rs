@@ -547,6 +547,8 @@ pub struct Kismet {
     queue: Vec<(ObjRef, usize)>,
     delayed: Vec<(f32, ObjRef, usize)>,
     delays: DetMap<ObjRef, (f32, bool)>,
+    /// BL2_MMO fork (decision 2026-12-12-14): outputs of latent ops due later: (seconds left, op, output index).
+    timed_outputs: Vec<(f32, ObjRef, usize)>,
     interps: DetMap<ObjRef, Interp>,
     /// Every variable of the loaded map files with a `VarName`, by that name (for `SeqVar_Named`).
     named: DetMap<String, Vec<ObjRef>>,
@@ -597,6 +599,7 @@ impl Kismet {
             queue: Vec::new(),
             delayed: Vec::new(),
             delays: DetMap::new(),
+            timed_outputs: Vec::new(),
             interps: DetMap::new(),
             bound,
             report: KismetReport::default(),
@@ -855,6 +858,11 @@ impl Kismet {
 
     fn activate(&mut self, vm: &mut Vm, op: ObjRef, input: usize) {
         let _ = vm.defs.ensure_loaded(&mut vm.space, op);
+        // BL2_MMO fork: `OW_KISMET_TRACE=1` prints each activated op (path, input), and for an op that is not run its
+        // outputs and the ops they lead to.
+        if std::env::var_os("OW_KISMET_TRACE").is_some() {
+            eprintln!("kismet: {} <- input {input} ({:?})", ow_attr::eval::object_path(&vm.space, op), input_descs(vm, op).get(input).cloned().flatten());
+        }
         let c = self.classes;
         let space = &vm.space;
         if is(space, op, c.sequence) {
@@ -899,6 +907,9 @@ impl Kismet {
             self.generic_action(vm, op, input);
         } else {
             let class = self.class_of(vm, op);
+            if std::env::var_os("OW_KISMET_TRACE").is_some() {
+                trace_outputs(vm, op, &format!("not run {class}"));
+            }
             *self.report.ops_not_run.entry(class).or_default() += 1;
         }
     }
@@ -926,6 +937,10 @@ impl Kismet {
         phase(self, "variable links");
         let targets = self.populate(vm, op, &raw_variable_links(vm, op), &links);
         phase(self, "populate");
+        if std::env::var_os("OW_KISMET_TRACE").is_some() {
+            let local = vm.service::<ow_world::actors::Actors>().and_then(|a| a.try_borrow().ok().map(|a| a.local_players().len()));
+            eprintln!("kismet:   {class}: {} targets {:?} (local players {local:?})", targets.len(), targets.iter().map(|t| ow_attr::eval::class_path(&vm.space, *t)).collect::<Vec<_>>());
+        }
         set_input_impulse(vm, op, input, true);
         let mut failed = false;
         let handles_activated = {
@@ -940,7 +955,11 @@ impl Kismet {
         }
         phase(self, "Activated");
         let call_handler = read_bool(&vm.space, op, "bCallHandler").unwrap_or(true);
-        let handler = read_name(vm, op, "HandlerName").filter(|h| h != "None");
+        // BL2_MMO fork (decision 2026-12-12-14): an action with no stored `HandlerName` takes the engine's default,
+        // "On" + its class name after the first underscore (`SeqAct_ToggleCinematicMode` -> `OnToggleCinematicMode`,
+        // `WillowSeqAct_ToggleCinematicModeAffectsAll` -> `OnToggleCinematicModeAffectsAll`): stock UE3's naming of
+        // Kismet handlers (UNVERIFIED in BL2's build). Before this the handler was simply not called.
+        let handler = read_name(vm, op, "HandlerName").filter(|h| h != "None").or_else(|| default_handler(&class));
         let mut handled = 0usize;
         if call_handler && let Some(h) = handler.as_deref() {
             for t in &targets {
@@ -957,6 +976,16 @@ impl Kismet {
             }
         }
         phase(self, "handlers");
+        if std::env::var_os("OW_KISMET_TRACE").is_some() {
+            for &t in &targets {
+                eprintln!(
+                    "kismet:   after {class}.{}: handled {handled}, target bCinematicMode {:?}, Role {:?}",
+                    handler.as_deref().unwrap_or("-"),
+                    read(&vm.space, t, "bCinematicMode"),
+                    read(&vm.space, t, "Role")
+                );
+            }
+        }
         set_input_impulse(vm, op, input, false);
         if failed {
             *self.report.ops_not_run.entry(format!("{class} (a script call failed)")).or_default() += 1;
@@ -968,7 +997,26 @@ impl Kismet {
         }
         let latent = read_bool(&vm.space, op, "bLatentExecution").unwrap_or(false);
         if latent {
-            self.report.note(format!("{class}: latent; its completion is not tracked, outputs not fired"));
+            if std::env::var_os("OW_KISMET_TRACE").is_some() {
+                eprintln!("kismet:   latent {class}: outputs {:?}, Seconds {:?}", output_descs(vm, op), read_float(&vm.space, op, "Seconds"));
+                trace_outputs(vm, op, &class);
+            }
+            // BL2_MMO fork (decision 2026-12-12-14): latent ops whose wait the host has nothing to wait for. UNVERIFIED
+            // as the natives' timing.
+            match class.as_str() {
+                // Every texture is resident in the host, so the wait is over at once: "All Loaded", then "Out" (its
+                // `Seconds`, 25 in Glacial's intro, read as the most it waits: the scene it starts does not open on
+                // 25 s of black in the game).
+                "Engine.SeqAct_StreamInTextures" => {
+                    self.fire_outputs_named(vm, op, "All Loaded");
+                    self.timed_outputs.push((0.0, op, 0));
+                }
+                // The host's audio loads banks when an event asks for them: finished now.
+                "AkAudio.SeqAct_AkLoadBank" => {
+                    self.fire_outputs_named(vm, op, "Finished");
+                }
+                _ => self.report.note(format!("{class}: latent; its completion is not tracked, outputs not fired")),
+            }
         } else if read_bool(&vm.space, op, "bAutoActivateOutputLinks").unwrap_or(true) {
             for i in 0..output_descs(vm, op).len() {
                 self.fire_output(vm, op, i);
@@ -1000,7 +1048,14 @@ impl Kismet {
             let mut nums = Vec::new();
             for &var in vars {
                 let _ = vm.defs.ensure_loaded(&mut vm.space, var);
-                if is(&vm.space, var, self.classes.object_var) {
+                let vc = ow_attr::eval::class_path(&vm.space, var);
+                if vc.ends_with("SeqVar_PrimaryLocalPlayer") || vc == "Engine.SeqVar_Player" {
+                    // BL2_MMO fork (decision 2026-12-12-14): the engine fills a player variable with the local
+                    // player's controller when it is read (as `SeqAct_ApplyBehavior` below takes it); its stored
+                    // `ObjValue` is empty. One local player here, so `bAllPlayers` gives the same one.
+                    let pc = vm.service::<ow_world::actors::Actors>().and_then(|a| a.try_borrow().ok().and_then(|a| a.local_players().first().copied()));
+                    objs.extend(pc);
+                } else if is(&vm.space, var, self.classes.object_var) {
                     if let Some(Value::Object(Some(o))) = read(&vm.space, var, "ObjValue") {
                         objs.push(o);
                     }
@@ -1058,6 +1113,18 @@ impl Kismet {
         let class = self.class_of(vm, op);
         let input_desc = || input_descs(vm, op).get(input).cloned().flatten().unwrap_or_default().to_lowercase();
         match class.as_str() {
+            // BL2_MMO fork (decision 2026-12-12-14): native and not read. HOST STAND-IN, UNVERIFIED: "Yes" (output 0)
+            // for a character with no story progress (the local player's cached save is none, or no mission of any
+            // playthrough has left `MS_NotStarted`), else "No" (output 1). `OW_NEW_GAME_CINEMATICS=1` / `0` forces it.
+            "WillowGame.WillowSeqCond_ShouldStartNewGameCinematics" => {
+                let yes = match std::env::var("OW_NEW_GAME_CINEMATICS").ok().as_deref() {
+                    Some("1") => true,
+                    Some("0") => false,
+                    _ => new_game_without_progress(vm),
+                };
+                self.fire_output(vm, op, if yes { 0 } else { 1 });
+                Some(true)
+            }
             "Engine.SeqAct_Gate" => {
                 let desc = input_desc();
                 let open = read_bool(&vm.space, op, "bOpen")?;
@@ -1419,6 +1486,19 @@ impl Kismet {
         for op in finished {
             self.delays.remove(&op);
             self.fire_output(vm, op, 0);
+        }
+        let mut due = Vec::new();
+        self.timed_outputs.retain_mut(|(left, op, i)| {
+            *left -= dt;
+            if *left <= 0.0 {
+                due.push((*op, *i));
+                false
+            } else {
+                true
+            }
+        });
+        for (op, i) in due {
+            self.fire_output(vm, op, i);
         }
         let active: Vec<ObjRef> = self.interps.iter().filter(|(_, i)| i.active).map(|(o, _)| *o).collect();
         for op in active {
@@ -1897,6 +1977,22 @@ impl Kismet {
         };
         st.length = read_float(&vm.space, data, "InterpLength").unwrap_or(0.0);
         let groups = objects(read(&vm.space, data, "InterpGroups").as_ref());
+        if std::env::var_os("OW_KISMET_TRACE").is_some() {
+            eprintln!("kismet:   matinee {} length {} groups {}", ow_attr::eval::object_path(&vm.space, data), st.length, groups.len());
+            for &g in &groups {
+                let _ = vm.defs.ensure_loaded(&mut vm.space, g);
+                let name = read_name(vm, g, "GroupName").unwrap_or_default();
+                let tracks: Vec<String> = objects(read(&vm.space, g, "InterpTracks").as_ref())
+                    .iter()
+                    .map(|&t| {
+                        let _ = vm.defs.ensure_loaded(&mut vm.space, t);
+                        ow_attr::eval::class_path(&vm.space, t).rsplit('.').next().unwrap_or("").to_string()
+                    })
+                    .collect();
+                let actors: Vec<String> = actors_by_desc.get(&name).map(|a| a.iter().map(|&x| ow_attr::eval::class_path(&vm.space, x)).collect()).unwrap_or_default();
+                eprintln!("kismet:     group {name} ({}) actors {actors:?} tracks {tracks:?}", ow_attr::eval::class_path(&vm.space, g));
+            }
+        }
         let mut out = Vec::new();
         for group in groups {
             let _ = vm.defs.ensure_loaded(&mut vm.space, group);
@@ -2323,5 +2419,65 @@ mod tests {
         // A quarter turn of yaw carries the X axis onto Y (UE3's left-handed, Z-up frame).
         let m = matrix([0.0; 3], Rotator::new(0, 16384, 0));
         assert!((m[0][0]).abs() < 1e-9 && (m[0][1] - 1.0).abs() < 1e-9, "{m:?}");
+    }
+}
+
+/// BL2_MMO fork (decision 2026-12-12-14): whether the local player has no story progress: no cached save, or no
+/// mission of any playthrough with a `Status` above 0 (`MS_NotStarted`). The stand-in for the native
+/// `WillowSeqCond_ShouldStartNewGameCinematics` (UNVERIFIED).
+fn new_game_without_progress(vm: &mut Vm) -> bool {
+    let Some((pc, _)) = super::player_pawn(vm) else { return true };
+    let save = match crate::inventory::natives::call_method(vm, pc, "GetCachedSaveGame", Vec::new()) {
+        Some(Value::Object(Some(s))) => s,
+        _ => return true,
+    };
+    let Some(Value::Array(playthroughs)) = read(&vm.space, save, "MissionPlaythroughs") else { return true };
+    !playthroughs.iter().any(|pt| match field(&vm.space, pt, "MissionData") {
+        Some(Value::Array(missions)) => missions.iter().any(|m| match field(&vm.space, m, "Status") {
+            Some(Value::Byte(b)) => *b > 0,
+            Some(Value::Int(i)) => *i > 0,
+            _ => false,
+        }),
+        _ => false,
+    })
+}
+
+/// BL2_MMO fork: for `OW_KISMET_TRACE`, each output of `op` and the ops it links to.
+fn trace_outputs(vm: &Vm, op: ObjRef, what: &str) {
+    let outs = output_descs(vm, op);
+    let Some(Value::Array(outputs)) = read(&vm.space, op, "OutputLinks") else { return };
+    for (i, o) in outputs.iter().enumerate() {
+        let to: Vec<String> = match field(&vm.space, o, "Links") {
+            Some(Value::Array(l)) => l
+                .iter()
+                .filter_map(|x| match field(&vm.space, x, "LinkedOp") {
+                    Some(Value::Object(Some(t))) => Some(ow_attr::eval::object_path(&vm.space, *t)),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        eprintln!("kismet:   {what}: output {i} {:?} -> {to:?}", outs.get(i).cloned().flatten());
+    }
+}
+
+/// BL2_MMO fork (decision 2026-12-12-14): an action class's default handler name, "On" + the class's own name after its
+/// first underscore (`Engine.SeqAct_CameraFade` -> `OnCameraFade`); `None` for a name with no underscore.
+fn default_handler(class: &str) -> Option<String> {
+    let short = class.rsplit('.').next()?;
+    let (_, rest) = short.split_once('_')?;
+    (!rest.is_empty()).then(|| format!("On{rest}"))
+}
+
+#[cfg(test)]
+mod handler_tests {
+    use super::default_handler;
+
+    #[test]
+    fn the_default_handler_drops_the_prefix_up_to_the_first_underscore() {
+        assert_eq!(default_handler("Engine.SeqAct_ToggleCinematicMode").as_deref(), Some("OnToggleCinematicMode"));
+        assert_eq!(default_handler("WillowGame.WillowSeqAct_ToggleCinematicModeAffectsAll").as_deref(), Some("OnToggleCinematicModeAffectsAll"));
+        assert_eq!(default_handler("Engine.SeqAct_Toggle_Thing").as_deref(), Some("OnToggle_Thing"));
+        assert_eq!(default_handler("Engine.NoUnderscore"), None);
     }
 }

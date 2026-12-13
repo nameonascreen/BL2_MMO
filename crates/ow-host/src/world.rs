@@ -124,6 +124,8 @@ pub struct WorldFrame {
     pub hit_outcomes: Vec<damage::HitOutcome>,
     /// Lane R6-DAMAGE hook: the damage side's report lines this tick (the test enemy's spawn).
     pub damage_notes: Vec<String>,
+    /// BL2_MMO fork (decision 2026-12-12-14): the local player's cinematic mode and screen fade after the tick.
+    pub cinematic: Option<cinematic::Cinematic>,
 }
 
 /// BL2_MMO fork: a player pawn's pose in the game's units (uu, Z-up; rotator units).
@@ -626,6 +628,37 @@ fn serve(
         // Lane V5-SCREENFX hook: what the screen overlays read.
         frame.vitals = player_pawn(&world.vm)
             .map(|(_, pawn)| crate::post::screen::read_vitals(&world.vm, pawn, frame.player_archetype.clone()));
+        frame.cinematic = cinematic::read(&world.vm); // BL2_MMO fork (decision 2026-12-12-14)
+        if std::env::var_os("OW_CINEMATIC_TRACE").is_some() {
+            static LAST: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+            let now = format!("{:?}", frame.cinematic.map(|c| (c.on, c.no_move, c.no_look, c.no_buttons, c.hide_player, c.hide_hud, c.fade.map(|(a, rgb)| ((a * 100.0) as i32, rgb)))));
+            if let Ok(mut last) = LAST.lock()
+                && last.as_deref() != Some(now.as_str())
+            {
+                let hud = player_pawn(&world.vm).and_then(|(pc, _)| {
+                    let vm = &world.vm;
+                    let p = vm.space.prop(vm.space.heap.get(pc).ok()?.class, "myHUD")?;
+                    match vm.space.read(pc, ow_object::ids::PropAddr::scalar(p)).ok()? {
+                        Value::Object(Some(h)) => Some(*h),
+                        _ => None,
+                    }
+                });
+                let fields: Vec<String> = hud
+                    .map(|h| {
+                        ["ScreenFadeStartOpacity", "ScreenFadeOpacity", "ScreenFadeDuration", "ScreenFadeStartTime"]
+                            .iter()
+                            .map(|n| {
+                                let vm = &world.vm;
+                                let v = vm.space.heap.get(h).ok().and_then(|x| vm.space.prop(x.class, n)).and_then(|p| vm.space.read(h, ow_object::ids::PropAddr::scalar(p)).ok().cloned());
+                                format!("{n}={v:?}")
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                eprintln!("cinematic: tick {} {now} hud {fields:?}", frame.ticks);
+                *last = Some(now);
+            }
+        }
         let t = Instant::now();
         let reply = frame.clone();
         let clone_time = t.elapsed();
@@ -772,6 +805,7 @@ fn step(world: &mut World, frame: &mut WorldFrame, dt: f32) {
                     _ => Vec::new(),
                 };
                 shield_regen::tick(&mut world.vm, &list, dt, now);
+                cinematic::tick_fade(&mut world.vm, dt); // BL2_MMO fork: the camera fade (decision 2026-12-12-14)
             }
             // The VM's log (harness lines, script `log` statements) tallied by text and cleared, so a long session does
             // not grow it; past `LOG_KINDS` distinct texts the rest are counted together.
@@ -996,7 +1030,7 @@ fn float(space: &ObjectSpace, o: ObjRef, name: &str) -> Option<f32> {
     }
 }
 
-fn field<'v>(space: &ObjectSpace, v: &'v Value, name: &str) -> Option<&'v Value> {
+pub(crate) fn field<'v>(space: &ObjectSpace, v: &'v Value, name: &str) -> Option<&'v Value> {
     let s = v.as_struct()?;
     let layout = space.classes.struct_layout(s.ty)?;
     let (entry, _) = layout.field(space.names.find(name)?)?;
@@ -1718,6 +1752,7 @@ pub mod fov;
 pub mod host_noops;
 pub mod kismet;
 pub mod pause_ticker;
+pub mod cinematic; // BL2_MMO fork: cinematic mode and the camera fade (decision 2026-12-12-14)
 pub mod shield_regen; // BL2_MMO fork: shield pools refill (decision 2026-12-12-04)
 pub mod skeleton;
 pub mod matinee;

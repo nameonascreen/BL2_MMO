@@ -373,6 +373,8 @@ impl<S: Simulation> App<S> {
                 let r = drawer.encode(device, queue, encoder, view, size, dt);
                 // BL2_MMO fork (decision 2026-12-12-13): a Bink movie covers everything, the UI included.
                 let movies = if crate::bink::on_screen() { None } else { movies };
+                // BL2_MMO fork (decision 2026-12-12-14): the game's cinematic mode hides the HUD (a menu still shows).
+                let movies = if crate::world::cinematic::hud_hidden() && !crate::world::movies::captures_input() { None } else { movies };
                 let thumbs = if crate::bink::on_screen() { None } else { thumbs.as_deref_mut() };
                 if let Some(m) = movies {
                     let _p = crate::profile::scope("ui movies overlay (HUD) draw"); // Lane V7-HUD

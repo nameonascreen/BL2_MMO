@@ -948,6 +948,12 @@ impl Vm {
         Ok(())
     }
 
+    /// BL2_MMO fork: the source file whose registration bound function `f`'s native first, if any (a diagnostic).
+    pub fn native_site_of(&self, f: FuncId) -> Option<&'static str> {
+        let key = self.function(f)?.native_key.clone()?;
+        self.native_sites.get(&key).copied()
+    }
+
     /// Records the caller of the registration that binds `key` first.
     #[track_caller]
     fn note_site(&mut self, key: &str) {

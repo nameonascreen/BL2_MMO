@@ -1409,7 +1409,34 @@ impl PlayWorld {
         ))
     }
 
+    /// BL2_MMO fork (decision 2026-12-12-14): the input with what the game's cinematic mode holds taken out
+    /// (`crate::world::cinematic`): movement, look, and buttons (the press counters keep their last values, so nothing
+    /// pressed during the mode fires after it).
+    fn cinematic_mask(&self, input: &PlayInput) -> PlayInput {
+        let c = self.stats.borrow().world.as_ref().and_then(|w| w.last.cinematic);
+        let Some(c) = c.filter(|c| c.on) else { return *input };
+        let mut i = *input;
+        if c.no_move {
+            (i.forward, i.back, i.left, i.right, i.up, i.down, i.fast, i.jump, i.crouch) = (false, false, false, false, false, false, false, false, false);
+        }
+        if c.no_look {
+            (i.yaw, i.pitch) = (0, 0);
+        }
+        if c.no_buttons {
+            i.fire = false;
+            i.jump = false;
+            i.reloads = self.held.reloads;
+            i.weapon_switch = self.held.weapon_switch;
+            i.action_skill = self.held.action_skill;
+            i.melees = self.held.melees;
+            i.grenades = self.held.grenades;
+        }
+        i
+    }
+
     fn hear(&mut self, input: &PlayInput) {
+        let masked = self.cinematic_mask(input);
+        let input = &masked;
         if input.toggle_fly {
             self.stats.borrow_mut().fly_toggles += 1;
             self.fly = match self.fly {
@@ -2104,6 +2131,8 @@ pub fn start_shot_due(frame: u64, presented: u64, finished: bool) -> bool {
 
 /// H2's scene renderer seen from the snapshot's view.
 pub struct PlayDrawer {
+    /// BL2_MMO fork (decision 2026-12-12-14): the cinematic screen fade, made on first use.
+    fade: Option<crate::fade::FadePass>,
     plan: Option<DrawPlan>,
     lighting: Lighting,
     textures: TextureSource,
@@ -2352,6 +2381,7 @@ impl PlayDrawer {
             put_downs_seen: 0,
             equips_seen: 0,
             screen: None, // Lane V5-SCREENFX hook
+            fade: None,
         }
     }
 
@@ -2713,10 +2743,22 @@ impl Drawer for PlayDrawer {
             animator.apply(&mut crate::draw::movers::RenderSink { renderer, queue, missed: 0 });
         }
         let lighting = self.lighting;
-        let vm = self.view_model.as_mut().zip(view_frame); // Lane V2-VIEWMODEL hook
+        // BL2_MMO fork (decision 2026-12-12-14): the game's cinematic mode hides the first-person view and the
+        // crosshair; its camera fade is drawn over the frame.
+        let cinematic = self.screen.as_ref().and_then(|(_, stats, _)| stats.borrow().world.as_ref().and_then(|w| w.last.cinematic));
+        let cine_on = cinematic.is_some_and(|c| c.on);
+        crate::world::cinematic::set_hud_hidden(cinematic.is_some_and(|c| c.on && c.hide_hud));
+        let vm = if cine_on { None } else { self.view_model.as_mut().zip(view_frame) }; // Lane V2-VIEWMODEL hook
         let weapon_drawn = vm.is_some(); // BL2_MMO fork: the overlay's weapon block only stands in for a missing gun
-        draw_world(device, queue, encoder, target, size, &vp, view.eye, &lighting, renderer, &mut self.arms, &mut self.pawns, vm, (self.view_slot, &mut self.slot_views[..]))?; // Lane R11-INVENTORY hook: the pickups' guns
-        if let Some(overlay) = &self.overlay {
+        let mut no_arms = None;
+        let arms = if cine_on { &mut no_arms } else { &mut self.arms };
+        draw_world(device, queue, encoder, target, size, &vp, view.eye, &lighting, renderer, arms, &mut self.pawns, vm, (self.view_slot, &mut self.slot_views[..]))?; // Lane R11-INVENTORY hook: the pickups' guns
+        if let (Some((amount, rgb)), Some(format)) = (cinematic.and_then(|c| c.fade), self.format) {
+            self.fade.get_or_insert_with(|| crate::fade::FadePass::new(device, format)).encode(queue, encoder, target, amount, rgb);
+        }
+        if let Some(overlay) = &self.overlay
+            && !cine_on
+        {
             // Lane R4-MENUFIX: no first-person placeholder (crosshair, weapon block) while the menu camera is the view.
             let mut rects = if crate::menu::scene::current_view().is_some() { Vec::new() } else { crate::overlay::rects(size.0, size.1, self.shot.as_ref(), &vp, weapon_drawn) };
             rects.extend(crate::overlay::use_prompt(size.0, size.1, crate::world::touch::usable_nearby()));
