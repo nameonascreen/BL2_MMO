@@ -744,11 +744,16 @@ impl AudioEngine {
     /// it lasts (the longest layer), or `None` when the event does not resolve. The line's length is its audio's, as
     /// the dialog port expects (NATIVE_DIALOG.md "Line end").
     pub fn play_event_for_length(&mut self, event_name: &str, gain: f32) -> Option<f64> {
+        self.play_event_for_length_panned(event_name, gain, 0.0)
+    }
+
+    /// [`AudioEngine::play_event_for_length`] at `pan` (-1 left .. 1 right; decision 2026-12-13-07).
+    pub fn play_event_for_length_panned(&mut self, event_name: &str, gain: f32, pan: f32) -> Option<f64> {
         let clips = self.resolve_and_decode_next_layers(event_name, &[SWITCH_FIRST_PERSON]);
         let length = clips.iter().map(|c| c.duration_seconds()).fold(None, |m: Option<f64>, d| Some(m.map_or(d, |m| m.max(d))))?;
         let mut mixer = self.mixer.lock().ok()?;
         for clip in clips {
-            mixer.push_oneshot(clip, gain, 0.0);
+            mixer.push_oneshot(clip, gain, pan.clamp(-1.0, 1.0));
         }
         Some(length)
     }

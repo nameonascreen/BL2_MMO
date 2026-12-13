@@ -25,7 +25,8 @@ use ow_vm::api::Vm;
 use ow_vm::error::VmError;
 
 static AUDIO: AtomicBool = AtomicBool::new(false);
-static REQUESTS: Mutex<Vec<(i32, String)>> = Mutex::new(Vec::new());
+/// (line id or -1, event name, where it plays and its attenuation radius: `None` for a 2D sound).
+static REQUESTS: Mutex<Vec<(i32, String, Option<([f32; 3], f32)>)>> = Mutex::new(Vec::new());
 static LENGTHS: Mutex<Vec<(i32, f64)>> = Mutex::new(Vec::new());
 
 /// The play mode has a live audio bridge that drains [`take_requests`]: lines start from now on.
@@ -36,16 +37,23 @@ pub fn enable_audio() {
 /// A one-shot event to play now, with no line behind it (a Matinee AkEvent key, decision 2026-12-13-04): queued
 /// with id -1, whose reported length is not used. Dropped when no audio bridge plays requests.
 pub fn play_event(event: &str) {
+    play_event_at(event, None);
+}
+
+/// [`play_event`] at a world location with its attenuation radius (decision 2026-12-13-07): the bridge pans it and
+/// scales it by distance; `None` plays it 2D.
+pub fn play_event_at(event: &str, at: Option<([f32; 3], f32)>) {
     if !AUDIO.load(Ordering::Relaxed) {
         return;
     }
     if let Ok(mut r) = REQUESTS.lock() {
-        r.push((-1, event.to_string()));
+        r.push((-1, event.to_string(), at));
     }
 }
 
-/// The lines asked for since the last call: (line id, AkEvent name). For the audio bridge.
-pub fn take_requests() -> Vec<(i32, String)> {
+/// The lines and events asked for since the last call: (line id or -1, AkEvent name, location and radius). For the
+/// audio bridge.
+pub fn take_requests() -> Vec<(i32, String, Option<([f32; 3], f32)>)> {
     REQUESTS.lock().map(|mut r| std::mem::take(&mut *r)).unwrap_or_default()
 }
 
@@ -96,7 +104,7 @@ pub fn install(vm: &mut Vm, system: Rc<RefCell<DialogSystem>>) -> Result<(), VmE
             }
             match REQUESTS.lock() {
                 Ok(mut r) => {
-                    r.push((line.id, event_name(&line.ak_event).to_string()));
+                    r.push((line.id, event_name(&line.ak_event).to_string(), None));
                     true
                 }
                 Err(_) => false,

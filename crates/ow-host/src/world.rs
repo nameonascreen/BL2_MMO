@@ -1765,6 +1765,7 @@ pub mod kismet;
 pub mod pause_ticker;
 pub mod cinematic; // BL2_MMO fork: cinematic mode and the camera fade (decision 2026-12-12-14)
 pub mod dialog; // BL2_MMO fork: dialog line audio and the Kismet dialog action (decision 2026-12-12-15)
+pub mod sound; // BL2_MMO fork: the script sounds through the Wwise bridge (decision 2026-12-13-07)
 pub mod shield_regen; // BL2_MMO fork: shield pools refill (decision 2026-12-12-04)
 pub mod skeleton;
 pub mod matinee;

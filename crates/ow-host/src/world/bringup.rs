@@ -331,6 +331,11 @@ pub fn bring_up(
     for line in crate::inventory::natives_r11::pickup_world_setup(&mut world.vm) {
         report.lines.push(format!("bring-up: {line}"));
     }
+    // BL2_MMO fork (decision 2026-12-13-07): the script sounds go to the Wwise bridge (after the inventory's
+    // registrations, whose audio refusals and no-ops these replace).
+    if let Err(e) = super::sound::register(&mut world.vm) {
+        report.lines.push(format!("bring-up: script sounds not registered: {e}"));
+    }
     let up = match bring_up_map_for_play(world, &input, BringUpOptions { reset_time: true, mode: RouteMode::EveryActor }) {
         Ok(up) => up,
         Err(e) => {

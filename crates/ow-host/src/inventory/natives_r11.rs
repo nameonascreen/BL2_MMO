@@ -345,6 +345,10 @@ pub fn pickup_world_setup(vm: &mut Vm) -> Vec<String> {
 /// `Weapon.WeaponPlayAkEvent`, a counted no-op, here only for that refusal and only on a `DroppedPickup`, a
 /// `PlayerController` or a `WillowPlayerPawn` receiver; any other receiver keeps the refusal. No audio. UNVERIFIED.
 fn pickup_audio(vm: &mut Vm) -> Result<(), VmError> {
+    // BL2_MMO fork (decision 2026-12-13-07): the world's script sounds play `PlayAkEvent` now; no stand-in over them.
+    if vm.service::<crate::world::sound::SoundCount>().is_some() {
+        return Ok(());
+    }
     let path = ow_inventory::link6::PLAY_AK_EVENT;
     let Ok(id) = vm.find_function(path) else { return Ok(()) };
     let Some(key) = vm.function(id).and_then(|d| d.native_key.clone()) else { return Ok(()) };

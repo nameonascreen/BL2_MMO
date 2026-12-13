@@ -2697,11 +2697,20 @@ impl Drawer for PlayDrawer {
             // volume (relative to the effects volume the mixer's master gain already carries); each line's length goes
             // back to the world, which ends the line then (0: the event did not resolve, the line ends now).
             let voice = if volumes.sfx > 0.0 { (volumes.voice_over / volumes.sfx).min(4.0) } else { 0.0 };
-            for (id, event) in crate::world::dialog::take_requests() {
+            let listener = frame.view.map(|v| (v.eye, v.rotation));
+            for (id, event, at) in crate::world::dialog::take_requests() {
                 // A Matinee event (id -1, decision 2026-12-13-04) at the effects volume, a voice event (`_VO_` in its
                 // name, a host reading of the naming) and a line at the voice volume.
                 let gain = if id < 0 && !event.contains("_VO_") { 1.0 } else { voice };
-                let length = bridge.engine_mut().play_event_for_length(&event, gain);
+                // Decision 2026-12-13-07: a located event is panned toward it and scaled by distance.
+                let (gain, pan) = match (at, listener) {
+                    (Some((pos, radius)), Some((eye, rotation))) => match crate::world::sound::spatial(pos, radius, eye, rotation) {
+                        Some((g, p)) => (gain * g, p),
+                        None => continue, // out of earshot
+                    },
+                    _ => (gain, 0.0),
+                };
+                let length = bridge.engine_mut().play_event_for_length_panned(&event, gain, pan);
                 if std::env::var_os("OW_DIALOG_TRACE").is_some() {
                     eprintln!("dialog: line {id} {event}: {length:?} s");
                 }
