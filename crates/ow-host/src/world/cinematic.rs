@@ -258,10 +258,35 @@ pub fn tick_fade(_vm: &mut Vm, _dt: f32) -> bool {
 /// Binds the cinematic path's stand-ins (module notes).
 pub fn register(vm: &mut Vm) -> Result<(), ow_vm::error::VmError> {
     // Not read; host stand-ins (UNVERIFIED): the host draws no mission waypoints, so a waypoint has nothing to remove.
-    // (`WillowHUD.HUDIsClosing` is a counted no-op of `crate::inventory::status_menu`.)
     ow_combat::hit::bind_fn(vm, "WillowGame.MissionDirectiveWaypointComponent.RemoveWaypoint", |_| Ok(Value::None))?;
+    // Decision 2026-12-13-08: void natives the intro's cinematic toggles and destroys reach before anything else binds
+    // them, as counted no-ops (bodies not read). `HUDIsClosing` is the status menu's own no-op
+    // (`crate::inventory::status_menu`), bound there only when the menu first opens: the intro's first toggle hit it
+    // unbound and failed. `EndMeleeOverTime` ends a pawn's melee-over-time effect on destroy; the host keeps none.
+    for path in ["WillowGame.WillowHUD.HUDIsClosing", "WillowGame.WillowPawn.EndMeleeOverTime"] {
+        let Ok(id) = vm.find_function(path) else { continue };
+        if vm.function(id).is_some_and(|d| d.result.is_some()) {
+            continue; // never invent a return value
+        }
+        let what: &'static str = if path.ends_with("HUDIsClosing") { "HUDIsClosing" } else { "EndMeleeOverTime" };
+        ow_combat::hit::bind_fn(vm, path, move |c| {
+            if let Some(n) = c.vm.service::<VoidNoops>()
+                && let Ok(mut n) = n.try_borrow_mut()
+            {
+                *n.0.entry(what).or_default() += 1;
+            }
+            Ok(Value::None)
+        })?;
+    }
+    if vm.service::<VoidNoops>().is_none() {
+        vm.add_service(VoidNoops::default())?;
+    }
     Ok(())
 }
+
+/// Calls of the counted void no-ops [`register`] binds (decision 2026-12-13-08).
+#[derive(Debug, Default)]
+pub struct VoidNoops(pub std::collections::BTreeMap<&'static str, u64>);
 
 /// The HUD's fade now (module notes): amount 0..1 and colour, `None` with nothing to fade.
 fn hud_fade(vm: &Vm, hud: ObjRef) -> Option<(f32, [u8; 3])> {

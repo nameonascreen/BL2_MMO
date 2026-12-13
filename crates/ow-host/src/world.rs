@@ -862,6 +862,15 @@ fn step(world: &mut World, frame: &mut WorldFrame, dt: f32) {
             if report_now && let Some(s) = world.vm.service::<crate::inventory::status_menu::StatusMenu>() && let Ok(s) = s.try_borrow() {
                 frame.kismet.extend(s.lines());
             }
+            // BL2_MMO fork (decisions 2026-12-13-07, -08): the script sounds posted and the cinematic path's void no-ops.
+            if report_now {
+                if let Some(n) = world.vm.service::<cinematic::VoidNoops>() && let Ok(n) = n.try_borrow() {
+                    frame.kismet.extend(n.0.iter().map(|(k, c)| format!("cinematic native {k} (not read; counted no-op) x{c}")));
+                }
+                if let Some(n) = world.vm.service::<sound::SoundCount>() && let Ok(n) = n.try_borrow() && n.0 > 0 {
+                    frame.kismet.push(format!("script sounds posted: {}", n.0));
+                }
+            }
             let t_movies = Instant::now();
             // The fork's UI movies: advanced on the real delta, then their report.
             if let Err(e) = movies::tick(&mut world.vm, if dt.is_finite() { f64::from(dt) } else { 0.0 }) {
