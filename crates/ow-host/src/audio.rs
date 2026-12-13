@@ -740,6 +740,19 @@ impl AudioEngine {
         }
     }
 
+    /// BL2_MMO fork (decision 2026-12-12-15): plays a dialog line's one-shot event at center pan and returns how long
+    /// it lasts (the longest layer), or `None` when the event does not resolve. The line's length is its audio's, as
+    /// the dialog port expects (NATIVE_DIALOG.md "Line end").
+    pub fn play_event_for_length(&mut self, event_name: &str, gain: f32) -> Option<f64> {
+        let clips = self.resolve_and_decode_next_layers(event_name, &[SWITCH_FIRST_PERSON]);
+        let length = clips.iter().map(|c| c.duration_seconds()).fold(None, |m: Option<f64>, d| Some(m.map_or(d, |m| m.max(d))))?;
+        let mut mixer = self.mixer.lock().ok()?;
+        for clip in clips {
+            mixer.push_oneshot(clip, gain, 0.0);
+        }
+        Some(length)
+    }
+
     /// Resolves and starts (or replaces) a named looping ambience event under `tag` with `gain` using default
     /// `[SWITCH_FIRST_PERSON]` switch priority.
     pub fn play_looping_event(&mut self, tag: &str, event_name: &str, gain: f32) -> bool {

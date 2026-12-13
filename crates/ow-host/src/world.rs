@@ -806,6 +806,7 @@ fn step(world: &mut World, frame: &mut WorldFrame, dt: f32) {
                 };
                 shield_regen::tick(&mut world.vm, &list, dt, now);
                 cinematic::tick_fade(&mut world.vm, dt); // BL2_MMO fork: the camera fade (decision 2026-12-12-14)
+                dialog::tick(&world.vm, dt); // BL2_MMO fork: the dialog clock and line ends (decision 2026-12-12-15)
             }
             // The VM's log (harness lines, script `log` statements) tallied by text and cleared, so a long session does
             // not grow it; past `LOG_KINDS` distinct texts the rest are counted together.
@@ -1753,6 +1754,7 @@ pub mod host_noops;
 pub mod kismet;
 pub mod pause_ticker;
 pub mod cinematic; // BL2_MMO fork: cinematic mode and the camera fade (decision 2026-12-12-14)
+pub mod dialog; // BL2_MMO fork: dialog line audio and the Kismet dialog action (decision 2026-12-12-15)
 pub mod shield_regen; // BL2_MMO fork: shield pools refill (decision 2026-12-12-04)
 pub mod skeleton;
 pub mod matinee;

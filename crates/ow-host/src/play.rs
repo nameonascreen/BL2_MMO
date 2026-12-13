@@ -2415,14 +2415,26 @@ impl PlayDrawer {
         self
     }
 
+    /// BL2_MMO fork (decision 2026-12-12-14): the world's cinematic state as of its last frame.
+    fn cinematic_now(&self) -> Option<crate::world::cinematic::Cinematic> {
+        let stats = self.mover_source.as_ref().or(self.screen.as_ref().map(|(_, stats, _)| stats))?;
+        stats.borrow().world.as_ref().and_then(|w| w.last.cinematic)
+    }
+
     fn shoot(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, path: &PathBuf) -> Result<PathBuf, String> {
+        // BL2_MMO fork (decision 2026-12-12-14): the capture follows the window's cinematic rules (no first-person
+        // view, overlay or hidden HUD; the fade over the frame).
+        let cinematic = self.cinematic_now();
+        let cine_on = cinematic.is_some_and(|c| c.on);
         let (view, size) = (self.view.ok_or("no view yet")?, self.size.ok_or("no frame yet")?);
         let vp = view_projection(&view, size.0, size.1).ok_or("the view's matrices are not finite")?;
         let renderer = self.renderer.as_mut().ok_or("the scene is not attached")?;
         let eye = view.eye;
         let lighting = self.lighting;
-        let (arms, pawns) = (&mut self.arms, &mut self.pawns);
-        let view_model = &mut self.view_model; // Lane V2-VIEWMODEL hook
+        let mut no_arms = None;
+        let mut no_view_model = None;
+        let (arms, pawns) = (if cine_on { &mut no_arms } else { &mut self.arms }, &mut self.pawns);
+        let view_model = if cine_on { &mut no_view_model } else { &mut self.view_model }; // Lane V2-VIEWMODEL hook
         let (held_id, slot_views) = (self.view_slot, &mut self.slot_views); // Lane R11-INVENTORY hook
         let weapon_drawn = view_model.as_ref().is_some_and(|v| v.last.is_some()); // BL2_MMO fork (overlay::rects)
         let mut rgba = match self.format {
@@ -2436,10 +2448,17 @@ impl PlayDrawer {
         };
         // The capture draws the scene (with the pawns and the arms) only: the overlay is painted onto it.
         // Lane R4-MENUFIX: no first-person placeholder (crosshair, weapon block) while the menu camera is the view.
-        let mut rects = if crate::menu::scene::current_view().is_some() { Vec::new() } else { crate::overlay::rects(size.0, size.1, self.shot.as_ref(), &vp, weapon_drawn) };
-        rects.extend(crate::overlay::use_prompt(size.0, size.1, crate::world::touch::usable_nearby()));
-        crate::overlay::paint(&mut rgba, size.0, size.1, &rects);
-        crate::hud::composite_window_movie(&mut rgba, size.0, size.1); // Lane V7-HUD: the HUD movie, as the window shows it
+        if let Some((amount, rgb)) = cinematic.and_then(|c| c.fade) {
+            crate::fade::blend_rgba(&mut rgba, amount, rgb);
+        }
+        if !cine_on {
+            let mut rects = if crate::menu::scene::current_view().is_some() { Vec::new() } else { crate::overlay::rects(size.0, size.1, self.shot.as_ref(), &vp, weapon_drawn) };
+            rects.extend(crate::overlay::use_prompt(size.0, size.1, crate::world::touch::usable_nearby()));
+            crate::overlay::paint(&mut rgba, size.0, size.1, &rects);
+        }
+        if !cinematic.is_some_and(|c| c.on && c.hide_hud) {
+            crate::hud::composite_window_movie(&mut rgba, size.0, size.1); // Lane V7-HUD: the HUD movie, as the window shows it
+        }
         self.inventory_thumbs.composite(&mut rgba, size.0, size.1); // Lane R8-UPINV hook: the thumbnails over the movie
         let png = ow_assets::png::encode(size.0, size.1, &rgba).map_err(|e| e.to_string())?;
         if let Some(parent) = path.parent() {
@@ -2656,6 +2675,17 @@ impl Drawer for PlayDrawer {
             let volumes = crate::settings::audio();
             bridge.engine_mut().set_master_gain(volumes.master * volumes.sfx);
             bridge.sync_snapshot(&frame, dt);
+            // BL2_MMO fork (decision 2026-12-12-15): the dialog lines the world started, played at the voice-over
+            // volume (relative to the effects volume the mixer's master gain already carries); each line's length goes
+            // back to the world, which ends the line then (0: the event did not resolve, the line ends now).
+            let voice = if volumes.sfx > 0.0 { (volumes.voice_over / volumes.sfx).min(4.0) } else { 0.0 };
+            for (id, event) in crate::world::dialog::take_requests() {
+                let length = bridge.engine_mut().play_event_for_length(&event, voice);
+                if std::env::var_os("OW_DIALOG_TRACE").is_some() {
+                    eprintln!("dialog: line {id} {event}: {length:?} s");
+                }
+                crate::world::dialog::report_length(id, length.unwrap_or(0.0));
+            }
             self.report.borrow_mut().audio = Some(bridge.stats());
         }
         // Lane V2-MOVERS hook: the world's latest mover poses, applied when the next frame is encoded.
@@ -2685,6 +2715,7 @@ impl Drawer for PlayDrawer {
         self.size = Some(size);
         let view = self.view.ok_or("the simulation gave no view")?;
         let vp = view_projection(&view, size.0, size.1).ok_or("the view's matrices are not finite")?;
+        let cinematic = self.cinematic_now(); // BL2_MMO fork (decision 2026-12-12-14)
         let renderer = self.renderer.as_mut().ok_or("the scene is not attached")?;
         renderer.advance_time(dt.as_secs_f64()); // Lane V2-FOLIAGE hook: the wind's clock
         // Lane V2-VIEWMODEL hook: the view model's pose and placements, and its muzzle for this frame's shots.
@@ -2745,7 +2776,6 @@ impl Drawer for PlayDrawer {
         let lighting = self.lighting;
         // BL2_MMO fork (decision 2026-12-12-14): the game's cinematic mode hides the first-person view and the
         // crosshair; its camera fade is drawn over the frame.
-        let cinematic = self.screen.as_ref().and_then(|(_, stats, _)| stats.borrow().world.as_ref().and_then(|w| w.last.cinematic));
         let cine_on = cinematic.is_some_and(|c| c.on);
         crate::world::cinematic::set_hud_hidden(cinematic.is_some_and(|c| c.on && c.hide_hud));
         let vm = if cine_on { None } else { self.view_model.as_mut().zip(view_frame) }; // Lane V2-VIEWMODEL hook

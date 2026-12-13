@@ -797,6 +797,18 @@ impl DialogSystem {
         let Some(globals) = found? else {
             return Ok(());
         };
+        self.adopt_globals(vm, globals)
+    }
+
+    /// The dialog globals (`GLOBALS_PATH`) given directly, for a host that finds objects by full path rather than
+    /// through a mission's package (BL2_MMO fork, decision 2026-12-12-15). Replaces any earlier lookup.
+    pub fn use_globals(&mut self, vm: &mut Vm, globals: ObjRef) -> Result<(), DialogError> {
+        self.globals_loaded = true;
+        self.priorities.clear();
+        self.adopt_globals(vm, globals)
+    }
+
+    fn adopt_globals(&mut self, vm: &mut Vm, globals: ObjRef) -> Result<(), DialogError> {
         self.globals = Some(globals);
         for priority in elements(&prop(vm, globals, "Priorities")?) {
             self.priorities.push(path_of(vm, &priority)?);
@@ -1073,6 +1085,62 @@ impl DialogSystem {
         self.instigator = saved;
         ran?;
         Ok(self.line_started)
+    }
+
+    /// `GearboxSeqAct_TriggerDialogName` / `GearboxSeqAct_TriggerDialog` on activation (NATIVE_DIALOG.md
+    /// "GearboxSeqAct_TriggerDialogName (Kismet)", UNVERIFIED). `speaker` is the action's first target, with its
+    /// dialog name tag and groups (from [`DialogSystem::pawn_dialog`]); with no target the talker is the one for
+    /// `name_tag` (an echo caller when none is registered). With `group` set, the group's event runs with that
+    /// instigator; without it, the event is searched in the speaker's own groups (its dialog component). Returns the
+    /// event data, which the action polls with [`DialogSystem::is_active`] (`Handle::default()` when nothing ran).
+    pub fn trigger_for_kismet(
+        &mut self,
+        vm: &mut Vm,
+        speaker: Option<(ObjRef, &str, &[Value])>,
+        name_tag: &str,
+        group: &Value,
+        tag: &Value,
+    ) -> Result<Handle, DialogError> {
+        if !matches!(tag, Value::Object(Some(_))) {
+            return Ok(Handle::default());
+        }
+        let tag = self.tag_of(vm, tag)?;
+        if !self.tag_valid(&tag) {
+            return Ok(Handle::default());
+        }
+        let instigator = match speaker {
+            Some((actor, speaker_tag, groups)) => {
+                self.register_talker(speaker_tag, Some(actor));
+                let i = self
+                    .talkers
+                    .iter()
+                    .rposition(|t| !t.echo && t.name_tag == speaker_tag)
+                    .ok_or_else(|| DialogError::Malformed("the speaker was not registered".to_string()))?;
+                self.talkers[i].groups = groups.to_vec();
+                i32::try_from(i).unwrap_or(-1)
+            }
+            None if !name_tag.is_empty() => self.resolve_talker(name_tag, true),
+            None => -1,
+        };
+        let group = if matches!(group, Value::Object(Some(_))) {
+            group.clone()
+        } else {
+            let groups = usize::try_from(instigator)
+                .ok()
+                .and_then(|i| self.talkers.get(i))
+                .map(|t| t.groups.clone())
+                .unwrap_or_default();
+            self.search.clear();
+            match self.matching_group(vm, &groups, &tag, true)? {
+                Some(g) => g,
+                None => return Ok(Handle::default()),
+            }
+        };
+        let saved = self.instigator;
+        self.instigator = instigator;
+        let ran = self.run(vm, Handle::default(), &group, &tag);
+        self.instigator = saved;
+        ran
     }
 
     /// The talker for a name tag: the first registered pawn with exactly that tag; failing that (echo events only)

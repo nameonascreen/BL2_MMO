@@ -674,6 +674,12 @@ fn play(
         audio_weapon.as_ref().map_or("pistol (default)", |w| w.weapon_family.label()),
     );
     let drawer = drawer.with_audio(audio, audio_weapon);
+    // BL2_MMO fork (decision 2026-12-12-15): dialog lines start once the bridge plays them (live output, or
+    // `OW_DIALOG_AUDIO=1` to drive the silent mixer in a test run); without it a line ends at once, the dialog port's
+    // rule for a Talk with no audio device.
+    if audio_stats.has_output_device || std::env::var_os("OW_DIALOG_AUDIO").is_some() {
+        ow_host::world::dialog::enable_audio();
+    }
     let mut sim = PlayWorld::new(collision, mover, script, std::rc::Rc::clone(&stats));
     sim = match loadout {
         Some(l) => sim.with_loadout(l, labels, !scripted), // Lane R4-LOADOUT hook

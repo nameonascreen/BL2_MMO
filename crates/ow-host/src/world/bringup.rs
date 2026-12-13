@@ -110,7 +110,9 @@ pub fn register_packs(world: &mut World) -> Result<(), VmError> {
         .contains(ow_mission::dialog::BEHAVIOR_CLASS);
     if !has_dialog {
         let dialog = std::rc::Rc::new(std::cell::RefCell::new(ow_mission::dialog::DialogSystem::new(None)));
-        ow_mission::dialog::register(&mut world.vm, dialog)?;
+        ow_mission::dialog::register(&mut world.vm, dialog.clone())?;
+        // Decision 2026-12-12-15: the host's line player (Wwise audio when the play mode has it).
+        super::dialog::install(&mut world.vm, dialog)?;
     }
     // No mission started yet: the behavior kernel's mission conditions answer from that (`ow_mission::conditions`).
     ow_mission::conditions::install_no_missions(&mut world.vm)?;

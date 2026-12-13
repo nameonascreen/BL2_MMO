@@ -549,6 +549,8 @@ pub struct Kismet {
     delays: DetMap<ObjRef, (f32, bool)>,
     /// BL2_MMO fork (decision 2026-12-12-14): outputs of latent ops due later: (seconds left, op, output index).
     timed_outputs: Vec<(f32, ObjRef, usize)>,
+    /// Kismet dialog actions waiting for their line to end (decision 2026-12-12-15).
+    dialogs: Vec<(ObjRef, ow_mission::dialog::Handle)>,
     interps: DetMap<ObjRef, Interp>,
     /// Every variable of the loaded map files with a `VarName`, by that name (for `SeqVar_Named`).
     named: DetMap<String, Vec<ObjRef>>,
@@ -600,6 +602,7 @@ impl Kismet {
             delayed: Vec::new(),
             delays: DetMap::new(),
             timed_outputs: Vec::new(),
+            dialogs: Vec::new(),
             interps: DetMap::new(),
             bound,
             report: KismetReport::default(),
@@ -1014,6 +1017,14 @@ impl Kismet {
                 // The host's audio loads banks when an event asks for them: finished now.
                 "AkAudio.SeqAct_AkLoadBank" => {
                     self.fire_outputs_named(vm, op, "Finished");
+                }
+                // Decision 2026-12-12-15: the line plays through the dialog port; the output fires when it ends
+                // (at once when nothing started), NATIVE_DIALOG.md's note on the action. UNVERIFIED.
+                "GearboxFramework.GearboxSeqAct_TriggerDialog" | "GearboxFramework.GearboxSeqAct_TriggerDialogName" => {
+                    match super::dialog::kismet_trigger(vm, op, targets.first().copied()) {
+                        Some(h) => self.dialogs.push((op, h)),
+                        None => self.timed_outputs.push((0.0, op, 0)),
+                    }
                 }
                 _ => self.report.note(format!("{class}: latent; its completion is not tracked, outputs not fired")),
             }
@@ -1499,6 +1510,18 @@ impl Kismet {
         });
         for (op, i) in due {
             self.fire_output(vm, op, i);
+        }
+        let mut ended = Vec::new();
+        self.dialogs.retain(|&(op, h)| {
+            if super::dialog::is_active(vm, h) {
+                true
+            } else {
+                ended.push(op);
+                false
+            }
+        });
+        for op in ended {
+            self.fire_output(vm, op, 0);
         }
         let active: Vec<ObjRef> = self.interps.iter().filter(|(_, i)| i.active).map(|(o, _)| *o).collect();
         for op in active {

@@ -92,3 +92,32 @@ impl FadePass {
         pass.draw(0..3, 0..1);
     }
 }
+
+/// The fade painted onto a captured RGBA8 (sRGB) frame, blended in linear light as the window's pass is on an sRGB
+/// target (BL2_MMO fork, decision 2026-12-12-14).
+pub fn blend_rgba(rgba: &mut [u8], amount: f32, rgb: [u8; 3]) {
+    let a = amount.clamp(0.0, 1.0);
+    if a <= 0.0 {
+        return;
+    }
+    let to_lin = |v: u8| crate::colour::srgb_to_linear(f32::from(v) / 255.0);
+    let colour = rgb.map(to_lin);
+    for px in rgba.chunks_exact_mut(4) {
+        for (c, target) in px.iter_mut().take(3).zip(colour) {
+            let mixed = to_lin(*c) * (1.0 - a) + target * a;
+            *c = (crate::colour::linear_to_srgb(mixed) * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_full_fade_is_the_colour_and_none_leaves_the_frame() {
+        let mut px = [10u8, 200, 30, 255];
+        super::blend_rgba(&mut px, 0.0, [0, 0, 0]);
+        assert_eq!(px, [10, 200, 30, 255]);
+        super::blend_rgba(&mut px, 1.0, [0, 0, 0]);
+        assert_eq!(px, [0, 0, 0, 255]);
+    }
+}
