@@ -102,6 +102,45 @@ pub struct CameraView {
     pub eye: [f32; 3],
     pub rotation: ow_core::units::Rotator,
     pub fov_h_deg: Option<f32>,
+    /// BL2_MMO fork (decision 2026-12-13-06): `AspectRatio` when `bConstrainAspectRatio` is set: the frame keeps this
+    /// shape and black bars fill the rest of the window (public UE3's camera rule, UNVERIFIED for BL2).
+    pub aspect: Option<f32>,
+}
+
+impl CameraView {
+    /// The vertical FOV (degrees) for a `window_aspect` (width over height) window: UE3's FOV is horizontal. A
+    /// constrained frame keeps its own shape (its height when the window is wider, its width otherwise); an
+    /// unconstrained one keeps its horizontal FOV across the window. `None` without a FOV.
+    pub fn vertical_fov_deg(&self, window_aspect: f32) -> Option<f32> {
+        let h = self.fov_h_deg?;
+        let frame = match self.aspect {
+            Some(a) if window_aspect > a => a,
+            _ => window_aspect,
+        };
+        let half = (f64::from(h).to_radians() / 2.0).tan() / f64::from(frame.max(1e-3));
+        Some((2.0 * half.atan()).to_degrees() as f32)
+    }
+
+    /// The part of a `width` x `height` window the constrained frame covers, as (x, y, w, h) pixels; `None` when the
+    /// camera is unconstrained or the shapes match (no bars).
+    pub fn frame_rect(&self, width: u32, height: u32) -> Option<(u32, u32, u32, u32)> {
+        let a = self.aspect.filter(|a| a.is_finite() && *a > 0.1)?;
+        let (w, h) = (width as f32, height as f32);
+        if w <= 0.0 || h <= 0.0 {
+            return None;
+        }
+        let window = w / h;
+        if (window - a).abs() < 0.01 {
+            return None;
+        }
+        if window > a {
+            let fw = (h * a).round() as u32;
+            Some(((width - fw.min(width)) / 2, 0, fw.min(width), height))
+        } else {
+            let fh = (w / a).round() as u32;
+            Some((0, (height - fh.min(height)) / 2, width, fh.min(height)))
+        }
+    }
 }
 
 /// The director state the world last published: (op, camera, fade). World thread writes, the window reads.
@@ -154,7 +193,11 @@ pub fn camera_view(vm: &Vm, camera: ObjRef) -> Option<CameraView> {
         Some(Value::Float(x)) if x.is_finite() && x > 1.0 && x < 179.0 => Some(x),
         _ => None,
     };
-    Some(CameraView { eye, rotation: ow_core::units::Rotator::new(i("Pitch"), i("Yaw"), i("Roll")), fov_h_deg })
+    let aspect = match (read_value(vm, camera, "bConstrainAspectRatio"), read_value(vm, camera, "AspectRatio")) {
+        (Some(Value::Bool(true)), Some(Value::Float(a))) if a.is_finite() && a > 0.1 => Some(a),
+        _ => None,
+    };
+    Some(CameraView { eye, rotation: ow_core::units::Rotator::new(i("Pitch"), i("Yaw"), i("Roll")), fov_h_deg, aspect })
 }
 
 /// Matinee op `op`'s director asks `view` (`None`: the player's view) and `fade`.
@@ -270,5 +313,30 @@ mod tests {
         assert_eq!(faded(1.0, 0.0, 2.0, 1.0), 0.5);
         assert_eq!(faded(1.0, 0.0, 2.0, 0.0), 0.0);
         assert_eq!(faded(0.0, 1.0, 0.0, 0.0), 1.0, "a zero-time fade lands on its target");
+    }
+}
+
+#[cfg(test)]
+mod camera_tests {
+    use super::CameraView;
+
+    fn cam(aspect: Option<f32>) -> CameraView {
+        CameraView { eye: [0.0; 3], rotation: ow_core::units::Rotator::new(0, 0, 0), fov_h_deg: Some(90.0), aspect }
+    }
+
+    /// Decision 2026-12-13-06: a constrained 2:1 frame is pillarboxed in a wider window and letterboxed in a narrower
+    /// one, keeping its FOVs; an unconstrained camera keeps its horizontal FOV.
+    #[test]
+    fn constrained_frames_get_bars_and_keep_their_fov() {
+        let c = cam(Some(2.0));
+        assert_eq!(c.frame_rect(400, 100), Some((100, 0, 200, 100)));
+        assert_eq!(c.frame_rect(200, 200), Some((0, 50, 200, 100)));
+        assert_eq!(c.frame_rect(200, 100), None);
+        assert_eq!(cam(None).frame_rect(400, 100), None);
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
+        // tan(45 deg) / 2 = 0.5: about 53.13 degrees, in the frame's shape whatever the wider window.
+        assert!(near(c.vertical_fov_deg(4.0).unwrap(), 53.130));
+        assert!(near(c.vertical_fov_deg(1.0).unwrap(), 90.0));
+        assert!(near(cam(None).vertical_fov_deg(4.0).unwrap(), 28.072));
     }
 }

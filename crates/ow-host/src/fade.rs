@@ -155,6 +155,66 @@ impl FadePass {
     }
 }
 
+impl FadePass {
+    /// BL2_MMO fork (decision 2026-12-13-06): black over everything of a `size` window outside `rect` (x, y, w, h):
+    /// a constrained camera's bars, each a scissored full-screen triangle in opaque black.
+    pub fn encode_bars(&self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, size: (u32, u32), rect: (u32, u32, u32, u32)) {
+        let bars = bar_rects(size, rect);
+        if bars.is_empty() {
+            return;
+        }
+        let bytes: Vec<u8> = [0.0f32, 0.0, 0.0, 1.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        queue.write_buffer(&self.colour, 0, &bytes);
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("letterbox"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+            })],
+            ..Default::default()
+        });
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.group, &[]);
+        for (x, y, w, h) in bars {
+            pass.set_scissor_rect(x, y, w, h);
+            pass.draw(0..3, 0..1);
+        }
+    }
+}
+
+/// The (at most two) bars of a `size` window around `rect`, as (x, y, w, h), empty ones left out.
+fn bar_rects(size: (u32, u32), rect: (u32, u32, u32, u32)) -> Vec<(u32, u32, u32, u32)> {
+    let (w, h) = size;
+    let (x, y, rw, rh) = rect;
+    let mut out = Vec::new();
+    if rw < w {
+        out.push((0, 0, x.min(w), h));
+        out.push(((x + rw).min(w), 0, w - (x + rw).min(w), h));
+    }
+    if rh < h {
+        out.push((0, 0, w, y.min(h)));
+        out.push((0, (y + rh).min(h), w, h - (y + rh).min(h)));
+    }
+    out.retain(|r| r.2 > 0 && r.3 > 0);
+    out
+}
+
+/// The bars painted black on a captured RGBA8 frame (decision 2026-12-13-06).
+pub fn bars_rgba(rgba: &mut [u8], size: (u32, u32), rect: (u32, u32, u32, u32)) {
+    for (x, y, w, h) in bar_rects(size, rect) {
+        for row in y..y + h {
+            for col in x..x + w {
+                let i = (row as usize * size.0 as usize + col as usize) * 4;
+                if let Some(px) = rgba.get_mut(i..i + 3) {
+                    px.fill(0);
+                }
+            }
+        }
+    }
+}
+
 /// The colour scale on a captured RGBA8 (sRGB) frame, in linear light (decision 2026-12-13-04).
 pub fn scale_rgba(rgba: &mut [u8], scale: [f32; 3]) {
     if scale.iter().all(|v| (v - 1.0).abs() < 1e-3) {

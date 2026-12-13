@@ -118,7 +118,11 @@ pub fn view_projection_near(view: &ViewPose, width: u32, height: u32, near: f32)
         return None;
     }
     let aspect = width as f32 / height as f32;
-    let projection = frame::perspective_reverse_z_infinite(vertical_fov_deg() as f32, aspect, near)?;
+    // BL2_MMO fork (decision 2026-12-13-06): a director camera's FOV is horizontal, its frame constrained or not.
+    let fov = crate::world::cinematic::current_camera()
+        .and_then(|c| c.vertical_fov_deg(aspect))
+        .unwrap_or(vertical_fov_deg() as f32);
+    let projection = frame::perspective_reverse_z_infinite(fov, aspect, near)?;
     Some(projection.mul(&frame::view_matrix(view.eye, view.rotation)?))
 }
 
@@ -2456,6 +2460,9 @@ impl PlayDrawer {
         };
         // The capture draws the scene (with the pawns and the arms) only: the overlay is painted onto it.
         // Lane R4-MENUFIX: no first-person placeholder (crosshair, weapon block) while the menu camera is the view.
+        if let Some(rect) = crate::world::cinematic::current_camera().and_then(|c| c.frame_rect(size.0, size.1)) {
+            crate::fade::bars_rgba(&mut rgba, size, rect); // decision 2026-12-13-06
+        }
         if let Some(scale) = crate::world::cinematic::colour_scale() {
             crate::fade::scale_rgba(&mut rgba, scale); // decision 2026-12-13-04
         }
@@ -2797,6 +2804,10 @@ impl Drawer for PlayDrawer {
         let mut no_arms = None;
         let arms = if cine_on { &mut no_arms } else { &mut self.arms };
         draw_world(device, queue, encoder, target, size, &vp, view.eye, &lighting, renderer, arms, &mut self.pawns, vm, (self.view_slot, &mut self.slot_views[..]))?; // Lane R11-INVENTORY hook: the pickups' guns
+        // Decision 2026-12-13-06: a constrained director camera's bars.
+        if let (Some(rect), Some(format)) = (crate::world::cinematic::current_camera().and_then(|c| c.frame_rect(size.0, size.1)), self.format) {
+            self.fade.get_or_insert_with(|| crate::fade::FadePass::new(device, format)).encode_bars(queue, encoder, target, size, rect);
+        }
         // Decision 2026-12-13-04: a Matinee's colour scale multiplies the frame, under the fade.
         if let (Some(scale), Some(format)) = (crate::world::cinematic::colour_scale(), self.format) {
             self.fade.get_or_insert_with(|| crate::fade::FadePass::new(device, format)).encode_scale(queue, encoder, target, scale);
