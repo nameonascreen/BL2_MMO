@@ -6,6 +6,10 @@
 /// The pass: a pipeline and its colour uniform.
 pub struct FadePass {
     pipeline: wgpu::RenderPipeline,
+    /// BL2_MMO fork (decision 2026-12-13-04): the colour-scale pass: the frame times the colour (`src x dst`).
+    multiply: wgpu::RenderPipeline,
+    scale_colour: wgpu::Buffer,
+    scale_group: wgpu::BindGroup,
     colour: wgpu::Buffer,
     group: wgpu::BindGroup,
     srgb_target: bool,
@@ -38,6 +42,27 @@ impl FadePass {
             }],
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("fade"), bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
+        let make = |label: &str, blend: wgpu::BlendState| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pl),
+                vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs_main"), compilation_options: Default::default(), buffers: &[] },
+                primitive: wgpu::PrimitiveState { topology: wgpu::PrimitiveTopology::TriangleList, cull_mode: None, ..Default::default() },
+                depth_stencil: None,
+                multisample: Default::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::ColorTargetState { format, blend: Some(blend), write_mask: wgpu::ColorWrites::COLOR })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let multiply_component =
+            wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::Src, operation: wgpu::BlendOperation::Add };
+        let multiply = make("colour scale", wgpu::BlendState { color: multiply_component, alpha: wgpu::BlendComponent::OVER });
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("fade"),
             layout: Some(&pl),
@@ -65,7 +90,18 @@ impl FadePass {
             layout: &layout,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: colour.as_entire_binding() }],
         });
-        FadePass { pipeline, colour, group, srgb_target: format.is_srgb() }
+        let scale_colour = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("colour scale"),
+            size: 16,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let scale_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("colour scale"),
+            layout: &layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: scale_colour.as_entire_binding() }],
+        });
+        FadePass { pipeline, multiply, scale_colour, scale_group, colour, group, srgb_target: format.is_srgb() }
     }
 
     /// Draws the fade over `target`: `amount` 0..1 of `rgb` (sRGB bytes). Nothing at 0.
@@ -90,6 +126,45 @@ impl FadePass {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.group, &[]);
         pass.draw(0..3, 0..1);
+    }
+}
+
+impl FadePass {
+    /// BL2_MMO fork (decision 2026-12-13-04): multiplies `target` by the linear colour `scale` (a Matinee colour-scale
+    /// track). A factor above 1 cannot brighten here (the blend clamps the source to 0..1: UNVERIFIED against the
+    /// game's post-process, which scales in HDR). Nothing when the scale is 1.
+    pub fn encode_scale(&self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, scale: [f32; 3]) {
+        if scale.iter().all(|v| (v - 1.0).abs() < 1e-3) {
+            return;
+        }
+        let bytes: Vec<u8> = [scale[0].max(0.0), scale[1].max(0.0), scale[2].max(0.0), 1.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        queue.write_buffer(&self.scale_colour, 0, &bytes);
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("colour scale"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+            })],
+            ..Default::default()
+        });
+        pass.set_pipeline(&self.multiply);
+        pass.set_bind_group(0, &self.scale_group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+}
+
+/// The colour scale on a captured RGBA8 (sRGB) frame, in linear light (decision 2026-12-13-04).
+pub fn scale_rgba(rgba: &mut [u8], scale: [f32; 3]) {
+    if scale.iter().all(|v| (v - 1.0).abs() < 1e-3) {
+        return;
+    }
+    for px in rgba.chunks_exact_mut(4) {
+        for (c, k) in px.iter_mut().take(3).zip(scale) {
+            let lin = crate::colour::srgb_to_linear(f32::from(*c) / 255.0) * k.clamp(0.0, 1.0);
+            *c = (crate::colour::linear_to_srgb(lin) * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
     }
 }
 

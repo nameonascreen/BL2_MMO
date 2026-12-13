@@ -33,6 +33,17 @@ pub fn enable_audio() {
     AUDIO.store(true, Ordering::Relaxed);
 }
 
+/// A one-shot event to play now, with no line behind it (a Matinee AkEvent key, decision 2026-12-13-04): queued
+/// with id -1, whose reported length is not used. Dropped when no audio bridge plays requests.
+pub fn play_event(event: &str) {
+    if !AUDIO.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Ok(mut r) = REQUESTS.lock() {
+        r.push((-1, event.to_string()));
+    }
+}
+
 /// The lines asked for since the last call: (line id, AkEvent name). For the audio bridge.
 pub fn take_requests() -> Vec<(i32, String)> {
     REQUESTS.lock().map(|mut r| std::mem::take(&mut *r)).unwrap_or_default()
@@ -104,6 +115,9 @@ pub fn tick(vm: &Vm, dt: f32) {
     let Ok(mut system) = host.system.try_borrow_mut() else { return };
     let now = system.now();
     for (id, seconds) in LENGTHS.lock().map(|mut l| std::mem::take(&mut *l)).unwrap_or_default() {
+        if id < 0 {
+            continue; // a Matinee event, not a line
+        }
         match host.pending.iter_mut().find(|(p, _)| *p == id) {
             Some(entry) => entry.1 = Some(now + seconds.max(0.0)),
             None => host.pending.push((id, Some(now + seconds.max(0.0)))),

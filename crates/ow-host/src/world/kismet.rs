@@ -93,6 +93,9 @@ struct Classes {
     anim_control: Option<ClassId>,
     director_track: Option<ClassId>,
     fade_track: Option<ClassId>,
+    ak_event_track: Option<ClassId>,
+    slomo_track: Option<ClassId>,
+    colour_scale_track: Option<ClassId>,
     float_var: Option<ClassId>,
     action: Option<ClassId>,
     object_var: Option<ClassId>,
@@ -121,6 +124,9 @@ impl Classes {
             anim_control: c("Engine.InterpTrackAnimControl"),
             director_track: c("Engine.InterpTrackDirector"),
             fade_track: c("Engine.InterpTrackFade"),
+            ak_event_track: c("AkAudio.InterpTrackAkEvent"),
+            slomo_track: c("Engine.InterpTrackSlomo"),
+            colour_scale_track: c("Engine.InterpTrackColorScale"),
             float_var: c("Engine.SeqVar_Float"),
             action: c("Engine.SequenceAction"),
             object_var: c("Engine.SeqVar_Object"),
@@ -303,6 +309,13 @@ enum TrackKind {
     /// curve (0 clear, 1 the fade colour).
     Director { cuts: Vec<(f32, String)> },
     Fade { curve: Curve },
+    /// BL2_MMO fork (decision 2026-12-13-04): an AkEvent track's keys (time, event name); a key crossed while playing
+    /// forwards posts its event.
+    AkEvent { keys: Vec<EventKey>, last: f32 },
+    /// BL2_MMO fork (decision 2026-12-13-04): a slomo track's curve (the world's time dilation) and a colour-scale
+    /// track's curve (the camera's colour multiplier).
+    Slomo { curve: Curve },
+    ColourScale { curve: Curve },
     /// Not played (counted by class in the report).
     Other,
 }
@@ -377,6 +390,11 @@ pub fn matinee_driven(o: ObjRef) -> bool {
     MATINEE_DRIVEN.with(|m| m.borrow().contains(&o))
 }
 
+/// The world's WorldInfo (decision 2026-12-13-04).
+fn world_info(vm: &Vm) -> Option<ObjRef> {
+    vm.service::<ow_world::actors::Actors>().and_then(|a| a.try_borrow().ok().and_then(|a| a.world_info()))
+}
+
 /// What a Matinee asks of actor `o`'s animation now, if anything.
 pub fn matinee_anim(o: ObjRef) -> Option<MatineeAnim> {
     MATINEE_ANIMS.with(|m| m.borrow().get(&o).cloned())
@@ -445,6 +463,8 @@ pub struct KismetReport {
     pub anim_poses: usize,
     /// BL2_MMO fork (decision 2026-12-13-02): director updates (a camera cut asked, or the player's view).
     pub director_updates: usize,
+    /// BL2_MMO fork (decision 2026-12-13-04): AkEvent track keys posted.
+    pub ak_events_posted: usize,
     /// Activations cut by [`EXECUTION_LIMIT`].
     pub over_limit: usize,
     /// Toggle and visibility keys applied, and property or material-parameter values written.
@@ -487,6 +507,9 @@ impl KismetReport {
         )];
         if self.anim_poses > 0 {
             out.push(format!("kismet anim-control poses: {}", self.anim_poses));
+        }
+        if self.ak_events_posted > 0 {
+            out.push(format!("kismet AkEvent keys posted: {}", self.ak_events_posted));
         }
         if self.director_updates > 0 {
             out.push(format!("kismet director updates: {}", self.director_updates));
@@ -651,6 +674,8 @@ pub struct Kismet {
     timed_outputs: Vec<(f32, ObjRef, usize)>,
     /// Kismet dialog actions waiting for their line to end (decision 2026-12-12-15).
     dialogs: Vec<(ObjRef, ow_mission::dialog::Handle)>,
+    /// The time dilation each slomo-playing Matinee found (decision 2026-12-13-04), put back when it stops.
+    slomo_saved: DetMap<ObjRef, f32>,
     interps: DetMap<ObjRef, Interp>,
     /// Every variable of the loaded map files with a `VarName`, by that name (for `SeqVar_Named`).
     named: DetMap<String, Vec<ObjRef>>,
@@ -732,6 +757,7 @@ impl Kismet {
             delays: DetMap::new(),
             timed_outputs: Vec::new(),
             dialogs: Vec::new(),
+            slomo_saved: DetMap::new(),
             interps: DetMap::new(),
             bound,
             report: KismetReport::default(),
@@ -1807,6 +1833,12 @@ impl Kismet {
         }
         // Decision 2026-12-13-02: the director lets the view and the fade go.
         super::cinematic::release_director(op);
+        // Decision 2026-12-13-04: the slomo track puts the time dilation back.
+        if let Some(old) = self.slomo_saved.remove(&op)
+            && let Some(wi) = world_info(vm)
+        {
+            write(&mut vm.space, wi, "TimeDilation", Value::Float(old));
+        }
         // Decision 2026-12-13-01: the anim-control tracks let their pawns go back to their own trees.
         for g in &st.groups {
             if let Some(actor) = g.actor
@@ -1933,6 +1965,33 @@ impl Kismet {
                             self.apply_mat_param(vm, m, param, v, *vector);
                         }
                     }
+                    TrackKind::AkEvent { keys, last } => {
+                        let fire = crossed(keys, last, new, length, reverse, jump, playing, true, false, false);
+                        for name in fire {
+                            super::dialog::play_event(&name);
+                            self.report.ak_events_posted += 1;
+                        }
+                    }
+                    // Decision 2026-12-13-04: public UE3's rules for the two tracks (UNVERIFIED for BL2): slomo
+                    // sets the WorldInfo's TimeDilation (the old value kept and put back when the op stops); the
+                    // colour scale multiplies the frame.
+                    TrackKind::Slomo { curve } if !curve.keys.is_empty() => {
+                        let v = curve.eval(new)[0];
+                        if v.is_finite() && v > 0.0 {
+                            if let Some(wi) = world_info(vm) {
+                                if !self.slomo_saved.contains_key(&op) {
+                                    let old = read_float(&vm.space, wi, "TimeDilation").unwrap_or(1.0);
+                                    self.slomo_saved.insert(op, old);
+                                }
+                                write(&mut vm.space, wi, "TimeDilation", Value::Float(v));
+                            }
+                        }
+                    }
+                    TrackKind::ColourScale { curve } if !curve.keys.is_empty() => {
+                        let v = curve.eval(new);
+                        super::cinematic::set_colour_scale(op, v);
+                    }
+                    TrackKind::Slomo { .. } | TrackKind::ColourScale { .. } => {}
                     TrackKind::Director { cuts } => {
                         // The last cut at or before now (none before the first: the player's view).
                         cut = Some(cuts.iter().rev().find(|(t, _)| *t <= new).map(|(_, g)| g.clone()));
@@ -2318,6 +2377,34 @@ impl Kismet {
             }
             cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
             TrackKind::Director { cuts }
+        } else if is(space, track, self.classes.ak_event_track) {
+            // Decision 2026-12-13-04: `AkEvents` keys, a float time then an AkEvent object (read by position: the
+            // struct's field names are not in the notes).
+            let mut keys = Vec::new();
+            if let Some(Value::Array(a)) = read(space, track, "AkEvents") {
+                for k in a.iter() {
+                    let Value::Struct(sv) = k else { continue };
+                    let time = sv.fields.iter().find_map(|f| if let Value::Float(t) = f { Some(*t) } else { None });
+                    let event = sv.fields.iter().find_map(|f| if let Value::Object(Some(o)) = f { Some(*o) } else { None });
+                    let (Some(time), Some(event)) = (time, event) else { continue };
+                    let path = ow_attr::eval::object_path(&vm.space, event);
+                    let name = path.rsplit('.').next().unwrap_or(&path).to_string();
+                    keys.push(EventKey { time, name });
+                }
+            }
+            keys.sort_by(|a, b| a.time.total_cmp(&b.time));
+            TrackKind::AkEvent { keys, last: position }
+        } else if is(space, track, self.classes.slomo_track) || is(space, track, self.classes.colour_scale_track) {
+            let slomo = is(space, track, self.classes.slomo_track);
+            match read_curve(&vm.space, track, if slomo { "FloatTrack" } else { "VectorTrack" }) {
+                Ok(curve) if slomo => TrackKind::Slomo { curve },
+                Ok(curve) => TrackKind::ColourScale { curve },
+                Err(e) => {
+                    self.report.note(format!("{class}: {e}"));
+                    *self.report.tracks_not_played.entry(format!("{class} (curve not read)")).or_default() += 1;
+                    TrackKind::Other
+                }
+            }
         } else if is(space, track, self.classes.fade_track) {
             match read_curve(&vm.space, track, "FloatTrack") {
                 Ok(curve) => TrackKind::Fade { curve },
@@ -2439,6 +2526,13 @@ impl Kismet {
                 }
             }
         } else {
+            if std::env::var_os("OW_KISMET_TRACE").is_some()
+                && let Ok(h) = vm.space.heap.get(track)
+                && let Ok(props) = vm.space.classes.props(h.class)
+            {
+                let names: Vec<String> = props.iter().map(|(_, d)| vm.space.names.text(d.name).into_owned()).collect();
+                eprintln!("kismet:     track {class} not played; properties {names:?}");
+            }
             *self.report.tracks_not_played.entry(class.clone()).or_default() += 1;
             TrackKind::Other
         };

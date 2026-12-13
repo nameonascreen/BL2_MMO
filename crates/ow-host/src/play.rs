@@ -2456,6 +2456,9 @@ impl PlayDrawer {
         };
         // The capture draws the scene (with the pawns and the arms) only: the overlay is painted onto it.
         // Lane R4-MENUFIX: no first-person placeholder (crosshair, weapon block) while the menu camera is the view.
+        if let Some(scale) = crate::world::cinematic::colour_scale() {
+            crate::fade::scale_rgba(&mut rgba, scale); // decision 2026-12-13-04
+        }
         if let Some((amount, rgb)) = cinematic.and_then(|c| c.fade) {
             crate::fade::blend_rgba(&mut rgba, amount, rgb);
         }
@@ -2688,7 +2691,10 @@ impl Drawer for PlayDrawer {
             // back to the world, which ends the line then (0: the event did not resolve, the line ends now).
             let voice = if volumes.sfx > 0.0 { (volumes.voice_over / volumes.sfx).min(4.0) } else { 0.0 };
             for (id, event) in crate::world::dialog::take_requests() {
-                let length = bridge.engine_mut().play_event_for_length(&event, voice);
+                // A Matinee event (id -1, decision 2026-12-13-04) at the effects volume, a voice event (`_VO_` in its
+                // name, a host reading of the naming) and a line at the voice volume.
+                let gain = if id < 0 && !event.contains("_VO_") { 1.0 } else { voice };
+                let length = bridge.engine_mut().play_event_for_length(&event, gain);
                 if std::env::var_os("OW_DIALOG_TRACE").is_some() {
                     eprintln!("dialog: line {id} {event}: {length:?} s");
                 }
@@ -2791,6 +2797,10 @@ impl Drawer for PlayDrawer {
         let mut no_arms = None;
         let arms = if cine_on { &mut no_arms } else { &mut self.arms };
         draw_world(device, queue, encoder, target, size, &vp, view.eye, &lighting, renderer, arms, &mut self.pawns, vm, (self.view_slot, &mut self.slot_views[..]))?; // Lane R11-INVENTORY hook: the pickups' guns
+        // Decision 2026-12-13-04: a Matinee's colour scale multiplies the frame, under the fade.
+        if let (Some(scale), Some(format)) = (crate::world::cinematic::colour_scale(), self.format) {
+            self.fade.get_or_insert_with(|| crate::fade::FadePass::new(device, format)).encode_scale(queue, encoder, target, scale);
+        }
         if let (Some((amount, rgb)), Some(format)) = (cinematic.and_then(|c| c.fade), self.format) {
             self.fade.get_or_insert_with(|| crate::fade::FadePass::new(device, format)).encode(queue, encoder, target, amount, rgb);
         }

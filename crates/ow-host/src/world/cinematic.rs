@@ -107,6 +107,21 @@ pub struct CameraView {
 /// The director state the world last published: (op, camera, fade). World thread writes, the window reads.
 static DIRECTOR: std::sync::Mutex<Option<(ObjRef, Option<CameraView>, Option<f32>)>> = std::sync::Mutex::new(None);
 
+/// A Matinee colour-scale track's value (decision 2026-12-13-04): (op, linear RGB multiplier).
+static COLOUR_SCALE: std::sync::Mutex<Option<(ObjRef, [f32; 3])>> = std::sync::Mutex::new(None);
+
+/// Matinee op `op`'s colour-scale track asks `scale`.
+pub fn set_colour_scale(op: ObjRef, scale: [f32; 3]) {
+    if let Ok(mut c) = COLOUR_SCALE.lock() {
+        *c = Some((op, scale));
+    }
+}
+
+/// The colour scale now (none: 1).
+pub fn colour_scale() -> Option<[f32; 3]> {
+    COLOUR_SCALE.lock().ok().and_then(|c| c.map(|(_, s)| s))
+}
+
 /// The view of camera actor `camera` now.
 pub fn camera_view(vm: &Vm, camera: ObjRef) -> Option<CameraView> {
     let loc = read_value(vm, camera, "Location")?;
@@ -134,8 +149,13 @@ pub fn set_director(op: ObjRef, view: Option<CameraView>, fade: Option<f32>) {
     }
 }
 
-/// Matinee op `op` stopped: its director's view and fade go (another op's stay).
+/// Matinee op `op` stopped: its director's view and fade go (another op's stay), and its colour scale.
 pub fn release_director(op: ObjRef) {
+    if let Ok(mut c) = COLOUR_SCALE.lock()
+        && c.as_ref().is_some_and(|(o, _)| *o == op)
+    {
+        *c = None;
+    }
     if let Ok(mut d) = DIRECTOR.lock()
         && d.as_ref().is_some_and(|(o, _, _)| *o == op)
     {
@@ -145,6 +165,9 @@ pub fn release_director(op: ObjRef) {
 
 /// The level changed: no director carries over.
 pub fn clear_director() {
+    if let Ok(mut c) = COLOUR_SCALE.lock() {
+        *c = None;
+    }
     if let Ok(mut d) = DIRECTOR.lock() {
         *d = None;
     }
