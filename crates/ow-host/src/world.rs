@@ -80,6 +80,8 @@ pub struct PawnActor {
     pub rotation: Rotator,
     /// Lane R6-DAMAGE hook: its collision cylinder, hit shape, health, shield and state (`world::damage`).
     pub vitals: damage::PawnVitals,
+    /// BL2_MMO fork (decision 2026-12-13-01): the clip a Matinee anim-control track poses it with now, if any.
+    pub matinee_anim: Option<kismet::MatineeAnim>,
 }
 
 /// What a tick left: the world clock as the `WorldInfo` holds it, the pawns, and why the world stopped if it did.
@@ -1127,6 +1129,7 @@ fn pawns(vm: &mut Vm) -> Result<(Vec<PawnActor>, Vec<String>), VmError> {
             location,
             rotation,
             vitals: damage::pawn_vitals(vm, o), // Lane R6-DAMAGE hook
+            matinee_anim: kismet::matinee_anim(o), // decision 2026-12-13-01
         });
     }
     Ok((out, unplaced))

@@ -487,6 +487,9 @@ pub struct Pawn {
     /// Lane R13-LOOT: the simple anim asked of this pawn (`WillowAnimNode_Simple.PlaySimpleAnim`, recorded by the
     /// world: clip name, seconds since asked), which poses it in place of its tree (see [`Pawn::advance_steps`]).
     pub simple: Option<(String, f64)>,
+    /// BL2_MMO fork (decision 2026-12-13-01): the clip and time a Matinee anim-control track poses this pawn with,
+    /// from the world's last frame; it wins over [`Pawn::simple`] and the tree while set.
+    pub matinee: Option<crate::world::kismet::MatineeAnim>,
 }
 
 /// The driver's inputs for a pawn (module notes).
@@ -742,6 +745,7 @@ fn load_def(
         select: Vec::new(), // Lane R4-MENUFIX
         pending: Vec::new(), // Lane R5-PHASELOCK
         simple: None,        // Lane R13-LOOT
+        matinee: None,       // decision 2026-12-13-01
     };
     // Evaluate once at load, so a broken set-up shows here and not on the first frame; a tree that fails to evaluate
     // leaves the pawn in its bind pose (the reason kept).
@@ -796,6 +800,26 @@ impl Pawn {
         // its AnimSets, played once from the request and held on its last frame. A host stand-in for the
         // `WillowAnimNode_Simple` node (`Style` `EC_StopOnLastFrame` in the lootables' tree), whose blend into its
         // child sequence is not read: UNVERIFIED. A clip the AnimSets lack leaves the tree in charge.
+        // Decision 2026-12-13-01: a Matinee anim-control track poses the pawn by its clip at the time the Matinee's
+        // position gives (the track's slot blend into the tree is not read: the clip replaces the pose, UNVERIFIED).
+        if let Some(anim) = &self.matinee
+            && let Some((_, info)) = self.clips.find(&anim.clip)
+        {
+            let length = self.clips.clip_seconds(&anim.clip).unwrap_or(0.0).max(0.0);
+            let at = anim.clip_time(length) / f64::from(info.rate_scale.max(1e-3));
+            let pose = self.skeleton.sample(&info.clip, at, crate::anim::pose::Wrap::Clamp).map_err(|e| e.to_string())?;
+            if std::env::var_os("OW_MATINEE_TRACE").is_some() {
+                eprintln!(
+                    "matinee pose {}: {} at {at:.2} of {length:.2} s, root {:?}, bone 1 {:?}",
+                    self.world_path.as_deref().unwrap_or("?"),
+                    anim.clip,
+                    pose.bone_position(0),
+                    pose.bone_position(1)
+                );
+            }
+            self.last_pose = Some(pose.clone());
+            return Ok(pose);
+        }
         if let Some((clip, t)) = &mut self.simple
             && let Some((_, info)) = self.clips.find(clip)
         {
@@ -1191,13 +1215,23 @@ impl PawnLayer {
         for slot in &mut self.pawns {
             let pawn = &mut slot.pawn;
             let Some(path) = &pawn.world_path else { continue };
-            if let Some(placement) = actors
-                .iter()
-                .find(|a| &a.path == path)
-                .and_then(|a| world_placement(a.location, a.rotation))
-            {
+            let actor = actors.iter().find(|a| &a.path == path);
+            if let Some(placement) = actor.and_then(|a| world_placement(a.location, a.rotation)) {
                 pawn.actor = placement;
             }
+            // Decision 2026-12-13-01: the Matinee's pose request (a gone actor keeps none).
+            let matinee = actor.and_then(|a| a.matinee_anim.clone());
+            if pawn.matinee.is_some() && matinee.is_none() {
+                // Back to the tree from its own state (the pose cache would hold the Matinee's last pose).
+                pawn.last_pose = None;
+            }
+            if let Some(m) = &matinee
+                && pawn.matinee.as_ref().is_none_or(|old| old.clip != m.clip)
+                && pawn.clips.find(&m.clip).is_none()
+            {
+                eprintln!("ow-host: Matinee anim {} on {path}: its AnimSets hold no such clip; the tree poses it", m.clip);
+            }
+            pawn.matinee = matinee;
         }
     }
 
@@ -1478,3 +1512,79 @@ impl PawnLayer {
 
 #[cfg(test)]
 mod tests;
+
+/// BL2_MMO fork (decision 2026-12-13-01): the `GroupAnimSets` of the Matinee groups in `package` (a map file): the
+/// sets a Matinee adds to the actors of its groups for the scene (public UE3's `InterpGroup.GroupAnimSets`; BL2's
+/// use is not read, UNVERIFIED), as object paths with each set's `TrackBoneNames`. Read once per map file.
+pub fn matinee_group_sets(defs: &mut DefStore, space: &mut ObjectSpace, package: &str) -> Vec<(String, Vec<String>)> {
+    let Ok(name) = ow_core::PackageName::parse(package) else { return Vec::new() };
+    let Ok(Some(id)) = defs.packages().loaded_named(&name) else { return Vec::new() };
+    let groups: Vec<i32> = {
+        let pkg = defs.packages().get(id);
+        pkg.exports
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.class != 0 && pkg.path_of(e.class).is_ok_and(|c| c.rsplit('.').next().is_some_and(|c| c.starts_with("InterpGroup"))))
+            .filter_map(|(i, _)| i32::try_from(i + 1).ok())
+            .collect()
+    };
+    let mut out: Vec<(String, Vec<String>)> = Vec::new();
+    for index in groups {
+        let Ok(group) = defs.handle_of_ref(space, id, index) else { continue };
+        if defs.ensure_loaded(space, group).is_err() {
+            continue;
+        }
+        let Some(Value::Array(sets)) = read(space, group, "GroupAnimSets") else { continue };
+        for set in sets.iter() {
+            let Value::Object(Some(set)) = set else { continue };
+            let set = *set;
+            if defs.ensure_loaded(space, set).is_err() {
+                continue;
+            }
+            let Some(path) = path_of(defs, space, set) else { continue };
+            if out.iter().any(|(p, _)| *p == path) {
+                continue;
+            }
+            let bones = match read(space, set, "TrackBoneNames") {
+                Some(Value::Array(a)) => a
+                    .iter()
+                    .filter_map(|v| match v {
+                        Value::Name(n) => Some(space.names.text(*n).into_owned()),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => Vec::new(),
+            };
+            out.push((path, bones));
+        }
+    }
+    out
+}
+
+impl Pawn {
+    /// BL2_MMO fork (decision 2026-12-13-01): adds to this pawn's clips each Matinee group set that tracks at least
+    /// three quarters of its skeleton's bones (a host test for "made for this character": a set may track extra bones,
+    /// such as props, which stay unbound; the game binds a group's sets to the group's actor, which the drawer does
+    /// not know at load). The lines say what was added.
+    pub fn add_matinee_sets(&mut self, defs: &mut DefStore, space: &mut ObjectSpace, sets: &[(String, Vec<String>)]) -> Vec<String> {
+        let mut lines = Vec::new();
+        if self.tree.is_none() {
+            return lines;
+        }
+        let who = self.world_path.clone().unwrap_or_default();
+        for (path, bones) in sets {
+            let covered = self.skeleton.names.iter().filter(|n| bones.iter().any(|b| b.eq_ignore_ascii_case(n))).count();
+            if self.skeleton.names.is_empty() || covered * 4 < self.skeleton.names.len() * 3 {
+                continue;
+            }
+            match super::package_clips::package_library(defs, space, &self.mesh, &[path.as_str()], &[]) {
+                Ok((lib, census)) => {
+                    self.clips.append(lib);
+                    lines.push(format!("pawn {who}: Matinee anim set {path} added ({})", census.line()));
+                }
+                Err(e) => lines.push(format!("pawn {who}: Matinee anim set {path} not added: {e}")),
+            }
+        }
+        lines
+    }
+}

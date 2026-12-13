@@ -73,7 +73,7 @@ fn spec() -> GrenadeSpec {
 }
 
 fn pawn(path: &str, at: [f32; 3]) -> PawnActor {
-    PawnActor { path: path.into(), class: "Toy.Pawn".into(), archetype: None, location: at, rotation: Rotator::new(0, 0, 0), vitals: Default::default() }
+    PawnActor { path: path.into(), class: "Toy.Pawn".into(), archetype: None, location: at, rotation: Rotator::new(0, 0, 0), vitals: Default::default(), matinee_anim: None }
 }
 
 #[test]

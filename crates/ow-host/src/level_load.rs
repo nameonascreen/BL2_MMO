@@ -410,6 +410,8 @@ pub fn load(spec: &LevelSpec) -> Result<(LevelParts, Option<TextureData>), LoadE
     // AnimSets' clips. Loaded before the material library, so the pawns' materials are read with the scene's.
     let mut world_drawn = Vec::new();
     let mut world_not_drawn = Vec::new();
+    // BL2_MMO fork (decision 2026-12-13-01): the Matinee groups' anim sets of each map file, added to the pawns they fit.
+    let mut matinee_sets: ow_core::DetMap<String, Vec<(String, Vec<String>)>> = ow_core::DetMap::new();
     if let Some((_, placed)) = &world {
         for actor in placed {
             let Some(archetype) = &actor.archetype else {
@@ -421,7 +423,21 @@ pub fn load(spec: &LevelSpec) -> Result<(LevelParts, Option<TextureData>), LoadE
                 continue;
             };
             match crate::anim::pawns::load_archetype(&mut defs, &mut space, &mut scene, &actor.path, archetype, &window.world_pawns, at) {
-                Ok(pawn) => world_drawn.push(pawn),
+                Ok(mut pawn) => {
+                    let file = actor.path.split('.').next().unwrap_or_default().to_string();
+                    let sets = matinee_sets.entry(file.clone()).or_insert_with(|| {
+                        let sets = crate::anim::pawns::matinee_group_sets(&mut defs, &mut space, &file);
+                        println!(
+                            "Matinee anim sets in {file}: {}",
+                            sets.iter().map(|(p, b)| format!("{p} ({} bones)", b.len())).collect::<Vec<_>>().join(", ")
+                        );
+                        sets
+                    });
+                    for l in pawn.add_matinee_sets(&mut defs, &mut space, sets) {
+                        println!("{l}");
+                    }
+                    world_drawn.push(pawn)
+                }
                 Err(e) => world_not_drawn.push(format!("{}: {e}", actor.path)),
             }
         }

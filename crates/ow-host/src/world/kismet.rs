@@ -90,6 +90,7 @@ struct Classes {
     float_mat: Option<ClassId>,
     vector_mat: Option<ClassId>,
     director_group: Option<ClassId>,
+    anim_control: Option<ClassId>,
     float_var: Option<ClassId>,
     action: Option<ClassId>,
     object_var: Option<ClassId>,
@@ -115,6 +116,7 @@ impl Classes {
             float_mat: c("Engine.InterpTrackFloatMaterialParam"),
             vector_mat: c("Engine.InterpTrackVectorMaterialParam"),
             director_group: c("Engine.InterpGroupDirector"),
+            anim_control: c("Engine.InterpTrackAnimControl"),
             float_var: c("Engine.SeqVar_Float"),
             action: c("Engine.SequenceAction"),
             object_var: c("Engine.SeqVar_Object"),
@@ -290,8 +292,75 @@ enum TrackKind {
     Prop { path: String, curve: Curve, kind: PropKind },
     /// A float or vector material-parameter track: the curve written to each target material's parameter.
     MatParam { param: String, materials: Vec<ObjRef>, curve: Curve, vector: bool },
+    /// BL2_MMO fork (decision 2026-12-13-01): an anim-control track's keys; each update poses the group's pawn by
+    /// the key in effect ([`MatineeAnim`]).
+    Anim { keys: Vec<AnimKey> },
     /// Not played (counted by class in the report).
     Other,
+}
+
+/// One `AnimSeqs` key of an `InterpTrackAnimControl` (BL2_MMO fork, decision 2026-12-13-01).
+#[derive(Debug, Clone, PartialEq)]
+struct AnimKey {
+    start: f32,
+    clip: String,
+    start_offset: f32,
+    end_offset: f32,
+    rate: f32,
+    looping: bool,
+    reverse: bool,
+}
+
+/// What a Matinee anim-control track asks of a pawn now (BL2_MMO fork, decision 2026-12-13-01): play `clip`,
+/// `elapsed` clip seconds after its key began (already scaled by the key's rate), inside the window that its start
+/// and end offsets leave, looping or held at the window's end, forwards or reversed. The pawn layer, which knows the
+/// clip's length, turns this into a clip time ([`MatineeAnim::clip_time`]). Public UE3's `InterpTrackAnimControl`
+/// rule; BL2's is not read (UNVERIFIED).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MatineeAnim {
+    pub clip: String,
+    pub elapsed: f32,
+    pub start_offset: f32,
+    pub end_offset: f32,
+    pub looping: bool,
+    pub reverse: bool,
+}
+
+impl MatineeAnim {
+    /// The time into a clip `length` seconds long.
+    pub fn clip_time(&self, length: f64) -> f64 {
+        let start = f64::from(self.start_offset.max(0.0)).min(length);
+        let end = (length - f64::from(self.end_offset.max(0.0))).max(start);
+        let span = end - start;
+        let e = f64::from(self.elapsed.max(0.0));
+        let into = if self.looping && span > 1e-6 { e % span } else { e.min(span) };
+        if self.reverse { end - into } else { start + into }
+    }
+}
+
+/// The key in effect at `t`: the last whose start is at or before it (the first before any), and the clip seconds
+/// since that key began.
+fn anim_at(keys: &[AnimKey], t: f32) -> Option<MatineeAnim> {
+    let k = keys.iter().rev().find(|k| k.start <= t).or(keys.first())?;
+    Some(MatineeAnim {
+        clip: k.clip.clone(),
+        elapsed: (t - k.start).max(0.0) * k.rate,
+        start_offset: k.start_offset,
+        end_offset: k.end_offset,
+        looping: k.looping,
+        reverse: k.reverse,
+    })
+}
+
+thread_local! {
+    /// The pawns a Matinee anim-control track poses now, by actor (BL2_MMO fork, decision 2026-12-13-01): written by
+    /// the world thread's Kismet updates and read when the world lists its pawns ([`matinee_anim`]).
+    static MATINEE_ANIMS: std::cell::RefCell<DetMap<ObjRef, MatineeAnim>> = std::cell::RefCell::new(DetMap::new());
+}
+
+/// What a Matinee asks of actor `o`'s animation now, if anything.
+pub fn matinee_anim(o: ObjRef) -> Option<MatineeAnim> {
+    MATINEE_ANIMS.with(|m| m.borrow().get(&o).cloned())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -351,6 +420,8 @@ pub struct KismetReport {
     pub script_events_not_sent: usize,
     /// Poses applied to an actor with a `Base`, as if it had none.
     pub based_actor_poses: usize,
+    /// BL2_MMO fork (decision 2026-12-13-01): anim-control track updates that posed a pawn.
+    pub anim_poses: usize,
     /// Activations cut by [`EXECUTION_LIMIT`].
     pub over_limit: usize,
     /// Toggle and visibility keys applied, and property or material-parameter values written.
@@ -391,6 +462,9 @@ impl KismetReport {
             self.based_actor_poses,
             self.over_limit
         )];
+        if self.anim_poses > 0 {
+            out.push(format!("kismet anim-control poses: {}", self.anim_poses));
+        }
         for (c, n) in &self.ops_run {
             out.push(format!("kismet ran {c}: {n}"));
         }
@@ -1248,6 +1322,10 @@ impl Kismet {
                 };
                 for &b in &behaviors {
                     let _ = vm.defs.ensure_loaded(&mut vm.space, b);
+                    if std::env::var_os("OW_KISMET_TRACE").is_some() {
+                        let ts: Vec<String> = targets.iter().map(|&t| ow_attr::eval::class_path(&vm.space, t)).collect();
+                        eprintln!("kismet:   apply behavior {} to {ts:?}", ow_attr::eval::object_path(&vm.space, b));
+                    }
                     for &t in &targets {
                         match ow_world::actors::send_event(vm, b, "ApplyBehaviorToContext", vec![Value::Object(Some(t))]) {
                             Ok(true) => {}
@@ -1656,6 +1734,14 @@ impl Kismet {
                 self.report.matinee_finished += 1;
             }
         }
+        // Decision 2026-12-13-01: the anim-control tracks let their pawns go back to their own trees.
+        for g in &st.groups {
+            if let Some(actor) = g.actor
+                && g.tracks.iter().any(|t| matches!(t.kind, TrackKind::Anim { .. }))
+            {
+                MATINEE_ANIMS.with(|m| m.borrow_mut().remove(&actor));
+            }
+        }
         st.last_frame_fired = false;
         st.skip_next_update = false;
         st.impulses[LAST_FRAME] = false;
@@ -1769,6 +1855,14 @@ impl Kismet {
                         let v = curve.eval(new);
                         for &m in materials.iter() {
                             self.apply_mat_param(vm, m, param, v, *vector);
+                        }
+                    }
+                    TrackKind::Anim { keys } => {
+                        if let Some(actor) = g.actor
+                            && let Some(anim) = anim_at(keys, new)
+                        {
+                            MATINEE_ANIMS.with(|m| m.borrow_mut().insert(actor, anim));
+                            self.report.anim_poses += 1;
                         }
                     }
                     TrackKind::Other => {}
@@ -2012,7 +2106,22 @@ impl Kismet {
                         ow_attr::eval::class_path(&vm.space, t).rsplit('.').next().unwrap_or("").to_string()
                     })
                     .collect();
-                let actors: Vec<String> = actors_by_desc.get(&name).map(|a| a.iter().map(|&x| ow_attr::eval::class_path(&vm.space, x)).collect()).unwrap_or_default();
+                let actors: Vec<String> = actors_by_desc
+                    .get(&name)
+                    .map(|a| {
+                        a.iter()
+                            .map(|&x| {
+                                let at = read(&vm.space, x, "Location").map(|l| {
+                                    ["X", "Y", "Z"].map(|f| match field(&vm.space, &l, f) {
+                                        Some(Value::Float(v)) => *v,
+                                        _ => f32::NAN,
+                                    })
+                                });
+                                format!("{} at {at:?}", ow_attr::eval::class_path(&vm.space, x))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 eprintln!("kismet:     group {name} ({}) actors {actors:?} tracks {tracks:?}", ow_attr::eval::class_path(&vm.space, g));
             }
         }
@@ -2043,6 +2152,35 @@ impl Kismet {
         }
         st.groups = out;
         st.built = true;
+        self.place_on_stage_marks(vm, op, data, &actors_by_desc);
+    }
+
+    /// BL2_MMO fork (decision 2026-12-13-01): an `InterpGroupAI` group's pawn takes its stage mark's location and
+    /// rotation when the Matinee starts: the actor that the group named by the group's `StageMarkGroup` is bound to.
+    /// Its anim-control clip then plays from there. Public UE3's `InterpGroupAI` rule, read from the property names;
+    /// BL2's native is not read (UNVERIFIED). Glacial's intro needs it: the stage mark is beside the player start,
+    /// Claptrap's placed pawn 130 m away.
+    fn place_on_stage_marks(&mut self, vm: &mut Vm, op: ObjRef, data: ObjRef, actors_by_desc: &DetMap<String, Vec<ObjRef>>) {
+        for group in objects(read(&vm.space, data, "InterpGroups").as_ref()) {
+            let Some(mark_group) = read_name(vm, group, "StageMarkGroup").filter(|n| !n.is_empty() && n != "None") else { continue };
+            let name = read_name(vm, group, "GroupName").unwrap_or_default();
+            let Some(mark) = actors_by_desc.get(&mark_group).and_then(|a| a.first().copied()) else {
+                self.report.note(format!("{}: group {name}'s stage mark {mark_group} has no actor", self.class_of(vm, op)));
+                continue;
+            };
+            let (Some(loc), rot) = (read(&vm.space, mark, "Location"), read(&vm.space, mark, "Rotation")) else { continue };
+            for &pawn in actors_by_desc.get(&name).map(Vec::as_slice).unwrap_or_default() {
+                write(&mut vm.space, pawn, "Location", loc.clone());
+                if let Some(r) = rot.clone() {
+                    write(&mut vm.space, pawn, "Rotation", r);
+                }
+                if std::env::var_os("OW_KISMET_TRACE").is_some() {
+                    eprintln!("kismet:     group {name}: its pawn stands on stage mark {mark_group} at {loc:?} rotation {rot:?}");
+                }
+                self.report.poses_applied += 1;
+                self.report.actors_moved.insert(pawn);
+            }
+        }
     }
 
     fn track_inst(&mut self, vm: &mut Vm, track: ObjRef, actor: Option<ObjRef>, position: f32) -> TrackInst {
@@ -2067,6 +2205,33 @@ impl Kismet {
                     TrackKind::Other
                 }
             }
+        } else if is(space, track, self.classes.anim_control) {
+            // Decision 2026-12-13-01: the keys, by property name (public UE3's `AnimControlTrackKey`).
+            let mut keys = Vec::new();
+            if let Some(Value::Array(a)) = read(space, track, "AnimSeqs") {
+                for k in a.iter() {
+                    let float = |name: &str, default: f32| match field(space, k, name) {
+                        Some(Value::Float(f)) => *f,
+                        _ => default,
+                    };
+                    let flag = |name: &str| matches!(field(space, k, name), Some(Value::Bool(true)));
+                    let Some(clip) = field(space, k, "AnimSeqName").and_then(|v| text(vm, v)) else { continue };
+                    keys.push(AnimKey {
+                        start: float("StartTime", 0.0),
+                        clip,
+                        start_offset: float("AnimStartOffset", 0.0),
+                        end_offset: float("AnimEndOffset", 0.0),
+                        rate: float("AnimPlayRate", 1.0),
+                        looping: flag("bLooping"),
+                        reverse: flag("bReverse"),
+                    });
+                }
+            }
+            keys.sort_by(|a, b| a.start.total_cmp(&b.start));
+            if std::env::var_os("OW_KISMET_TRACE").is_some() {
+                eprintln!("kismet:     anim control keys {keys:?}");
+            }
+            TrackKind::Anim { keys }
         } else if is(space, track, self.classes.event_track) {
             let mut keys = Vec::new();
             if let Some(Value::Array(a)) = read(space, track, "EventTrack") {
@@ -2502,5 +2667,35 @@ mod handler_tests {
         assert_eq!(default_handler("WillowGame.WillowSeqAct_ToggleCinematicModeAffectsAll").as_deref(), Some("OnToggleCinematicModeAffectsAll"));
         assert_eq!(default_handler("Engine.SeqAct_Toggle_Thing").as_deref(), Some("OnToggle_Thing"));
         assert_eq!(default_handler("Engine.NoUnderscore"), None);
+    }
+}
+
+#[cfg(test)]
+mod anim_tests {
+    use super::{AnimKey, MatineeAnim, anim_at};
+
+    fn key(start: f32, clip: &str, rate: f32, looping: bool) -> AnimKey {
+        AnimKey { start, clip: clip.into(), start_offset: 0.0, end_offset: 0.0, rate, looping, reverse: false }
+    }
+
+    #[test]
+    fn the_last_key_started_is_in_effect_and_the_first_before_any() {
+        let keys = [key(1.0, "A", 1.0, false), key(4.0, "B", 2.0, false)];
+        assert_eq!(anim_at(&keys, 0.5).map(|a| (a.clip, a.elapsed)), Some(("A".into(), 0.0)));
+        assert_eq!(anim_at(&keys, 2.5).map(|a| (a.clip, a.elapsed)), Some(("A".into(), 1.5)));
+        assert_eq!(anim_at(&keys, 5.0).map(|a| (a.clip, a.elapsed)), Some(("B".into(), 2.0)));
+        assert_eq!(anim_at(&[], 1.0), None);
+    }
+
+    #[test]
+    fn clip_time_holds_loops_and_reverses_inside_the_offsets() {
+        let mut a = MatineeAnim { clip: "A".into(), elapsed: 5.0, start_offset: 1.0, end_offset: 1.0, looping: false, reverse: false };
+        assert_eq!(a.clip_time(4.0), 3.0); // held at the window's end (4 - 1)
+        a.looping = true;
+        assert_eq!(a.clip_time(4.0), 2.0); // 5 % 2 = 1, from 1
+        a.reverse = true;
+        assert_eq!(a.clip_time(4.0), 2.0); // 3 - 1
+        a.elapsed = 0.5;
+        assert_eq!(a.clip_time(4.0), 2.5);
     }
 }
