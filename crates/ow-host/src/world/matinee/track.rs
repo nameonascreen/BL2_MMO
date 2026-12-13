@@ -15,7 +15,7 @@
 //! segment of zero or negative length holds the previous value. [`MoveTrack::key_pose`] gives the keyed location and
 //! the Euler angles (X roll, Y pitch, Z yaw, degrees) as rotator units, `x 65536 / 360` truncated.
 //!
-//! **What stays `NotYet`** ([`read_move`]): quaternion interpolation, lookup keys, sub-tracks and the look-at rotation
+//! **What stays `NotYet`** ([`read_move`]): lookup keys, sub-tracks and the look-at rotation
 //! mode (none traced by the record). Composing the keyed transform with the captured initial transform and the base
 //! (the move frame), and applying the pose to the actor, are not done here: the record marks who applies the pose
 //! UNCERTAIN, and the world runs no Matinee op yet (`super`'s module notes).
@@ -119,6 +119,9 @@ pub struct MoveTrack {
     pub frame: MoveFrame,
     pub rot_mode: RotMode,
     pub disable_movement: bool,
+    /// BL2_MMO fork (decision 2026-12-13-02): `bUseQuatInterpolation`: the orientation is slerped between the two
+    /// neighbouring Euler keys, ignoring their modes and tangents (the record's rule).
+    pub quat: bool,
 }
 
 impl MoveTrack {
@@ -127,7 +130,7 @@ impl MoveTrack {
     pub fn key_pose(&self, t: f32) -> ([f32; 3], Rotator) {
         let t = if self.disable_movement { 0.0 } else { t };
         let location = self.position.eval(t);
-        let e = self.euler.eval(t);
+        let e = if self.quat { slerp_euler(&self.euler, t) } else { self.euler.eval(t) };
         let units = |deg: f32| ow_core::num::trunc_i32_f64(f64::from(deg * 65536.0 / 360.0));
         (location, Rotator::new(units(e[1]), units(e[2]), units(e[0])))
     }
@@ -137,6 +140,77 @@ impl MoveTrack {
         let last = |c: &Curve| c.keys.last().map_or(0.0, |k| k.time);
         last(&self.position).max(last(&self.euler))
     }
+}
+
+/// BL2_MMO fork (decision 2026-12-13-02): the Euler angles (X roll, Y pitch, Z yaw, degrees) at `t` when the
+/// orientation is slerped between the neighbouring keys (NATIVE_KISMET_MATINEE.md: "orientation is slerped between
+/// the two neighbouring keys' orientations ignoring modes and tangents"): held before the first and after the last key,
+/// the segment's fraction linear in time. The rotator-quaternion conversions are the standard pair for UE's rotator
+/// axes (yaw about Z, pitch about Y, roll about X); that BL2 slerps on the shortest arc is UNVERIFIED.
+pub fn slerp_euler(curve: &Curve, t: f32) -> [f32; 3] {
+    let keys = &curve.keys;
+    let (Some(first), Some(last)) = (keys.first(), keys.last()) else { return [0.0; 3] };
+    if t <= first.time {
+        return first.value;
+    }
+    if t >= last.time {
+        return last.value;
+    }
+    let i = keys.iter().rposition(|k| k.time <= t).unwrap_or(0);
+    let (a, b) = (&keys[i], &keys[(i + 1).min(keys.len() - 1)]);
+    let span = b.time - a.time;
+    if span <= 0.0 {
+        return a.value;
+    }
+    let alpha = f64::from((t - a.time) / span);
+    let qa = quat_of_euler(a.value);
+    let mut qb = quat_of_euler(b.value);
+    let mut dot: f64 = (0..4).map(|k| qa[k] * qb[k]).sum();
+    if dot < 0.0 {
+        qb = qb.map(|v| -v);
+        dot = -dot;
+    }
+    let q = if dot > 0.9995 {
+        let mut q = [0.0; 4];
+        for k in 0..4 {
+            q[k] = qa[k] + (qb[k] - qa[k]) * alpha;
+        }
+        let n = q.iter().map(|v| v * v).sum::<f64>().sqrt();
+        q.map(|v| v / n)
+    } else {
+        let theta = dot.acos();
+        let (wa, wb) = (((1.0 - alpha) * theta).sin() / theta.sin(), (alpha * theta).sin() / theta.sin());
+        let mut q = [0.0; 4];
+        for k in 0..4 {
+            q[k] = qa[k] * wa + qb[k] * wb;
+        }
+        q
+    };
+    euler_of_quat(q)
+}
+
+/// A quaternion (x, y, z, w) from Euler degrees (X roll, Y pitch, Z yaw).
+fn quat_of_euler(e: [f32; 3]) -> [f64; 4] {
+    let half = |d: f32| (f64::from(d).to_radians() * 0.5).sin_cos();
+    let (sr, cr) = half(e[0]);
+    let (sp, cp) = half(e[1]);
+    let (sy, cy) = half(e[2]);
+    [
+        cr * sp * sy - sr * cp * cy,
+        -cr * sp * cy - sr * cp * sy,
+        cr * cp * sy - sr * sp * cy,
+        cr * cp * cy + sr * sp * sy,
+    ]
+}
+
+/// Euler degrees (X roll, Y pitch, Z yaw) from a unit quaternion (x, y, z, w); the inverse of [`quat_of_euler`].
+fn euler_of_quat(q: [f64; 4]) -> [f32; 3] {
+    let [x, y, z, w] = q;
+    let singular = z * x - w * y;
+    let yaw = (2.0 * (w * z + x * y)).atan2(1.0 - 2.0 * (y * y + z * z)).to_degrees();
+    let pitch = (2.0 * singular).clamp(-1.0, 1.0).asin().to_degrees();
+    let roll = (-2.0 * (w * x + y * z)).atan2(1.0 - 2.0 * (x * x + y * y)).to_degrees();
+    [roll as f32, pitch as f32, yaw as f32]
 }
 
 /// The name of byte property `name` of `o` in its enum.
@@ -242,9 +316,6 @@ pub fn read_curve(space: &ObjectSpace, track: ObjRef, name: &str) -> Result<Curv
 pub fn read_move(space: &ObjectSpace, track: ObjRef) -> Result<MoveTrack, NotYet> {
     let not_yet = |what: String| NotYet::not_read(what, RECORD);
     let data = |e: String| NotYet::not_read(format!("an InterpTrackMove the reader refuses: {e}"), RECORD);
-    if matches!(read(space, track, "bUseQuatInterpolation"), Some(Value::Bool(true))) {
-        return Err(not_yet("an InterpTrackMove with quaternion interpolation".into()));
-    }
     if let Some(Value::Array(subs)) = read(space, track, "SubTracks")
         && !subs.is_empty()
     {
@@ -276,6 +347,7 @@ pub fn read_move(space: &ObjectSpace, track: ObjRef) -> Result<MoveTrack, NotYet
         frame,
         rot_mode,
         disable_movement: matches!(read(space, track, "bDisableMovement"), Some(Value::Bool(true))),
+        quat: matches!(read(space, track, "bUseQuatInterpolation"), Some(Value::Bool(true))),
     })
 }
 

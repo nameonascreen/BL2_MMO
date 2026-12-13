@@ -91,6 +91,8 @@ struct Classes {
     vector_mat: Option<ClassId>,
     director_group: Option<ClassId>,
     anim_control: Option<ClassId>,
+    director_track: Option<ClassId>,
+    fade_track: Option<ClassId>,
     float_var: Option<ClassId>,
     action: Option<ClassId>,
     object_var: Option<ClassId>,
@@ -117,6 +119,8 @@ impl Classes {
             vector_mat: c("Engine.InterpTrackVectorMaterialParam"),
             director_group: c("Engine.InterpGroupDirector"),
             anim_control: c("Engine.InterpTrackAnimControl"),
+            director_track: c("Engine.InterpTrackDirector"),
+            fade_track: c("Engine.InterpTrackFade"),
             float_var: c("Engine.SeqVar_Float"),
             action: c("Engine.SequenceAction"),
             object_var: c("Engine.SeqVar_Object"),
@@ -295,6 +299,10 @@ enum TrackKind {
     /// BL2_MMO fork (decision 2026-12-13-01): an anim-control track's keys; each update poses the group's pawn by
     /// the key in effect ([`MatineeAnim`]).
     Anim { keys: Vec<AnimKey> },
+    /// BL2_MMO fork (decision 2026-12-13-02): a director track's cuts (time, camera group name), and a fade track's
+    /// curve (0 clear, 1 the fade colour).
+    Director { cuts: Vec<(f32, String)> },
+    Fade { curve: Curve },
     /// Not played (counted by class in the report).
     Other,
 }
@@ -358,6 +366,17 @@ thread_local! {
     static MATINEE_ANIMS: std::cell::RefCell<DetMap<ObjRef, MatineeAnim>> = std::cell::RefCell::new(DetMap::new());
 }
 
+thread_local! {
+    /// Actors a Matinee track has moved or posed this level (decision 2026-12-13-02): a skeletal mesh actor among them
+    /// is listed with the world's pawns, so the drawer follows its transform and clip.
+    static MATINEE_DRIVEN: std::cell::RefCell<DetSet<ObjRef>> = std::cell::RefCell::new(DetSet::new());
+}
+
+/// Whether a Matinee track has moved or posed actor `o`.
+pub fn matinee_driven(o: ObjRef) -> bool {
+    MATINEE_DRIVEN.with(|m| m.borrow().contains(&o))
+}
+
 /// What a Matinee asks of actor `o`'s animation now, if anything.
 pub fn matinee_anim(o: ObjRef) -> Option<MatineeAnim> {
     MATINEE_ANIMS.with(|m| m.borrow().get(&o).cloned())
@@ -382,6 +401,8 @@ struct TrackInst {
 
 #[derive(Debug, Clone)]
 struct GroupInst {
+    /// BL2_MMO fork (decision 2026-12-13-02): the group's name, for the director's cuts.
+    name: String,
     actor: Option<ObjRef>,
     tracks: Vec<TrackInst>,
 }
@@ -422,6 +443,8 @@ pub struct KismetReport {
     pub based_actor_poses: usize,
     /// BL2_MMO fork (decision 2026-12-13-01): anim-control track updates that posed a pawn.
     pub anim_poses: usize,
+    /// BL2_MMO fork (decision 2026-12-13-02): director updates (a camera cut asked, or the player's view).
+    pub director_updates: usize,
     /// Activations cut by [`EXECUTION_LIMIT`].
     pub over_limit: usize,
     /// Toggle and visibility keys applied, and property or material-parameter values written.
@@ -464,6 +487,9 @@ impl KismetReport {
         )];
         if self.anim_poses > 0 {
             out.push(format!("kismet anim-control poses: {}", self.anim_poses));
+        }
+        if self.director_updates > 0 {
+            out.push(format!("kismet director updates: {}", self.director_updates));
         }
         for (c, n) in &self.ops_run {
             out.push(format!("kismet ran {c}: {n}"));
@@ -664,6 +690,35 @@ impl Kismet {
             }
         }
         let named = named_variables(vm, packages);
+        // BL2_MMO fork: `OW_KISMET_MATINEES=1` lists each Matinee op with a director group and what can start it.
+        if std::env::var_os("OW_KISMET_MATINEES").is_some() {
+            for &op in graph.ops.keys() {
+                if !is(&vm.space, op, classes.interp) {
+                    continue;
+                }
+                for (_, vars) in raw_variable_links(vm, op) {
+                    for var in vars {
+                        let _ = vm.defs.ensure_loaded(&mut vm.space, var);
+                        if ow_attr::eval::class_path(&vm.space, var) != "Engine.InterpData" {
+                            continue;
+                        }
+                        let groups = objects(read(&vm.space, var, "InterpGroups").as_ref());
+                        let director = groups.iter().any(|&g| {
+                            let _ = vm.defs.ensure_loaded(&mut vm.space, g);
+                            is(&vm.space, g, classes.director_group)
+                        });
+                        if director {
+                            eprintln!(
+                                "kismet matinee with a director: {} ({}), start {:?}",
+                                ow_attr::eval::object_path(&vm.space, op),
+                                ow_attr::eval::object_path(&vm.space, var),
+                                matinee::start_of(graph, op)
+                            );
+                        }
+                    }
+                }
+            }
+        }
         Kismet {
             classes,
             named,
@@ -722,6 +777,22 @@ impl Kismet {
                 let t = self.time_ops.then(std::time::Instant::now);
                 self.fire_load_event(vm, event);
                 self.time_op(t, "(load event outputs)".to_string());
+            }
+            // BL2_MMO fork (debugging): `OW_KISMET_ACTIVATE=<name>[,<name>]` fires input 0 of each op whose path ends
+            // with a name, as if a link reached it (to see a cutscene that a mission starts).
+            if let Ok(list) = std::env::var("OW_KISMET_ACTIVATE") {
+                for name in list.split(',').map(str::trim).filter(|n| !n.is_empty()) {
+                    let found: Vec<ObjRef> = self
+                        .ops
+                        .keys()
+                        .copied()
+                        .filter(|&o| ow_attr::eval::object_path(&vm.space, o).ends_with(name))
+                        .collect();
+                    eprintln!("kismet: OW_KISMET_ACTIVATE {name}: {} op(s)", found.len());
+                    for op in found {
+                        self.queue.push((op, 0));
+                    }
+                }
             }
         }
         let mut due = Vec::new();
@@ -1734,6 +1805,8 @@ impl Kismet {
                 self.report.matinee_finished += 1;
             }
         }
+        // Decision 2026-12-13-02: the director lets the view and the fade go.
+        super::cinematic::release_director(op);
         // Decision 2026-12-13-01: the anim-control tracks let their pawns go back to their own trees.
         for g in &st.groups {
             if let Some(actor) = g.actor
@@ -1804,6 +1877,9 @@ impl Kismet {
         let length = st.length;
         let mut groups = std::mem::take(&mut st.groups);
         groups.retain(|g| g.actor.is_none_or(|a| vm.space.heap.get(a).is_ok_and(|o| !o.destroyed)));
+        // Decision 2026-12-13-02: what the director group asks this update (`None`: no director track).
+        let mut cut: Option<Option<String>> = None;
+        let mut fade: Option<f32> = None;
         for g in &mut groups {
             for t in &mut g.tracks {
                 if t.disabled {
@@ -1857,17 +1933,41 @@ impl Kismet {
                             self.apply_mat_param(vm, m, param, v, *vector);
                         }
                     }
+                    TrackKind::Director { cuts } => {
+                        // The last cut at or before now (none before the first: the player's view).
+                        cut = Some(cuts.iter().rev().find(|(t, _)| *t <= new).map(|(_, g)| g.clone()));
+                    }
+                    TrackKind::Fade { curve } => {
+                        if !curve.keys.is_empty() {
+                            fade = Some(curve.eval(new)[0].clamp(0.0, 1.0));
+                        }
+                    }
                     TrackKind::Anim { keys } => {
                         if let Some(actor) = g.actor
                             && let Some(anim) = anim_at(keys, new)
                         {
                             MATINEE_ANIMS.with(|m| m.borrow_mut().insert(actor, anim));
+                            MATINEE_DRIVEN.with(|m| m.borrow_mut().insert(actor));
                             self.report.anim_poses += 1;
                         }
                     }
                     TrackKind::Other => {}
                 }
             }
+        }
+        // Decision 2026-12-13-02: the director's camera, read after this update moved it, is the view; the fade
+        // track's value is the screen fade.
+        if let Some(cut) = cut {
+            let camera = cut.and_then(|name| groups.iter().find(|g| g.name == name).and_then(|g| g.actor));
+            let view = camera.and_then(|c| super::cinematic::camera_view(vm, c));
+            if std::env::var_os("OW_CINEMATIC_TRACE").is_some() {
+                let names: Vec<&str> = groups.iter().map(|g| g.name.as_str()).collect();
+                eprintln!("director at {new:.2}: camera {:?} view {view:?} fade {fade:?} (groups {names:?})", camera.map(|_| ()));
+            }
+            super::cinematic::set_director(op, view, fade);
+            self.report.director_updates += 1;
+        } else if let Some(f) = fade {
+            super::cinematic::set_director(op, None, Some(f));
         }
         st.groups = groups;
         st.position = new;
@@ -1910,6 +2010,7 @@ impl Kismet {
         }
         self.report.poses_applied += 1;
         self.report.actors_moved.insert(actor);
+        MATINEE_DRIVEN.with(|m| m.borrow_mut().insert(actor));
     }
 
     /// A visibility key's action (`EVTA_Hide`, `EVTA_Show`, `EVTA_Toggle`) on the actor's `bHidden`.
@@ -2147,7 +2248,7 @@ impl Kismet {
                     let _ = vm.defs.ensure_loaded(&mut vm.space, track);
                     insts.push(self.track_inst(vm, track, actor, st.position));
                 }
-                out.push(GroupInst { actor, tracks: insts });
+                out.push(GroupInst { name: name.clone(), actor, tracks: insts });
             }
         }
         st.groups = out;
@@ -2202,6 +2303,27 @@ impl Kismet {
                 Err(e) => {
                     self.report.note(format!("{class}: {e}"));
                     *self.report.tracks_not_played.entry(format!("{class} (not read)")).or_default() += 1;
+                    TrackKind::Other
+                }
+            }
+        } else if is(space, track, self.classes.director_track) {
+            // Decision 2026-12-13-02: `CutTrack` keys (`Time`, `TargetCamGroup`), by property name.
+            let mut cuts = Vec::new();
+            if let Some(Value::Array(a)) = read(space, track, "CutTrack") {
+                for k in a.iter() {
+                    let Some(Value::Float(time)) = field(space, k, "Time").cloned() else { continue };
+                    let Some(group) = field(space, k, "TargetCamGroup").and_then(|v| text(vm, v)) else { continue };
+                    cuts.push((time, group));
+                }
+            }
+            cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
+            TrackKind::Director { cuts }
+        } else if is(space, track, self.classes.fade_track) {
+            match read_curve(&vm.space, track, "FloatTrack") {
+                Ok(curve) => TrackKind::Fade { curve },
+                Err(e) => {
+                    self.report.note(format!("{class}: {e}"));
+                    *self.report.tracks_not_played.entry(format!("{class} (curve not read)")).or_default() += 1;
                     TrackKind::Other
                 }
             }

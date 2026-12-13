@@ -933,7 +933,7 @@ impl TestEnemy {
             location: [0.0, 0.0, -1.0e6],
             rotation: ow_core::units::Rotator::new(0, 0, 0),
             vitals: PawnVitals::default(),
-            matinee_anim: None,
+            matinee_anim: None, hidden: false,
         })
     }
 
@@ -1132,7 +1132,7 @@ impl DamageWorld {
                 location: [l[0] as f32, l[1] as f32, l[2] as f32],
                 rotation: ow_core::units::Rotator::new(p, y, rl),
                 vitals: pawn_vitals(vm, o),
-                matinee_anim: crate::world::kismet::matinee_anim(o),
+                matinee_anim: crate::world::kismet::matinee_anim(o), hidden: false,
             });
         }
     }

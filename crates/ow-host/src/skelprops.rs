@@ -251,15 +251,17 @@ pub fn load(
     let mut loaded = Vec::new();
     let mut not_drawn = Vec::new();
     for p in props {
-        if p.hidden {
-            bump(&mut census.skipped, "hidden (bHidden or HiddenGame)".to_string());
-            not_drawn.push(format!("{}: hidden", p.path));
-            continue;
-        }
+        // BL2_MMO fork (decision 2026-12-13-02): a hidden prop is loaded too, and drawn once the world shows it (a
+        // Matinee's visibility track); it is counted apart.
         let label = format!("{} ({})", p.path, short(&p.class));
         let result = pawns::read_component(defs, space, &label, p.actor, p.component)
             .and_then(|def| pawns::load_component(defs, space, scene, &p.path, def, p.placement));
         match result {
+            Ok(mut pawn) if p.hidden => {
+                pawn.hidden = true;
+                bump(&mut census.skipped, "hidden (bHidden or HiddenGame; loaded, drawn once shown)".to_string());
+                loaded.push(pawn);
+            }
             Ok(pawn) => {
                 census.drawn += 1;
                 if pawn.tree.is_some() {

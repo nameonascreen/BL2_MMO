@@ -490,6 +490,9 @@ pub struct Pawn {
     /// BL2_MMO fork (decision 2026-12-13-01): the clip and time a Matinee anim-control track poses this pawn with,
     /// from the world's last frame; it wins over [`Pawn::simple`] and the tree while set.
     pub matinee: Option<crate::world::kismet::MatineeAnim>,
+    /// BL2_MMO fork (decision 2026-12-13-02): the actor is hidden (`bHidden`, at load and then from the world's
+    /// frames, which a Matinee visibility track changes): not drawn and casts no shadow.
+    pub hidden: bool,
 }
 
 /// The driver's inputs for a pawn (module notes).
@@ -746,6 +749,7 @@ fn load_def(
         pending: Vec::new(), // Lane R5-PHASELOCK
         simple: None,        // Lane R13-LOOT
         matinee: None,       // decision 2026-12-13-01
+        hidden: false,       // decision 2026-12-13-02
     };
     // Evaluate once at load, so a broken set-up shows here and not on the first frame; a tree that fails to evaluate
     // leaves the pawn in its bind pose (the reason kept).
@@ -1219,6 +1223,10 @@ impl PawnLayer {
             if let Some(placement) = actor.and_then(|a| world_placement(a.location, a.rotation)) {
                 pawn.actor = placement;
             }
+            // Decision 2026-12-13-02: hidden while the actor is.
+            if let Some(a) = actor {
+                pawn.hidden = a.hidden;
+            }
             // Decision 2026-12-13-01: the Matinee's pose request (a gone actor keeps none).
             let matinee = actor.and_then(|a| a.matinee_anim.clone());
             if pawn.matinee.is_some() && matinee.is_none() {
@@ -1385,6 +1393,9 @@ impl PawnLayer {
         let mut out = Vec::new();
         for (index, slot) in self.pawns.iter().enumerate() {
             let p = &slot.pawn;
+            if p.hidden {
+                continue; // decision 2026-12-13-02
+            }
             let mut add = |gpu: &super::gpu::SkinnedMesh, mesh: &SkeletalMesh, at: Option<Affine>| {
                 let Some(at) = at else { return };
                 if mesh.vertices.is_empty() {
@@ -1413,6 +1424,9 @@ impl PawnLayer {
     /// Draws every pawn into the scene pass.
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
         for slot in &self.pawns {
+            if slot.pawn.hidden {
+                continue; // decision 2026-12-13-02
+            }
             if let Some(gpu) = &slot.body {
                 gpu.draw_in(pass);
             }
@@ -1563,18 +1577,15 @@ pub fn matinee_group_sets(defs: &mut DefStore, space: &mut ObjectSpace, package:
 
 impl Pawn {
     /// BL2_MMO fork (decision 2026-12-13-01): adds to this pawn's clips each Matinee group set that tracks at least
-    /// three quarters of its skeleton's bones (a host test for "made for this character": a set may track extra bones,
+    /// three quarters of its skeleton's bones, at least half of whose tracks are bones of that skeleton (a host test for "made for this character": a set may track extra bones,
     /// such as props, which stay unbound; the game binds a group's sets to the group's actor, which the drawer does
     /// not know at load). The lines say what was added.
     pub fn add_matinee_sets(&mut self, defs: &mut DefStore, space: &mut ObjectSpace, sets: &[(String, Vec<String>)]) -> Vec<String> {
         let mut lines = Vec::new();
-        if self.tree.is_none() {
-            return lines;
-        }
         let who = self.world_path.clone().unwrap_or_default();
         for (path, bones) in sets {
             let covered = self.skeleton.names.iter().filter(|n| bones.iter().any(|b| b.eq_ignore_ascii_case(n))).count();
-            if self.skeleton.names.is_empty() || covered * 4 < self.skeleton.names.len() * 3 {
+            if self.skeleton.names.is_empty() || covered * 4 < self.skeleton.names.len() * 3 || covered * 2 < bones.len() {
                 continue;
             }
             match super::package_clips::package_library(defs, space, &self.mesh, &[path.as_str()], &[]) {

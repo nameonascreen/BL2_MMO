@@ -731,7 +731,7 @@ pub fn placeholders(vm: &Vm) -> Vec<crate::world::PawnActor> {
             location: [0.0, 0.0, -1.0e6],
             rotation: ow_core::units::Rotator::new(0, 0, 0),
             vitals: crate::world::damage::PawnVitals::default(),
-            matinee_anim: None,
+            matinee_anim: None, hidden: false,
         })
         .collect()
 }

@@ -13,7 +13,7 @@ fn pawn(path: &str, class: &str, at: [f32; 3], shape: HitShape) -> PawnActor {
         location: at,
         rotation: Rotator::new(0, 0, 0),
         vitals: PawnVitals { cylinder: Some((30.0, 50.0)), shape, health: Some((100.0, 100.0)), ..PawnVitals::default() },
-        matinee_anim: None,
+        matinee_anim: None, hidden: false,
     }
 }
 

@@ -97,6 +97,10 @@ pub fn vertical_fov_deg() -> f64 {
     if let Some(h) = crate::menu::scene::fov_override_h_deg() {
         return crate::world::fov::to_vfov(h);
     }
+    // BL2_MMO fork (decision 2026-12-13-02): the director camera's FOV.
+    if let Some(h) = crate::world::cinematic::current_camera().and_then(|c| c.fov_h_deg) {
+        return crate::world::fov::to_vfov(f64::from(h));
+    }
     // Lane V7-OPTIONS: the options menu's field of view once the host's settings were loaded (crate::settings).
     let half = crate::settings::loaded_fov_h_deg().unwrap_or(DEFAULT_FOV_DEG).to_radians() / 2.0;
     (2.0 * atan_f64(tan_f64(half) * 0.5625)).to_degrees()
@@ -1467,6 +1471,10 @@ impl PlayWorld {
         }
         // Lane R3-MENUBG: the front end's menu camera while the menu Matinee plays (crate::menu::scene).
         if let Some(v) = crate::menu::scene::current_view() {
+            return ViewPose { eye: v.eye, rotation: v.rotation, fly: false, bob: Default::default() };
+        }
+        // BL2_MMO fork (decision 2026-12-13-02): a Matinee director's camera while its cut names one.
+        if let Some(v) = crate::world::cinematic::current_camera() {
             return ViewPose { eye: v.eye, rotation: v.rotation, fly: false, bob: Default::default() };
         }
         let eye = self.mover.eye();

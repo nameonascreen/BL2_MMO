@@ -82,6 +82,8 @@ pub struct PawnActor {
     pub vitals: damage::PawnVitals,
     /// BL2_MMO fork (decision 2026-12-13-01): the clip a Matinee anim-control track poses it with now, if any.
     pub matinee_anim: Option<kismet::MatineeAnim>,
+    /// BL2_MMO fork (decision 2026-12-13-02): `bHidden` (a Matinee visibility track writes it).
+    pub hidden: bool,
 }
 
 /// What a tick left: the world clock as the `WorldInfo` holds it, the pawns, and why the world stopped if it did.
@@ -1085,11 +1087,15 @@ fn pawns(vm: &mut Vm) -> Result<(Vec<PawnActor>, Vec<String>), VmError> {
         let list = actors.try_borrow().map_err(|_| VmError::ServiceBorrowed("Actors"))?.list().to_vec();
         list
     };
+    // BL2_MMO fork (decision 2026-12-13-02): a skeletal mesh actor a Matinee drives is listed too, so the drawer
+    // follows its track's transform and clip (it has no collision or health: hits and aim pass it by).
+    let skeletal_class = vm.find_class("Engine.SkeletalMeshActor").ok();
     let mut out = Vec::new();
     let mut unplaced = Vec::new();
     for o in list {
         let object = vm.space.heap.get(o)?;
-        if object.destroyed || !vm.space.classes.is_child_of(object.class, pawn_class) {
+        let driven_skeletal = || skeletal_class.is_some_and(|c| vm.space.classes.is_child_of(object.class, c)) && kismet::matinee_driven(o);
+        if object.destroyed || !(vm.space.classes.is_child_of(object.class, pawn_class) || driven_skeletal()) {
             continue;
         }
         let (path, archetype) = match object.origin {
@@ -1130,6 +1136,7 @@ fn pawns(vm: &mut Vm) -> Result<(Vec<PawnActor>, Vec<String>), VmError> {
             rotation,
             vitals: damage::pawn_vitals(vm, o), // Lane R6-DAMAGE hook
             matinee_anim: kismet::matinee_anim(o), // decision 2026-12-13-01
+            hidden: matches!(read(&vm.space, o, "bHidden"), Some(Value::Bool(true))), // decision 2026-12-13-02
         });
     }
     Ok((out, unplaced))

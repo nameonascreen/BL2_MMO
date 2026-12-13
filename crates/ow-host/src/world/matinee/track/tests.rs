@@ -77,6 +77,7 @@ fn the_key_pose_turns_euler_degrees_into_truncated_rotator_units() {
         frame: MoveFrame::RelativeToInitial,
         rot_mode: RotMode::Keyframed,
         disable_movement: false,
+        quat: false,
     };
     assert_eq!(track.key_pose(0.0), ([1.0, 2.0, 3.0], Rotator::new(-8192, 182, 16384)));
     assert_eq!(track.length(), 0.0);
@@ -91,9 +92,24 @@ fn disabled_movement_evaluates_at_time_zero() {
         frame: MoveFrame::World,
         rot_mode: RotMode::Ignore,
         disable_movement: false,
+        quat: false,
     };
     assert_eq!(track.key_pose(0.5).0, [5.0, 0.0, 0.0]);
     track.disable_movement = true;
     assert_eq!(track.key_pose(0.5).0, [0.0; 3]);
     assert_eq!(track.length(), 1.0);
+}
+
+/// BL2_MMO fork (decision 2026-12-13-02): the slerped orientation holds outside the keys, passes through both keys,
+/// and is half way at the middle of a yaw-only turn; the rotator-quaternion pair round-trips.
+#[test]
+fn quaternion_keys_slerp_between_neighbours() {
+    let key = |time: f32, value: [f32; 3]| super::Key { time, value, arrive: [0.0; 3], leave: [0.0; 3], mode: super::Mode::Curve };
+    let curve = super::Curve { keys: vec![key(1.0, [0.0, 0.0, 10.0]), key(3.0, [0.0, 0.0, 90.0])], broken: false };
+    let near = |a: [f32; 3], b: [f32; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-3);
+    assert!(near(super::slerp_euler(&curve, 0.0), [0.0, 0.0, 10.0]));
+    assert!(near(super::slerp_euler(&curve, 2.0), [0.0, 0.0, 50.0]));
+    assert!(near(super::slerp_euler(&curve, 9.0), [0.0, 0.0, 90.0]));
+    let tilted = super::Curve { keys: vec![key(0.0, [20.0, -30.0, 45.0]), key(1.0, [20.0, -30.0, 45.0])], broken: false };
+    assert!(near(super::slerp_euler(&tilted, 0.5), [20.0, -30.0, 45.0]));
 }

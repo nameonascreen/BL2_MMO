@@ -78,7 +78,86 @@ pub fn read(vm: &Vm) -> Option<Cinematic> {
         fade: None,
     };
     c.fade = hud.and_then(|h| hud_fade(vm, h));
+    // Decision 2026-12-13-02: a Matinee fade track fades to black on top of the HUD's fade (the stronger wins).
+    if let Some(f) = director_fade()
+        && f > c.fade.map_or(0.0, |(a, _)| a)
+    {
+        c.fade = Some((f, [0, 0, 0]));
+    }
+    // A director camera is a cinematic view: the first-person view is not drawn under it.
+    if current_camera().is_some() {
+        c.on = true;
+        c.hide_player = true;
+    }
     Some(c)
+}
+
+// --- The Matinee director (BL2_MMO fork, decision 2026-12-13-02) ------------------------------------------------
+
+/// A Matinee director's camera: its actor's `Location`, `Rotation` and `FOVAngle` (horizontal degrees), as the
+/// director's current cut names it. Public UE3's director rule (the cut's camera group's actor is the view); BL2's
+/// native is not read (UNVERIFIED). The camera's aspect-ratio constraint is not applied.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CameraView {
+    pub eye: [f32; 3],
+    pub rotation: ow_core::units::Rotator,
+    pub fov_h_deg: Option<f32>,
+}
+
+/// The director state the world last published: (op, camera, fade). World thread writes, the window reads.
+static DIRECTOR: std::sync::Mutex<Option<(ObjRef, Option<CameraView>, Option<f32>)>> = std::sync::Mutex::new(None);
+
+/// The view of camera actor `camera` now.
+pub fn camera_view(vm: &Vm, camera: ObjRef) -> Option<CameraView> {
+    let loc = read_value(vm, camera, "Location")?;
+    let f = |v: &Value, n: &str| match crate::world::field(&vm.space, v, n) {
+        Some(Value::Float(x)) => Some(*x),
+        _ => None,
+    };
+    let eye = [f(&loc, "X")?, f(&loc, "Y")?, f(&loc, "Z")?];
+    let rot = read_value(vm, camera, "Rotation")?;
+    let i = |n: &str| match crate::world::field(&vm.space, &rot, n) {
+        Some(Value::Int(x)) => *x,
+        _ => 0,
+    };
+    let fov_h_deg = match read_value(vm, camera, "FOVAngle") {
+        Some(Value::Float(x)) if x.is_finite() && x > 1.0 && x < 179.0 => Some(x),
+        _ => None,
+    };
+    Some(CameraView { eye, rotation: ow_core::units::Rotator::new(i("Pitch"), i("Yaw"), i("Roll")), fov_h_deg })
+}
+
+/// Matinee op `op`'s director asks `view` (`None`: the player's view) and `fade`.
+pub fn set_director(op: ObjRef, view: Option<CameraView>, fade: Option<f32>) {
+    if let Ok(mut d) = DIRECTOR.lock() {
+        *d = Some((op, view, fade));
+    }
+}
+
+/// Matinee op `op` stopped: its director's view and fade go (another op's stay).
+pub fn release_director(op: ObjRef) {
+    if let Ok(mut d) = DIRECTOR.lock()
+        && d.as_ref().is_some_and(|(o, _, _)| *o == op)
+    {
+        *d = None;
+    }
+}
+
+/// The level changed: no director carries over.
+pub fn clear_director() {
+    if let Ok(mut d) = DIRECTOR.lock() {
+        *d = None;
+    }
+}
+
+/// The director's camera now, if a Matinee's cut names one.
+pub fn current_camera() -> Option<CameraView> {
+    DIRECTOR.lock().ok().and_then(|d| d.as_ref().and_then(|(_, v, _)| *v))
+}
+
+/// The director's fade now, if a Matinee has a fade track.
+pub fn director_fade() -> Option<f32> {
+    DIRECTOR.lock().ok().and_then(|d| d.as_ref().and_then(|(_, _, f)| *f))
 }
 
 /// Advances nothing: the fade is computed from the HUD's stored state and the world's time when read ([`read`]).

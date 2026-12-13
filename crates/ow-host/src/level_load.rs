@@ -453,6 +453,15 @@ pub fn load(spec: &LevelSpec) -> Result<(LevelParts, Option<TextureData>), LoadE
             Err(e) => println!("menu scene (R3-MENUBG): the menu camera's rig did not read: {e}"),
         }
     }
+    // BL2_MMO fork (decision 2026-12-13-02): skeletal mesh actors a Matinee animates get its group sets too.
+    let mut skel_props = skel_props;
+    for prop in &mut skel_props {
+        let Some(file) = prop.world_path.as_deref().and_then(|p| p.split('.').next()).map(str::to_string) else { continue };
+        let sets = matinee_sets.entry(file.clone()).or_insert_with(|| crate::anim::pawns::matinee_group_sets(&mut defs, &mut space, &file));
+        for l in prop.add_matinee_sets(&mut defs, &mut space, sets) {
+            println!("{l}");
+        }
+    }
     world_drawn.extend(skel_props); // Lane R11-SKELPROPS hook
     // Lane R12-POPULATION hook: the spawned interactive objects' skeletal components join the pawn layer.
     let (population_drawn, population_lines) = crate::population::draw::load(&mut defs, &mut space, &mut scene, &populated);
@@ -763,6 +772,7 @@ fn leave(sim: &mut PlayWorld, t: &TravelTo) -> String {
     sim.leave_level();
     crate::world::movies::travel_reset();
     crate::menu::scene::clear_view();
+    crate::world::cinematic::clear_director(); // BL2_MMO fork (decision 2026-12-13-02)
     crate::world::travel::hand_over(t);
     println!("travel: to {}; memory before {before}, after the old level was dropped {}", t.map, resident_text());
     before
