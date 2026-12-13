@@ -32,6 +32,8 @@ ruffle_render_wgpu = { git = "https://github.com/ruffle-rs/ruffle", rev = "1e5c0
 # playback and Wwise Vorbis decoding crates: cpal, lewton, ww2ogg"), pinned exactly, default features. Awaiting the
 # fork maintainer's approval.
 cpal = "=0.18.2"
+# BL2_MMO fork (maintainer decision 2026-12-12, decision 2026-12-12-13): the FFmpeg loader for the game's Bink movies.
+ow-ffmpeg = { path = "../ow-ffmpeg" }
 lewton = "=0.10.2"
 ww2ogg = "=0.1.0"
 ow-core = { path = "../ow-core" }

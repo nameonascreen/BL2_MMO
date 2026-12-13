@@ -25,7 +25,9 @@
 //! - `PlayerController.GetPlayerNetworkAddress()`: in a standalone world no controller has a network connection, so
 //!   there is no address: the empty string. Elsewhere `NotYet { NotRead }`.
 //! - `WorldInfo.IsConsoleBuild(ConsoleType)`: false for every console type: this engine runs the player's PC install.
-//! - `WillowPlayerController.IsBinkMoviePlaying(Name)`: false. The host plays no Bink movies (a fact of this host).
+//! - `WillowPlayerController.ClientPlayBinkMovie(Name, ...)`, `IsBinkMoviePlaying(Name)`, `IsAnyBinkMoviePlaying()`,
+//!   `StopAnyBinkMovie()` (BL2_MMO fork, decision 2026-12-12-13): the window's movie queue (`crate::bink`). A movie that
+//!   cannot play (no window, no file, no FFmpeg) is skipped and is never "playing", so a script waiting on it goes on.
 //! - `WorldInfo.GetGameSequence()`: the persistent level's root Kismet sequence ([`find_game_sequence`]): the one
 //!   `Sequence` export of the map file whose outer is the level (sub-sequences have a sequence as their outer). Stock
 //!   UE3 answers the level's first game sequence; that this export is it is a structural reading (UNVERIFIED). No
@@ -2070,7 +2072,22 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
             None => Err(ow_core::NotYet::not_read("WorldInfo.GetGameSequence: no lookup", "docs/fork/FORK_NOTES.md").into()),
         }
     })?;
-    bind_fn(vm, "WillowGame.WillowPlayerController.IsBinkMoviePlaying", |_| Ok(Value::Bool(false)))?;
+    // BL2_MMO fork (decision 2026-12-12-13): the game's Bink movies, played by the window (`crate::bink`).
+    bind_fn(vm, "WillowGame.WillowPlayerController.ClientPlayBinkMovie", |c| {
+        let name = movie_name(c, 0);
+        let queued = crate::bink::request(&name);
+        eprintln!("movies: ClientPlayBinkMovie({name}): {}", if queued { "queued for the window" } else { "skipped" });
+        Ok(Value::None)
+    })?;
+    bind_fn(vm, "WillowGame.WillowPlayerController.IsBinkMoviePlaying", |c| {
+        let name = movie_name(c, 0);
+        Ok(Value::Bool(crate::bink::is_playing(&name)))
+    })?;
+    bind_fn(vm, "WillowGame.WillowPlayerController.IsAnyBinkMoviePlaying", |_| Ok(Value::Bool(crate::bink::any_playing())))?;
+    bind_fn(vm, "WillowGame.WillowPlayerController.StopAnyBinkMovie", |_| {
+        crate::bink::request_stop();
+        Ok(Value::None)
+    })?;
     bind_fn(vm, "Engine.PlayerController.HasClientLoadedCurrentWorld", |c| {
         standalone_only(c, "PlayerController.HasClientLoadedCurrentWorld", Value::Bool(true))
     })?;
@@ -2109,4 +2126,13 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         Ok(Value::Object(Some(object_field(c.vm, me, "ViewTarget")?.unwrap_or(me))))
     })?;
     bind_fn(vm, "WillowGame.WillowPlayerController.SetViewTarget", set_view_target)
+}
+
+/// BL2_MMO fork (decision 2026-12-12-13): argument `i` of a movie native as a movie name (a string or a name).
+fn movie_name(c: &NativeCall<'_>, i: usize) -> String {
+    match c.arg(i) {
+        Ok(Value::Str(s)) => s.to_string(),
+        Ok(Value::Name(n)) => c.vm.space.names.text(*n).to_string(),
+        _ => String::new(),
+    }
 }

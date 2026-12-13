@@ -6,7 +6,7 @@
 # first (AGENTS.md rule 6). The host's engine route is an own engine on wgpu + winit, picked
 # 2026-11-15 from the Phase 0R benchmark (docs/verification/ENGINE_BENCHMARK.md, decision 2026-11-15-01).
 #
-# The 22 crates and their allowed dependency edges are listed in crates/README.md; tests/crate_edges_test.py fails on
+# The 23 crates (22 ported, plus the fork's ow-ffmpeg) and their allowed dependency edges are listed in crates/README.md; tests/crate_edges_test.py fails on
 # an edge outside that table.
 [workspace]
 resolver = "3"
@@ -33,6 +33,9 @@ members = [
     "crates/ow-assets",
     "crates/ow-cli",
     "crates/ow-host",
+    # BL2_MMO fork (maintainer decision 2026-12-12, decision 2026-12-12-13): the FFmpeg loader, the one crate that
+    # allows `unsafe` (its own manifest says so); only ow-host depends on it.
+    "crates/ow-ffmpeg",
 ]
 
 [workspace.package]

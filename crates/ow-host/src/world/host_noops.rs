@@ -200,12 +200,6 @@ pub const NOOPS: &[(&str, Guard, &str)] = &[
         "allows or blocks skipping the loading movie (by name); the host has no loading movie",
     ),
     (
-        "WillowGame.WillowPlayerController.ClientPlayBinkMovie",
-        Guard::Always,
-        "plays a full-screen Bink video (the intro cinematic and the like); the host has no Bink decoder, so the video \
-         is skipped as if it had been played through",
-    ),
-    (
         "WillowGame.WillowPlayerController.UpdateLcdMissionStatus",
         Guard::Always,
         "updates a Logitech keyboard's LCD panel (by name); the host drives no keyboard display",

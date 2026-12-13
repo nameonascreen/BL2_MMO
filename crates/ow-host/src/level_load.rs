@@ -867,6 +867,11 @@ struct HostState {
     size: (u32, u32),
     last_step: u64,
     last_sim_time: Duration,
+    /// BL2_MMO fork (decision 2026-12-12-13): the game's Bink movies; one on screen replaces the game's picture.
+    movies: crate::bink::MoviePlayer,
+    /// Frames presented while a movie is on screen, and whether its screenshot was taken (`<stem>_movie.png`).
+    movie_frames: u64,
+    movie_shot: bool,
 }
 
 /// The play window's level host: a [`Simulation`] ([`LevelHost::simulation`]) and a [`Drawer`]
@@ -878,6 +883,10 @@ impl LevelHost {
     /// first [`load`]); later levels load from `spec` with the map replaced.
     pub fn new(sim: PlayWorld, drawer: PlayDrawer, stats: Rc<RefCell<PlayStats>>, draw: Rc<RefCell<PlayDrawReport>>, spec: LevelSpec) -> LevelHost {
         let message = crate::loading_screen::loading_message(&spec.cooked);
+        // BL2_MMO fork (decision 2026-12-12-13): a window plays the game's movies.
+        if spec.window.is_some() {
+            crate::bink::enable(&spec.cooked);
+        }
         LevelHost(Rc::new(RefCell::new(HostState {
             sim,
             drawer: Some(drawer),
@@ -893,6 +902,9 @@ impl LevelHost {
             size: (0, 0),
             last_step: 0,
             last_sim_time: Duration::ZERO,
+            movies: crate::bink::MoviePlayer::new(),
+            movie_frames: 0,
+            movie_shot: false,
         })))
     }
 
@@ -1066,6 +1078,12 @@ impl Simulation for LevelSim {
         if s.building() {
             return Ok(s.loading_snapshot());
         }
+        // BL2_MMO fork (decision 2026-12-12-13): the level waits while a movie covers the window (the game's intro holds
+        // play until it ends; how the native player pauses the game is not read, UNVERIFIED). A travel being built goes
+        // on behind it (above).
+        if crate::bink::on_screen() {
+            return Ok(s.loading_snapshot());
+        }
         let snapshot = s.sim.step(commands, real_dt)?;
         s.last_step = snapshot.step;
         s.last_sim_time = snapshot.sim_time;
@@ -1076,6 +1094,9 @@ impl Simulation for LevelSim {
         Ok(snapshot)
     }
 }
+
+/// BL2_MMO fork: a movie's screenshot is taken after this many of its frames are presented.
+const MOVIE_SHOT_FRAME: u64 = 10;
 
 /// The level host as the window's [`Drawer`]: the level's drawer, or the loading screen during a travel.
 pub struct LevelDrawer(Rc<RefCell<HostState>>);
@@ -1097,7 +1118,22 @@ impl Drawer for LevelDrawer {
     }
 
     fn window_event(&mut self, event: &winit::event::WindowEvent) {
-        if let Some(d) = self.0.borrow_mut().drawer.as_mut() {
+        let mut s = self.0.borrow_mut();
+        // BL2_MMO fork (decision 2026-12-12-13): while a movie is on screen, a skip key skips it and the game sees no
+        // keys.
+        if s.movies.active() {
+            if let winit::event::WindowEvent::KeyboardInput { event: k, .. } = event
+                && k.state == winit::event::ElementState::Pressed
+                && !k.repeat
+                && crate::bink::is_skip_key(&k.logical_key)
+            {
+                s.movies.skip();
+            }
+            if matches!(event, winit::event::WindowEvent::KeyboardInput { .. } | winit::event::WindowEvent::MouseInput { .. }) {
+                return;
+            }
+        }
+        if let Some(d) = s.drawer.as_mut() {
             d.window_event(event);
         }
     }
@@ -1128,6 +1164,12 @@ impl Drawer for LevelDrawer {
     ) -> Result<(), String> {
         let mut s = self.0.borrow_mut();
         let s = &mut *s;
+        // BL2_MMO fork (decision 2026-12-12-13): a movie on screen replaces the game's picture.
+        if s.movies.frame() {
+            let format = s.gpu.as_ref().map_or(wgpu::TextureFormat::Bgra8UnormSrgb, |g| g.2);
+            s.movies.encode(device, queue, encoder, target, format, size);
+            return Ok(());
+        }
         match (&s.travel, s.drawer.as_mut()) {
             (None, Some(d)) => d.encode(device, queue, encoder, target, size, dt),
             (travel, _) => {
@@ -1143,6 +1185,23 @@ impl Drawer for LevelDrawer {
     fn presented(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Result<(), String> {
         let mut s = self.0.borrow_mut();
         let s = &mut *s;
+        // BL2_MMO fork (decision 2026-12-12-13): a movie's screenshot, once it has shown a while.
+        if s.movies.active() {
+            s.movie_frames += 1;
+            if !s.movie_shot
+                && s.movie_frames >= MOVIE_SHOT_FRAME
+                && let Some(base) = s.spec.window.as_ref().and_then(|w| w.screenshot.as_ref())
+                && let Some((w, h, rgba)) = s.movies.current_rgba()
+            {
+                s.movie_shot = true;
+                let path = beside(base, "movie");
+                match ow_assets::png::encode(w, h, rgba).map_err(|e| e.to_string()).and_then(|png| std::fs::write(&path, png).map_err(|e| e.to_string())) {
+                    Ok(()) => println!("movies: screenshot {}", path.display()),
+                    Err(e) => println!("movies: the screenshot failed: {e}"),
+                }
+            }
+            return Ok(());
+        }
         match (s.travel.as_mut(), s.drawer.as_mut()) {
             (None, Some(d)) => d.presented(device, queue),
             (Some(t), _) => {

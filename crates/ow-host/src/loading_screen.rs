@@ -373,18 +373,21 @@ struct Out { @builtin(position) position: vec4<f32>, @location(0) uv: vec2<f32> 
 @fragment fn fs_main(i: Out) -> @location(0) vec4<f32> { return vec4<f32>(textureSample(picture, picture_sampler, i.uv).rgb, 1.0); }
 ";
 
-/// Lane R7-POLISH: the picture's GPU side: its texture's bind group and the place uniform.
-struct ImagePass {
+/// Lane R7-POLISH: the picture's GPU side: its texture's bind group and the place uniform. BL2_MMO fork (decision
+/// 2026-12-12-13): also the movie player's ([`crate::bink`]), which rewrites the same texture each frame
+/// ([`ImagePass::set_rgba`]).
+pub(crate) struct ImagePass {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     place: wgpu::Buffer,
     srgb_target: bool,
     picture: Option<(wgpu::BindGroup, u32, u32)>,
+    texture: Option<wgpu::Texture>,
 }
 
 impl ImagePass {
-    fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> ImagePass {
+    pub(crate) fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> ImagePass {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("loading picture shader"),
             source: wgpu::ShaderSource::Wgsl(IMAGE_SHADER.into()),
@@ -449,18 +452,40 @@ impl ImagePass {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        ImagePass { pipeline, layout, sampler, place, srgb_target: format.is_srgb(), picture: None }
+        ImagePass { pipeline, layout, sampler, place, srgb_target: format.is_srgb(), picture: None, texture: None }
     }
 
     fn set(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, art: Option<&LevelArt>) {
         self.picture = None;
+        self.texture = None;
         let Some(a) = art else { return };
-        if a.width == 0 || a.height == 0 || a.rgba.len() < a.width as usize * a.height as usize * 4 {
+        self.set_rgba(device, queue, a.width, a.height, &a.rgba);
+    }
+
+    /// The picture: `w` x `h` RGBA (sRGB bytes, rows top first). The texture is rewritten in place when the size is
+    /// the one already held (a movie's frames), else made anew. A short or empty picture clears it.
+    pub(crate) fn set_rgba(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, w: u32, h: u32, rgba: &[u8]) {
+        if w == 0 || h == 0 || rgba.len() < w as usize * h as usize * 4 {
+            self.picture = None;
+            self.texture = None;
+            return;
+        }
+        let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
+        let layout = wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * w), rows_per_image: Some(h) };
+        let bytes = &rgba[..w as usize * h as usize * 4];
+        if let (Some(t), Some((_, pw, ph))) = (&self.texture, &self.picture)
+            && (*pw, *ph) == (w, h)
+        {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo { texture: t, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                bytes,
+                layout,
+                size,
+            );
             return;
         }
         // The bytes are sRGB: an sRGB view decodes them for an sRGB target, which encodes them again.
         let format = if self.srgb_target { wgpu::TextureFormat::Rgba8UnormSrgb } else { wgpu::TextureFormat::Rgba8Unorm };
-        let size = wgpu::Extent3d { width: a.width, height: a.height, depth_or_array_layers: 1 };
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("loading picture"),
             size,
@@ -473,8 +498,8 @@ impl ImagePass {
         });
         queue.write_texture(
             wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-            &a.rgba[..a.width as usize * a.height as usize * 4],
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * a.width), rows_per_image: Some(a.height) },
+            bytes,
+            layout,
             size,
         );
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -487,11 +512,12 @@ impl ImagePass {
                 wgpu::BindGroupEntry { binding: 2, resource: self.place.as_entire_binding() },
             ],
         });
-        self.picture = Some((group, a.width, a.height));
+        self.picture = Some((group, w, h));
+        self.texture = Some(texture);
     }
 
     /// Clears `target` to black and draws the picture fitted; false when there is no picture.
-    fn encode(&self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, size: (u32, u32)) -> bool {
+    pub(crate) fn encode(&self, queue: &wgpu::Queue, encoder: &mut wgpu::CommandEncoder, target: &wgpu::TextureView, size: (u32, u32)) -> bool {
         let Some((group, w, h)) = &self.picture else { return false };
         if size.0 == 0 || size.1 == 0 {
             return false;

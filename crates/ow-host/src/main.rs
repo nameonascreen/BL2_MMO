@@ -697,6 +697,18 @@ fn play(
     // Lane R6-TRAVEL: a travel changes level in this window (ow_host::level_load::LevelHost).
     sim = sim.with_in_process_travel(&loaded_map);
     let host = LevelHost::new(sim, drawer, stats, draw, spec.clone());
+    // BL2_MMO fork (decision 2026-12-12-13): the install's startup movies (not in a scripted run, nor with
+    // OW_NO_STARTUP_MOVIES), then OW_PLAY_MOVIE's (a name in the install's Movies folder, for trying one by hand).
+    if !scripted && std::env::var_os("OW_NO_STARTUP_MOVIES").is_none() {
+        let names = ow_host::bink::startup_movies(&install.cooked);
+        println!("movies: startup movies from the install's config: {}", if names.is_empty() { "none".to_string() } else { names.join(", ") });
+        for n in &names {
+            ow_host::bink::request(n);
+        }
+    }
+    if let Some(n) = std::env::var_os("OW_PLAY_MOVIE") {
+        ow_host::bink::request(&n.to_string_lossy());
+    }
     let options = RunOptions { frames: None, vsync: window.vsync && ow_host::settings::loaded_vsync(), time_limit: None }; // V7-OPTIONS
     let code = match app::run_play(options, host.simulation(), Some(Box::new(host.drawer())), InputCollector::new(!scripted)) {
         Ok(report) => print_run(&report, options),

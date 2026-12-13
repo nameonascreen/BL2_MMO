@@ -59,7 +59,12 @@ EDGES = {
 _LIBRARIES = list(EDGES)
 EDGES['ow-cli'] = list(_LIBRARIES)   # everything except ow-host
 EDGES['ow-host'] = list(_LIBRARIES)  # everything except ow-cli
+# BL2_MMO fork (maintainer decision 2026-12-12, decision 2026-12-12-13): the FFmpeg loader, with no dependency at all;
+# only ow-host may depend on it. It is the one crate whose manifest allows `unsafe` (UNSAFE_CRATES below).
+EDGES['ow-ffmpeg'] = []
+EDGES['ow-host'].append('ow-ffmpeg')
 CRATES = set(EDGES)
+UNSAFE_CRATES = {'ow-ffmpeg'}
 
 # Third-party crates the maintainer approved, by name: (the one crate that may declare it, the exact version). Each
 # needs its THIRD_PARTY.md entry before it is added here (AGENTS.md rule 6).
@@ -151,7 +156,7 @@ def check_edges(root):
     members = workspace.get('workspace', {}).get('members', [])
     names = {pathlib.PurePosixPath(m).name for m in members}
     if names != CRATES:
-        problems.append(f'workspace members differ from the 22 crates: missing {sorted(CRATES - names)}, '
+        problems.append(f'workspace members differ from the {len(CRATES)} crates: missing {sorted(CRATES - names)}, '
                         f'extra {sorted(names - CRATES)}')
     for member in members:
         crate = pathlib.PurePosixPath(member).name
@@ -162,6 +167,12 @@ def check_edges(root):
         manifest = tomllib.loads(manifest_path.read_text(encoding='utf-8'))
         if manifest.get('package', {}).get('name') != crate:
             problems.append(f'{member}: package name is not {crate}')
+        # BL2_MMO fork (decision 2026-12-12-13): every crate but UNSAFE_CRATES takes the workspace lints
+        # (`unsafe_code = "forbid"`) and sets none of its own.
+        if crate not in UNSAFE_CRATES:
+            lints = manifest.get('lints', {})
+            if lints.get('workspace') is not True or set(lints) != {'workspace'}:
+                problems.append(f'{crate}: [lints] must be exactly `workspace = true` (unsafe stays forbidden)')
         allowed = closure(crate) if crate in EDGES else set()
         for table_name, table in _dependency_tables(manifest):
             for dep, spec in table.items():
@@ -344,7 +355,7 @@ class WorkspaceShape(unittest.TestCase):
         self.assertEqual(locked, {(name, version) for name, (_, version) in ENGINE_CRATES.items()})
 
     def test_the_table_itself(self):
-        self.assertEqual(len(CRATES), 22)
+        self.assertEqual(len(CRATES), 23)  # 22 ported, plus the fork's ow-ffmpeg (decision 2026-12-12-13)
         for forbidden_user in ('ow-attr', 'ow-balance', 'ow-items'):
             self.assertNotIn('ow-vm', closure(forbidden_user))
         self.assertNotIn('ow-object', closure('ow-package'))
@@ -447,6 +458,10 @@ class FailsOnBadInput(unittest.TestCase):
         self._append('ow-behavior', '\n[dev-dependencies.ow-skills]\npath = "../ow-skills"\n')
         problems = check_edges(self.tmp)
         self.assertTrue(any('ow-behavior' in p and 'ow-skills' in p and 'outside' in p for p in problems), problems)
+
+    def test_a_crate_with_its_own_lints_fails(self):
+        self._append('ow-core', '\n[lints.rust]\nunsafe_code = "allow"\n')
+        self.assertTrue(any('[lints] must be exactly' in p for p in check_edges(self.tmp)))
 
     def test_a_missing_member_fails(self):
         top = self.tmp / 'Cargo.toml'

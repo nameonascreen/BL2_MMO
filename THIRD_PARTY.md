@@ -435,6 +435,38 @@ is covered by this approval.
   `Cargo.lock`. Nothing is vendored: no crate source is in the repository, and no code from them is copied into it.
   The built `ow-host` links them statically; nothing is distributed by the project.
 
+## FFmpeg shared libraries, loaded at run time for the game's Bink movies (BL2_MMO fork; maintainer decision in chat 2026-12-12)
+
+The fork's maintainer (nameonascreen) chose, in chat on 2026-12-12, to play the game's Bink (`.bik`) movies through
+FFmpeg's libraries loaded as DLLs by `ow-host`, after comparing a separate `ffmpeg.exe`, a decoder of our own, NihAV
+(Rust, AGPL-3.0; relicensing would have to be requested from its author) and the game's own `binkw32.dll` (32-bit,
+proprietary). Decision file: `docs/decisions/2026-12/2026-12-12-13-*`.
+
+- **FFmpeg** 7.1 ("n7.1"), https://ffmpeg.org/, source https://git.ffmpeg.org/ffmpeg.git (mirror
+  https://github.com/FFmpeg/FFmpeg, tag `n7.1`, commit `b08d7969c550a804a59511c7b83f2dd8cc0499b8`). FFmpeg 6.1
+  (tag `n6.1`) is also accepted, for testing against a Linux distribution's libraries.
+- **Which binaries:** an **LGPL** shared build, never a GPL or "nonfree" one. The intended Windows build is BtbN's
+  FFmpeg-Builds release asset `ffmpeg-n7.1-latest-win64-lgpl-shared-7.1.zip` (https://github.com/BtbN/FFmpeg-Builds),
+  whose `bin/` folder holds `avutil-59.dll`, `avcodec-61.dll`, `avformat-61.dll`, `swscale-8.dll` and
+  `swresample-5.dll`. The asset is rebuilt by its publisher ("latest"), so no single file hash can be pinned here: the
+  player records the SHA-256 of the zip they download, and `ow-host` checks only the libraries' own version numbers
+  (`avutil_version()` and the others: major 59/61/61/8/5, or 58/60/60/7/4 for 6.1) and refuses any other major version.
+- **Licence:** FFmpeg's libraries are LGPL-2.1-or-later in an LGPL build (`COPYING.LGPLv2.1`, `LICENSE.md` at the
+  tag). Using them as separate shared libraries, loaded at run time, keeps them replaceable by the player, as the LGPL
+  asks. No FFmpeg code, header or binary is in the repository or linked into `ow-host` at build time.
+- **What was read:** the public headers at the two tags (`libavformat/avformat.h`, `libavcodec/avcodec.h`,
+  `libavcodec/packet.h`, `libavcodec/codec_par.h`, `libavutil/frame.h`, `libavutil/channel_layout.h`,
+  `libswscale/swscale.h`, `libswresample/swresample.h`), kept outside the repository. `ow-host` declares the 25 or so
+  functions it calls, and reads a few struct fields at offsets computed from those headers by a small C program
+  compiled for Linux (gcc) and Windows (mingw-w64), which agreed on every offset. The offsets are written in our own
+  table, per major version. Nothing else from FFmpeg is copied or translated.
+- **Use:** `crates/ow-host` only (`movie` module): open a `.bik` from the player's own install
+  (`WillowGame/Movies`), decode its video to RGBA (`swscale`) and its sound to stereo `f32` (`swresample`), frame by
+  frame while it plays. Nothing decoded is written to disk.
+- **How it is obtained:** each player downloads the build themselves and puts the five DLLs next to `ow-host.exe` (or
+  points `OW_FFMPEG_DIR` at their folder). The project does not distribute them. Without them, movies are skipped, as
+  before, and the host says why.
+
 ## Tools CI installs for the tests (Node.js, numpy, Pillow)
 
 Since PR #222 (lane ci-test-deps, 2026-11-11) CI installs these three tools only to run tests, and ctest registers the

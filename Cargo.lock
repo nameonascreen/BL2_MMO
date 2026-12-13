@@ -2580,6 +2580,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ow-ffmpeg"
+version = "0.0.0"
+
+[[package]]
 name = "ow-host"
 version = "0.0.0"
 dependencies = [
@@ -2594,6 +2598,7 @@ dependencies = [
  "ow-container",
  "ow-core",
  "ow-defs",
+ "ow-ffmpeg",
  "ow-inventory",
  "ow-items",
  "ow-mission",

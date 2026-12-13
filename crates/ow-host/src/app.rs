@@ -371,11 +371,14 @@ impl<S: Simulation> App<S> {
         let rendered = match self.drawer.as_mut() {
             Some(drawer) => gpu.render_with(&mut |device, queue, encoder, view, size| {
                 let r = drawer.encode(device, queue, encoder, view, size, dt);
+                // BL2_MMO fork (decision 2026-12-12-13): a Bink movie covers everything, the UI included.
+                let movies = if crate::bink::on_screen() { None } else { movies };
+                let thumbs = if crate::bink::on_screen() { None } else { thumbs.as_deref_mut() };
                 if let Some(m) = movies {
                     let _p = crate::profile::scope("ui movies overlay (HUD) draw"); // Lane V7-HUD
                     m.encode(encoder, view);
                 }
-                if let Some(t) = thumbs.as_deref_mut() {
+                if let Some(t) = thumbs {
                     t.encode(queue, encoder, view); // Lane R8-UPINV hook: the inventory's thumbnails over the movies
                 }
                 r
