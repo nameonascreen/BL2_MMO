@@ -1169,24 +1169,6 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     bind_fn(vm, &format!("{M}EndGetSaveGameDataFromList"), |c| {
         Ok(Value::Array(std::rc::Rc::new(service(c.vm)?.borrow().listed.clone())))
     })?;
-    // BL2_MMO fork (decision 2026-12-14-03): `WillowPlayerController.NotifyInitialDeviceSelectionComplete(bValid)`, the
-    // native at the end of the front end's startup chain (`StartupLoadLastSaveGame` sets `OnLoadLastSaveGameComplete`
-    // and calls it). Stand-in, pending the native's own-words note: with a valid device it runs the controller's
-    // script `LoadLastSavedSaveGame` (the profile's last saved id, setting 116, through `ConditionalLoadDefaultSaveGame`
-    // and `LoadGame`, whose `OnLoadLastSaveGame` fires that delegate); without one it fires `OnLoadLastSaveGame(0)`.
-    // UNVERIFIED until the executable's function is read.
-    bind_fn(vm, "WillowGame.WillowPlayerController.NotifyInitialDeviceSelectionComplete", |c| {
-        let Some(me) = c.this else { return Ok(Value::None) };
-        let valid = matches!(c.arg(0), Ok(Value::Bool(true)));
-        if valid {
-            crate::inventory::natives::call_method(c.vm, me, "LoadLastSavedSaveGame", Vec::new());
-        } else {
-            crate::inventory::natives::call_method(c.vm, me, "OnLoadLastSaveGame", vec![Value::Byte(0)]);
-        }
-        let s = service(c.vm)?;
-        s.borrow_mut().count(format!("NotifyInitialDeviceSelectionComplete (device {})", if valid { "valid" } else { "not valid" }));
-        Ok(Value::None)
-    })?;
     bind_fn(vm, &format!("{M}BeginLoadGame"), begin_load)?;
     bind_fn(vm, &format!("{M}EndLoadGame"), end_load)?;
     bind_fn(vm, &format!("{M}SaveGame"), save_game)?;
