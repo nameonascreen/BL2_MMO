@@ -165,9 +165,10 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         let on = matches!(c.arg(0)?, Value::Bool(true));
         movie_state(c, &[("bEnableClothSimulation", on)])
     })?;
-    ow_combat::hit::bind_fn(vm, "Engine.TextureMovie.Play", |c| movie_state(c, &[("Paused", false), ("Stopped", false)]))?;
-    ow_combat::hit::bind_fn(vm, "Engine.TextureMovie.Pause", |c| movie_state(c, &[("Paused", true)]))?;
-    ow_combat::hit::bind_fn(vm, "Engine.TextureMovie.Stop", |c| movie_state(c, &[("Stopped", true)]))?;
+    // Decision 2026-12-13-20: the play state also goes to the renderer's movie textures (`crate::movie_textures`).
+    ow_combat::hit::bind_fn(vm, "Engine.TextureMovie.Play", |c| movie_play(c, true, &[("Paused", false), ("Stopped", false)]))?;
+    ow_combat::hit::bind_fn(vm, "Engine.TextureMovie.Pause", |c| movie_play(c, false, &[("Paused", true)]))?;
+    ow_combat::hit::bind_fn(vm, "Engine.TextureMovie.Stop", |c| movie_play(c, false, &[("Stopped", true)]))?;
     ow_combat::hit::bind_fn(vm, "WillowGame.BehaviorVolume.IsWaterVolume", is_water_volume)?;
     ow_combat::hit::bind_fn(vm, "Engine.PrimitiveComponent.GetRootBodyInstance", |_| Ok(Value::Object(None)))?;
     ow_combat::hit::bind_fn(vm, "WillowGame.MissionTracker.RegisterLevelTransition", register_level_transition)?;
@@ -1016,4 +1017,12 @@ fn movie_state(c: &mut NativeCall<'_>, flags: &[(&str, bool)]) -> Result<Value, 
         write(c.vm, me, name, Value::Bool(*v))?;
     }
     Ok(Value::None)
+}
+
+/// [`movie_state`] that also tells the renderer's movie textures whether the movie plays (decision 2026-12-13-20).
+fn movie_play(c: &mut NativeCall<'_>, playing: bool, flags: &[(&str, bool)]) -> Result<Value, VmError> {
+    if let Some(me) = c.this {
+        crate::movie_textures::set_state(&ow_attr::eval::object_path(&c.vm.space, me), playing);
+    }
+    movie_state(c, flags)
 }

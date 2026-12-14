@@ -611,6 +611,18 @@ fn decode_texture_as(
     path: &str,
     keep_blocks: bool,
 ) -> Result<ow_assets::texture::TextureAsset, String> {
+    // Decision 2026-12-13-20: a movie texture (`Engine.TextureMovie`) is registered for the renderer's movie feed
+    // (`crate::movie_textures`) and refused here, so the fetch makes its writable texture.
+    let movie_holder = scene
+        .textures
+        .get(path)
+        .filter(|t| t.class == "Engine.TextureMovie")
+        .and_then(|t| t.holder.clone())
+        .or_else(|| library.textures.get(path).filter(|t| t.class == "Engine.TextureMovie").and_then(|t| t.holder.clone()));
+    if let Some(holder) = movie_holder {
+        crate::movie_textures::note_export(defs.packages().get(holder.package), holder.export, path)?;
+        return Err(format!("{path} is a movie texture (fed by the movie player)"));
+    }
     if scene.textures.contains_key(path) {
         let decoded = if keep_blocks { scene.decode_texture_blocks(defs, path) } else { scene.decode_texture(defs, path) };
         return decoded.map_err(|e| e.to_string());

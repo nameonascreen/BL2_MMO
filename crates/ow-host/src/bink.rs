@@ -164,8 +164,17 @@ pub struct Playback {
 impl Playback {
     /// Starts `path` (named `name` in reports) on its own thread. Fails when the libraries are missing.
     pub fn start(name: &str, path: &Path) -> Result<Playback, String> {
+        Playback::start_with(name, path, true)
+    }
+
+    /// [`Playback::start`] with no sound output (decision 2026-12-13-20: an in-world movie texture; its pictures only).
+    pub fn start_silent(name: &str, path: &Path) -> Result<Playback, String> {
+        Playback::start_with(name, path, false)
+    }
+
+    fn start_with(name: &str, path: &Path, sound: bool) -> Result<Playback, String> {
         let lib = ffmpeg()?;
-        let audio = open_audio();
+        let audio = if sound { open_audio() } else { None };
         let rate = audio.as_ref().map_or(SILENT_RATE, |(_, r)| *r);
         let (tx, rx) = sync_channel::<Picture>(QUEUE_PICTURES);
         let stop = Arc::new(AtomicBool::new(false));
@@ -282,7 +291,7 @@ impl Playback {
     }
 
     /// The picture to show, if a new one was taken since the last call (`(width, height, rgba)`).
-    fn take_fresh(&mut self) -> Option<(u32, u32, &[u8])> {
+    pub(crate) fn take_fresh(&mut self) -> Option<(u32, u32, &[u8])> {
         if !self.fresh {
             return None;
         }
@@ -370,6 +379,11 @@ fn requests() -> std::sync::MutexGuard<'static, Requests> {
 /// are skipped at once instead of waiting for a window that is not there).
 pub fn enable(cooked: &Path) {
     requests().cooked = Some(cooked.to_path_buf());
+}
+
+/// The cooked folder movies are looked up beside, once a window enabled movies.
+pub fn cooked_folder() -> Option<PathBuf> {
+    requests().cooked.clone()
 }
 
 /// Asks for the movie `name` (`WillowPlayerController.ClientPlayBinkMovie`). Returns false, and plays nothing, when

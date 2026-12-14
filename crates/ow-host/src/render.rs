@@ -1329,6 +1329,11 @@ impl SceneRenderer {
                     }
                     Some((view, opaque))
                 }
+                // Decision 2026-12-13-20: a movie texture gets its writable texture, fed by the movie player.
+                _ if let Some(info) = crate::movie_textures::info(path) => {
+                    upload.textures += 1;
+                    Some((crate::movie_textures::create(device, queue, &info), true))
+                }
                 _ => {
                     upload.textures_failed += 1;
                     None
@@ -2065,6 +2070,7 @@ impl SceneRenderer {
         let (frame_lighting, frame_stats) = self.frame_lighting(view_proj, eye);
         self.dynamic_frame = frame_stats;
         queue.write_buffer(&self.globals, 0, &globals_bytes(view_proj, &frame_lighting, self.time as f32, eye));
+        crate::movie_textures::update(queue); // Decision 2026-12-13-20: the in-world movie textures
         {
             let _p = crate::profile::scope("scene: shadow map");
             self.encode_shadow_casters(queue, encoder, &frame_lighting.shadow, eye); // Lane V3-SHADOWS hook
