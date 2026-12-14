@@ -1340,6 +1340,15 @@ impl PostChain {
             }
             _ => None,
         };
+        // BL2_MMO fork (decision 2026-12-13-16): a cutscene camera's post-process override (its
+        // `CamOverridePostProcess` and alpha), over the result while a Matinee director camera is the view. Public
+        // UE3's camera rule; UNVERIFIED for BL2.
+        if let Some((cam, alpha)) = crate::world::cinematic::post_override()
+            && alpha > 0.0
+            && let Some(base) = self.overlaid.clone().or_else(|| self.blend.resolved().cloned())
+        {
+            self.overlaid = Some(Resolved { settings: crate::post::screen::apply_overlay(&base.settings, &cam, alpha), ..base });
+        }
         if self.targets.as_ref().is_none_or(|t| t.size != size) {
             self.targets = Some(Targets { size, views: vec![hdr_target(device, size, &self.layout)] });
         }

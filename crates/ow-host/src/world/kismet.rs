@@ -2475,6 +2475,7 @@ impl Kismet {
                 eprintln!("director at {new:.2}: camera {:?} view {view:?} fade {fade:?} (groups {names:?})", camera.map(|_| ()));
             }
             super::cinematic::set_director(op, view, fade);
+            super::cinematic::set_post(op, camera.and_then(|c| super::cinematic::camera_post(vm, c)));
             self.report.director_updates += 1;
         } else if let Some(f) = fade {
             super::cinematic::set_director(op, None, Some(f));
@@ -2583,6 +2584,32 @@ impl Kismet {
     /// (`LightComponent.Brightness`). A colour is converted from linear 0..1 to bytes with the 2.2 gamma of stock UE3's
     /// `ToFColor(true)` as the fork reads it (UNVERIFIED).
     fn apply_prop(&mut self, vm: &mut Vm, actor: ObjRef, path: &str, v: [f32; 3], kind: PropKind) {
+        // Decision 2026-12-13-16: `Struct.Field` where the first part is a struct property of the actor (a camera's
+        // `CamOverridePostProcess.DOF_FocusDistance`): the field inside the struct, a float or a vector/colour of
+        // floats. Stock UE3's property track on a struct member; the `bOverride_` flags are left as the data has
+        // them. UNVERIFIED.
+        if let Some((head, member)) = path.split_once('.')
+            && !member.contains('.')
+            && let Some(cur @ Value::Struct(_)) = read(&vm.space, actor, head)
+            && let Some(inner) = field(&vm.space, &cur, member).cloned()
+        {
+            let value = match (kind, &inner) {
+                (PropKind::Float, Value::Float(_)) => Some(Value::Float(v[0])),
+                (PropKind::Vector | PropKind::Color, Value::Struct(_)) => {
+                    let xyz = with_fields(&vm.space, &inner, &["X", "Y", "Z"], &[Value::Float(v[0]), Value::Float(v[1]), Value::Float(v[2])]);
+                    xyz.or_else(|| with_fields(&vm.space, &inner, &["R", "G", "B"], &[Value::Float(v[0]), Value::Float(v[1]), Value::Float(v[2])]))
+                }
+                _ => None,
+            };
+            match value.and_then(|val| with_fields(&vm.space, &cur, &[member], &[val])) {
+                Some(n) => {
+                    write(&mut vm.space, actor, head, n);
+                    self.report.prop_writes += 1;
+                }
+                None => self.report.note(format!("a property track's {path} is not of the track's kind")),
+            }
+            return;
+        }
         let Some((target, last)) = resolve_prop_path(vm, actor, path) else {
             let class = ow_attr::eval::class_path(&vm.space, actor);
             // Name the first component that does not load, the usual cause.

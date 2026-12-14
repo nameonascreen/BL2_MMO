@@ -224,6 +224,7 @@ pub fn release_director(op: ObjRef) {
     {
         *d = None;
     }
+    set_post(op, None);
 }
 
 /// The level changed: no director carries over.
@@ -237,6 +238,77 @@ pub fn clear_director() {
     if let Ok(mut d) = DIRECTOR.lock() {
         *d = None;
     }
+    if let Ok(mut p) = POST.lock() {
+        *p = None;
+    }
+}
+
+// --- The director camera's post-process override (decision 2026-12-13-16) ---------------------------------------
+
+/// The director camera's `CamOverridePostProcess` (as the post chain's settings) and `CamOverridePostProcessAlpha`,
+/// while its `bCamOverridePostProcess` is set; kept by the Matinee op that set it.
+static POST: std::sync::Mutex<Option<(ObjRef, crate::post::chain::Settings, f32)>> = std::sync::Mutex::new(None);
+
+/// A VM value as a post-chain field (bools, ints, floats, bytes, names, nested structs; anything else described).
+fn chain_field(vm: &Vm, v: &Value) -> crate::post::chain::Field {
+    use crate::post::chain::Field;
+    match v {
+        Value::Bool(b) => Field::Bool(*b),
+        Value::Int(i) => Field::Int(*i),
+        Value::Float(f) => Field::Float(*f),
+        Value::Byte(b) => Field::Byte(*b, None),
+        Value::Name(n) => Field::Text(vm.space.names.text(*n).into_owned()),
+        Value::Struct(_) => Field::Struct(chain_settings(vm, v).unwrap_or(crate::post::chain::Settings { fields: Vec::new() })),
+        other => Field::Other(other.kind_name().to_string()),
+    }
+}
+
+/// A VM struct as post-chain settings, field by field in its declared order.
+fn chain_settings(vm: &Vm, v: &Value) -> Option<crate::post::chain::Settings> {
+    let s = v.as_struct()?;
+    let layout = vm.space.classes.struct_layout(s.ty)?;
+    let mut fields = Vec::new();
+    for (i, d) in layout.fields() {
+        let Some(value) = s.fields.get(i as usize) else { continue };
+        fields.push((vm.space.names.text(d.name).into_owned(), chain_field(vm, value)));
+    }
+    Some(crate::post::chain::Settings { fields })
+}
+
+/// Camera actor `camera`'s post-process override, when its `bCamOverridePostProcess` is set: its
+/// `CamOverridePostProcess` settings (with their `bOverride_` flags) and `CamOverridePostProcessAlpha` (1 when not
+/// declared). Public UE3's camera actor rule; UNVERIFIED for BL2.
+pub fn camera_post(vm: &Vm, camera: ObjRef) -> Option<(crate::post::chain::Settings, f32)> {
+    if !matches!(read_value(vm, camera, "bCamOverridePostProcess"), Some(Value::Bool(true))) {
+        return None;
+    }
+    let settings = chain_settings(vm, &read_value(vm, camera, "CamOverridePostProcess")?)?;
+    let alpha = match read_value(vm, camera, "CamOverridePostProcessAlpha") {
+        Some(Value::Float(a)) if a.is_finite() => a.clamp(0.0, 1.0),
+        _ => 1.0,
+    };
+    Some((settings, alpha))
+}
+
+/// Matinee op `op`'s director camera asks `post` (`None`: no override).
+pub fn set_post(op: ObjRef, post: Option<(crate::post::chain::Settings, f32)>) {
+    if let Ok(mut p) = POST.lock() {
+        match post {
+            Some((s, a)) => *p = Some((op, s, a)),
+            None if p.as_ref().is_some_and(|(o, _, _)| *o == op) => *p = None,
+            None => {}
+        }
+    }
+}
+
+/// The director camera's post-process override now (only while a director camera is the view).
+pub fn post_override() -> Option<(crate::post::chain::Settings, f32)> {
+    current_camera()?;
+    // Debug: `OW_CAMERA_POST=0` turns the override off (for comparison shots).
+    if std::env::var("OW_CAMERA_POST").is_ok_and(|v| v == "0") {
+        return None;
+    }
+    POST.lock().ok().and_then(|p| p.as_ref().map(|(_, s, a)| (s.clone(), *a)))
 }
 
 /// The director's camera now, if a Matinee's cut names one.
