@@ -235,9 +235,9 @@ pub fn save_entries(cooked: &Path) -> (Vec<LoadoutEntry>, Vec<String>) {
         lines.push(format!("loadout: the save {} holds no weapon", file.display()));
         return (Vec::new(), lines);
     }
-    let Ok(mut defs) = DefStore::open(cooked.to_path_buf(), IdentityPolicy::FirstInScanOrder, ParityMode::Off) else {
-        return (Vec::new(), lines);
-    };
+    // With the DLC folders: a serial's set may name a DLC's asset libraries.
+    let Ok(store) = ow_assets::movement::sanctuary::installed_store(cooked) else { return (Vec::new(), lines) };
+    let mut defs = ow_defs::store::DefStore::new(store, ow_defs::identity::IdentityPolicy::FirstInScanOrder, ow_core::ParityMode::Off);
     let mut space = ObjectSpace::new();
     let mut libs = match crate::world::serials::Libraries::open(&mut defs, &mut space) {
         Ok(l) => l,

@@ -655,6 +655,13 @@ fn play(
                         }
                         Err(e) => println!("inventory (R10-INVENTORY) gear not read: {e}"),
                     }
+                } else {
+                    // BL2_MMO fork (decision 2026-12-14-12): with no loadout file, the save's own gear.
+                    let (g, lines) = ow_host::inventory::gear::save_gear(&install.cooked);
+                    lines.iter().for_each(|l| println!("{l}"));
+                    if !g.is_empty() {
+                        ow_host::inventory::gear::publish(g);
+                    }
                 }
                 Some(b)
             }

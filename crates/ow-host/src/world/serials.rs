@@ -153,10 +153,18 @@ impl Libraries {
             .filter_map(|p| find_loaded(defs, space, p.as_str()))
             .collect();
         for d in candidates {
-            let pid = object(read(space, d, "PackageDef", 0).as_ref()).and_then(|p| int(read(space, p, "PackageId", 0).as_ref()));
+            // The package definition is another object: loaded before its id is read.
+            let def = object(read(space, d, "PackageDef", 0).as_ref());
+            if let Some(p) = def {
+                let _ = defs.ensure_loaded(space, p);
+            }
+            let pid = def.and_then(|p| int(read(space, p, "PackageId", 0).as_ref()));
             if pid == Some(i64::from(id)) {
                 for (t, slot) in found.iter_mut().enumerate() {
                     *slot = object(read(space, d, "Libraries", t as u32).as_ref());
+                    if let Some(l) = *slot {
+                        let _ = defs.ensure_loaded(space, l);
+                    }
                 }
                 break;
             }
@@ -200,11 +208,43 @@ impl Libraries {
         Ok(path)
     }
 
+    /// BL2_MMO fork (decision 2026-12-14-12): a save's packed item, decoded and resolved as a weapon is, from the item
+    /// libraries: `weapon_type` holds the item type and `parts` the `Alpha`..`Material` item parts, then `Prefix` /
+    /// `Title`.
+    pub fn item(&mut self, defs: &mut DefStore, space: &mut ObjectSpace, item_serial: &[u8]) -> Result<SavedWeapon, String> {
+        let w = match serial::decode(item_serial, &self.widths).map_err(|e| e.to_string())? {
+            Decoded::Item(w) => w,
+            Decoded::Weapon(_) => return Err("the serial is a weapon's".into()),
+        };
+        let mut out = SavedWeapon { grade: w.grade, game_stage: w.game_stage, unique_id: w.unique_id, ..Default::default() };
+        let mut missing = Vec::new();
+        let mut get = |ty: usize, what: &str, i: Option<LibIndex>, missing: &mut Vec<String>| -> Option<String> {
+            match self.resolve(defs, space, ty, i?) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    missing.push(format!("{what}: {e}"));
+                    None
+                }
+            }
+        };
+        out.weapon_type = get(serial::ITEM_TYPES, "type", w.weapon_type, &mut missing);
+        out.balance = get(serial::BALANCES, "balance", w.balance, &mut missing);
+        out.manufacturer = get(serial::MANUFACTURERS, "manufacturer", w.manufacturer, &mut missing);
+        let named = serial::ITEM_PART_SLOTS.iter().zip(w.parts).chain([(&"Prefix", w.prefix), (&"Title", w.title)]);
+        for (slot, i) in named {
+            if let Some(p) = get(serial::ITEM_PARTS, slot, i, &mut missing) {
+                out.parts.push(((*slot).to_string(), p));
+            }
+        }
+        out.missing = missing;
+        Ok(out)
+    }
+
     /// A save's packed weapon, decoded and resolved.
     pub fn weapon(&mut self, defs: &mut DefStore, space: &mut ObjectSpace, p: &ow_save::model::Packed) -> Result<SavedWeapon, String> {
         let w = match serial::decode(&p.serial, &self.widths).map_err(|e| e.to_string())? {
             Decoded::Weapon(w) => w,
-            Decoded::Item { .. } => return Err("the serial is an item's".into()),
+            Decoded::Item(_) => return Err("the serial is an item's".into()),
         };
         let mut out = SavedWeapon { quick_slot: p.quick_slot, grade: w.grade, game_stage: w.game_stage, unique_id: w.unique_id, ..Default::default() };
         let mut get = |ty: usize, what: &str, i: Option<LibIndex>, missing: &mut Vec<String>| -> Option<String> {
@@ -228,5 +268,39 @@ impl Libraries {
         }
         out.missing = missing;
         Ok(out)
+    }
+}
+
+/// BL2_MMO fork (decision 2026-12-14-12): every item of the player's own saves resolves from the install's libraries
+/// (needs `OW_GAME`, the install's `CookedPCConsole`, and `OW_SAVE_DIR`; prints each).
+#[cfg(test)]
+mod real_items {
+    #[test]
+    #[ignore = "needs the player's own saves (OW_SAVE_DIR) and the install (OW_GAME, its CookedPCConsole)"]
+    fn the_players_items_resolve() {
+        let cooked = std::path::PathBuf::from(std::env::var("OW_GAME").expect("OW_GAME"));
+        let dir = std::env::var("OW_SAVE_DIR").expect("OW_SAVE_DIR");
+        let store = ow_assets::movement::sanctuary::installed_store(&cooked).unwrap();
+        let mut defs = ow_defs::store::DefStore::new(store, ow_defs::identity::IdentityPolicy::FirstInScanOrder, ow_core::ParityMode::Off);
+        let mut space = ow_object::heap::ObjectSpace::new();
+        let mut libs = super::Libraries::open(&mut defs, &mut space).unwrap();
+        let (mut ok, mut all) = (0, 0);
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.extension().is_none_or(|x| x != "sav") {
+                continue;
+            }
+            let m = ow_save::proto::Message::parse(&ow_save::sav::read(&std::fs::read(&p).unwrap()).unwrap()).unwrap();
+            for packed in ow_save::model::packed_items(&m) {
+                all += 1;
+                let i = libs.item(&mut defs, &mut space, &packed.serial).unwrap();
+                eprintln!("{:?} {:?} quantity {} equipped {} stage {} parts {} missing {:?}", i.weapon_type, i.balance, packed.quantity, packed.equipped, i.game_stage, i.parts.len(), i.missing);
+                if i.weapon_type.is_some() && i.balance.is_some() && i.missing.is_empty() {
+                    ok += 1;
+                }
+            }
+        }
+        eprintln!("{ok} of {all} items resolved fully");
+        assert!(all > 0);
     }
 }

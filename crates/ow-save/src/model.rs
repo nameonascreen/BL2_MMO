@@ -126,6 +126,42 @@ pub fn packed(m: &Message, field: u32) -> Vec<Packed> {
         .collect()
 }
 
+/// BL2_MMO fork (decision 2026-12-14-12): one packed item (field 53). Its message differs from a weapon's: 1 the serial,
+/// 2 the quantity (signed; the maintainer's saves hold entries with a negative one, which are not backpack items), 3
+/// equipped (1 or 0), 4 the mark. Read from the maintainer's saves: four entries equipped, one per gear slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackedItem {
+    pub serial: Vec<u8>,
+    pub quantity: i64,
+    pub equipped: bool,
+    pub mark: u32,
+}
+
+/// The packed items of field 53 ([`PackedItem`]); an entry that is not a message is left out.
+pub fn packed_items(m: &Message) -> Vec<PackedItem> {
+    m.all(PACKED_ITEMS)
+        .filter_map(|w| match w {
+            Wire::Bytes(b) => Message::parse(b).ok(),
+            _ => None,
+        })
+        .map(|e| {
+            let int = |n: u32| match e.get(n) {
+                Some(Wire::Varint(v)) => *v,
+                _ => 0,
+            };
+            PackedItem {
+                serial: match e.get(1) {
+                    Some(Wire::Bytes(s)) => s.clone(),
+                    _ => Vec::new(),
+                },
+                quantity: int(2) as i64,
+                equipped: int(3) != 0,
+                mark: int(4) as u32,
+            }
+        })
+        .collect()
+}
+
 /// BL2_MMO fork (decision 2026-12-14-05): field 35, the applied customization definitions (module notes).
 pub const APPLIED_CUSTOMIZATIONS: u32 = 35;
 

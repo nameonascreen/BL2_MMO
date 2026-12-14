@@ -433,11 +433,25 @@ pub fn read_grenade(
             }
         },
         None => {
-            lines.push(format!(
-                "actions: grenade: the save's equipped mod is not read (packed item serials); the stock mod {DEFAULT_GRENADE_MOD} \
-                 stands in at the player's level"
-            ));
-            GrenadeFile { definition: DEFAULT_GRENADE_MOD.to_string(), level: None, parts: Vec::new() }
+            // BL2_MMO fork (decision 2026-12-14-12): the save's equipped grenade mod, from the run's gear (the save's
+            // decoded items, `crate::inventory::gear::save_gear`): the equipped item whose definition names a
+            // `DefaultProjectileDefinition` (a grenade mod's). Else the stock mod, as before.
+            let equipped = crate::inventory::gear::published().into_iter().filter(|g| g.equipped).find(|g| {
+                r.find(&g.definition).ok().is_some_and(|m| r.object(m, "DefaultProjectileDefinition").is_some())
+            });
+            match equipped {
+                Some(g) => {
+                    lines.push(format!("actions: grenade: the save's equipped mod {} (level {})", g.definition, g.level));
+                    GrenadeFile { definition: g.definition, level: Some(g.level), parts: g.parts }
+                }
+                None => {
+                    lines.push(format!(
+                        "actions: grenade: no equipped grenade mod in the run's gear; the stock mod {DEFAULT_GRENADE_MOD} stands in at the \
+                         player's level"
+                    ));
+                    GrenadeFile { definition: DEFAULT_GRENADE_MOD.to_string(), level: None, parts: Vec::new() }
+                }
+            }
         }
     };
     match read_spec(r, &chosen) {

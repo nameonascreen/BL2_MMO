@@ -128,6 +128,72 @@ pub fn is_gear_line(line: &str) -> bool {
 }
 
 /// Reads the loadout file's gear: each item file parsed, or the line's error.
+/// BL2_MMO fork (decision 2026-12-14-12): the save's gear, for a play start with no loadout file: each packed item
+/// (field 53) of the save Continue loads ([`crate::loadout::choose_save_file`]) with a quantity of 1 or more, decoded
+/// and resolved from the item libraries (`crate::world::serials::Libraries::item`), equipped as the save marks it. Its
+/// level is its game stage (1 to 80). An item whose type or balance does not resolve is left out and reported (the
+/// maintainer's saves hold two from a DLC set the resolver does not find yet).
+pub fn save_gear(cooked: &Path) -> (Vec<GearItem>, Vec<String>) {
+    let mut lines = Vec::new();
+    let Some(file) = crate::loadout::choose_save_file() else { return (Vec::new(), lines) };
+    let items = std::fs::read(&file)
+        .ok()
+        .and_then(|b| ow_save::sav::read(&b).ok())
+        .and_then(|raw| ow_save::proto::Message::parse(&raw).ok())
+        .map(|m| ow_save::model::packed_items(&m))
+        .unwrap_or_default();
+    if items.is_empty() {
+        return (Vec::new(), lines);
+    }
+    // With the DLC folders: a serial's set may name a DLC's asset libraries.
+    let Ok(store) = ow_assets::movement::sanctuary::installed_store(cooked) else { return (Vec::new(), lines) };
+    let mut defs = ow_defs::store::DefStore::new(store, ow_defs::identity::IdentityPolicy::FirstInScanOrder, ow_core::ParityMode::Off);
+    let mut space = ow_object::heap::ObjectSpace::new();
+    let mut libs = match crate::world::serials::Libraries::open(&mut defs, &mut space) {
+        Ok(l) => l,
+        Err(e) => {
+            lines.push(format!("gear: the asset libraries did not open: {e}"));
+            return (Vec::new(), lines);
+        }
+    };
+    let mut out = Vec::new();
+    let mut skipped = 0;
+    for (n, p) in items.iter().enumerate() {
+        if p.quantity < 1 {
+            skipped += 1;
+            continue;
+        }
+        let i = match libs.item(&mut defs, &mut space, &p.serial) {
+            Ok(i) => i,
+            Err(e) => {
+                lines.push(format!("gear: save item {n} not decoded: {e}"));
+                continue;
+            }
+        };
+        let (Some(definition), Some(balance)) = (i.weapon_type.clone(), i.balance.clone()) else {
+            lines.push(format!("gear: save item {n} left out: {}", i.missing.join("; ")));
+            continue;
+        };
+        out.push(GearItem {
+            definition,
+            balance: Some(balance),
+            manufacturer: i.manufacturer.clone(),
+            parts: i.parts.clone(),
+            level: i.game_stage.clamp(1, 80) as i32,
+            equipped: p.equipped,
+            file: format!("{} item {n}", file.display()),
+        });
+    }
+    lines.push(format!(
+        "gear: {} of {} items from the save {} ({} equipped; {skipped} entries with no quantity left out)",
+        out.len(),
+        items.len(),
+        file.display(),
+        out.iter().filter(|g| g.equipped).count()
+    ));
+    (out, lines)
+}
+
 pub fn read_gear(loadout: &Path) -> Result<Vec<GearItem>, String> {
     let text = std::fs::read_to_string(loadout).map_err(|e| format!("the loadout file {}: {e}", loadout.display()))?;
     let base = loadout.parent().unwrap_or(Path::new("."));

@@ -19,7 +19,10 @@
 //!    asset bits` wide for its library type (package data: `AssetLibraryManager.LibraryConfigs`); all ones is None.
 //!    The sublibrary's top bit set means the serial's set, clear the main set (0).
 //!
-//! The item field order is not read yet; items decode only to their kind (UNVERIFIED that nothing else differs).
+//! **Items** (decision 2026-12-14-12, from `WillowItem.UnpackSerialNumber`): the same reads in the same order as a
+//! weapon's, with the item libraries: the type from the item types, balance and manufacturer as for weapons, grade and
+//! stage, then eleven indices from the item parts: Alpha to Theta, Material, then the prefix and title name parts
+//! (`ItemDefinitionData` order, [`ITEM_PART_SLOTS`]).
 
 /// The six library types, in `AssetLibraryManager.LibraryConfigs` order.
 pub const WEAPON_TYPES: usize = 0;
@@ -80,11 +83,14 @@ pub struct Weapon {
 /// The weapon part slots, as `WeaponDefinitionData` names them (`<slot>PartDefinition`).
 pub const PART_SLOTS: [&str; 9] = ["Body", "Grip", "Barrel", "Sight", "Stock", "Elemental", "Accessory1", "Accessory2", "Material"];
 
+/// The item part slots, as `ItemDefinitionData` names them (`<slot>ItemPartDefinition`).
+pub const ITEM_PART_SLOTS: [&str; 9] = ["Alpha", "Beta", "Gamma", "Delta", "Epsilon", "Zeta", "Eta", "Theta", "Material"];
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Decoded {
     Weapon(Box<Weapon>),
-    /// An item: its fields are not decoded yet (module notes).
-    Item { set: u8 },
+    /// An item, in the same shape: `weapon_type` is the item type, `parts` are [`ITEM_PART_SLOTS`] (module notes).
+    Item(Box<Weapon>),
 }
 
 const LEN: usize = 40;
@@ -190,21 +196,20 @@ pub fn decode(serial: &[u8], widths: &Widths) -> Result<Decoded, SerialError> {
     let unique_id = r.read(32)?;
     let _checksum = r.read(16)?;
     let set = r.read(8)? as u8;
-    if !weapon {
-        return Ok(Decoded::Item { set });
-    }
-    let weapon_type = r.index(widths, WEAPON_TYPES, set)?;
+    let (types, parts_lib) = if weapon { (WEAPON_TYPES, WEAPON_PARTS) } else { (ITEM_TYPES, ITEM_PARTS) };
+    let weapon_type = r.index(widths, types, set)?;
     let balance = r.index(widths, BALANCES, set)?;
     let manufacturer = r.index(widths, MANUFACTURERS, set)?;
     let grade = r.read(7)?;
     let game_stage = r.read(7)?;
     let mut parts = [None; 9];
     for p in &mut parts {
-        *p = r.index(widths, WEAPON_PARTS, set)?;
+        *p = r.index(widths, parts_lib, set)?;
     }
-    let prefix = r.index(widths, WEAPON_PARTS, set)?;
-    let title = r.index(widths, WEAPON_PARTS, set)?;
-    Ok(Decoded::Weapon(Box::new(Weapon { unique_id, set, weapon_type, balance, manufacturer, grade, game_stage, parts, prefix, title })))
+    let prefix = r.index(widths, parts_lib, set)?;
+    let title = r.index(widths, parts_lib, set)?;
+    let fields = Box::new(Weapon { unique_id, set, weapon_type, balance, manufacturer, grade, game_stage, parts, prefix, title });
+    Ok(if weapon { Decoded::Weapon(fields) } else { Decoded::Item(fields) })
 }
 
 #[cfg(test)]
@@ -282,10 +287,14 @@ mod tests {
     }
 
     #[test]
-    fn a_changed_byte_fails_the_check_and_an_item_stops_at_its_kind() {
-        let f = [(7, 7), (0, 1), (99, 32), (0, 16), (0, 8), (0x55, 8)];
+    fn a_changed_byte_fails_the_check_and_an_item_reads_the_item_libraries() {
+        // Invented item: type (item types: 3 sublibrary + 4 asset bits) sublibrary 0, asset 2.
+        let f = [(7, 7), (0, 1), (99, 32), (0, 16), (0, 8), (2, 7)];
         let mut s = scramble(&f, 20);
-        assert_eq!(decode(&s, &W), Ok(Decoded::Item { set: 0 }));
+        match decode(&s, &W) {
+            Ok(Decoded::Item(i)) => assert_eq!(i.weapon_type, Some(LibIndex { set: 0, sublibrary: 0, asset: 2 })),
+            other => panic!("{other:?}"),
+        }
         s[12] ^= 1;
         assert_eq!(decode(&s, &W), Err(SerialError::Checksum));
         assert_eq!(decode(&[0u8; 41], &W), Err(SerialError::TooLong(41)));
