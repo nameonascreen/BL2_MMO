@@ -216,6 +216,15 @@ impl LoadoutEntry {
     }
 }
 
+/// The save the player's weapons were built from this process ([`save_entries`]), if they were.
+static BUILT_FROM: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// BL2_MMO fork (decision 2026-12-14-13): the save this process's weapons came from (none when they came from weapon
+/// files or no save was read).
+pub fn built_from() -> Option<PathBuf> {
+    BUILT_FROM.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+}
+
 /// BL2_MMO fork (decision 2026-12-14-11): the chosen save's weapons as loadout entries, for a play start with no
 /// `--weapon` or `--loadout` (Continue, a double-click start). Each packed weapon (field 54) is decoded and resolved as
 /// the menu figure's are (`crate::world::serials`, decision 2026-12-14-07) and written as a weapon file's text:
@@ -225,6 +234,7 @@ impl LoadoutEntry {
 pub fn save_entries(cooked: &Path) -> (Vec<LoadoutEntry>, Vec<String>) {
     let mut lines = Vec::new();
     let Some(file) = choose_save_file() else { return (Vec::new(), lines) };
+    *BUILT_FROM.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(file.clone());
     let packed = std::fs::read(&file)
         .ok()
         .and_then(|b| ow_save::sav::read(&b).ok())

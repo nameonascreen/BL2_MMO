@@ -1080,6 +1080,14 @@ fn loose_hash(map: &str) -> u64 {
     map.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b.to_ascii_lowercase())).wrapping_mul(0x0100_0000_01b3))
 }
 
+/// Whether two save paths name one file (compared canonically, else as written).
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => a == b,
+    }
+}
+
 /// The in-process load failed: the old way, a new process on the destination (`crate::world::travel::relaunch`).
 fn fallback(t: &TravelTo, why: &str) -> Result<(), SimError> {
     eprintln!("ow-host: travel to {} in this process failed: {why}; starting again there (fallback)", t.map);
@@ -1114,6 +1122,15 @@ impl Simulation for LevelSim {
         s.last_step = snapshot.step;
         s.last_sim_time = snapshot.sim_time;
         if let Some(t) = s.sim.take_travel() {
+            // BL2_MMO fork (decision 2026-12-14-13): a travel with another save than the one the player's weapons and
+            // gear came from (another character picked in the menu) starts the host again there, as the fallback
+            // does, so the new process builds them from that save. The in-process travel keeps what was built.
+            if let (Some(to), Some(from)) = (t.save.as_ref(), crate::loadout::built_from())
+                && !same_file(to, &from)
+            {
+                return fallback(&t, &format!("the save {} is not the one the weapons came from ({})", to.display(), from.display()))
+                    .map(|()| s.loading_snapshot());
+            }
             s.begin(t)?;
             return Ok(s.loading_snapshot());
         }
