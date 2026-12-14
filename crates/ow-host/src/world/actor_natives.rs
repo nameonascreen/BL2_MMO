@@ -156,6 +156,13 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     // reaches through `OnChangeCollision`: the same rule as `SetCollisionAndCollisionType` (the actor's
     // `CollisionType`, then the recorded table's flags), by the shared parameter and name; UNVERIFIED.
     ow_combat::hit::bind_fn(vm, "Engine.Actor.SetCollisionType", set_collision_and_collision_type)?;
+    // Decision 2026-12-13-13: natives the director sweeps of HyperionCity_P and VOGChamber_P reached.
+    ow_combat::hit::bind_fn(vm, "Engine.WorldInfo.GetStreamingPersistentWorldInfo", persistent_world_info)?;
+    ow_combat::hit::bind_fn(vm, "Engine.SkeletalMeshComponent.GetSocketByName", socket_by_name)?;
+    ow_combat::hit::bind_fn(vm, "WillowGame.MissionTracker.NotifyActorDied", notify_actor_died)?;
+    ow_combat::hit::bind_fn(vm, "Engine.TextureMovie.Play", |c| movie_state(c, &[("Paused", false), ("Stopped", false)]))?;
+    ow_combat::hit::bind_fn(vm, "Engine.TextureMovie.Pause", |c| movie_state(c, &[("Paused", true)]))?;
+    ow_combat::hit::bind_fn(vm, "Engine.TextureMovie.Stop", |c| movie_state(c, &[("Stopped", true)]))?;
     ow_combat::hit::bind_fn(vm, "WillowGame.BehaviorVolume.IsWaterVolume", is_water_volume)?;
     ow_combat::hit::bind_fn(vm, "Engine.PrimitiveComponent.GetRootBodyInstance", |_| Ok(Value::Object(None)))?;
     ow_combat::hit::bind_fn(vm, "WillowGame.MissionTracker.RegisterLevelTransition", register_level_transition)?;
@@ -943,6 +950,65 @@ fn combat_area(c: &mut NativeCall<'_>, add: bool) -> Result<Value, VmError> {
             write(c.vm, chain[i - 1], "NextVehicleCombatArea", Value::Object(after))?;
         }
         write(c.vm, me, "NextVehicleCombatArea", Value::Object(None))?;
+    }
+    Ok(Value::None)
+}
+
+/// `WorldInfo.GetStreamingPersistentWorldInfo()` (static; decision 2026-12-13-13): the persistent level's WorldInfo.
+/// The host loads one world whose WorldInfo is the persistent level's, so that one (stock UE3's meaning). UNVERIFIED.
+fn persistent_world_info(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let wi = c.vm.service::<ow_world::actors::Actors>().and_then(|a| a.try_borrow().ok().and_then(|a| a.world_info()));
+    Ok(Value::Object(wi))
+}
+
+/// `SkeletalMeshComponent.GetSocketByName(name)` (decision 2026-12-13-13): the first `SkeletalMeshSocket` of the
+/// component's `SkeletalMesh.Sockets` whose `SocketName` is the name, else None (stock UE3: the mesh's `FindSocket`;
+/// the same walk as `ow_world`'s `skeletal::find_socket`, answering the socket object). UNVERIFIED.
+fn socket_by_name(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let Some(me) = c.this else { return Ok(Value::Object(None)) };
+    let Value::Name(want) = c.arg(0)?.clone() else { return Ok(Value::Object(None)) };
+    let _ = c.vm.defs.ensure_loaded(&mut c.vm.space, me);
+    let Some(Value::Object(Some(mesh))) = read(c.vm, me, "SkeletalMesh") else { return Ok(Value::Object(None)) };
+    let _ = c.vm.defs.ensure_loaded(&mut c.vm.space, mesh);
+    let Some(Value::Array(list)) = read(c.vm, mesh, "Sockets") else { return Ok(Value::Object(None)) };
+    for v in list.iter() {
+        let Value::Object(Some(socket)) = v else { continue };
+        let _ = c.vm.defs.ensure_loaded(&mut c.vm.space, *socket);
+        if matches!(read(c.vm, *socket, "SocketName"), Some(Value::Name(n)) if n == want) {
+            return Ok(Value::Object(Some(*socket)));
+        }
+    }
+    Ok(Value::Object(None))
+}
+
+/// `MissionTracker.NotifyActorDied(DeadActor)` (NATIVE_COMBAT_GROUNDWORK.md section 4.1; decision 2026-12-13-13):
+/// defend bookkeeping over `DefendMissions`. With no entry whose `Target` is the dead actor nothing happens, as
+/// recorded. A matching entry (clear the active `DefendTarget`, fail a Failable mission, remove the entry) stays
+/// `NotPorted`, as `ow-mission`'s kill credit leaves it. UNVERIFIED.
+fn notify_actor_died(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let Some(me) = c.this else { return Ok(Value::None) };
+    let dead = match c.arg(0)? {
+        Value::Object(o) => *o,
+        _ => None,
+    };
+    let entries = match read(c.vm, me, "DefendMissions") {
+        Some(Value::Array(a)) => a,
+        _ => return Ok(Value::None),
+    };
+    let hit = entries.iter().any(|e| matches!(crate::world::field(&c.vm.space, e, "Target"), Some(Value::Object(t)) if *t == dead && dead.is_some()));
+    if hit {
+        return Err(NotYet::not_ported("MissionTracker.NotifyActorDied: a defend entry for the dead actor", "docs/verification/NATIVE_COMBAT_GROUNDWORK.md").into());
+    }
+    Ok(Value::None)
+}
+
+/// `TextureMovie.Play(bool)`, `Pause()` and `Stop()` (decision 2026-12-13-13): the movie's own `Paused` and `Stopped`
+/// flags written (stock UE3's meaning). The host decodes no movie textures, so nothing plays on the in-world screen
+/// yet; the state is what script and a later decoder read. UNVERIFIED.
+fn movie_state(c: &mut NativeCall<'_>, flags: &[(&str, bool)]) -> Result<Value, VmError> {
+    let Some(me) = c.this else { return Ok(Value::None) };
+    for (name, v) in flags {
+        write(c.vm, me, name, Value::Bool(*v))?;
     }
     Ok(Value::None)
 }
