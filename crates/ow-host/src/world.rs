@@ -1770,6 +1770,7 @@ pub mod matinee;
 pub mod movies;
 pub mod travel;
 pub mod saves;
+pub mod serials; // BL2_MMO fork: a save's packed weapons resolved (decision 2026-12-14-07)
 pub mod stand_in;
 pub mod challenges;
 pub mod skill_effects;

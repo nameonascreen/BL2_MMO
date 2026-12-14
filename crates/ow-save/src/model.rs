@@ -14,7 +14,7 @@
 //! UNVERIFIED (named by a plausible reading only, not used for anything that changes play): 25 `TotalPlayTime` in
 //! seconds, 17 `LastVisitedTeleporter`. Every other field is kept as it is and written back unchanged.
 
-use crate::proto::Message;
+use crate::proto::{Message, Wire};
 
 // BL2_MMO fork, read in both of the maintainer's saves by what the values show (each nested field in the order the
 // struct declares its members, which the values agree with):
@@ -85,6 +85,45 @@ impl SaveSummary {
             teleporter: m.text(LAST_VISITED_TELEPORTER).unwrap_or_default(),
         }
     }
+}
+
+/// BL2_MMO fork (decision 2026-12-14-07): field 53, the packed items, and field 54, the packed weapons. Each is a
+/// message: 1 the serial number (`crate::sav::serial`), 2 the quick slot (0 the backpack, 1-4 the equipped slots, by
+/// the maintainer's save: four weapons hold 1 to 4), 3 the mark (UNVERIFIED by name).
+pub const PACKED_ITEMS: u32 = 53;
+pub const PACKED_WEAPONS: u32 = 54;
+
+/// One packed weapon or item of a save.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Packed {
+    pub serial: Vec<u8>,
+    pub quick_slot: u32,
+    pub mark: u32,
+}
+
+/// The packed entries of field `field` ([`PACKED_ITEMS`] or [`PACKED_WEAPONS`]); an entry that is not a message is
+/// left out.
+pub fn packed(m: &Message, field: u32) -> Vec<Packed> {
+    m.all(field)
+        .filter_map(|w| match w {
+            Wire::Bytes(b) => Message::parse(b).ok(),
+            _ => None,
+        })
+        .map(|e| Packed {
+            serial: match e.get(1) {
+                Some(Wire::Bytes(s)) => s.clone(),
+                _ => Vec::new(),
+            },
+            quick_slot: match e.get(2) {
+                Some(Wire::Varint(v)) => *v as u32,
+                _ => 0,
+            },
+            mark: match e.get(3) {
+                Some(Wire::Varint(v)) => *v as u32,
+                _ => 0,
+            },
+        })
+        .collect()
 }
 
 /// BL2_MMO fork (decision 2026-12-14-05): field 35, the applied customization definitions (module notes).

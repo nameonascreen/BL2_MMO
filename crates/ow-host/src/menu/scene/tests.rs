@@ -57,3 +57,9 @@ fn a_rigid_inverse_undoes_its_transform() {
         assert!(id.translation[i].abs() < 1e-9);
     }
 }
+
+#[test]
+fn holster_sizes_follow_the_weapon_type() {
+    // Decision 2026-12-14-07: pistol small, SMG medium, launcher extra large, every other type large.
+    assert_eq!([0, 1, 2, 3, 4, 5].map(super::holster_likeness), [6, 8, 7, 8, 8, 9]);
+}

@@ -793,6 +793,44 @@ impl ViewDefs {
 
 // --------------------------------------------------------------------------------------------- pure rules (tests)
 
+/// BL2_MMO fork (decision 2026-12-14-07): the sockets of skeletal mesh `mesh`.
+pub fn mesh_sockets(defs: &mut DefStore, space: &mut ObjectSpace, mesh: ObjRef) -> Vec<SocketDef> {
+    Reader { defs, space, notes: Vec::new() }.sockets(mesh)
+}
+
+/// BL2_MMO fork (decision 2026-12-14-07): a weapon drawn on a body, as `PlayerStandIn.InitWeaponMesh` does: the
+/// gestalt mesh with the material part's override, the fragments its parts draw (every section for a whole mesh),
+/// and where it goes: the weapon type's `AttachmentData.ThirdPersonAttachmentSocket` on the body's mesh, scaled by
+/// its `ThirdPersonMeshScale`. `WillowWeapon.BuildCompositeMesh` and `BuildWeaponMaterial` are native and not read:
+/// the composite is taken as the first-person view's fragments (UNVERIFIED), and the paint as the parts' material
+/// drawn by the pawn shader.
+pub struct ThirdPerson {
+    pub mesh: ObjRef,
+    pub mesh_path: String,
+    pub overrides: Vec<Option<ObjRef>>,
+    pub sections: Option<Vec<(usize, u32, u32)>>,
+    pub socket: Option<String>,
+    pub scale: f32,
+    pub notes: Vec<String>,
+}
+
+impl ViewDefs {
+    /// The third-person weapon of these definitions ([`ThirdPerson`]).
+    pub fn third_person(&self, defs: &mut DefStore, space: &mut ObjectSpace) -> Result<ThirdPerson, String> {
+        let mesh = self.gestalt_mesh.ok_or_else(|| format!("no gun mesh ({})", self.notes.join("; ")))?;
+        let mut r = Reader { defs, space, notes: Vec::new() };
+        let overrides = vec![self.parts.iter().find_map(|p| p.material.clone()).and_then(|m| r.find(&m))];
+        let sections = (!self.whole_mesh).then(|| {
+            let (frags, _) = drawn_fragments(&self.parts, &self.fragments);
+            frags.iter().map(|f| (f.material, f.first_index, f.triangles.saturating_mul(3))).collect()
+        });
+        let ty = self.weapon_type.as_deref().and_then(|t| r.find(t));
+        let socket = ty.and_then(|t| r.value(t, "AttachmentData")).and_then(|a| r.field(&a, "ThirdPersonAttachmentSocket")).and_then(|n| r.name_text(&n));
+        let scale = ty.and_then(|t| Reader::f32_of(r.value(t, "ThirdPersonMeshScale"))).filter(|s| s.is_finite() && *s > 0.0).unwrap_or(1.0);
+        Ok(ThirdPerson { mesh, mesh_path: self.gestalt_mesh_path.clone(), overrides, sections, socket, scale, notes: r.notes })
+    }
+}
+
 /// The fragments the parts draw, in the parts' order, and the names the table does not hold (module notes: a part
 /// named `*_None` draws nothing).
 pub fn drawn_fragments<'a>(parts: &[PartDef], table: &'a [FragmentDef]) -> (Vec<&'a FragmentDef>, Vec<String>) {

@@ -19,6 +19,9 @@
 //!
 //! A console save (big-endian header fields) is refused: only the PC layout was checked.
 
+/// BL2_MMO fork (decision 2026-12-14-07): inventory serial numbers.
+pub mod serial;
+
 use std::fmt;
 
 /// Why a `.sav` file was refused.
@@ -532,5 +535,36 @@ mod real_profile {
         let last = p.iter().find(|s| s.id == 116).map(|s| s.value.clone());
         eprintln!("{} settings; setting 116: {last:?}", p.len());
         assert!(!p.is_empty());
+    }
+}
+
+/// BL2_MMO fork (decision 2026-12-14-07): every packed weapon and item of the player's own saves (`OW_SAVE_DIR`)
+/// passes the serial check, and reads as the kind its field says (54 weapons, 53 items). The widths are invented
+/// (only the header and kind bit are checked, which do not depend on them).
+#[cfg(test)]
+mod real_serials {
+    #[test]
+    #[ignore = "needs the player's own saves (OW_SAVE_DIR)"]
+    fn the_players_serials_check_and_read_as_their_kind() {
+        let dir = std::env::var("OW_SAVE_DIR").expect("OW_SAVE_DIR");
+        let widths = [(7, 6), (6, 11), (9, 8), (6, 10), (4, 7), (10, 10)];
+        let (mut weapons, mut items) = (0, 0);
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.extension().is_none_or(|x| x != "sav") {
+                continue;
+            }
+            let msg = super::read(&std::fs::read(&p).unwrap()).unwrap();
+            let m = crate::proto::Message::parse(&msg).unwrap();
+            for (field, weapon) in [(crate::model::PACKED_WEAPONS, true), (crate::model::PACKED_ITEMS, false)] {
+                for packed in crate::model::packed(&m, field) {
+                    let d = super::serial::decode(&packed.serial, &widths).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+                    assert_eq!(matches!(d, super::serial::Decoded::Weapon(_)), weapon, "{}: field {field}", p.display());
+                    if weapon { weapons += 1 } else { items += 1 }
+                }
+            }
+        }
+        eprintln!("{weapons} weapons and {items} items checked");
+        assert!(weapons + items > 0);
     }
 }

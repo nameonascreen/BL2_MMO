@@ -395,6 +395,13 @@ pub struct ExtraMesh {
     /// zones' values (`crate::anim::materials::recolour`) while the slot's own material gives the textures: a skin's
     /// head colours on a head that keeps its own textures. Empty: none.
     pub colours_from: Vec<Option<String>>,
+    /// BL2_MMO fork (decision 2026-12-14-07): a mesh fixed to one body bone (UE3's attach-to-socket): the body bone
+    /// and the transform from this mesh's space into that bone's (the socket's relative placement, scaled). Its own
+    /// bones stay in their bind pose.
+    pub rigid: Option<(usize, Affine)>,
+    /// BL2_MMO fork (decision 2026-12-14-07): the sections to draw, `(material, first index, index count)`, in place
+    /// of every section (a gestalt gun's chosen fragments).
+    pub sections_only: Option<Vec<(Option<String>, u32, u32)>>,
 }
 
 /// Lane R7-POLISH: each bone of `extra`, the bone of `body` with the same name (case ignored), as UE3 matches a parent
@@ -417,6 +424,46 @@ pub fn follower_skin(extra: &Skeleton, map: &[Option<usize>], body_pose: &Pose) 
         model.push(m);
     }
     extra.inverse_bind.iter().zip(&model).map(|(inv, m)| inv.then(m)).collect()
+}
+
+/// BL2_MMO fork (decision 2026-12-14-07): a skeletal mesh fixed to `body`'s bone `bone` by `relative`, placed with the
+/// body's mesh component, drawing `sections` (material slot, first index, index count) or every section, its materials
+/// (with `overrides`) read into `scene`.
+#[allow(clippy::too_many_arguments)]
+pub fn rigid_extra(
+    defs: &mut DefStore,
+    space: &mut ObjectSpace,
+    scene: &mut crate::scene::Scene,
+    mesh_ref: ObjRef,
+    overrides: &[Option<ObjRef>],
+    name: String,
+    body: &Pawn,
+    bone: usize,
+    relative: Affine,
+    sections: Option<&[(usize, u32, u32)]>,
+) -> Result<ExtraMesh, String> {
+    let r = mesh::read_package_mesh(defs, space, mesh_ref, overrides)?;
+    let skeleton = Skeleton::new(&r.mesh).map_err(|e| e.to_string())?;
+    let materials = scene_materials(defs, space, scene, &r.materials);
+    let normals = bind_normals(&r.mesh);
+    let (tangents, tangent_check) = crate::anim::materials::tangents_of(&r.packed, &normals);
+    let sections_only =
+        sections.map(|list| list.iter().map(|(slot, first, count)| (materials.get(*slot).cloned().flatten(), *first, *count)).collect());
+    Ok(ExtraMesh {
+        name,
+        normals,
+        tangents,
+        tangent_check,
+        mesh: r.mesh,
+        skeleton,
+        materials,
+        component_placement: body.def.component_placement,
+        sections: Vec::new(),
+        follow: None,
+        colours_from: Vec::new(),
+        rigid: Some((bone, relative)),
+        sections_only,
+    })
 }
 
 /// Lane R7-POLISH: a skeletal mesh posed by `body`'s bones and placed with the body's mesh component, its materials
@@ -447,6 +494,8 @@ pub fn follower_extra(
         sections: Vec::new(),
         follow: Some(follow),
         colours_from: Vec::new(),
+        rigid: None,
+        sections_only: None,
     })
 }
 
@@ -724,6 +773,8 @@ fn load_def(
                     sections: Vec::new(),
                     follow: None, // Lane R7-POLISH
                     colours_from: Vec::new(),
+                    rigid: None,
+                    sections_only: None,
                 });
             }
             Err(e) => extras_skipped.push(format!("{} ({path}): {e}", a.component)),
@@ -991,7 +1042,7 @@ impl PawnLayer {
             let list = section_list(&p.mesh, &p.materials);
             p.sections = look::choose(&list, scene, library, p.kind.color, &mut self.textures, decode);
             for extra in &mut p.extras {
-                let list = section_list(&extra.mesh, &extra.materials);
+                let list = extra.sections_only.clone().unwrap_or_else(|| section_list(&extra.mesh, &extra.materials));
                 extra.sections = look::choose(&list, scene, library, p.kind.color, &mut self.textures, decode);
                 // BL2_MMO fork (decision 2026-12-14-06): a slot's colours from another material.
                 for (section, (material, _, _)) in extra.sections.iter_mut().zip(&list) {
@@ -1316,9 +1367,17 @@ impl PawnLayer {
                 };
                 self.palette.clear();
                 // Lane R7-POLISH: a follower takes the body's pose.
-                let skins = match &extra.follow {
-                    Some(map) => follower_skin(&extra.skeleton, map, &pose),
-                    None => skin_matrices(&extra.skeleton, &extra.skeleton.bind_pose()),
+                let skins = match (&extra.follow, &extra.rigid) {
+                    (Some(map), _) => follower_skin(&extra.skeleton, map, &pose),
+                    // BL2_MMO fork (decision 2026-12-14-07): fixed to a body bone.
+                    (None, Some((bone, relative))) => match pose.model.get(*bone) {
+                        Some(b) => {
+                            let to_body = relative.then(b);
+                            skin_matrices(&extra.skeleton, &extra.skeleton.bind_pose()).iter().map(|s| s.then(&to_body)).collect()
+                        }
+                        None => skin_matrices(&extra.skeleton, &extra.skeleton.bind_pose()),
+                    },
+                    (None, None) => skin_matrices(&extra.skeleton, &extra.skeleton.bind_pose()),
                 };
                 self.palette.extend(skins.iter().map(Affine::to_engine));
                 gpu.skin(queue, encoder, &self.palette, &at.to_engine())?;

@@ -412,6 +412,8 @@ pub struct StandIn {
     pub archetype: String,
     /// `BodyClassDefinition.PrimaryStandInOffset`, added to the mesh's translation (the actor's frame).
     pub offset: [f32; 3],
+    /// BL2_MMO fork (decision 2026-12-14-07): the stand-in's `bDisplayGear`.
+    pub display_gear: bool,
 }
 
 /// BL2_MMO fork (decision 2026-12-14-05): the save the menu's stand-in shows: the one the profile names as the last
@@ -499,7 +501,8 @@ pub fn read_stand_in(defs: &mut DefStore, space: &mut ObjectSpace, scene: &crate
         }
         None => [0.0; 3],
     };
-    Ok(StandIn { path, location, rotation, class, archetype, offset })
+    let display_gear = matches!(read(space, o, "bDisplayGear"), Some(Value::Bool(true)));
+    Ok(StandIn { path, location, rotation, class, archetype, offset, display_gear })
 }
 
 // ---------------------------------------------------------------------------------------------- the head (R7-POLISH)
@@ -540,6 +543,183 @@ fn default_text(defs: &mut DefStore, space: &mut ObjectSpace, class_path: &str, 
 /// data object is `<PackageName>.<CustomizationDataName>` (a
 /// `CustomizationData_Head`, streamed in its own `_SF` package), whose `HeadMesh` is the head; its
 /// `InstanceDataName` must be the body composition's `CustomHead`. Returns the mesh and a report line.
+/// BL2_MMO fork (decision 2026-12-14-07): the holster size of a weapon type, from `WeaponTypeDefinition.WeaponType`,
+/// in our words from the executable's `GetHolsteredGearLikenessType` (its virtual): a pistol (0) is
+/// `LOOKLIKE_HolsteredSmallWeapon` (6), an SMG (2) medium (7), a rocket launcher (5) extra large (9), any other large
+/// (8).
+pub fn holster_likeness(weapon_type: u8) -> u8 {
+    match weapon_type {
+        0 => 6,
+        2 => 7,
+        5 => 9,
+        _ => 8,
+    }
+}
+
+/// One `GearLikenessMeshComponent` of a body composition: its `LikenessOf`, the socket it attaches to, and its own
+/// placement relative to that socket.
+struct GearSlot {
+    likeness: u8,
+    socket: String,
+    placement: ow_assets::placement::Placement,
+}
+
+/// The gear components of the stand-in's body class (`BodyComposition.Attachments`, `ComponentData.Component` of
+/// class `GearLikenessMeshComponent`, at `MeshSocketName`).
+fn gear_slots(defs: &mut DefStore, space: &mut ObjectSpace, archetype: &str) -> Vec<GearSlot> {
+    let Some(pawn) = ObjectPath::parse(archetype).ok().and_then(|p| defs.find(space, &p).ok().flatten()) else { return Vec::new() };
+    if loaded(defs, space, pawn).is_err() {
+        return Vec::new();
+    }
+    let Some(body) = object(read(space, pawn, "BodyClass").as_ref()) else { return Vec::new() };
+    if loaded(defs, space, body).is_err() {
+        return Vec::new();
+    }
+    let Some(comp) = read(space, body, "BodyComposition") else { return Vec::new() };
+    let attachments: Vec<Value> = field(space, &comp, "Attachments").and_then(|v| v.elements()).map(<[Value]>::to_vec).unwrap_or_default();
+    let mut out = Vec::new();
+    for a in &attachments {
+        let Some(data) = field(space, a, "Data") else { continue };
+        let Some(cd) = field(space, data, "ComponentData") else { continue };
+        let Some(c) = object(field(space, cd, "Component")) else { continue };
+        if loaded(defs, space, c).is_err() || !is_a(defs, space, c, "WillowGame.GearLikenessMeshComponent") {
+            continue;
+        }
+        let Some(socket) = field(space, cd, "MeshSocketName").and_then(|v| text(space, v)) else { continue };
+        let likeness = match read(space, c, "LikenessOf") {
+            Some(Value::Byte(b)) => b,
+            _ => continue,
+        };
+        let location = ow_assets::scene::read_vector(space, c, "Translation").unwrap_or([0.0; 3]);
+        let rotation = ow_assets::scene::read_rotator(space, c, "Rotation").unwrap_or_default();
+        let scale = float(space, c, "Scale").unwrap_or(1.0);
+        let scale_3d = ow_assets::scene::read_vector(space, c, "Scale3D").unwrap_or([1.0; 3]);
+        out.push(GearSlot { likeness, socket, placement: ow_assets::placement::Placement::new(location, rotation, scale, scale_3d) });
+    }
+    out
+}
+
+/// BL2_MMO fork (decision 2026-12-14-07): the stand-in's holstered gear. The weapons of [`stand_in_save`] in quick
+/// slots 1 and 2 (taken as the stand-in's `Weapon1Data` and `Weapon2Data`, which a native fills: UNVERIFIED) each go
+/// on the body composition's gear component whose `LikenessOf` is the weapon's holster size ([`holster_likeness`]),
+/// the first weapon taking a component two would share (UNVERIFIED); the component's placement and scale relative to
+/// its socket apply, and the weapon is drawn as [`crate::weapon::view::ThirdPerson`] without its
+/// `ThirdPersonMeshScale` (that is the in-hand path's, UNVERIFIED for gear).
+fn stand_in_weapons(
+    defs: &mut DefStore,
+    space: &mut ObjectSpace,
+    scene: &mut crate::scene::Scene,
+    pawn: &mut crate::anim::pawns::Pawn,
+    archetype: &str,
+    lines: &mut Vec<String>,
+) {
+    let packed = stand_in_save()
+        .and_then(|(p, _)| std::fs::read(p).ok())
+        .and_then(|b| ow_save::sav::read(&b).ok())
+        .and_then(|raw| ow_save::proto::Message::parse(&raw).ok())
+        .map(|m| ow_save::model::packed(&m, ow_save::model::PACKED_WEAPONS))
+        .unwrap_or_default();
+    let mut slots: Vec<&ow_save::model::Packed> = packed.iter().filter(|p| (1..=2).contains(&p.quick_slot)).collect();
+    slots.sort_by_key(|p| p.quick_slot);
+    if slots.is_empty() {
+        lines.push(format!("menu scene: no saved weapon in quick slots 1-2 ({} packed weapons)", packed.len()));
+        return;
+    }
+    let gear = gear_slots(defs, space, archetype);
+    if gear.is_empty() {
+        lines.push("menu scene: the body composition has no gear components".into());
+        return;
+    }
+    let mut libs = match crate::world::serials::Libraries::open(defs, space) {
+        Ok(l) => l,
+        Err(e) => {
+            lines.push(format!("menu scene: the asset libraries did not read: {e}"));
+            return;
+        }
+    };
+    let body_sockets = pawn.def.mesh_ref.map(|m| crate::weapon::view::mesh_sockets(defs, space, m)).unwrap_or_default();
+    let mut taken: Vec<u8> = Vec::new();
+    for p in slots {
+        let w = match libs.weapon(defs, space, p) {
+            Ok(w) => w,
+            Err(e) => {
+                lines.push(format!("menu scene: saved weapon in slot {}: {e}", p.quick_slot));
+                continue;
+            }
+        };
+        let what = format!("slot {} {}", p.quick_slot, w.balance.as_deref().or(w.weapon_type.as_deref()).unwrap_or("?"));
+        if !w.missing.is_empty() {
+            lines.push(format!("menu scene: saved weapon {what}: unresolved {}", w.missing.join("; ")));
+        }
+        let kind = w
+            .weapon_type
+            .as_deref()
+            .and_then(|t| ObjectPath::parse(t).ok())
+            .and_then(|t| defs.find(space, &t).ok().flatten())
+            .filter(|t| loaded(defs, space, *t).is_ok())
+            .and_then(|t| match read(space, t, "WeaponType") {
+                Some(Value::Byte(b)) => Some(b),
+                _ => None,
+            });
+        let Some(kind) = kind else {
+            lines.push(format!("menu scene: saved weapon {what}: its type names no WeaponType"));
+            continue;
+        };
+        let likeness = holster_likeness(kind);
+        if taken.contains(&likeness) {
+            lines.push(format!("menu scene: saved weapon {what}: holster {likeness} already taken"));
+            continue;
+        }
+        let Some(slot) = gear.iter().find(|g| g.likeness == likeness) else {
+            lines.push(format!("menu scene: saved weapon {what}: no gear component of likeness {likeness}"));
+            continue;
+        };
+        let sources = crate::weapon::view::ViewSources {
+            body_class: String::new(),
+            weapon_type: w.weapon_type.clone(),
+            parts: w.parts.clone(),
+            balance: w.balance.clone(),
+            manufacturer: w.manufacturer.clone(),
+        };
+        let view = crate::weapon::view::ViewDefs::read(defs, space, &sources);
+        let tp = match view.third_person(defs, space) {
+            Ok(t) => t,
+            Err(e) => {
+                lines.push(format!("menu scene: saved weapon {what}: {e}"));
+                continue;
+            }
+        };
+        // A socket of that name, else the bone of that name with no socket offset (the body composition attaches at a
+        // socket or a bone: NATIVE_INITIALIZE_BODY_COMPOSITION.md section 6).
+        let identity = ow_assets::placement::Affine { rows: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], translation: [0.0; 3] };
+        let (bone_name, at) = match body_sockets.iter().find(|k| k.name.eq_ignore_ascii_case(&slot.socket)) {
+            Some(k) => (k.bone.clone(), k.affine()),
+            None => (slot.socket.clone(), Some(identity)),
+        };
+        let (Some(bone), Some(at), Some(own)) = (pawn.mesh.bone_index(&bone_name), at, slot.placement.affine()) else {
+            lines.push(format!("menu scene: saved weapon {what}: {} is neither a socket nor a bone of the body", slot.socket));
+            continue;
+        };
+        let relative = own.then(&at);
+        match crate::anim::pawns::rigid_extra(defs, space, scene, tp.mesh, &tp.overrides, format!("Gear{likeness}"), pawn, bone, relative, tp.sections.as_deref()) {
+            Ok(extra) => {
+                lines.push(format!(
+                    "menu scene: saved weapon {what}: {} holstered (likeness {likeness}) at {} (bone {bone_name}), {} section(s)",
+                    tp.mesh_path,
+                    slot.socket,
+                    extra.sections_only.as_ref().map_or(extra.mesh.sections.len(), Vec::len)
+                ));
+                pawn.extras.push(extra);
+                taken.push(likeness);
+            }
+            Err(e) => lines.push(format!("menu scene: saved weapon {what}: {e}")),
+        }
+    }
+    for n in libs.notes {
+        lines.push(format!("menu scene: asset libraries: {n}"));
+    }
+}
+
 pub fn default_head(defs: &mut DefStore, space: &mut ObjectSpace, class: &str) -> Result<(ObjRef, String), String> {
     let (path, data) = default_customization(defs, space, class, HEAD_TYPE)?;
     head_mesh(space, data).map(|(mesh, line)| (mesh, format!("{path} -> {line}")))
@@ -790,6 +970,12 @@ pub fn load_stand_in(
                         }
                     }
                 }
+            }
+            // BL2_MMO fork (decision 2026-12-14-07): the save's weapons, the stand-in's gear (`bDisplayGear`).
+            if s.display_gear {
+                stand_in_weapons(defs, space, scene, &mut pawn, &s.archetype, &mut lines);
+            } else {
+                lines.push("menu scene: the stand-in does not display gear".into());
             }
             (Some(pawn), lines)
         }
