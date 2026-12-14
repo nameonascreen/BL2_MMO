@@ -406,14 +406,12 @@ fn set_hard_attach_refusals_and_the_prefix() {
     assert_eq!(missing, Missing::NotRead);
     assert!(!what.starts_with("stopped after partial writes"), "{what}");
     assert_eq!(x.counters(), before);
-    // A toy Trigger with a Base (set by hand): a Trigger is not on SetBase's list, so the first SetBase(None) is
-    // already refused, before any write and with no prefix (the note's test 2 expected the second; see the decision).
+    // A toy Trigger with a Base (set by hand): decision 2026-12-13-18 answers every actor class's SetBase by
+    // NATIVE_SET_PHYSICS_GAPS.md section 3.2's census, so both SetBase calls run: the flag is set and the base kept.
     let (t, base) = (x.obj("Engine.Trigger"), x.obj("Engine.Actor"));
     x.set(t, "Base", Value::Object(Some(base)));
-    let before = x.counters();
-    let (missing, what) = not_yet(x.hard(t, true));
-    assert_eq!((missing, what.as_str()), (Missing::NotRead, crate::world::set_base::NOT_RESOLVED));
-    assert_eq!(x.counters(), before);
+    x.hard(t, true).unwrap();
+    assert_eq!((x.get(t, "Base"), x.get(t, "bHardAttach")), (Value::Object(Some(base)), Value::Bool(true)));
     // The second SetBase refused: a proxy one unit off its base, hard-attaching as the authority, gets the full
     // inverse's NotRead there, prefixed; the first SetBase(None)'s writes and the flag are kept.
     let (q, base) = (x.obj("WillowGame.PawnInteractionProxy"), x.obj("Engine.Actor"));

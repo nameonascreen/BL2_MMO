@@ -163,6 +163,8 @@ struct Layers {
     ai: bool,
     willow: bool,
     pawn: bool,
+    /// NATIVE_SET_PHYSICS_GAPS.md section 1, item 7: `ApexDestructibleActor`'s `SetPhysics` is an exact no-op.
+    noop: bool,
 }
 
 /// The package whose `Actor.SetPhysics` the rule is for.
@@ -241,27 +243,27 @@ fn layers(vm: &Vm, o: ObjRef) -> Result<Layers, VmError> {
             let path = layout.path().to_string();
             let is = |p: &str| path.eq_ignore_ascii_case(p);
             return match () {
-                _ if is("WillowGame.WillowAIPawn") => Ok(Layers { ai: true, willow: true, pawn: true }),
+                _ if is("WillowGame.WillowAIPawn") => Ok(Layers { ai: true, willow: true, pawn: true, noop: false }),
                 _ if is("WillowGame.WillowPawn") || is("WillowGame.WillowPlayerPawn") => {
-                    Ok(Layers { ai: false, willow: true, pawn: true })
+                    Ok(Layers { ai: false, willow: true, pawn: true, noop: false })
                 }
                 _ if is("GearboxFramework.GearboxPawn") || is("Engine.Pawn") => {
-                    Ok(Layers { ai: false, willow: false, pawn: true })
+                    Ok(Layers { ai: false, willow: false, pawn: true, noop: false })
                 }
-                _ if is("Engine.Actor") => Ok(Layers { ai: false, willow: false, pawn: false }),
+                _ if is("Engine.Actor") => Ok(Layers { ai: false, willow: false, pawn: false, noop: false }),
                 // BL2_MMO fork (AI-assisted, Claude Code; decision 2026-12-05-63): a pickup takes the Actor layer
                 // only; its own table was not read. UNVERIFIED.
                 _ if is("WillowGame.WillowPickup") && vm.service::<crate::fork_spawn::SpawnFallbacks>().is_some() => {
-                    Ok(Layers { ai: false, willow: false, pawn: false })
+                    Ok(Layers { ai: false, willow: false, pawn: false, noop: false })
                 }
-                // BL2_MMO fork (decision 2026-12-13-15): any other native class outside the `Pawn` subtree (interp,
-                // skeletal mesh, decal and waypoint actors that Kismet destroys or attaches) takes the Actor layer
-                // only, under the same switch: the record's layers above `Actor` are the pawns'. Its own table was not
-                // read. UNVERIFIED.
-                _ if vm.service::<crate::fork_spawn::SpawnFallbacks>().is_some()
-                    && vm.space.classes.by_path("Engine.Pawn").is_some_and(|p| !vm.space.classes.is_child_of(c, p)) =>
-                {
-                    Ok(Layers { ai: false, willow: false, pawn: false })
+                // BL2_MMO fork (decision 2026-12-13-18, replacing -15's switch-gated rule): NATIVE_SET_PHYSICS_GAPS.md
+                // section 1's census of all 410 actor classes. `ApexDestructibleActor` (and below) is an exact no-op
+                // (item 7); every other native class outside the `Pawn` subtree takes the Actor layer (item 1: 318
+                // native classes). The pawn-side implementations not ported here (`SVehicle`'s mode filter,
+                // `DeployableTurretActor`, `WillowAICranePawn`) stay refused. UNVERIFIED in game.
+                _ if is("Engine.ApexDestructibleActor") => Ok(Layers { ai: false, willow: false, pawn: false, noop: true }),
+                _ if vm.space.classes.by_path("Engine.Pawn").is_some_and(|p| !vm.space.classes.is_child_of(c, p)) => {
+                    Ok(Layers { ai: false, willow: false, pawn: false, noop: false })
                 }
                 _ => Err(NotYet::not_read(format!("Actor.SetPhysics: the physics change of {path}"), RECORD).into()),
             };
@@ -344,6 +346,9 @@ struct Plan {
 fn preflight(vm: &Vm, actor: ObjRef, mode: u8) -> Result<Option<Plan>, VmError> {
     resident(vm, actor)?;
     let layers = layers(vm, actor)?;
+    if layers.noop {
+        return Ok(None);
+    }
     // Step 1, the AI layer, before `Physics` is read (review r1 of #696, item 4).
     if layers.ai {
         // BL2_MMO fork (AI-assisted, Claude Code; decision 2026-12-05-66): in a fork host (its spawn-fallback service
@@ -365,11 +370,22 @@ fn preflight(vm: &Vm, actor: ObjRef, mode: u8) -> Result<Option<Plan>, VmError> 
     }
     // Step 3: the base search, decided here (module documentation).
     let base_search = matches!(mode, PHYS_NONE | PHYS_WALKING | PHYS_ROTATING | PHYS_SPIDER);
-    if base_search && let Err(e) = search_base(vm, actor) {
-        // BL2_MMO fork: a pawn's base search that cannot be answered for collision takes the counted fallback
-        // (crate::fork_spawn): no floor is found, so the base is left as it is.
+    // Decision 2026-12-13-18: NATIVE_SET_PHYSICS_GAPS.md section 4.1: `FindBase` of a `NavigationPoint`,
+    // `TargetPoint` or `DynamicPylon` (and below) is an exact no-op once `WorldInfo.bBegunPlay` is set.
+    let find_base_noop = {
         let class = vm.space.heap.get(actor)?.class;
-        crate::fork_spawn::take(vm, class, "the SetPhysics base search", e)?;
+        let under = |p: &str| vm.space.classes.by_path(p).is_some_and(|r| vm.space.classes.is_child_of(class, r));
+        let begun = match object(vm, actor, "WorldInfo") {
+            Ok(Some(wi)) => flag(vm, wi, "bBegunPlay").unwrap_or(false),
+            _ => false,
+        };
+        begun && (under("Engine.NavigationPoint") || under("Engine.TargetPoint") || under("Engine.DynamicPylon"))
+    };
+    if base_search && !find_base_noop && let Err(e) = search_base(vm, actor) {
+        // BL2_MMO fork: a pawn's base search that cannot be answered for collision takes the counted fallback
+        // (crate::fork_spawn): no floor is found, so the base is left as it is. Decision 2026-12-13-18: an actor that
+        // blocks nothing and moves through nothing takes it too (`take_for`).
+        crate::fork_spawn::take_for(vm, actor, "the SetPhysics base search", e)?;
     }
     let force_floor = layers.pawn && mode == PHYS_WALKING && old != PHYS_WALKING;
     if force_floor {
@@ -422,7 +438,7 @@ fn preflight(vm: &Vm, actor: ObjRef, mode: u8) -> Result<Option<Plan>, VmError> 
             }
         }
     }
-    Ok(Some(Plan { actor, mode, volume, events, stand_in: base_search, force_floor, zero }))
+    Ok(Some(Plan { actor, mode, volume, events, stand_in: base_search && !find_base_noop, force_floor, zero }))
 }
 
 /// The base search's preflight (module documentation, step 3; NATIVE_FLOOR_TRACE_FLAGS.md section 6.1). Reads only.

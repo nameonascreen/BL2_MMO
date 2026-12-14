@@ -407,7 +407,13 @@ pub(crate) fn commit_unbase(vm: &mut Vm, actor: ObjRef) -> Result<(), VmError> {
 /// The preflight (module documentation): `None` for nothing to do. Reads only.
 fn plan(vm: &Vm, receiver: ObjRef, new: Option<ObjRef>, skel: Option<ObjRef>, attach: &Value) -> Result<Option<Plan>, VmError> {
     let native = first_native(vm, receiver)?;
-    if !native.as_deref().is_some_and(|n| READ_CLASSES.iter().any(|c| c.eq_ignore_ascii_case(n))) && !census_inventory(vm, receiver)? {
+    // Decision 2026-12-13-18: NATIVE_SET_PHYSICS_GAPS.md section 3.2's census of all 410 actor classes: every class's
+    // `SetBase` runs `Actor`'s body (the pawns write `Pawn.Floor` first, the AI pawns restore a crawler's floor after:
+    // [`set_base`]), so the class gate is answered for every class whose chain reaches `Engine.Actor`.
+    if !native.as_deref().is_some_and(|n| READ_CLASSES.iter().any(|c| c.eq_ignore_ascii_case(n)))
+        && !census_inventory(vm, receiver)?
+        && !under(vm, receiver, "Engine.Actor")
+    {
         return Err(NotYet::not_read(NOT_RESOLVED, RECORD).into());
     }
     check_receiver(vm, receiver)?;
@@ -570,14 +576,81 @@ fn set_base(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     } else {
         Value::Name(ow_object::ids::NameId::NONE)
     };
-    let Some(plan) = plan(c.vm, receiver, new, skel, &attach)? else {
+    let planned = plan(c.vm, receiver, new, skel, &attach)?;
+    // Decision 2026-12-13-18: NATIVE_SET_PHYSICS_GAPS.md section 3.2, items 2 and 3. A pawn writes `Pawn.Floor :=
+    // NewFloor` (an omitted `NewFloor` is (0, 0, 1), NATIVE_ACTOR_SETBASE.md section 3) before `Actor`'s body, even when
+    // that body then changes nothing. A `WillowAIPawn` whose `AIClass.bIsCrawler` is set and whose floor before was
+    // not zero gets that floor back afterwards. Written only once the preflight passed, so a refusal writes nothing.
+    // UNVERIFIED in game.
+    let pawn = under(c.vm, receiver, "Engine.Pawn");
+    let saved_floor = if pawn { read_value(c.vm, receiver, "Floor") } else { None };
+    if pawn && let Some(old) = saved_floor.clone() {
+        let floor = if c.arg_count() > 1 && c.has(1) { Some(c.arg(1)?.clone()) } else { None };
+        let floor = floor.filter(|v| matches!(v, Value::Struct(_))).or_else(|| {
+            struct_with(c.vm, &old, &[("X", 0.0), ("Y", 0.0), ("Z", 1.0)])
+        });
+        if let Some(f) = floor {
+            write_value(c.vm, receiver, "Floor", f);
+        }
+    }
+    let Some(plan) = planned else {
+        restore_crawler_floor(c.vm, receiver, saved_floor);
         return Ok(Value::None);
     };
     let entry = marks(c.vm);
-    match commit(c.vm, receiver, &plan) {
+    let result = match commit(c.vm, receiver, &plan) {
         Ok(()) => Ok(Value::None),
         Err(e) if marks(c.vm) != entry => Err(crate::pools::after_partial_writes(e)),
         Err(e) => Err(e),
+    };
+    restore_crawler_floor(c.vm, receiver, saved_floor);
+    result
+}
+
+/// Whether `o`'s class is `root` or below it (by the class table; false when `root` is not defined).
+fn under(vm: &Vm, o: ObjRef, root: &str) -> bool {
+    let Ok(x) = vm.space.heap.get(o) else { return false };
+    vm.space.classes.by_path(root).is_some_and(|r| vm.space.classes.is_child_of(x.class, r))
+}
+
+fn read_value(vm: &Vm, o: ObjRef, name: &str) -> Option<Value> {
+    let class = vm.space.heap.get(o).ok()?.class;
+    let p = vm.space.prop(class, name)?;
+    vm.space.read(o, PropAddr::scalar(p)).ok().cloned()
+}
+
+fn write_value(vm: &mut Vm, o: ObjRef, name: &str, v: Value) {
+    let Ok(class) = vm.space.heap.get(o).map(|x| x.class) else { return };
+    if let Some(p) = vm.space.prop(class, name) {
+        let _ = vm.space.write(o, PropAddr::scalar(p), v);
+    }
+}
+
+/// `v` (a struct) with float fields set.
+fn struct_with(vm: &Vm, v: &Value, fields: &[(&str, f32)]) -> Option<Value> {
+    let s = v.as_struct()?;
+    let layout = vm.space.classes.struct_layout(s.ty)?;
+    let mut out = s.clone();
+    for (n, x) in fields {
+        let (i, _) = layout.field(vm.space.names.find(n)?)?;
+        *out.fields.get_mut(usize::try_from(i).ok()?)? = Value::Float(*x);
+    }
+    Some(Value::Struct(std::rc::Rc::new(out)))
+}
+
+/// Section 3.2, item 3: a crawler AI pawn's non-zero previous floor put back.
+fn restore_crawler_floor(vm: &mut Vm, receiver: ObjRef, saved: Option<Value>) {
+    let Some(saved) = saved else { return };
+    if !under(vm, receiver, "WillowGame.WillowAIPawn") {
+        return;
+    }
+    let crawler = match read_value(vm, receiver, "AIClass") {
+        Some(Value::Object(Some(ai))) => matches!(read_value(vm, ai, "bIsCrawler"), Some(Value::Bool(true))),
+        _ => false,
+    };
+    let nonzero = ["X", "Y", "Z"].iter().any(|n| matches!(struct_field(vm, &saved, n), Some(Value::Float(f)) if f != 0.0));
+    if crawler && nonzero {
+        write_value(vm, receiver, "Floor", saved);
     }
 }
 

@@ -192,6 +192,9 @@ fn engine() -> Vec<u8> {
     let unrelated = t.class("ToyUnrelatedVolume", actor);
     let other_volume = Param { type_ref: volume, ..Param::new("Object", "Other") };
     native(&mut t, unrelated, "PhysicsChangedFor", std::slice::from_ref(&other_volume));
+    // Decision 2026-12-13-18: the census's no-op class and a plain native actor class outside the pawns.
+    t.class("ApexDestructibleActor", actor);
+    t.class("ToyPlainActor", actor);
     let pawn = t.class("Pawn", actor);
     t.prop("Bool", pawn, "bForceFloorCheck", 0, 0);
     script_class(&mut t, "ToyPlainPawn", pawn);
@@ -476,6 +479,21 @@ fn link_9_s_custom_mode_writes_only_physics() {
     assert_eq!(x.get(pawn, "Physics"), Value::Byte(CUSTOM));
     assert_eq!(x.world.vm.space.heap.committed_writes(), writes + 1, "only Physics");
     assert!(x.calls().is_empty());
+}
+
+/// Decision 2026-12-13-18, NATIVE_SET_PHYSICS_GAPS.md section 1: `ApexDestructibleActor`'s `SetPhysics` is an exact
+/// no-op (nothing written); a native actor class outside the pawns takes the Actor layer (here a custom mode, which
+/// runs no base search: only `Physics` written).
+#[test]
+fn the_census_s_no_op_and_actor_layer_classes() {
+    let mut x = fx();
+    let apex = x.obj("Engine.ApexDestructibleActor");
+    let writes = x.world.vm.space.heap.committed_writes();
+    assert_eq!(x.physics(apex, CUSTOM).unwrap(), Value::None);
+    assert_eq!(x.world.vm.space.heap.committed_writes(), writes, "nothing written");
+    let plain = x.obj("Engine.ToyPlainActor");
+    assert_eq!(x.physics(plain, CUSTOM).unwrap(), Value::None);
+    assert_eq!(x.get(plain, "Physics"), Value::Byte(CUSTOM));
 }
 
 /// The note's test 2: the same mode as now changes nothing, even with every notify flag set.

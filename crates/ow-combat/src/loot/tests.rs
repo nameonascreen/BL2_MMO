@@ -3513,9 +3513,12 @@ fn off_spawn_from_pool_rollback_cleans_base_and_attached_links_on_surviving_acto
 
     let spawned = spawned_actors.borrow().clone();
     assert!(!spawned.is_empty(), "at least one weapon must have spawned before pick budget exhaustion");
+    // Decision 2026-12-13-18: `Actor.Destroy`'s unbase now runs `SetBase` for every actor class (the census of
+    // NATIVE_SET_PHYSICS_GAPS.md section 3.2), so the destroy no longer refuses on `Base` and the cleanup succeeds; the
+    // teardown checks below still hold.
     assert!(
-        matches!(err, VmError::Script { ref message, .. } if message.contains("budget") && message.contains("cleanup also failed")),
-        "expected budget exhaustion with cleanup failure when Base blocked Actor.Destroy, got {err:?}"
+        matches!(err, VmError::Script { ref message, .. } if message.contains("budget")),
+        "expected budget exhaustion, got {err:?}"
     );
     let actors_after = ow_world::actors::actors_of(&fx.vm).unwrap().borrow().list().to_vec();
     assert_eq!(actors_after, actors_before, "every rolled-back actor must be unregistered from Actors");

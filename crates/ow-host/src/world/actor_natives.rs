@@ -160,6 +160,11 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     ow_combat::hit::bind_fn(vm, "Engine.WorldInfo.GetStreamingPersistentWorldInfo", persistent_world_info)?;
     ow_combat::hit::bind_fn(vm, "Engine.SkeletalMeshComponent.GetSocketByName", socket_by_name)?;
     ow_combat::hit::bind_fn(vm, "WillowGame.MissionTracker.NotifyActorDied", notify_actor_died)?;
+    // Decision 2026-12-13-18: the component's `bEnableClothSimulation` written; the host simulates no cloth.
+    ow_combat::hit::bind_fn(vm, "Engine.SkeletalMeshComponent.SetEnableClothSimulation", |c| {
+        let on = matches!(c.arg(0)?, Value::Bool(true));
+        movie_state(c, &[("bEnableClothSimulation", on)])
+    })?;
     ow_combat::hit::bind_fn(vm, "Engine.TextureMovie.Play", |c| movie_state(c, &[("Paused", false), ("Stopped", false)]))?;
     ow_combat::hit::bind_fn(vm, "Engine.TextureMovie.Pause", |c| movie_state(c, &[("Paused", true)]))?;
     ow_combat::hit::bind_fn(vm, "Engine.TextureMovie.Stop", |c| movie_state(c, &[("Stopped", true)]))?;

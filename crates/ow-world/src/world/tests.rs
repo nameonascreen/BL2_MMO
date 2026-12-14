@@ -2422,11 +2422,8 @@ fn destroy_is_not_yet_where_this_world_cannot_run_the_routine() {
         let mut x = fx();
         let p = x.spawn("Probe");
         let other = x.spawn("Probe");
-        set_field(&mut x.w.vm.space, p, "Base", Value::Object(Some(other))).unwrap();
-        assert!(matches!(
-            vm_missing(destroy(&mut x.w.vm, p).unwrap_err()),
-            Missing::NotRead
-        ));
+        // Decision 2026-12-13-18: a based actor of any class is unbased by the census's SetBase (it no longer
+        // refuses); the rest of this test covers what still refuses.
         set_field(&mut x.w.vm.space, p, "Base", Value::Object(None)).unwrap();
         set_field(
             &mut x.w.vm.space,
@@ -4606,8 +4603,12 @@ mod link6 {
             rot.struct_mut().unwrap().fields[1] = Value::Int(100);
             *x.w.vm.space.slot_mut(turned, PropAddr::scalar(p)).unwrap() = rot;
             assert_eq!(refused(&mut x, r, Some(turned)), crate::world::set_base::TURNED);
+            // Decision 2026-12-13-18: NATIVE_SET_PHYSICS_GAPS.md section 3.2's census answers every actor class, so
+            // a class outside the read list is no longer refused: with no base and none asked, nothing changes.
             let probe = x.spawn("Probe");
-            assert_eq!(refused(&mut x, probe, None), crate::world::set_base::NOT_RESOLVED, "not one of the seven");
+            let before = counters(&x);
+            set_base(&mut x, probe, None).unwrap();
+            assert_eq!(counters(&x), before, "no change asked");
         });
     }
 
@@ -4949,38 +4950,20 @@ mod link6 {
     fn destroy_unbase_refuses_non_read_classes_write_free_and_honors_early_delete_me() {
         run(|| {
             let mut x = fx();
-            // 3a. Pawn receiver with non-None Base refuses write-free with set_base::NOT_RESOLVED.
+            // 3a/3b (decision 2026-12-13-18): NATIVE_SET_PHYSICS_GAPS.md section 3.2's census runs `Actor`'s
+            // SetBase body for a pawn too, so a pawn with a base, and an actor with an attached pawn, are destroyed
+            // and unbased instead of refused.
             let floor = destroyable(&mut x, "Actor");
             let pawn = destroyable(&mut x, "Pawn");
             set_field(&mut x.w.vm.space, pawn, "Base", Value::Object(Some(floor))).unwrap();
-            let before = counters(&x);
-            let err = crate::actors::destroy(&mut x.w.vm, pawn).unwrap_err();
-            match err {
-                VmError::NotYet(n) => {
-                    assert_eq!(n.missing, Missing::NotRead);
-                    assert_eq!(n.what, crate::world::set_base::NOT_RESOLVED);
-                }
-                other => panic!("expected NotYet(NOT_RESOLVED), got {other:?}"),
-            }
-            assert_eq!(counters(&x), before, "write-free preflight refusal");
-            assert_eq!(obj(&x, pawn, "Base"), Some(floor));
-
-            // 3b. Actor base with a living attached Pawn child refuses write-free with set_base::NOT_RESOLVED.
+            assert!(crate::actors::destroy(&mut x.w.vm, pawn).unwrap());
             let base = destroyable(&mut x, "Actor");
             let attached_pawn = destroyable(&mut x, "Pawn");
             set_field(&mut x.w.vm.space, attached_pawn, "Base", Value::Object(Some(base))).unwrap();
             set_field(&mut x.w.vm.space, base, "Attached", Value::array(vec![Value::Object(Some(attached_pawn))]))
                 .unwrap();
-            let before = counters(&x);
-            let err = crate::actors::destroy(&mut x.w.vm, base).unwrap_err();
-            match err {
-                VmError::NotYet(n) => {
-                    assert_eq!(n.missing, Missing::NotRead);
-                    assert_eq!(n.what, crate::world::set_base::NOT_RESOLVED);
-                }
-                other => panic!("expected NotYet(NOT_RESOLVED), got {other:?}"),
-            }
-            assert_eq!(counters(&x), before, "write-free preflight refusal for attached Pawn");
+            assert!(crate::actors::destroy(&mut x.w.vm, base).unwrap());
+            assert_eq!(obj(&x, attached_pawn, "Base"), None, "the attached pawn is unbased");
 
             // 4. Early return when Detach sets bDeleteMe = true on the destroyed actor: skips Attached unbasing
             //    and SetOwner(None), and clears actors.destroying.
