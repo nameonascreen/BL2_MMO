@@ -1645,23 +1645,11 @@ pub fn play_balance() -> Result<BalanceState, String> {
 /// DLC class or map (a Mechromancer save's class definition) is found by name (UNVERIFIED: licensing is not read; the
 /// DLC natives answer "licensed").
 fn installed_packages(cooked: &std::path::Path, mode: ParityMode) -> Result<ow_package::PackageStore, String> {
-    let mut store = ow_package::PackageStore::open(cooked.to_path_buf()).map_err(|e| e.to_string())?;
-    if mode == ParityMode::Off
-        && let Some(game) = cooked.parent().and_then(std::path::Path::parent)
-    {
-        let mut dlcs: Vec<PathBuf> = std::fs::read_dir(game.join("DLC"))
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_dir())
-            .collect();
-        dlcs.sort();
-        for dlc in dlcs {
-            store.add_root(dlc).map_err(|e| e.to_string())?;
-        }
+    if mode == ParityMode::Off {
+        // BL2_MMO fork (decision 2026-12-14-05): one rule with the scene's store.
+        return ow_assets::movement::sanctuary::installed_store(cooked);
     }
-    Ok(store)
+    ow_package::PackageStore::open(cooked.to_path_buf()).map_err(|e| e.to_string())
 }
 
 /// A world over the store at `cooked` in `mode` with `map` loaded: the Core natives, the behavior handlers, and in

@@ -683,8 +683,12 @@ fn capture(args: &CaptureArgs, set: &ViewSet, map: &str) -> Result<(), String> {
     // Lane V4-PSYSSIM hook: the placed particle systems, read (and their store dropped) before the scene's store opens.
     let mut particles = crate::particles::PlacedParticles::read(&install.cooked, &map);
     // As `--map` reads it: ParityMode::Off, the materials, lights and baked lighting, then the lit plan.
-    let mut defs = DefStore::open(install.cooked.clone(), IdentityPolicy::FirstInScanOrder, ParityMode::Off)
-        .map_err(|e| e.to_string())?;
+    // BL2_MMO fork (decision 2026-12-14-05): the store `--map` reads with, DLC folders included.
+    let mut defs = DefStore::new(
+        ow_assets::movement::sanctuary::installed_store(&install.cooked)?,
+        IdentityPolicy::FirstInScanOrder,
+        ParityMode::Off,
+    );
     let mut space = ow_object::heap::ObjectSpace::new();
     let assets = SceneAssets::new(install.cooked.clone());
     let mut scene = Scene::load_at(&mut defs, &mut space, &assets, &name, map_file.as_deref())

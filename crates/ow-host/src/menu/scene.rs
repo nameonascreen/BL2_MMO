@@ -414,26 +414,57 @@ pub struct StandIn {
     pub offset: [f32; 3],
 }
 
-/// The class the menu's primary stand-in shows: the class of the newest save in the host's save folder
-/// (`crate::world::saves`), else the first class of the host front end's sorted list (`crate::world::character::
-/// UI_ORDER`, whose default save the host's front end loads with no save; UNVERIFIED as the game's choice).
-pub fn stand_in_class() -> (String, &'static str) {
-    if let Some(dir) = crate::world::saves::save_dir() {
-        let mut best: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
-        for f in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-            let p = f.path();
-            if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("sav"))
-                && let Ok(t) = f.metadata().and_then(|m| m.modified())
-                && best.as_ref().is_none_or(|(b, _)| t > *b)
-            {
-                best = Some((t, p));
-            }
-        }
-        if let Some(class) = best.and_then(|(_, p)| crate::world::saves::class_of_file(&p)) {
-            return (class, "the newest save's class");
+/// BL2_MMO fork (decision 2026-12-14-05): the save the menu's stand-in shows: the one the profile names as the last
+/// saved game (setting 116, the id `ConditionalLoadDefaultSaveGame` loads; `SaveNNNN.sav`), else the newest save in the
+/// host's save folder (`crate::world::saves`).
+pub fn stand_in_save() -> Option<(std::path::PathBuf, &'static str)> {
+    let dir = crate::world::saves::save_dir()?;
+    if let Ok(bytes) = std::fs::read(dir.join("profile.bin"))
+        && let Ok(list) = ow_save::sav::read_profile(&bytes)
+        && let Some(id) = list.iter().find(|p| p.id == 116).and_then(|p| match p.value {
+            ow_save::sav::ProfileData::Int(i) => Some(i),
+            ow_save::sav::ProfileData::Byte(b) => Some(i32::from(b)),
+            _ => None,
+        })
+        && id >= 0
+    {
+        let p = dir.join(format!("Save{id:04}.sav"));
+        if p.is_file() {
+            return Some((p, "the profile's last saved game"));
         }
     }
+    let mut best: Option<(std::time::SystemTime, std::path::PathBuf)> = None;
+    for f in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let p = f.path();
+        if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("sav"))
+            && let Ok(t) = f.metadata().and_then(|m| m.modified())
+            && best.as_ref().is_none_or(|(b, _)| t > *b)
+        {
+            best = Some((t, p));
+        }
+    }
+    best.map(|(_, p)| (p, "the newest save"))
+}
+
+/// The class the menu's primary stand-in shows: the class of [`stand_in_save`], else the first class of the host
+/// front end's sorted list (`crate::world::character::UI_ORDER`, whose default save the host's front end loads with
+/// no save; UNVERIFIED as the game's choice).
+pub fn stand_in_class() -> (String, &'static str) {
+    if let Some((p, why)) = stand_in_save()
+        && let Some(class) = crate::world::saves::class_of_file(&p)
+    {
+        return (class, if why == "the newest save" { "the newest save's class" } else { "the profile's last saved game's class" });
+    }
     (crate::world::character::UI_ORDER[0].to_string(), "no save: the first class of the front end's list")
+}
+
+/// BL2_MMO fork (decision 2026-12-14-05): the applied customizations of [`stand_in_save`] (empty entries left out).
+pub fn stand_in_customizations() -> Vec<String> {
+    let Some((p, _)) = stand_in_save() else { return Vec::new() };
+    let Ok(bytes) = std::fs::read(&p) else { return Vec::new() };
+    let Ok(raw) = ow_save::sav::read(&bytes) else { return Vec::new() };
+    let Ok(m) = ow_save::proto::Message::parse(&raw) else { return Vec::new() };
+    ow_save::model::applied_customizations(&m)
 }
 
 /// Reads the primary stand-in of `scene`'s levels and the figure it shows (module notes).
@@ -510,16 +541,53 @@ fn default_text(defs: &mut DefStore, space: &mut ObjectSpace, class_path: &str, 
 /// `CustomizationData_Head`, streamed in its own `_SF` package), whose `HeadMesh` is the head; its
 /// `InstanceDataName` must be the body composition's `CustomHead`. Returns the mesh and a report line.
 pub fn default_head(defs: &mut DefStore, space: &mut ObjectSpace, class: &str) -> Result<(ObjRef, String), String> {
-    const HEAD_TYPE: &str = "WillowGame.CustomizationType_Head";
+    let (path, data) = default_customization(defs, space, class, HEAD_TYPE)?;
+    head_mesh(space, data).map(|(mesh, line)| (mesh, format!("{path} -> {line}")))
+}
+
+const HEAD_TYPE: &str = "WillowGame.CustomizationType_Head";
+const SKIN_TYPE: &str = "WillowGame.CustomizationType_Skin";
+
+/// A head customization data object's `HeadMesh` (its `InstanceDataName` must be the body composition's `CustomHead`).
+fn head_mesh(space: &ObjectSpace, data: ObjRef) -> Result<(ObjRef, String), String> {
+    let data_path = ow_attr::eval::object_path(space, data);
+    let slot = read(space, data, "InstanceDataName").and_then(|v| text(space, &v)).unwrap_or_default();
+    if !slot.eq_ignore_ascii_case("CustomHead") {
+        return Err(format!("{data_path}: InstanceDataName {slot}, not the body composition's CustomHead"));
+    }
+    let mesh = object(read(space, data, "HeadMesh").as_ref()).ok_or_else(|| format!("{data_path} names no HeadMesh"))?;
+    Ok((mesh, format!("{data_path}, HeadMesh {}", ow_attr::eval::object_path(space, mesh))))
+}
+
+/// A customization definition's type (its `CustomizationType` class path) and data object
+/// (`<PackageName>.<CustomizationDataName>`, streamed in its own `_SF` package), loaded.
+fn customization_data(defs: &mut DefStore, space: &mut ObjectSpace, cd: ObjRef) -> Result<(String, ObjRef), String> {
+    let path = ow_attr::eval::object_path(space, cd);
+    let ty = class_values(read(space, cd, "CustomizationType").as_ref()).first().map(|c| class_name(space, *c)).unwrap_or_default();
+    let package = read(space, cd, "PackageName").and_then(|v| text(space, &v)).unwrap_or_default();
+    let data_name = read(space, cd, "CustomizationDataName").and_then(|v| text(space, &v)).unwrap_or_default();
+    let data_path = format!("{package}.{data_name}");
+    let data = ObjectPath::parse(&data_path)
+        .ok()
+        .and_then(|p| defs.find(space, &p).ok().flatten())
+        .ok_or_else(|| format!("{path} names {data_path}, which is not in this install's packages"))?;
+    loaded(defs, space, data)?;
+    Ok((ty, data))
+}
+
+/// Lane R7-POLISH, generalized by the BL2_MMO fork (decision 2026-12-14-05): the class's default customization of
+/// type `type_path`: among the definitions of the defaults package, the one of that type whose `UsageFlags` hold one
+/// of the class's `EligibleUsage`, named `<type name>_Default` when several agree (UNVERIFIED as the native's
+/// fallback, see [`default_head`]). Returns the definition's path and its loaded data object.
+pub fn default_customization(defs: &mut DefStore, space: &mut ObjectSpace, class: &str, type_path: &str) -> Result<(String, ObjRef), String> {
     let def = defs
         .find(space, &ObjectPath::parse(class).map_err(|e| format!("{class}: {e}"))?)
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("{class} is not in the packages"))?;
     loaded(defs, space, def)?;
     let usages = class_values(read(space, def, "EligibleUsage").as_ref());
-    let type_name = default_text(defs, space, HEAD_TYPE, "CustomizationTypeName").ok_or("CustomizationType_Head names no CustomizationTypeName")?;
-    // Every customization definition of the defaults package (`DefStore::exports_of_class`: the install's class
-    // index), kept when it agrees: the head type, a usage flag of the class's.
+    let type_name =
+        default_text(defs, space, type_path, "CustomizationTypeName").ok_or_else(|| format!("{type_path} names no CustomizationTypeName"))?;
     // BL2_MMO fork: read from the files that hold the defaults package only, not the whole install's class index.
     let paths = defs.exports_of_class_in(DEFAULT_CUSTOMS, "WillowGame.CustomizationDefinition").map_err(|e| e.to_string())?;
     let prefix = format!("{}.", DEFAULT_CUSTOMS.to_ascii_lowercase());
@@ -538,37 +606,86 @@ pub fn default_head(defs: &mut DefStore, space: &mut ObjectSpace, class: &str) -
         }
         let ty = class_values(read(space, cd, "CustomizationType").as_ref()).first().map(|c| class_name(space, *c)).unwrap_or_default();
         let flags = class_values(read(space, cd, "UsageFlags").as_ref());
-        if ty.eq_ignore_ascii_case(HEAD_TYPE) && flags.iter().any(|f| usages.contains(f)) {
+        if ty.eq_ignore_ascii_case(type_path) && flags.iter().any(|f| usages.contains(f)) {
             let named = path.rsplit('.').next().is_some_and(|n| n.eq_ignore_ascii_case(&wanted));
             agreeing.push((named, path, cd));
         }
     }
-    // The one named `<type name>_Default`, else the only one.
     let pick = match agreeing.iter().filter(|a| a.0).count() {
         1 => agreeing.iter().find(|a| a.0),
         _ if agreeing.len() == 1 => agreeing.first(),
         _ => None,
     };
     if let Some((_, path, cd)) = pick {
-        let cd = *cd;
-        let package = read(space, cd, "PackageName").and_then(|v| text(space, &v)).unwrap_or_default();
-        let data_name = read(space, cd, "CustomizationDataName").and_then(|v| text(space, &v)).unwrap_or_default();
-        let data_path = format!("{package}.{data_name}");
-        let data = ObjectPath::parse(&data_path)
-            .ok()
-            .and_then(|p| defs.find(space, &p).ok().flatten())
-            .ok_or_else(|| format!("{path} names {data_path}, which is not in this install's packages"))?;
-        loaded(defs, space, data)?;
-        let slot = read(space, data, "InstanceDataName").and_then(|v| text(space, &v)).unwrap_or_default();
-        if !slot.eq_ignore_ascii_case("CustomHead") {
-            return Err(format!("{data_path}: InstanceDataName {slot}, not the body composition's CustomHead"));
-        }
-        let mesh = object(read(space, data, "HeadMesh").as_ref()).ok_or_else(|| format!("{data_path} names no HeadMesh"))?;
-        let mesh_path = ow_attr::eval::object_path(space, mesh);
-        return Ok((mesh, format!("{path} ({} agreeing of {looked} defaults) -> {data_path}, HeadMesh {mesh_path}", agreeing.len())));
+        let (path, cd) = (path.clone(), *cd);
+        let (_, data) = customization_data(defs, space, cd)?;
+        return Ok((format!("{path} ({} agreeing of {looked} defaults)", agreeing.len()), data));
     }
     let tried = format!("{} of {looked} defaults agree: {:?}", agreeing.len(), agreeing.iter().map(|a| a.1.as_str()).collect::<Vec<_>>());
-    Err(format!("no default head for {class} ({tried})"))
+    Err(format!("no default {type_name} for {class} ({tried})"))
+}
+
+/// BL2_MMO fork (decision 2026-12-14-05): the stand-in save's applied customizations (`ow_save::model::
+/// APPLIED_CUSTOMIZATIONS`) resolved: each definition's type and data object, and a line per entry not drawn.
+fn saved_customizations(defs: &mut DefStore, space: &mut ObjectSpace, paths: &[String]) -> (Vec<(String, String, ObjRef)>, Vec<String>) {
+    let mut found = Vec::new();
+    let mut notes = Vec::new();
+    for p in paths {
+        let cd = ObjectPath::parse(p).ok().and_then(|op| defs.find(space, &op).ok().flatten());
+        let Some(cd) = cd else {
+            notes.push(format!("{p}: not in this install's packages"));
+            continue;
+        };
+        if let Err(e) = loaded(defs, space, cd) {
+            notes.push(format!("{p}: {e}"));
+            continue;
+        }
+        match customization_data(defs, space, cd) {
+            Ok((ty, data)) => found.push((p.clone(), ty, data)),
+            Err(e) => notes.push(e),
+        }
+    }
+    (found, notes)
+}
+
+/// BL2_MMO fork (decision 2026-12-14-05): a skin's `BodyMaterial` and `HeadMaterial`.
+fn skin_materials(space: &ObjectSpace, data: ObjRef) -> (Option<ObjRef>, Option<ObjRef>) {
+    (object(read(space, data, "BodyMaterial").as_ref()), object(read(space, data, "HeadMaterial").as_ref()))
+}
+
+/// A scene material's `p_Diffuse` instance texture, the nearest in its chain.
+fn diffuse_of(scene: &crate::scene::Scene, path: &str) -> Option<String> {
+    let m = scene.materials.get(path)?;
+    m.textures
+        .iter()
+        .filter(|t| t.parameter.as_deref().is_some_and(|p| p.eq_ignore_ascii_case("p_Diffuse")))
+        .min_by_key(|t| t.depth)
+        .map(|t| t.path.clone())
+}
+
+/// BL2_MMO fork (decision 2026-12-14-05): puts the skin material `with` into each slot of `slots` whose own material
+/// draws the same `p_Diffuse` texture: the mesh the skin was made for. A skin's materials name that mesh's textures
+/// and add colour and decal parameters (`Mati_PurpleC_Head` names the default head's textures), so on another mesh
+/// (a DLC head with its own textures and UVs) the slot keeps its own material. How the native combines a skin with a
+/// head is not read (UNVERIFIED); the colourize and decal parameters are not drawn by this renderer either way
+/// (`crate::material::params`). Returns how many of how many slots changed.
+fn swap_skin(
+    defs: &mut DefStore,
+    space: &mut ObjectSpace,
+    scene: &mut crate::scene::Scene,
+    slots: &mut [Option<String>],
+    with: ObjRef,
+) -> Result<(usize, usize), String> {
+    let new = scene.add_material(defs, space, with).map_err(|e| format!("{}: {e}", ow_attr::eval::object_path(space, with)))?;
+    let want = diffuse_of(scene, &new).ok_or_else(|| format!("{new} names no p_Diffuse texture"))?;
+    let mut changed = 0;
+    for s in slots.iter_mut() {
+        if s.as_deref().and_then(|p| diffuse_of(scene, p)).is_some_and(|d| d.eq_ignore_ascii_case(&want)) {
+            *s = Some(new.clone());
+            changed += 1;
+        }
+    }
+    Ok((changed, slots.len()))
 }
 
 /// Loads the primary stand-in's figure as a pawn of the layer (`roots`: the `--world-pawns` clip folders), and the
@@ -617,8 +734,20 @@ pub fn load_stand_in(
                 })
                 .unwrap_or_default();
             lines.push(format!("menu scene (R4-MENUFIX): the figure's tree has {} menu blend node(s), child 1 selected: {menu_nodes:?}", menu_nodes.len()));
-            // Lane R7-POLISH: the head, posed by the body's bones (`default_head`).
-            match default_head(defs, space, &s.class).and_then(|(mesh, line)| {
+            // BL2_MMO fork (decision 2026-12-14-05): the save's applied customizations; a head or skin of the save
+            // replaces the class default, as the original's menu shows the saved look.
+            let (saved, notes) = saved_customizations(defs, space, &stand_in_customizations());
+            for n in notes {
+                lines.push(format!("menu scene: a saved customization is not drawn: {n}"));
+            }
+            let saved_head = saved.iter().find(|c| c.1.eq_ignore_ascii_case(HEAD_TYPE)).map(|c| (c.0.clone(), c.2));
+            let saved_skin = saved.iter().find(|c| c.1.eq_ignore_ascii_case(SKIN_TYPE)).map(|c| (c.0.clone(), c.2));
+            let head = match saved_head {
+                Some((path, data)) => head_mesh(space, data).map(|(m, l)| (m, format!("the save's {path} -> {l}"))),
+                None => default_head(defs, space, &s.class),
+            };
+            // Lane R7-POLISH: the head, posed by the body's bones.
+            match head.and_then(|(mesh, line)| {
                 let extra = crate::anim::pawns::follower_extra(defs, space, scene, mesh, "CustomHead".into(), &pawn)?;
                 Ok((extra, line))
             }) {
@@ -633,6 +762,23 @@ pub fn load_stand_in(
                     pawn.extras.push(extra);
                 }
                 Err(e) => lines.push(format!("menu scene (R7-POLISH): no head drawn: {e}")),
+            }
+            if let Some((path, data)) = saved_skin {
+                let (body, head_mat) = skin_materials(space, data);
+                let mut apply = |what: &str, slots: &mut [Option<String>], m: ObjRef, lines: &mut Vec<String>| match swap_skin(defs, space, scene, slots, m) {
+                    Ok((n, of)) => lines.push(format!(
+                        "menu scene: the save's skin {path}: {what} material in {n} of {of} slot(s) (those drawing the skin's p_Diffuse)"
+                    )),
+                    Err(e) => lines.push(format!("menu scene: the save's skin {path}: {what} material not drawn: {e}")),
+                };
+                if let Some(b) = body {
+                    apply("body", &mut pawn.materials, b, &mut lines);
+                }
+                if let Some(h) = head_mat
+                    && let Some(extra) = pawn.extras.iter_mut().find(|x| x.name == "CustomHead")
+                {
+                    apply("head", &mut extra.materials, h, &mut lines);
+                }
             }
             (Some(pawn), lines)
         }

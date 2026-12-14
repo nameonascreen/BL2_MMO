@@ -8,6 +8,8 @@
 //! - 19: `UIPreferences`, a message whose field 1 is the name the player gave the character.
 //! - 20: `SaveGameId` (the number in the file's name, in both).
 //! - 26: `LastSavedDate`, `yyyymmddhhmmss` text.
+//! - 35: `AppliedCustomizations` (BL2_MMO fork, decision 2026-12-14-05), repeated text: customization definition
+//!   paths, `"0"` for an empty slot (five entries in the maintainer's Siren save: a head first, a skin last).
 //!
 //! UNVERIFIED (named by a plausible reading only, not used for anything that changes play): 25 `TotalPlayTime` in
 //! seconds, 17 `LastVisitedTeleporter`. Every other field is kept as it is and written back unchanged.
@@ -85,6 +87,14 @@ impl SaveSummary {
     }
 }
 
+/// BL2_MMO fork (decision 2026-12-14-05): field 35, the applied customization definitions (module notes).
+pub const APPLIED_CUSTOMIZATIONS: u32 = 35;
+
+/// The save's applied customization definition paths, empty slots (`"0"` or empty) left out.
+pub fn applied_customizations(m: &Message) -> Vec<String> {
+    m.texts(APPLIED_CUSTOMIZATIONS).into_iter().filter(|t| !t.is_empty() && t != "0").collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -103,5 +113,13 @@ mod tests {
         let s = SaveSummary::of(&m);
         assert_eq!((s.class.as_str(), s.level, s.name.as_str(), s.save_id), ("Pkg.Invented.Class", 12, "Invented", 3));
         assert_eq!(s.exp, 0);
+    }
+
+    #[test]
+    fn applied_customizations_skip_empty_slots() {
+        let mut m = Message::default();
+        let v = ["Pkg.Invented.Head", "0", "", "Pkg.Invented.Skin"];
+        m.set_all(APPLIED_CUSTOMIZATIONS, v.iter().map(|t| Wire::Bytes(t.as_bytes().to_vec())).collect());
+        assert_eq!(applied_customizations(&m), ["Pkg.Invented.Head", "Pkg.Invented.Skin"]);
     }
 }

@@ -85,6 +85,23 @@ pub fn resolve_map(cooked: &Path, name: &str) -> Result<(String, Option<PathBuf>
     })
 }
 
+/// BL2_MMO fork (decision 2026-12-14-05): the package store over `cooked` and each of the install's DLC folders
+/// (`<game>/DLC/<name>`, in name order), listed after the base game's packages so the base game's scan order is
+/// unchanged; the store the host's world reads with (`ow-host` `world::installed_packages`), so the scene finds a
+/// DLC definition a save names (a DLC head on the menu figure). Licensing is not read (UNVERIFIED).
+pub fn installed_store(cooked: &Path) -> Result<ow_package::PackageStore, String> {
+    let mut store = ow_package::PackageStore::open(cooked.to_path_buf()).map_err(|e| format!("definition store: {e}"))?;
+    if let Some(game) = cooked.parent().and_then(Path::parent) {
+        let mut dlcs: Vec<std::path::PathBuf> =
+            std::fs::read_dir(game.join("DLC")).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+        dlcs.sort();
+        for dlc in dlcs {
+            store.add_root(dlc).map_err(|e| format!("definition store: {e}"))?;
+        }
+    }
+    Ok(store)
+}
+
 /// Loads map `map` from the install's cooked folder `cooked` (ParityMode::Off, as every host run) and builds its
 /// collision.
 pub fn load(cooked: &Path, map: &str) -> Result<Loaded, String> {
@@ -94,8 +111,7 @@ pub fn load(cooked: &Path, map: &str) -> Result<Loaded, String> {
 /// [`load`] with the persistent level read from `file` when given (the file [`resolve_map`] selected).
 pub fn load_at(cooked: &Path, map: &str, file: Option<&Path>) -> Result<Loaded, String> {
     let started = Instant::now();
-    let mut defs = DefStore::open(cooked.to_path_buf(), IdentityPolicy::FirstInScanOrder, ParityMode::Off)
-        .map_err(|e| format!("definition store: {e}"))?;
+    let mut defs = DefStore::new(installed_store(cooked)?, IdentityPolicy::FirstInScanOrder, ParityMode::Off);
     let mut space = ObjectSpace::new();
     let assets = SceneAssets::new(cooked.to_path_buf());
     let name = PackageName::parse(map).map_err(|e| format!("{map}: {e:?}"))?;
