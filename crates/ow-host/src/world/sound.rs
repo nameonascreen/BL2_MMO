@@ -45,6 +45,11 @@ fn read(vm: &Vm, o: ObjRef, name: &str) -> Option<Value> {
     vm.space.read(o, PropAddr::scalar(p)).ok().cloned()
 }
 
+/// An actor's `Location` as a point.
+pub(crate) fn actor_location(vm: &Vm, actor: ObjRef) -> Option<[f32; 3]> {
+    vector(vm, &read(vm, actor, "Location")?)
+}
+
 fn vector(vm: &Vm, v: &Value) -> Option<[f32; 3]> {
     let f = |n: &str| match crate::world::field(&vm.space, v, n) {
         Some(Value::Float(x)) => Some(*x),
@@ -54,7 +59,7 @@ fn vector(vm: &Vm, v: &Value) -> Option<[f32; 3]> {
 }
 
 /// The event's name and attenuation radius.
-fn event(vm: &mut Vm, e: &Value) -> Option<(String, f32)> {
+pub(crate) fn event(vm: &mut Vm, e: &Value) -> Option<(String, f32)> {
     let Value::Object(Some(e)) = e else { return None };
     let _ = vm.defs.ensure_loaded(&mut vm.space, *e);
     let path = ow_attr::eval::object_path(&vm.space, *e);

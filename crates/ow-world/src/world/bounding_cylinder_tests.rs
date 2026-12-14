@@ -627,12 +627,15 @@ fn lazy_handles_are_n_or_skipped_and_never_loaded() {
     }
 }
 
-/// A class outside step 1 is C, main's text and record, even a subclass of `Actor`.
+/// BL2_MMO fork (decision 2026-12-13-10): a class outside step 1's list, and outside the `Pawn` and
+/// `NavigationPoint` subtrees (both in this fixture's table), takes the actor default: a live `Trigger` with no
+/// primitive entry gives 0 and 0. (Refusal C stays for an unlisted pawn class or a table without both roots;
+/// placement_extent_tests.rs covers it on the shared rule.)
 #[test]
-fn a_class_whose_body_was_not_read_is_c() {
+fn a_class_outside_the_pawn_and_navigation_point_subtrees_takes_the_actor_default() {
     let mut x = fx();
     let trigger = x.live("Engine.Trigger");
-    x.refuses(trigger, Missing::NotRead, "the bounding-cylinder rule of Engine.Trigger", EXTENT_RECORD);
+    assert_eq!(answer(&x.vm, trigger).unwrap(), (0.0, 0.0));
 }
 
 /// Malformed data is a script error naming the field: a cylinder component without `CollisionRadius` (a pawn

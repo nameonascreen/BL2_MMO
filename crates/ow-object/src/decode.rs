@@ -1755,12 +1755,15 @@ impl<'a> ValueCx<'a> {
     /// stand-in class takes its path first. A layout defined at that path by anything else is used in either mode.
     /// Otherwise, in [`ParityMode::Off`], a [`NotYet`]: the class's layout is not read.
     fn native_class(&mut self, path: &str) -> Result<ClassId, DecodeError> {
+        let property_class = path == "Core.Class"
+            || path.strip_prefix("Core.").is_some_and(|n| n.ends_with("Property") && !n.contains('.'));
         let classes = &mut self.space.classes;
         // A layout something else defined (an overlay, a native pack) is used in both modes; a stand-in class only
-        // under the reference mode.
+        // under the reference mode, or (decision 2026-12-13-10) a property class's stand-in in Off, which an earlier
+        // decode defined: defining it again is refused (`AlreadyDefined`).
         if let Some(id) = classes.by_path(path)
             && classes.get_layout(id).is_some_and(|l| l.is_defined())
-            && (self.mode == ParityMode::Reference || !classes.is_native(id))
+            && (self.mode == ParityMode::Reference || !classes.is_native(id) || property_class)
         {
             return Ok(id);
         }
@@ -1770,8 +1773,6 @@ impl<'a> ValueCx<'a> {
         // properties, so nothing can read a field of it and get an invented value.
         // `Core.Class` likewise (decision 2026-12-05-09): script names it as a constant (`DynamicLoadObject(Path,
         // class'Class')`), and the installed Core does not export it either.
-        let property_class = path == "Core.Class"
-            || path.strip_prefix("Core.").is_some_and(|n| n.ends_with("Property") && !n.contains('.'));
         if self.mode != ParityMode::Reference && !property_class {
             return Err(DecodeError::NotYet(NotYet::not_read(
                 format!("engine-native class {path}: no installed package exports it"),

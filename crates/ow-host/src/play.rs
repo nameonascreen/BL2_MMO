@@ -2701,12 +2701,17 @@ impl Drawer for PlayDrawer {
             for (id, event, at) in crate::world::dialog::take_requests() {
                 // A Matinee event (id -1, decision 2026-12-13-04) at the effects volume, a voice event (`_VO_` in its
                 // name, a host reading of the naming) and a line at the voice volume.
-                let gain = if id < 0 && !event.contains("_VO_") { 1.0 } else { voice };
+                // A tracked Kismet event (decision 2026-12-13-10) is an effect too.
+                let effect = id < 0 || id >= crate::world::dialog::TRACKED_EVENT_BASE;
+                let gain = if effect && !event.contains("_VO_") { 1.0 } else { voice };
                 // Decision 2026-12-13-07: a located event is panned toward it and scaled by distance.
                 let (gain, pan) = match (at, listener) {
                     (Some((pos, radius)), Some((eye, rotation))) => match crate::world::sound::spatial(pos, radius, eye, rotation) {
                         Some((g, p)) => (gain * g, p),
-                        None => continue, // out of earshot
+                        // Out of earshot: not heard; a tracked event still plays, silent, so that its length (which
+                        // a Kismet op waits for) is the clip's.
+                        None if id >= crate::world::dialog::TRACKED_EVENT_BASE => (0.0, 0.0),
+                        None => continue,
                     },
                     _ => (gain, 0.0),
                 };

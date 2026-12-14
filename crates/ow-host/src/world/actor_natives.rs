@@ -152,6 +152,10 @@ const RECORD: &str = "docs/fork/FORK_NOTES.md";
 
 pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     ow_combat::hit::bind_fn(vm, "Engine.Actor.SetCollisionAndCollisionType", set_collision_and_collision_type)?;
+    // BL2_MMO fork (decision 2026-12-13-10): `Actor.SetCollisionType(ECollisionType)`, which `SeqAct_ChangeCollision`
+    // reaches through `OnChangeCollision`: the same rule as `SetCollisionAndCollisionType` (the actor's
+    // `CollisionType`, then the recorded table's flags), by the shared parameter and name; UNVERIFIED.
+    ow_combat::hit::bind_fn(vm, "Engine.Actor.SetCollisionType", set_collision_and_collision_type)?;
     ow_combat::hit::bind_fn(vm, "WillowGame.BehaviorVolume.IsWaterVolume", is_water_volume)?;
     ow_combat::hit::bind_fn(vm, "Engine.PrimitiveComponent.GetRootBodyInstance", |_| Ok(Value::Object(None)))?;
     ow_combat::hit::bind_fn(vm, "WillowGame.MissionTracker.RegisterLevelTransition", register_level_transition)?;

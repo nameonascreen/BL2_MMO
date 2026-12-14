@@ -97,6 +97,22 @@ pub fn register_packs(world: &mut World) -> Result<(), VmError> {
     if world.vm.service::<ow_world::world::skeletal::SkeletalMeshes>().is_none() {
         ow_world::world::skeletal::SkeletalMeshes::install(&mut world.vm, Box::new(super::skeleton::PackageSkeletons))?;
     }
+    // Decision 2026-12-13-10: the static meshes' stored bounds, from the mesh exports' own native headers.
+    if world.vm.service::<ow_world::world::static_bounds::StaticMeshBounds>().is_none() {
+        ow_world::world::static_bounds::StaticMeshBounds::install(
+            &mut world.vm,
+            Box::new(|pkg, index| {
+                let class = pkg.object(index).ok().and_then(|e| pkg.path_of(e.class).ok()).unwrap_or_default();
+                if !class.ends_with(".StaticMesh") {
+                    return Ok(None);
+                }
+                let prefix = ow_object::prefix::PropertyPrefix::Ordinary.bytes();
+                let mesh = ow_assets::mesh::read_mesh(pkg, index, prefix, &ow_package::props::NoArrayTypes).map_err(|e| e.to_string())?;
+                let h = mesh.header_floats;
+                Ok(Some(([h[0], h[1], h[2]], [h[3], h[4], h[5]])))
+            }),
+        )?;
+    }
     if world.vm.service::<ow_world::world::aim_profiles::AimProfiles>().is_none() {
         ow_world::world::aim_profiles::AimProfiles::install(&mut world.vm, Box::new(super::skeleton::AssetProfiles))?;
     }

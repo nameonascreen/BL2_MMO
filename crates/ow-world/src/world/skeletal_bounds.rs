@@ -332,6 +332,19 @@ fn turned_owner_transform(vm: &Vm, owner: ObjRef, c: ObjRef) -> Result<Option<([
     Ok(Some((linear, offset)))
 }
 
+/// BL2_MMO fork (decision 2026-12-13-10): the component's world position (its `LocalToWorld` translation) under
+/// [`turned_owner_transform`]'s conditions and switch; `None` where that answers `None`. For the cylinder's bounds
+/// (NATIVE_COMPONENT_BOUNDS.md section 3: the box sits at the world position, whatever the rotation or scale).
+/// BL2_MMO fork (decision 2026-12-13-10): [`turned_owner_transform`] for the static mesh entry (its linear part and
+/// translation), under the same conditions and switch.
+pub(crate) fn component_transform(vm: &Vm, owner: ObjRef, c: ObjRef) -> Result<Option<([[f64; 3]; 3], [f64; 3])>, VmError> {
+    turned_owner_transform(vm, owner, c)
+}
+
+pub(crate) fn component_world_origin(vm: &Vm, owner: ObjRef, c: ObjRef) -> Result<Option<[f32; 3]>, VmError> {
+    Ok(turned_owner_transform(vm, owner, c)?.map(|(_, o)| o.map(|x| x as f32)))
+}
+
 /// Lane R7-ENEMY (BL2_MMO fork): the stored box under [`turned_owner_transform`]: the root-adjusted local box
 /// (`origin` + `RootBoneTranslation`, `extent` × `BoundsScale`) through the transform; the extent is the transformed
 /// box's axis-aligned extent (each world axis takes the absolute matrix column times the local extent), the standard

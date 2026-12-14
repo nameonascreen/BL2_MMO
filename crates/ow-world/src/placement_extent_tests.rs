@@ -212,12 +212,41 @@ fn an_attached_colliding_primitive_reads_the_skip_flag() {
     assert_eq!(marks(&x), before);
 }
 
-/// Any class other than the five read is a named `NotYet`, even a subclass of `Actor`.
+/// Any class other than the five read is a named `NotYet`, even a subclass of `Actor`, while the class table has no
+/// `NavigationPoint` to tell the subtrees apart (decision 2026-12-13-10).
 #[test]
 fn another_class_s_rule_is_not_read() {
     let mut x = fx();
     let t = x.obj("Test.OtherActor");
     assert_eq!(not_read(extent(&x.vm, t).unwrap_err()), format!("{BOUNDING_CYLINDER_OF} Test.OtherActor"));
+}
+
+/// BL2_MMO fork (decision 2026-12-13-10): with `NavigationPoint` in the class table, a class outside the `Pawn` and
+/// `NavigationPoint` subtrees takes the actor default (here no components: the zero extent); a navigation point takes
+/// its `CylinderComponent`, else the actor default; an unlisted pawn class still refuses.
+#[test]
+fn a_class_outside_the_pawn_and_navigation_point_subtrees_takes_the_actor_default() {
+    let mut x = fx();
+    let actor = x.class("Engine.Actor");
+    let pawn = x.class("Engine.Pawn");
+    let obj = PropKind::Object { class: x.class("Core.Object") };
+    let decl = vec![PropertyDecl::new(x.vm.space.names.intern("CylinderComponent"), obj)];
+    let nav = x.vm.space.classes.define("Engine.NavigationPoint", Some(actor), decl).unwrap();
+    x.vm.space.classes.define("Test.Station", Some(nav), vec![]).unwrap();
+    x.vm.space.classes.define("Test.OtherPawn", Some(pawn), vec![]).unwrap();
+    let t = x.obj("Test.OtherActor");
+    x.components(t, vec![]);
+    assert_eq!(extent(&x.vm, t).unwrap(), [0.0; 3]);
+    // A navigation point: its cylinder when set (no class test on it), else the actor default.
+    let station = x.obj("Test.Station");
+    let c = x.cylinder(40.0, 80.0);
+    x.set(station, "CylinderComponent", Value::Object(Some(c)));
+    assert_eq!(extent(&x.vm, station).unwrap(), [40.0, 40.0, 80.0]);
+    let bare = x.obj("Test.Station");
+    x.components(bare, vec![]);
+    assert_eq!(extent(&x.vm, bare).unwrap(), [0.0; 3]);
+    let t = x.obj("Test.OtherPawn");
+    assert_eq!(not_read(extent(&x.vm, t).unwrap_err()), format!("{BOUNDING_CYLINDER_OF} Test.OtherPawn"));
 }
 
 /// The box's cylinder (section 2, step 3): radius the horizontal half-diagonal, half height half the height.

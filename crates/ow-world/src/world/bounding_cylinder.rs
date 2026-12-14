@@ -10,6 +10,8 @@
 //! out arguments last, its only effect, so a refusal or a data error writes neither:
 //! 1. **The body, by the receiver's exact class:** main's `placement::PAWN_RULE_CLASSES` take the pawn rule,
 //!    `Engine.NavigationPoint` the navigation-point rule, `Engine.Actor` and `WillowGame.WillowPickup` the actor default.
+//!    BL2_MMO fork (decision 2026-12-13-10): another class below `NavigationPoint` takes its rule, and one outside
+//!    the `Pawn` and `NavigationPoint` subtrees the actor default (the note's section 2 registrations; UNVERIFIED).
 //!    Any other class is refusal **C**, main's "the bounding-cylinder rule of <class>" on main's record.
 //! 2. **Template or live**, from the heap `Origin` and recorded export `ObjectFlags` of the receiver and of every
 //!    object on its outer chain ([`template`]; `NATIVE_IS_TEMPLATE_FLAGS.md`, UNVERIFIED in game), read-only and asked
@@ -202,7 +204,16 @@ pub fn answer(vm: &Vm, this: ObjRef) -> Result<(f32, f32), VmError> {
     } else if ACTOR_DEFAULT_CLASSES.iter().any(|p| exactly(p)) {
         Body::ActorDefault
     } else {
-        return Err(NotYet::not_read(format!("{BOUNDING_CYLINDER_OF} {}", class_path(space, this)), EXTENT_RECORD).into());
+        // BL2_MMO fork (decision 2026-12-13-10): the subtrees of NATIVE_GET_BOUNDING_CYLINDER.md section 2 (the three
+        // implementations, the last two registered for `NavigationPoint` and `Pawn`): below `NavigationPoint` its
+        // rule, outside both the actor default. The vtables were not mapped one by one: UNVERIFIED. An unlisted pawn
+        // class, or a table without both roots, still refuses.
+        let under = |root: &str| space.classes.by_path(root).map(|r| space.classes.is_child_of(class, r));
+        match (under("Engine.Pawn"), under(NAVIGATION_POINT_CLASS)) {
+            (_, Some(true)) => Body::NavigationPoint,
+            (Some(false), Some(false)) => Body::ActorDefault,
+            _ => return Err(NotYet::not_read(format!("{BOUNDING_CYLINDER_OF} {}", class_path(space, this)), EXTENT_RECORD).into()),
+        }
     };
     resident(vm, this)?;
     match body {
@@ -383,15 +394,39 @@ pub fn entry_box(vm: &Vm, owner: ObjRef, c: ObjRef) -> Result<([f32; 3], [f32; 3
             return Ok((location, [r, r, h]));
         }
         // A translated cylinder under zero rotations and unit scale (NATIVE_BOUNDING_CYLINDER_AND_AFTER.md section 2).
-        let Some(t) = crate::world::skeletal_bounds::translated_unit_transform(vm, owner, c)? else {
-            return Err(NotYet::not_read(WORLD_TRANSFORM, BOUNDS_RECORD).into());
-        };
-        return Ok(([0, 1, 2].map(|k| location[k] + t[k]), [r, r, h]));
+        if let Some(t) = crate::world::skeletal_bounds::translated_unit_transform(vm, owner, c)? {
+            return Ok(([0, 1, 2].map(|k| location[k] + t[k]), [r, r, h]));
+        }
+        // BL2_MMO fork (decision 2026-12-13-10): a turned or scaled owner or component, under the fork's switch: the
+        // box at the component's world position (NATIVE_COMPONENT_BOUNDS.md section 3, no rotation or scale in the
+        // extent), the position by the host placement's composition (decision 2026-12-09). UNVERIFIED.
+        if let Some(origin) = crate::world::skeletal_bounds::component_world_origin(vm, owner, c)? {
+            return Ok((origin, [r, r, h]));
+        }
+        return Err(NotYet::not_read(WORLD_TRANSFORM, BOUNDS_RECORD).into());
     }
     if exactly("Engine.SkeletalMeshComponent") {
         return crate::world::skeletal_bounds::skeletal_box(vm, owner, c);
     }
     if exactly("Engine.StaticMeshComponent") {
+        // BL2_MMO fork (decision 2026-12-13-10): with the stored-bounds layer installed, NATIVE_COMPONENT_BOUNDS.md
+        // section 3's static mesh rule: no mesh, the base rule's unbounded box; a mesh, its stored box through the
+        // component's world transform (the fork's composition, decision 2026-12-09), padded by 1 and times
+        // `BoundsScale`. UNVERIFIED (the note's second-box merge is not made).
+        if vm.service::<crate::world::static_bounds::StaticMeshBounds>().is_some() {
+            let Some(mesh) = object(space, c, "StaticMesh")? else {
+                const HALF_WORLD: f32 = 262_144.0;
+                return Ok(([0.0; 3], [HALF_WORLD; 3]));
+            };
+            let Some(bounds) = crate::world::static_bounds::stored_bounds(vm, mesh)? else {
+                return Err(NotYet::layer_absent(STATIC_BOUNDS, STATIC_LAYER, BOUNDS_RECORD).into());
+            };
+            let Some((m, offset)) = crate::world::skeletal_bounds::component_transform(vm, owner, c)? else {
+                return Err(NotYet::not_read(WORLD_TRANSFORM, BOUNDS_RECORD).into());
+            };
+            let scale = float(space, c, "BoundsScale")?;
+            return Ok(crate::world::static_bounds::static_box(bounds, &m, offset, scale));
+        }
         return Err(NotYet::layer_absent(STATIC_BOUNDS, STATIC_LAYER, BOUNDS_RECORD).into());
     }
     Err(NotYet::not_read(format!("Actor.GetBoundingCylinder: the bounds update of {}", class_path(space, c)), BOUNDS_RECORD)

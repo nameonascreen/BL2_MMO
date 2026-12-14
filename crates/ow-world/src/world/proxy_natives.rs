@@ -48,8 +48,15 @@ pub const EVENT_NOT_LOADED: &str = "Actor.SetCollisionSize: the code of Collisio
 pub const HARD_ATTACH_UNRESOLVED: &str = "Actor.SetHardAttach: the class's own implementation is not resolved";
 pub const DESTROYED: &str = "Actor.SetHardAttach: the receiver was destroyed by its BaseChange";
 /// The first native classes whose `SetHardAttach` the note read (section 4).
-pub const HARD_ATTACH_CLASSES: [&str; 4] =
-    ["Engine.Actor", "Engine.Trigger", "WillowGame.InteractionProxy", "WillowGame.PawnInteractionProxy"];
+pub const HARD_ATTACH_CLASSES: [&str; 5] = [
+    "Engine.Actor",
+    "Engine.Trigger",
+    "WillowGame.InteractionProxy",
+    "WillowGame.PawnInteractionProxy",
+    // BL2_MMO fork (decision 2026-12-13-10): the interactive objects (`OnAttachToActor`), taken to keep Actor's body
+    // as `SetBase` takes them (set_base.rs). Their table was not read. UNVERIFIED.
+    "WillowGame.WillowInteractiveObject",
+];
 /// The harness line of the touch update's stand-in, once per call.
 pub const NOTHING_TOUCHED_LINE: &str = "harness input: Actor.SetCollisionSize's touch update found nothing (a world \
      with no collision service; UNVERIFIED stand-in, the hub's ruling on review of #802)";

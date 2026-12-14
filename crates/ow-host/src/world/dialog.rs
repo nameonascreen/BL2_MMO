@@ -51,6 +51,30 @@ pub fn play_event_at(event: &str, at: Option<([f32; 3], f32)>) {
     }
 }
 
+/// First id of the one-shot events whose end the world waits for (decision 2026-12-13-10): far above the dialog
+/// system's line ids, which count up from 0.
+pub const TRACKED_EVENT_BASE: i32 = 1 << 30;
+static NEXT_TRACKED: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(TRACKED_EVENT_BASE);
+static EVENT_LENGTHS: Mutex<Vec<(i32, f64)>> = Mutex::new(Vec::new());
+
+/// [`play_event_at`] for an event whose end the caller waits for: its id, whose length [`take_event_length`] gives
+/// once the audio bridge reports it; `None` when no audio bridge plays requests (nothing to wait for).
+pub fn play_event_tracked(event: &str, at: Option<([f32; 3], f32)>) -> Option<i32> {
+    if !AUDIO.load(Ordering::Relaxed) {
+        return None;
+    }
+    let id = NEXT_TRACKED.fetch_add(1, Ordering::Relaxed).max(TRACKED_EVENT_BASE);
+    REQUESTS.lock().ok()?.push((id, event.to_string(), at));
+    Some(id)
+}
+
+/// The reported length of tracked event `id`, once (seconds; 0 when its event did not resolve).
+pub fn take_event_length(id: i32) -> Option<f64> {
+    let mut l = EVENT_LENGTHS.lock().ok()?;
+    let i = l.iter().position(|(e, _)| *e == id)?;
+    Some(l.swap_remove(i).1)
+}
+
 /// The lines and events asked for since the last call: (line id or -1, AkEvent name, location and radius). For the
 /// audio bridge.
 pub fn take_requests() -> Vec<(i32, String, Option<([f32; 3], f32)>)> {
@@ -59,6 +83,12 @@ pub fn take_requests() -> Vec<(i32, String, Option<([f32; 3], f32)>)> {
 
 /// The audio bridge played line `id` for `seconds` (0 when its event did not resolve: the line ends now).
 pub fn report_length(id: i32, seconds: f64) {
+    if id >= TRACKED_EVENT_BASE {
+        if let Ok(mut l) = EVENT_LENGTHS.lock() {
+            l.push((id, seconds));
+        }
+        return;
+    }
     if let Ok(mut l) = LENGTHS.lock() {
         l.push((id, seconds));
     }
@@ -208,6 +238,17 @@ pub fn is_active(vm: &Vm, h: Handle) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// Decision 2026-12-13-10: a tracked event's length goes to its own queue, taken once; a line's does not.
+    #[test]
+    fn tracked_event_lengths_are_kept_apart_from_lines() {
+        let id = super::TRACKED_EVENT_BASE + 777_001;
+        super::report_length(id, 2.5);
+        assert_eq!(super::take_event_length(id), Some(2.5));
+        assert_eq!(super::take_event_length(id), None);
+        super::report_length(5, 1.0);
+        assert_eq!(super::take_event_length(5), None);
+    }
+
     #[test]
     fn event_names_drop_the_package_path() {
         assert_eq!(super::event_name("Pkg.Group.Ak_Play_X"), "Ak_Play_X");

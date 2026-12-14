@@ -850,6 +850,26 @@ fn a_property_object_gets_the_stand_in_class_in_off() {
     assert!(matches!(err, DecodeError::NotYet(_)), "{err:?}");
 }
 
+/// BL2_MMO fork (decision 2026-12-13-10): a second decode state over the same space (a later function's object
+/// constant) reuses the property class's stand-in in Off instead of defining it again (`AlreadyDefined`).
+#[test]
+fn a_second_off_state_reuses_the_property_stand_in() {
+    let mut w = world("property-off-twice", false);
+    let flag = w.export("Flag");
+    let core = w.core;
+    let leaf = w.class("Leaf");
+    w.cx(ParityMode::Off).layout(leaf).unwrap();
+    let first = w.cx(ParityMode::Off).resource(core, flag).unwrap().expect("the property object");
+    let class = w.space.heap.get(first).unwrap().class;
+    let mut second = DecodeState::new();
+    let again = {
+        let mut cx = ValueCx::new(&mut w.store, &mut w.code, &mut w.space, &mut second, ParityMode::Off);
+        cx.resource(core, flag).unwrap().expect("the property object again")
+    };
+    assert_eq!(w.space.heap.get(again).unwrap().class, class, "the class is reused");
+    assert!(second.native_classes.is_empty(), "the second state defined nothing");
+}
+
 #[test]
 fn stand_ins_hold_no_slots() {
     let mut w = world("stand-ins", false);

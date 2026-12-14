@@ -270,6 +270,24 @@ fn rule(space: &ObjectSpace, template: ObjRef) -> Result<Rule, VmError> {
     if ACTOR_RULE_CLASSES.iter().any(|p| exactly(p)) {
         return Ok(Rule::Actor(path));
     }
+    // BL2_MMO fork (decision 2026-12-13-10): NATIVE_GET_BOUNDING_CYLINDER.md section 2 found three implementations
+    // of the virtual (282 actor vtables with the actor default, 21 with the navigation point's, 19 with the pawn's)
+    // and, by the native registrations, put the last two in the `NavigationPoint` and `Pawn` subtrees. A class in
+    // neither subtree is taken to hold the actor default (the vtables were not mapped one by one: UNVERIFIED). Both
+    // roots must be in the class table, else nothing is assumed.
+    let under = |root: &str| space.classes.by_path(root).map(|r| space.classes.is_child_of(class, r));
+    match (under("Engine.Pawn"), under("Engine.NavigationPoint")) {
+        (Some(false), Some(false)) => return Ok(Rule::Actor(path)),
+        // The navigation point's implementation (the note's section 2, item 4): its `CylinderComponent` when set
+        // (live or template, no class test made on it), else the actor default.
+        (_, Some(true)) => {
+            return Ok(match object(space, template, "CylinderComponent")? {
+                Some(c) => Rule::Cylinder(c),
+                None => Rule::Actor(path),
+            });
+        }
+        _ => {}
+    }
     Ok(Rule::NotRead(path))
 }
 
@@ -331,8 +349,10 @@ fn cylinder_extent(vm: &Vm, component: ObjRef, class: &str) -> Result<[f32; 3], 
 ///      is set, is not the `CollisionComponent` and is a cylinder component gives its radius and height; otherwise
 ///      `Actor`'s rule;
 ///    - `Actor` and `WillowPickup` ([`ACTOR_RULE_CLASSES`]): [`actor_rule`];
-///    - any other class: `NotYet { NotRead }`, "the bounding-cylinder rule of <class>" (the body was read for these six
-///      classes only, and no other class may be assumed to keep its parent's).
+///    - any other class outside the `Pawn` and `NavigationPoint` subtrees: [`actor_rule`]; one in the
+///      `NavigationPoint` subtree: its `CylinderComponent`'s radius and height when set, else [`actor_rule`] (BL2_MMO
+///      fork, decision 2026-12-13-10, from NATIVE_GET_BOUNDING_CYLINDER.md section 2; UNVERIFIED);
+///    - any other class: `NotYet { NotRead }`, "the bounding-cylinder rule of <class>".
 ///
 /// A field the classes do not declare is a `VmError::Script` naming it (the actor field reads of [`crate::actors`]).
 pub fn extent(vm: &Vm, template: ObjRef) -> Result<[f32; 3], VmError> {

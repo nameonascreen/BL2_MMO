@@ -68,6 +68,11 @@ pub struct MeshAsset {
     /// The `RB_BodySetup` reference (0: none).
     pub body_setup: i32,
     pub lods: Vec<MeshLod>,
+    /// BL2_MMO fork (decision 2026-12-13-10): the seven floats of the native header's first 28 bytes, as stored.
+    /// Read as the stored bounds (origin, box extent, sphere radius) by the census in that decision: across the
+    /// installed static meshes, origin ± extent matches LOD 0's vertex box. The reader still only skips them for its
+    /// own walk.
+    pub header_floats: [f32; 7],
 }
 
 /// Reads static mesh export `index`: its tags from `property_offset` (walked with `typer` for their checks and
@@ -87,7 +92,10 @@ pub fn read_mesh(
     let mut r = package.reader();
     r.set_pos(native_at);
     r.set_limit(object_end);
-    r.skip(28)?;
+    let mut header_floats = [0.0f32; 7];
+    for f in &mut header_floats {
+        *f = f32::from_bits(r.u32()?);
+    }
     let body = r.i32()?;
     if body != 0 {
         package.object(body)?;
@@ -107,6 +115,7 @@ pub fn read_mesh(
         path: package.path_of(index)?,
         body_setup: body,
         lods: Vec::with_capacity(lod_count),
+        header_floats,
     };
     for _ in 0..lod_count {
         asset.lods.push(read_lod(package, &mut r)?);

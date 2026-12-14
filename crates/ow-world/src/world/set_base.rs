@@ -50,7 +50,7 @@ pub const KEY: &str = "Actor.SetBase(object,vector,object,name)";
 const PACKAGE: &str = "Engine";
 const WHAT: &str = "Actor.SetBase";
 /// The first native classes whose tables the note read.
-pub const READ_CLASSES: [&str; 10] = [
+pub const READ_CLASSES: [&str; 11] = [
     "Engine.Actor",
     "Engine.Inventory",
     "Engine.Weapon",
@@ -65,6 +65,10 @@ pub const READ_CLASSES: [&str; 10] = [
     // UNVERIFIED.
     "WillowGame.WillowItem",
     "WillowGame.WillowMissionItem",
+    // BL2_MMO fork (decision 2026-12-13-10): the interactive objects (`SeqAct_AttachToActor`'s
+    // `WillowInteractiveObject.OnAttachToActor`), taken to keep Actor's body as the item classes above are. Its table
+    // was not read. UNVERIFIED.
+    "WillowGame.WillowInteractiveObject",
 ];
 pub const NOT_RESOLVED: &str = "SetBase: the class's own implementation is not resolved";
 pub const NOT_LOADED: &str = "SetBase: an object the store has not loaded (a load is a write)";

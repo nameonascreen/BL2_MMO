@@ -576,7 +576,53 @@ pub struct PendingEvents(pub Vec<(ObjRef, Vec<usize>)>);
 pub fn register(vm: &mut Vm) -> Result<(), ow_vm::error::VmError> {
     ow_combat::hit::bind_fn(vm, "Engine.SequenceEvent.CheckActivate", check_activate)?;
     ow_combat::hit::bind_fn(vm, "Engine.SequenceOp.PopulateLinkedVariableValues", populate_linked_variables)?;
+    ow_combat::hit::bind_fn(vm, "Engine.SequenceOp.GetObjectVars", get_object_vars)?;
     Ok(())
+}
+
+/// `SequenceOp.GetObjectVars(out array<Object> objVars, optional string inDesc)` (BL2_MMO fork, decision
+/// 2026-12-13-10): the objects of the op's variable links, only the links whose `LinkDesc` is `inDesc` when it is
+/// given and not empty (public UE3's documented meaning). An object variable gives its `ObjValue`, an object list its
+/// `ObjList`, a player variable the local player's controller (as the runner fills it); a named variable is followed
+/// to the variables of that name when the map's runtime is at hand (between ticks), else skipped. Script Kismet
+/// handlers (`OnAttachToActor` and the like) read their operands through it. UNVERIFIED in game.
+fn get_object_vars(c: &mut ow_vm::api::NativeCall<'_>) -> Result<Value, ow_vm::error::VmError> {
+    let Some(op) = c.this else { return Ok(Value::None) };
+    let desc = if c.arg_count() > 1 {
+        match c.arg(1)? {
+            Value::Str(s) => Some(s.to_string()).filter(|s| !s.is_empty()),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let named = c.vm.service::<KismetSlot>().and_then(|s| s.try_borrow().ok().and_then(|s| s.0.as_ref().map(|k| k.named.clone())));
+    let local_pc = c.vm.service::<ow_world::actors::Actors>().and_then(|a| a.try_borrow().ok().and_then(|a| a.local_players().first().copied()));
+    let mut out: Vec<Value> = Vec::new();
+    for (link_desc, vars) in raw_variable_links(c.vm, op) {
+        if desc.as_ref().is_some_and(|d| link_desc.as_deref().is_none_or(|l| !l.eq_ignore_ascii_case(d))) {
+            continue;
+        }
+        let mut stack = vars;
+        while let Some(var) = stack.pop() {
+            let _ = c.vm.defs.ensure_loaded(&mut c.vm.space, var);
+            let class = ow_attr::eval::class_path(&c.vm.space, var);
+            if class == NAMED_VARIABLE {
+                let name = read_name(c.vm, var, "FindVarName").unwrap_or_default();
+                if let Some(found) = named.as_ref().and_then(|n| n.get(&name)) {
+                    stack.extend(found.iter().copied());
+                }
+            } else if class.ends_with("SeqVar_PrimaryLocalPlayer") || class == "Engine.SeqVar_Player" {
+                out.extend(local_pc.map(|p| Value::Object(Some(p))));
+            } else if let Some(Value::Array(list)) = read(&c.vm.space, var, "ObjList") {
+                out.extend(list.iter().filter(|v| matches!(v, Value::Object(Some(_)))).cloned());
+            } else if let Some(Value::Object(Some(o))) = read(&c.vm.space, var, "ObjValue") {
+                out.push(Value::Object(Some(o)));
+            }
+        }
+    }
+    c.set_out(0, Value::Array(std::rc::Rc::new(out)))?;
+    Ok(Value::None)
 }
 
 /// `SequenceOp.PopulateLinkedVariableValues` (BL2_MMO fork): the op's own properties copied out to the variables
@@ -707,6 +753,9 @@ pub struct Kismet {
     timed_outputs: Vec<(f32, ObjRef, usize)>,
     /// Kismet dialog actions waiting for their line to end (decision 2026-12-12-15).
     dialogs: Vec<(ObjRef, ow_mission::dialog::Handle)>,
+    /// `SeqAct_AkPostEvent`s waiting for their sounds: (op, tracked event ids, seconds left once every length is in).
+    /// (op, ids whose length is not in yet, the longest length so far, seconds left once every length is in).
+    ak_posts: Vec<(ObjRef, Vec<i32>, f64, Option<f32>)>,
     /// The time dilation each slomo-playing Matinee found (decision 2026-12-13-04), put back when it stops.
     slomo_saved: DetMap<ObjRef, f32>,
     interps: DetMap<ObjRef, Interp>,
@@ -790,6 +839,7 @@ impl Kismet {
             delays: DetMap::new(),
             timed_outputs: Vec::new(),
             dialogs: Vec::new(),
+            ak_posts: Vec::new(),
             slomo_saved: DetMap::new(),
             interps: DetMap::new(),
             bound,
@@ -841,12 +891,17 @@ impl Kismet {
             // with a name, as if a link reached it (to see a cutscene that a mission starts).
             if let Ok(list) = std::env::var("OW_KISMET_ACTIVATE") {
                 for name in list.split(',').map(str::trim).filter(|n| !n.is_empty()) {
-                    let found: Vec<ObjRef> = self
-                        .ops
-                        .keys()
-                        .copied()
-                        .filter(|&o| ow_attr::eval::object_path(&vm.space, o).ends_with(name))
-                        .collect();
+                    // `@director`: every Matinee op whose data has a director group.
+                    let found: Vec<ObjRef> = if name == "@director" {
+                        let ops: Vec<ObjRef> = self.ops.keys().copied().filter(|&o| is(&vm.space, o, self.classes.interp)).collect();
+                        ops.into_iter().filter(|&o| self.has_director(vm, o)).collect()
+                    } else {
+                        self.ops
+                            .keys()
+                            .copied()
+                            .filter(|&o| ow_attr::eval::object_path(&vm.space, o).ends_with(name))
+                            .collect()
+                    };
                     eprintln!("kismet: OW_KISMET_ACTIVATE {name}: {} op(s)", found.len());
                     for op in found {
                         self.queue.push((op, 0));
@@ -1228,6 +1283,33 @@ impl Kismet {
                     match super::dialog::kismet_trigger(vm, op, targets.first().copied()) {
                         Some(h) => self.dialogs.push((op, h)),
                         None => self.timed_outputs.push((0.0, op, 0)),
+                    }
+                }
+                // Decision 2026-12-13-10: the op's `Event` posted on each target where it stands (the 2D sound when
+                // it has none), "Out" at once and "Finished" when the longest of them ends, public UE3 AkAudio's
+                // reading of the action's two outputs. The targets declare no handler for it, so the host posts.
+                // UNVERIFIED in game; with no audio bridge "Finished" fires now.
+                "AkAudio.SeqAct_AkPostEvent" => {
+                    let ev = read(&vm.space, op, "Event").unwrap_or(Value::None);
+                    let mut ids = Vec::new();
+                    if let Some((name, radius)) = super::sound::event(vm, &ev) {
+                        let places: Vec<Option<[f32; 3]>> = if targets.is_empty() {
+                            vec![None]
+                        } else {
+                            targets.iter().map(|&t| super::sound::actor_location(vm, t)).collect()
+                        };
+                        for at in places {
+                            self.report.ak_events_posted += 1;
+                            ids.extend(super::dialog::play_event_tracked(&name, at.map(|p| (p, radius))));
+                        }
+                    } else {
+                        self.report.note("AkAudio.SeqAct_AkPostEvent: no Event set; Finished fires now".to_string());
+                    }
+                    self.fire_outputs_named(vm, op, "Out");
+                    if ids.is_empty() {
+                        self.fire_outputs_named(vm, op, "Finished");
+                    } else {
+                        self.ak_posts.push((op, ids, 0.0, None));
                     }
                 }
                 _ => self.report.note(format!("{class}: latent; its completion is not tracked, outputs not fired")),
@@ -1680,11 +1762,21 @@ impl Kismet {
             }
             for var in vars {
                 let _ = vm.defs.ensure_loaded(&mut vm.space, var);
-                if is(&vm.space, var, self.classes.float_var)
-                    && ow_attr::eval::class_path(&vm.space, var) == "Engine.SeqVar_Float"
-                {
+                let class = ow_attr::eval::class_path(&vm.space, var);
+                if is(&vm.space, var, self.classes.float_var) && class == "Engine.SeqVar_Float" {
                     value = read_float(&vm.space, var, "FloatValue");
+                } else if class == "Engine.SeqVar_RandomFloat" {
+                    // Decision 2026-12-13-10: a random duration between `Min` and `Max` (public UE3's
+                    // `SeqVar_RandomFloat`, drawn when read; the VM's random stream, UNVERIFIED for BL2).
+                    let (lo, hi) = (read_float(&vm.space, var, "Min").unwrap_or(0.0), read_float(&vm.space, var, "Max").unwrap_or(1.0));
+                    use ow_core::rand::ScriptRng;
+                    let r = vm.rng.engine_seeded().frand();
+                    value = Some(lo + (hi - lo) * r);
+                } else if let Some(n) = var_number(vm, var) {
+                    // Decision 2026-12-13-10: another number variable (an int, a float subclass) as its number.
+                    value = Some(n as f32);
                 } else {
+                    self.report.note(format!("a SeqAct_Delay duration variable of class {class} does not read as a number"));
                     return None;
                 }
             }
@@ -1730,6 +1822,37 @@ impl Kismet {
         });
         for op in ended {
             self.fire_output(vm, op, 0);
+        }
+        let mut posted = Vec::new();
+        self.ak_posts.retain_mut(|(op, ids, longest, left)| {
+            if left.is_none() {
+                // Lengths arrive one by one; the wait starts when the last is in, from the longest.
+                ids.retain(|&id| match super::dialog::take_event_length(id) {
+                    Some(l) => {
+                        *longest = longest.max(l);
+                        false
+                    }
+                    None => true,
+                });
+                if ids.is_empty() {
+                    *left = Some(*longest as f32);
+                }
+            }
+            match left {
+                Some(l) => {
+                    *l -= dt;
+                    if *l <= 0.0 {
+                        posted.push(*op);
+                        false
+                    } else {
+                        true
+                    }
+                }
+                None => true,
+            }
+        });
+        for op in posted {
+            self.fire_outputs_named(vm, op, "Finished");
         }
         let active: Vec<ObjRef> = self.interps.iter().filter(|(_, i)| i.active).map(|(o, _)| *o).collect();
         for op in active {
@@ -2396,6 +2519,25 @@ impl Kismet {
         st.groups = out;
         st.built = true;
         self.place_on_stage_marks(vm, op, data, &actors_by_desc);
+    }
+
+    /// Whether Matinee op `op`'s data has a director group (debugging: `OW_KISMET_ACTIVATE=@director`).
+    fn has_director(&self, vm: &mut Vm, op: ObjRef) -> bool {
+        for (_, vars) in raw_variable_links(vm, op) {
+            for var in vars {
+                let _ = vm.defs.ensure_loaded(&mut vm.space, var);
+                if ow_attr::eval::class_path(&vm.space, var) != "Engine.InterpData" {
+                    continue;
+                }
+                for g in objects(read(&vm.space, var, "InterpGroups").as_ref()) {
+                    let _ = vm.defs.ensure_loaded(&mut vm.space, g);
+                    if is(&vm.space, g, self.classes.director_group) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// BL2_MMO fork (decision 2026-12-13-01): an `InterpGroupAI` group's pawn takes its stage mark's location and
