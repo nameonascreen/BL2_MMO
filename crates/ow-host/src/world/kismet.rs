@@ -1474,6 +1474,13 @@ impl Kismet {
                     }
                     self.latents.push((op, handlers.clone(), false));
                 }
+                // Decision 2026-12-13-17: a scripted AI action (completed only through its holders' release,
+                // NATIVE_KISMET_MATINEE.md) that no actor took, because its target pawn is absent: stock UE3's latent
+                // update finds no latent actor and finishes it on the next update ("Finished"). UNVERIFIED.
+                c if c.starts_with("WillowGame.WillowSeqAct_AIScripted") => {
+                    write(&mut vm.space, op, "bAborted", Value::Bool(false));
+                    self.latents.push((op, Vec::new(), false));
+                }
                 _ => self.report.note(format!("{class}: latent; its completion is not tracked, outputs not fired")),
             }
         } else if read_bool(&vm.space, op, "bAutoActivateOutputLinks").unwrap_or(true) {
@@ -1756,6 +1763,11 @@ impl Kismet {
             // Decision 2026-12-13-15: public UE3's increment conditions: A (the "Counter" link, else `ValueA`) plus
             // `IncrementAmount`, written back to the linked counter variables and to `ValueA`; then "A <= B" or
             // "A > B" against B (the "Comparison" link, else `ValueB`). UNVERIFIED for BL2.
+            // Decision 2026-12-13-17: "is play-in-editor": never, in a shipped game: its "False" output.
+            "Engine.SeqCond_IsPIE" => {
+                self.fire_outputs_named(vm, op, "False");
+                Some(true)
+            }
             "Engine.SeqCond_IncrementFloat" | "Engine.SeqCond_IncrementInt" => {
                 let links = self.variable_links(vm, op);
                 let a_desc = if !linked(&links, "Counter").is_empty() { "Counter" } else { "A" };
