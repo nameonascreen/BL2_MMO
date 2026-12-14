@@ -50,6 +50,36 @@ impl Localization {
         })
     }
 
+    /// BL2_MMO fork (decision 2026-12-14-10): the raw text of `key` in `[section]` of `<package>.int` under the first
+    /// root that has the file, escapes kept as written (`\n` stays two characters), for callers that apply their own
+    /// rule to them (the Steam presence templates). `None` when no root has the file or the key. Unlike [`Self::get`],
+    /// this does not refuse escapes; it reads nothing else differently.
+    pub fn raw(&self, section: &str, key: &str, package: &str) -> Option<String> {
+        let name = PackageName::parse(package).ok()?;
+        for root in &self.roots {
+            let Ok(Some((_, text))) = read_file(root, &name) else { continue };
+            let mut inside = false;
+            for line in text.lines() {
+                let line = line.trim();
+                if line.starts_with('[') {
+                    inside = line.trim_start_matches('[').trim_end_matches(']').eq_ignore_ascii_case(section);
+                    continue;
+                }
+                if !inside {
+                    continue;
+                }
+                if let Some((name, value)) = line.split_once('=')
+                    && name.trim().eq_ignore_ascii_case(key)
+                {
+                    let v = value.trim();
+                    return Some(v.strip_prefix('"').and_then(|v| v.strip_suffix('"')).unwrap_or(v).to_string());
+                }
+            }
+            return None;
+        }
+        None
+    }
+
     pub fn get(&mut self, section: &str, key: &str, package: &str) -> Result<String, VmError> {
         if !self.ready {
             return Ok(cut(key).to_string());

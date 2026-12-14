@@ -289,13 +289,12 @@ fn str_of(v: Option<Value>) -> Option<String> {
     }
 }
 
-/// `Object.Localize(Section, Key, Package)` through the script-visible native; empty when it does not answer.
+/// A `[Presence]`-style template from the install's localization, raw (decision 2026-12-14-10): the presence templates
+/// hold `\n`, which the shared `Object.Localize` refuses. Empty when it is missing.
 fn localize(vm: &mut Vm, section: &str, key: &str, package: &str) -> String {
-    let Ok(Some(f)) = vm.find_function_if_any("Core.Object.Localize") else { return String::new() };
-    match vm.call(f, None, vec![Value::Str(section.into()), Value::Str(key.into()), Value::Str(package.into())]).map(|r| r.ret) {
-        Ok(Value::Str(s)) => s.to_string(),
-        _ => String::new(),
-    }
+    vm.service::<ow_world::world::localize::Localization>()
+        .and_then(|l| l.borrow().raw(section, key, package))
+        .unwrap_or_default()
 }
 
 /// A `SettingsData` value as text (`ESettingsDataType`: 1 int, 2 int64, 3 double, 4 string, 5 float, 8 byte). The

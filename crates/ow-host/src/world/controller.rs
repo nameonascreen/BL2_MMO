@@ -519,6 +519,22 @@ pub fn registry_string(vm: &Vm, key: &str) -> Option<String> {
     })
 }
 
+/// A struct of type `ty`, zeroed, with the named fields set.
+fn set_fields(vm: &Vm, ty: ow_object::ids::StructId, values: &[(&str, Value)]) -> Value {
+    let Value::Struct(zero) = vm.space.classes.zero_value(&ow_object::layout::PropKind::Struct(ty)) else { return Value::None };
+    let mut fields = zero.fields.clone();
+    if let Some(layout) = vm.space.classes.struct_layout(ty) {
+        for (n, v) in values {
+            if let Some(id) = vm.space.names.find(n)
+                && let Some((i, _)) = layout.field(id)
+            {
+                fields[i as usize] = v.clone();
+            }
+        }
+    }
+    Value::structure(ty, fields)
+}
+
 /// The first of the engine's local players' controllers (`GamePlayers[0].Actor`), if any.
 fn first_local_controller(vm: &Vm) -> Result<Option<ObjRef>, VmError> {
     let Some(engine) = vm.service::<ow_world::world::online::EngineObject>().and_then(|e| e.try_borrow().ok().map(|e| e.0)) else {
@@ -1524,6 +1540,102 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
             Some(f) => Ok(c.vm.call(f, Some(pc), Vec::new())?.ret),
             None => Ok(Value::Int(0)),
         }
+    })?;
+    // BL2_MMO fork (decision 2026-12-14-10): `WillowPlayerController.IsMatchmakingDisabled()`, in our words from the
+    // executable: the boolean `bDisableMatchmaking` of section `[WillowOnlineConfig]` in a `DLCManager.ini` (a
+    // downloaded configuration, under a folder whose exact path was not read), false when the file or key is missing.
+    // The install carries no such file: false. UNVERIFIED where a player's copy would live.
+    bind_fn(vm, "WillowGame.WillowPlayerController.IsMatchmakingDisabled", |_c| Ok(Value::Bool(false)))?;
+    // BL2_MMO fork (decision 2026-12-14-10): `WillowPlayerController.UpdateWillowProperties(out Props, StatusId)`, in our
+    // words from the executable. It appends four `SettingsProperty` entries, each an int32 advertised to the online
+    // service (`AdvertisementType` 1):
+    // - 0x10000001 (EXP_LEVEL): the controller's replication info's `ExpLevel`, only when it has one;
+    // - 0x10000009 (PLAYTHROUGH): the current playthrough + 1;
+    // - 0x1000000C (CURRMISSION): `GetActiveMissionNumber()` + 1;
+    // - 0x10000022: `GetActivePlotCriticalMissionNumber(-1)` + 1.
+    // The two mission numbers are the controller's own natives (the host binds them), the playthrough its
+    // `GetCurrentPlaythrough()`.
+    bind_fn(vm, "WillowGame.WillowPlayerController.UpdateWillowProperties", |c| {
+        let Some(pc) = c.this else { return Ok(Value::None) };
+        let mut props = match c.arg(0)? {
+            Value::Array(a) => a.as_ref().clone(),
+            _ => Vec::new(),
+        };
+        let call = |vm: &mut Vm, name: &str, args: Vec<Value>| -> Result<i32, VmError> {
+            let (class, state) = {
+                let o = vm.space.heap.get(pc)?;
+                (o.class, o.state)
+            };
+            match vm.find_method(class, name, state)? {
+                Some(f) => Ok(match vm.call(f, Some(pc), args)?.ret {
+                    Value::Int(i) => i,
+                    Value::Byte(b) => i32::from(b),
+                    _ => 0,
+                }),
+                None => Ok(0),
+            }
+        };
+        let mut entries: Vec<(i32, i32)> = Vec::new();
+        if let Some(pri) = object_field(c.vm, pc, "PlayerReplicationInfo")? {
+            let class = c.vm.space.heap.get(pri)?.class;
+            if let Some(p) = c.vm.space.prop(class, "ExpLevel")
+                && let Value::Int(l) = c.vm.space.read(pri, PropAddr::scalar(p))?
+            {
+                entries.push((0x1000_0001, *l));
+            }
+        }
+        let playthrough = call(c.vm, "GetCurrentPlaythrough", Vec::new())?;
+        entries.push((0x1000_0009, playthrough + 1));
+        let mission = call(c.vm, "GetActiveMissionNumber", Vec::new())?;
+        entries.push((0x1000_000C, mission + 1));
+        let plot = call(c.vm, "GetActivePlotCriticalMissionNumber", vec![Value::Int(-1)])?;
+        entries.push((0x1000_0022, plot + 1));
+        let ty = c.vm.space.classes.struct_by_path("Engine.Settings.SettingsProperty").ok_or_else(|| VmError::Script {
+            function: "UpdateWillowProperties".into(),
+            message: "Settings.SettingsProperty is not loaded".into(),
+        })?;
+        let dty = c.vm.space.classes.struct_by_path("Engine.Settings.SettingsData").ok_or_else(|| VmError::Script {
+            function: "UpdateWillowProperties".into(),
+            message: "Settings.SettingsData is not loaded".into(),
+        })?;
+        for (id, v) in entries {
+            let data = set_fields(c.vm, dty, &[("Type", Value::Byte(1)), ("Value1", Value::Int(v))]);
+            props.push(set_fields(c.vm, ty, &[("PropertyId", Value::Int(id)), ("Data", data), ("AdvertisementType", Value::Byte(1))]));
+        }
+        c.set_out(0, Value::array(props))?;
+        Ok(Value::None)
+    })?;
+    // BL2_MMO fork (decision 2026-12-14-10): `WillowPlayerController.UpdateWillowContexts(out Contexts)`, in our words
+    // from the executable: with a replication info, it appends one `LocalizedStringSetting`: `Id` 0 (CHARACTER_CLASS),
+    // `ValueIndex` the replication info's `CharacterNameIdDef.XlastCharacterIdOffset` (0 without a definition),
+    // `AdvertisementType` 1.
+    bind_fn(vm, "WillowGame.WillowPlayerController.UpdateWillowContexts", |c| {
+        let Some(pc) = c.this else { return Ok(Value::None) };
+        let Some(pri) = object_field(c.vm, pc, "PlayerReplicationInfo")? else { return Ok(Value::None) };
+        let mut list = match c.arg(0)? {
+            Value::Array(a) => a.as_ref().clone(),
+            _ => Vec::new(),
+        };
+        let index = match object_field(c.vm, pri, "CharacterNameIdDef")? {
+            Some(def) => {
+                let class = c.vm.space.heap.get(def)?.class;
+                match c.vm.space.prop(class, "XlastCharacterIdOffset") {
+                    Some(p) => match c.vm.space.read(def, PropAddr::scalar(p))? {
+                        Value::Int(i) => *i,
+                        _ => 0,
+                    },
+                    None => 0,
+                }
+            }
+            None => 0,
+        };
+        let ty = c.vm.space.classes.struct_by_path("Engine.Settings.LocalizedStringSetting").ok_or_else(|| VmError::Script {
+            function: "UpdateWillowContexts".into(),
+            message: "Settings.LocalizedStringSetting is not loaded".into(),
+        })?;
+        list.push(set_fields(c.vm, ty, &[("Id", Value::Int(0)), ("ValueIndex", Value::Int(index)), ("AdvertisementType", Value::Byte(1))]));
+        c.set_out(0, Value::array(list))?;
+        Ok(Value::None)
     })?;
     bind_fn(vm, "Engine.UIInteraction.GetPlayerCount", |c| {
         let n = c.vm.service::<ow_world::actors::Actors>().and_then(|a| a.try_borrow().ok().map(|a| a.local_players().len())).unwrap_or(0);
