@@ -181,6 +181,43 @@ impl Rgba {
         }
         out
     }
+
+    /// BL2_MMO fork (decision 2026-12-14-01): the image resampled to `w` x `h`, bilinear at pixel centres in 16.16
+    /// fixed point (integer only, so every platform gives the same bytes), each channel separately.
+    pub fn resize(&self, w: u32, h: u32) -> Rgba {
+        let (w, h) = (w.max(1), h.max(1));
+        if (w, h) == (self.width, self.height) || self.width == 0 || self.height == 0 {
+            return if (w, h) == (self.width, self.height) { self.clone() } else { Rgba::transparent(w, h) };
+        }
+        let mut out = Rgba::transparent(w, h);
+        let (sw, sh) = (i64::from(self.width), i64::from(self.height));
+        // Source coordinate of a destination centre, 16.16: (d + 0.5) * s / dst - 0.5.
+        let at = |d: u32, s: i64, dst: u32| -> (usize, usize, i64) {
+            let v = ((2 * i64::from(d) + 1) * s * 65536 / (2 * i64::from(dst)) - 32768).clamp(0, (s - 1) * 65536);
+            let i0 = (v >> 16) as usize;
+            let i1 = (i0 + 1).min(s as usize - 1);
+            (i0, i1, v & 0xFFFF)
+        };
+        let px = |x: usize, y: usize, c: usize| -> i64 {
+            i64::from(self.pixels.get((y * self.width as usize + x) * 4 + c).copied().unwrap_or(0))
+        };
+        for y in 0..h {
+            let (y0, y1, fy) = at(y, sh, h);
+            for x in 0..w {
+                let (x0, x1, fx) = at(x, sw, w);
+                let d = (y as usize * w as usize + x as usize) * 4;
+                for c in 0..4 {
+                    let top = px(x0, y0, c) * (65536 - fx) + px(x1, y0, c) * fx;
+                    let bottom = px(x0, y1, c) * (65536 - fx) + px(x1, y1, c) * fx;
+                    let v = (top * (65536 - fy) + bottom * fy + (1 << 31)) >> 32;
+                    if let Some(o) = out.pixels.get_mut(d + c) {
+                        *o = v.clamp(0, 255) as u8;
+                    }
+                }
+            }
+        }
+        out
+    }
 }
 
 /// DefineBitsLossless2 format 5: zlib of premultiplied A, R, G, B bytes.
@@ -368,9 +405,63 @@ fn tokens(text: &[u8]) -> Vec<(usize, usize, String)> {
     out
 }
 
-/// `$File.Section.Key` tokens in UTF-8 bytes replaced from `table`.
+thread_local! {
+    /// BL2_MMO fork (decision 2026-12-14-01): the install's `<StringAliasMap:...>` texts while a movie converts
+    /// ([`convert`]), for [`markup_runs`].
+    static MARKUP: std::cell::RefCell<BTreeMap<String, String>> = const { std::cell::RefCell::new(BTreeMap::new()) };
+}
+
+/// BL2_MMO fork (decision 2026-12-14-01): data-store markup the movies' own strings carry, resolved as Scaleform's
+/// translator does on a `$`-marked text (UNVERIFIED stand-in): a string that is `$<...>` markup (an ActionScript
+/// constant such as the legal screen's `$<StringAliasMap:Term_SaveWarning>`) is resolved whole; in an HTML text, each
+/// `$&lt;...&gt;` run (up to the next tag; the title's `$&lt;StringAliasMap:title_ps&gt;`) is unescaped, resolved and
+/// escaped again. A run that does not fully resolve is left as it is. `None` when nothing changed.
+fn markup_runs(text: &str, table: &BTreeMap<String, String>, counts: &mut TextCounts) -> Option<String> {
+    let aliases = MARKUP.with(|m| m.borrow().clone());
+    if let Some(markup) = text.strip_prefix('$')
+        && markup.starts_with('<')
+        && (markup.contains("<StringAliasMap:") || markup.contains("<Strings:"))
+    {
+        let r = resolve_markup(markup, &aliases, table);
+        if r.contains('<') {
+            counts.untranslated += 1;
+            return None;
+        }
+        counts.translated += 1;
+        return Some(r);
+    }
+    if !text.contains("$&lt;") {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let mut changed = false;
+    while let Some(at) = rest.find("$&lt;") {
+        out.push_str(&rest[..at]);
+        let run_start = at + 1;
+        let run_end = rest[run_start..].find('<').map_or(rest.len(), |e| run_start + e);
+        let run = &rest[run_start..run_end];
+        let plain = run.replace("&lt;", "<").replace("&gt;", ">").replace("&amp;", "&");
+        let r = resolve_markup(&plain, &aliases, table);
+        if r.contains('<') {
+            counts.untranslated += 1;
+            out.push_str(&rest[at..run_end]);
+        } else {
+            counts.translated += 1;
+            changed = true;
+            out.push_str(&r.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"));
+        }
+        rest = &rest[run_end..];
+    }
+    out.push_str(rest);
+    changed.then_some(out)
+}
+
+/// `$File.Section.Key` tokens in UTF-8 bytes replaced from `table` (and, BL2_MMO fork, `$`-marked data-store markup:
+/// [`markup_runs`]).
 fn translate(raw: &[u8], table: &BTreeMap<String, String>, counts: &mut TextCounts) -> Vec<u8> {
     let text = String::from_utf8_lossy(raw).into_owned();
+    let text = markup_runs(&text, table, counts).unwrap_or(text);
     let b = text.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut last = 0;
@@ -523,7 +614,7 @@ fn translate_strings(op: u8, data: &[u8], table: &BTreeMap<String, String>, c: &
 
 /// An action stream with its `$File.Section.Key` strings translated (`gfx_to_swf.py` `localize_actions`).
 fn localize_actions(code: &[u8], table: &BTreeMap<String, String>, counts: &mut TextCounts) -> Vec<u8> {
-    if table.is_empty() || !code.contains(&b'$') {
+    if (table.is_empty() && MARKUP.with(|m| m.borrow().is_empty())) || !code.contains(&b'$') {
         return code.to_vec();
     }
     match relocate(code, table) {
@@ -1079,7 +1170,11 @@ impl Converter<'_> {
     fn load(&mut self, info: &ExternalImage) -> (Rgba, bool) {
         let (w, h) = (u32::from(info.width), u32::from(info.height));
         match self.sources.image(info) {
-            Some(img) => (img.crop(0, 0, w, h), true),
+            // BL2_MMO fork (decision 2026-12-14-01): a texture of another size than the tag's is the image stretched
+            // to it (seen on the install: the legal screen's 700x394 logo is a 1024x512 texture whose picture fills
+            // it), so it is scaled back, not cropped (cropping cut off the logos' lower parts).
+            Some(img) if (img.width, img.height) != (w, h) => (img.resize(w, h), true),
+            Some(img) => (img, true),
             None => (Rgba::transparent(w, h), false),
         }
     }
@@ -1256,6 +1351,7 @@ pub fn convert(
     let start = header_end(body)?;
     let tags = read_tags(body, start, body.len())?;
     let markup = sources.aliases();
+    MARKUP.with(|m| *m.borrow_mut() = markup.clone());
     let mut c = Converter {
         sources,
         aliases: font_aliases(&tags),
@@ -1264,7 +1360,9 @@ pub fn convert(
         atlases: BTreeMap::new(),
         report: Report::default(),
     };
-    let converted = c.convert(&tags)?;
+    let converted = c.convert(&tags);
+    MARKUP.with(|m| m.borrow_mut().clear());
+    let converted = converted?;
     let (converted, merged) = merge_subset_fonts(&converted)?;
     c.report.merged_fonts = merged;
     let mut swf_body = body[..start].to_vec();

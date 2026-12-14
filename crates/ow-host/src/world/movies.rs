@@ -354,7 +354,9 @@ pub fn install(vm: &mut Vm, gpu: Option<MovieGpu>, game: &Path) -> Result<(), Vm
 pub fn menu_input_aliases(text: &str) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for line in text.lines() {
-        let Some(rest) = line.trim().strip_prefix("MenuInputMapArray=(") else { continue };
+        // BL2_MMO fork (decision 2026-12-14-01): the shipped file writes each entry as `+MenuInputMapArray=(...)` (a
+        // config array add), which the reader skipped, so no alias resolved on a real install.
+        let Some(rest) = line.trim().trim_start_matches(['+', '.']).strip_prefix("MenuInputMapArray=(") else { continue };
         let field = |name: &str| -> Option<String> {
             let at = rest.find(&format!("{name}=\""))? + name.len() + 2;
             let end = rest[at..].find('"')? + at;
@@ -2563,9 +2565,11 @@ mod tests {
     fn menu_input_aliases_keep_the_pc_set_and_the_first_of_each_name() {
         let ini = "[X]\nMenuInputMapArray=(FieldName=\"Accept\",Set=\"360\",MappedText=\"A\")\n\
             MenuInputMapArray=(FieldName=\"Accept\",Set=\"PC\", MappedText=\"[Enter]\")\n\
-            MenuInputMapArray=(FieldName=\"Accept\",Set=\"PC\",MappedText=\"later\")\n";
+            MenuInputMapArray=(FieldName=\"Accept\",Set=\"PC\",MappedText=\"later\")\n\
+            +MenuInputMapArray=(FieldName=\"Back\",Set=\"PC\",MappedText=\"[Escape]\")\n";
         let a = menu_input_aliases(ini);
-        assert_eq!(a.len(), 1);
+        assert_eq!(a.len(), 2);
+        assert_eq!(a.get("Back").map(String::as_str), Some("[Escape]"));
         assert_eq!(a.get("Accept").map(String::as_str), Some("[Enter]"));
     }
 }

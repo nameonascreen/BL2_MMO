@@ -123,7 +123,7 @@ pub const SYSTEM_OPTIONS: &[SystemOption] = &[
     SystemOption {
         name: "Fullscreen",
         count: 3,
-        seed: 1,
+        seed: 0, // BL2_MMO fork (decision 2026-12-14-01): fullscreen, matching `WindowSettings::default`
         found: NOT_SHIPPED,
         applied: Applied::Yes("window mode; the file keeps window.fullscreen and window.windowed_fullscreen"),
     },
@@ -352,8 +352,10 @@ pub struct WindowSettings {
 
 impl Default for WindowSettings {
     fn default() -> Self {
-        // The host's window size (`crate::app`), windowed: host choice.
-        WindowSettings { width: 1280, height: 720, fullscreen: false, windowed_fullscreen: false }
+        // BL2_MMO fork (decision 2026-12-14-01): fullscreen, as the original opens on a first start (seen in the
+        // maintainer's recording); 1920x1080, which a monitor without that mode opens borderless (`set_window_mode`).
+        // Was the host's 1280x720 window.
+        WindowSettings { width: 1920, height: 1080, fullscreen: true, windowed_fullscreen: false }
     }
 }
 

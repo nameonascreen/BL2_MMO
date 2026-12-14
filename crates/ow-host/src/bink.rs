@@ -359,6 +359,8 @@ struct Requests {
     queue: VecDeque<(String, PathBuf)>,
     stop: bool,
     playing: Option<String>,
+    /// The install's `[FullScreenMovie]` lists, read by [`enable`].
+    config: MovieConfig,
 }
 
 fn requests() -> std::sync::MutexGuard<'static, Requests> {
@@ -369,7 +371,10 @@ fn requests() -> std::sync::MutexGuard<'static, Requests> {
 /// Turns movie playing on for a window over the install at `cooked` (headless runs never call it, so their requests
 /// are skipped at once instead of waiting for a window that is not there).
 pub fn enable(cooked: &Path) {
-    requests().cooked = Some(cooked.to_path_buf());
+    let config = movie_config(cooked);
+    let mut r = requests();
+    r.cooked = Some(cooked.to_path_buf());
+    r.config = config;
 }
 
 /// Asks for the movie `name` (`WillowPlayerController.ClientPlayBinkMovie`). Returns false, and plays nothing, when
@@ -426,11 +431,13 @@ pub fn on_screen() -> bool {
 pub struct MoviePlayer {
     current: Option<Playback>,
     screen: Option<MovieScreen>,
+    /// A first press on a movie that needs a confirmed skip ([`skip_rule`]) was seen.
+    armed: bool,
 }
 
 impl MoviePlayer {
     pub fn new() -> MoviePlayer {
-        MoviePlayer { current: None, screen: None }
+        MoviePlayer { current: None, screen: None, armed: false }
     }
 
     /// Takes the stop request and starts the next movie when none plays; advances the clock. True while a movie is on
@@ -454,6 +461,7 @@ impl MoviePlayer {
                 Ok(p) => {
                     requests().playing = Some(name);
                     self.current = Some(p);
+                    self.armed = false;
                 }
                 Err(e) => eprintln!("movies: {name}: {e}; skipped"),
             }
@@ -466,7 +474,22 @@ impl MoviePlayer {
         on
     }
 
-    /// Skips the movie on screen (a skip key); the queue goes on with the next one.
+    /// A skip key pressed over the movie on screen: skips it as the install's [`skip_rule`] says (one press, a second
+    /// press, or not at all).
+    pub fn skip_key(&mut self) {
+        let Some(p) = self.current.as_mut() else { return };
+        let rule = skip_rule(&requests().config, &p.name);
+        match rule {
+            None => {}
+            Some(true) if !self.armed => {
+                self.armed = true;
+                eprintln!("movies: {}: press again to skip (ConfirmSkipMovies)", p.name);
+            }
+            Some(_) => p.skip(),
+        }
+    }
+
+    /// Skips the movie on screen; the queue goes on with the next one.
     pub fn skip(&mut self) {
         if let Some(p) = self.current.as_mut() {
             p.skip();
@@ -507,26 +530,64 @@ impl Default for MoviePlayer {
 
 // ------------------------------------------------------------------------------------------------- startup movies
 
-/// The startup movies the install's engine config lists: `StartupMovies=` (and `+StartupMovies=`) lines of
-/// `[FullScreenMovie]`, from the install's `WillowGame/Config/DefaultEngine.ini`, else `Engine/Config/BaseEngine.ini`
-/// (the first file that lists any). `-StartupMovies=` removes a name, `!StartupMovies=` clears the list, as UE3's
-/// config arrays do. Empty when no file lists any.
-pub fn startup_movies(cooked: &Path) -> Vec<String> {
-    let Some(game) = cooked.parent() else { return Vec::new() };
-    let Some(root) = game.parent() else { return Vec::new() };
-    for file in [game.join("Config").join("DefaultEngine.ini"), root.join("Engine").join("Config").join("BaseEngine.ini")] {
-        let Ok(text) = std::fs::read_to_string(&file) else { continue };
-        let list = startup_movies_in(&text);
-        if !list.is_empty() {
-            return list;
-        }
-    }
-    Vec::new()
+/// BL2_MMO fork (decisions 2026-12-12-13 and 2026-12-14-01): the install's `[FullScreenMovie]` lists, from its
+/// `WillowGame/Config/DefaultEngine.ini`, else `Engine/Config/BaseEngine.ini` (the first file that lists any startup
+/// movie). Each array follows UE3's config array rules: `+Key=` adds a name once, `-Key=` removes it, `!Key=` clears.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct MovieConfig {
+    /// `StartupMovies`, every entry (the last one included).
+    pub startup: Vec<String>,
+    /// `SkippableMovies`: the movies a key press skips.
+    pub skippable: Vec<String>,
+    /// `ConfirmSkipMovies`: the skippable movies that take a second press.
+    pub confirm: Vec<String>,
 }
 
-/// [`startup_movies`] over one file's text.
+impl MovieConfig {
+    /// The startup movies played as logos: every `StartupMovies` entry but the last, which the install's own config
+    /// comment calls the generic looping movie shown while the game loads (the host's level is already loaded when
+    /// the window opens, so it is not played). A one-entry list is played as it is.
+    pub fn logos(&self) -> Vec<String> {
+        let mut v = self.startup.clone();
+        if v.len() > 1 {
+            v.pop();
+        }
+        v
+    }
+
+    fn lists(&self, list: &[String], name: &str) -> bool {
+        let want = name.trim().trim_end_matches(".bik");
+        list.iter().any(|n| n.eq_ignore_ascii_case(want))
+    }
+}
+
+/// The install's [`MovieConfig`] (empty when no file lists a startup movie).
+pub fn movie_config(cooked: &Path) -> MovieConfig {
+    let Some(game) = cooked.parent() else { return MovieConfig::default() };
+    let Some(root) = game.parent() else { return MovieConfig::default() };
+    for file in [game.join("Config").join("DefaultEngine.ini"), root.join("Engine").join("Config").join("BaseEngine.ini")] {
+        let Ok(text) = std::fs::read_to_string(&file) else { continue };
+        let c = movie_config_in(&text);
+        if !c.startup.is_empty() {
+            return c;
+        }
+    }
+    MovieConfig::default()
+}
+
+/// The startup movies played as logos ([`MovieConfig::logos`] of [`movie_config`]).
+pub fn startup_movies(cooked: &Path) -> Vec<String> {
+    movie_config(cooked).logos()
+}
+
+/// Every `StartupMovies` entry of one file's text (the last, looping, one included).
 pub fn startup_movies_in(text: &str) -> Vec<String> {
-    let mut list: Vec<String> = Vec::new();
+    movie_config_in(text).startup
+}
+
+/// [`movie_config`] over one file's text.
+pub fn movie_config_in(text: &str) -> MovieConfig {
+    let mut c = MovieConfig::default();
     let mut inside = false;
     for line in text.lines() {
         let line = line.trim();
@@ -539,18 +600,45 @@ pub fn startup_movies_in(text: &str) -> Vec<String> {
         }
         let Some((key, value)) = line.split_once('=') else { continue };
         let value = value.trim().trim_matches('"').to_string();
-        match key.trim() {
-            k if k.eq_ignore_ascii_case("StartupMovies") || k.eq_ignore_ascii_case("+StartupMovies") => {
+        let key = key.trim();
+        let (op, name) = match key.chars().next() {
+            Some(o @ ('+' | '-' | '!' | '.')) => (o, &key[1..]),
+            _ => ('+', key),
+        };
+        let list = if name.eq_ignore_ascii_case("StartupMovies") {
+            &mut c.startup
+        } else if name.eq_ignore_ascii_case("SkippableMovies") {
+            &mut c.skippable
+        } else if name.eq_ignore_ascii_case("ConfirmSkipMovies") {
+            &mut c.confirm
+        } else {
+            continue;
+        };
+        match op {
+            '-' => list.retain(|n| !n.eq_ignore_ascii_case(&value)),
+            '!' => list.clear(),
+            _ => {
                 if !value.is_empty() && !list.iter().any(|n| n.eq_ignore_ascii_case(&value)) {
                     list.push(value);
                 }
             }
-            k if k.eq_ignore_ascii_case("-StartupMovies") => list.retain(|n| !n.eq_ignore_ascii_case(&value)),
-            k if k.eq_ignore_ascii_case("!StartupMovies") => list.clear(),
-            _ => {}
         }
     }
-    list
+    c
+}
+
+/// What a skip key does to the movie `name` under `config` (BL2_MMO fork, decision 2026-12-14-01): `None` when the
+/// movie cannot be skipped by a key, `Some(true)` when it needs a second press, `Some(false)` when one press skips
+/// it. With no `SkippableMovies` list every movie skips on one press (the host's behaviour before this decision).
+/// UNVERIFIED: the real game's prompt, if any, between the two presses of a confirmed skip is not drawn.
+pub fn skip_rule(config: &MovieConfig, name: &str) -> Option<bool> {
+    if config.skippable.is_empty() {
+        return Some(false);
+    }
+    if !config.lists(&config.skippable, name) {
+        return None;
+    }
+    Some(config.lists(&config.confirm, name))
 }
 
 #[cfg(test)]
@@ -643,6 +731,19 @@ mod tests {
                     StartupMovies=logo_a\n-StartupMovies=Logo_B\n+StartupMovies=\"Attract\"\nbForceNoMovies=False\n";
         assert_eq!(startup_movies_in(text), vec!["Logo_A".to_string(), "Attract".to_string()]);
         assert!(startup_movies_in("[FullScreenMovie]\nStartupMovies=A\n!StartupMovies=ClearArray\n").is_empty());
+    }
+
+    #[test]
+    fn the_last_startup_movie_loops_and_skips_follow_the_lists() {
+        let text = "[FullScreenMovie]\n+StartupMovies=Logo_A\n+StartupMovies=Logo_B\n+StartupMovies=Waiting\n\
+                    +SkippableMovies=Logo_A\n+SkippableMovies=Big\n+ConfirmSkipMovies=Big\n";
+        let c = movie_config_in(text);
+        assert_eq!(c.logos(), vec!["Logo_A".to_string(), "Logo_B".to_string()]);
+        assert_eq!(skip_rule(&c, "logo_a"), Some(false));
+        assert_eq!(skip_rule(&c, "Big.bik"), Some(true));
+        assert_eq!(skip_rule(&c, "Logo_B"), None);
+        assert_eq!(skip_rule(&MovieConfig::default(), "Anything"), Some(false));
+        assert_eq!(movie_config_in("[FullScreenMovie]\nStartupMovies=Only\n").logos(), vec!["Only".to_string()]);
     }
 
     #[test]

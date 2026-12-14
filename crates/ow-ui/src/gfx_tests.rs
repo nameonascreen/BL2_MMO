@@ -411,3 +411,34 @@ fn a_librarys_imports_move_to_its_end_merged_by_url() {
     plain.extend(s2);
     assert_eq!(defer_library_imports(&plain).unwrap(), (plain.clone(), 0, 0));
 }
+
+/// BL2_MMO fork (decision 2026-12-14-01), invented names: a `$<...>` constant resolves whole, an HTML text's
+/// `$&lt;...&gt;` run resolves and is escaped again, an unknown alias stays as it is.
+#[test]
+fn dollar_marked_markup_in_strings_and_html_resolves() {
+    let aliases: BTreeMap<String, String> =
+        [("Save".to_string(), "<Strings:F.S.K>".to_string()), ("Go".to_string(), "[Enter]".to_string())].into();
+    let table: BTreeMap<String, String> = [("f.s.k".to_string(), "Saved & sound".to_string())].into();
+    MARKUP.with(|m| *m.borrow_mut() = aliases.clone());
+    let mut c = TextCounts::default();
+    assert_eq!(translate(b"$<StringAliasMap:Save>", &table, &mut c), b"Saved & sound".to_vec());
+    let html = b"<p><font>$&lt;StringAliasMap:Go&gt; Select</font></p>";
+    assert_eq!(String::from_utf8(translate(html, &table, &mut c)).unwrap(), "<p><font>[Enter] Select</font></p>");
+    assert_eq!(translate(b"$<StringAliasMap:Nope>", &table, &mut c), b"$<StringAliasMap:Nope>".to_vec());
+    MARKUP.with(|m| m.borrow_mut().clear());
+}
+
+/// BL2_MMO fork (decision 2026-12-14-01): an image of another size is scaled to the tag's size (invented pixels).
+#[test]
+fn a_stretched_texture_is_scaled_back_to_the_tag_size() {
+    let mut img = Rgba::transparent(4, 2);
+    for (i, p) in img.pixels.chunks_mut(4).enumerate() {
+        let v = if i % 4 < 2 { 0 } else { 200 };
+        p.copy_from_slice(&[v, v, v, 255]);
+    }
+    let r = img.resize(2, 1);
+    assert_eq!((r.width, r.height), (2, 1));
+    assert_eq!(&r.pixels[..4], &[0, 0, 0, 255]);
+    assert_eq!(&r.pixels[4..], &[200, 200, 200, 255]);
+    assert_eq!(img.resize(4, 2), img);
+}

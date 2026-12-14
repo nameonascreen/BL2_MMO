@@ -1145,15 +1145,15 @@ impl Drawer for LevelDrawer {
 
     fn window_event(&mut self, event: &winit::event::WindowEvent) {
         let mut s = self.0.borrow_mut();
-        // BL2_MMO fork (decision 2026-12-12-13): while a movie is on screen, a skip key skips it and the game sees no
-        // keys.
+        // BL2_MMO fork (decisions 2026-12-12-13, 2026-12-14-01): while a movie is on screen, a skip key skips it as the
+        // install's SkippableMovies / ConfirmSkipMovies say, and the game sees no keys.
         if s.movies.active() {
             if let winit::event::WindowEvent::KeyboardInput { event: k, .. } = event
                 && k.state == winit::event::ElementState::Pressed
                 && !k.repeat
                 && crate::bink::is_skip_key(&k.logical_key)
             {
-                s.movies.skip();
+                s.movies.skip_key();
             }
             if matches!(event, winit::event::WindowEvent::KeyboardInput { .. } | winit::event::WindowEvent::MouseInput { .. }) {
                 return;

@@ -249,7 +249,9 @@ impl<S: Simulation> App<S> {
     }
 
     fn open(&mut self, event_loop: &ActiveEventLoop) {
-        let attributes = Window::default_attributes().with_title(WINDOW_TITLE);
+        // BL2_MMO fork (decision 2026-12-14-01): the window opens hidden and is shown once its first (black) frame is
+        // presented and its window mode applied, so no unpainted (white) window flashes before the first movie.
+        let attributes = Window::default_attributes().with_title(WINDOW_TITLE).with_visible(false);
         // BL2_MMO fork (decision 2026-12-13-21): the exe's embedded icon (resource 1, build.rs) on the window and the
         // taskbar, when the build embedded one.
         #[cfg(windows)]
@@ -298,7 +300,13 @@ impl<S: Simulation> App<S> {
             }
             Err(e) => return self.stop(event_loop, Outcome::Failed(e.to_string())),
         }
+        if let Some(gpu) = self.gpu.as_mut()
+            && let Err(e) = gpu.render([0.0, 0.0, 0.0, 1.0])
+        {
+            eprintln!("ow-host: the first black frame: {e}");
+        }
         crate::settings::on_window_open(&window); // Lane V7-OPTIONS: display modes, window mode from the settings
+        window.set_visible(true);
         self.deadline = self.options.limit().map(|limit| Instant::now() + limit);
         window.request_redraw();
         self.window = Some(window);
