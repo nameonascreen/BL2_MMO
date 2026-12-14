@@ -137,6 +137,7 @@ pub mod menu; // lane V7-OPTIONS: the options menu's natives
 /// The scene loader moved to `ow_assets::scene` (lane LINK-2-HEADLESS-MOVER, decision 2026-11-19-66), so the
 /// headless mover in `ow-cli` loads maps the same way; re-exported so `crate::scene` paths are unchanged.
 pub use ow_assets::scene;
+pub mod launch;
 
 #[cfg(test)]
 mod scene_install_tests;

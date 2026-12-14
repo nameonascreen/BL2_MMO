@@ -35,8 +35,37 @@ const EYE_HEIGHT: f32 = 100.0;
 use std::time::Duration;
 
 fn main() -> ExitCode {
-    let raw: Vec<_> = std::env::args_os().skip(1).collect();
-    let command = match args::parse(&raw) {
+    let mut raw: Vec<_> = std::env::args_os().skip(1).collect();
+    // BL2_MMO fork (decision 2026-12-13-21): no arguments (a double-click) starts the game as Borderlands 2 does:
+    // the startup movies, then the title screens (ow_host::launch). A failure waits for Enter so it can be read.
+    let double_click = raw.is_empty();
+    if double_click {
+        match ow_host::launch::default_args() {
+            Ok(args) => raw = args,
+            Err(reason) => {
+                eprintln!("{reason}");
+                wait_for_enter();
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let code = run_command(&raw);
+    if double_click && code != ExitCode::SUCCESS {
+        eprintln!("The game stopped with an error (above).");
+        wait_for_enter();
+    }
+    code
+}
+
+/// Keeps a double-clicked console window open until Enter.
+fn wait_for_enter() {
+    eprintln!("Press Enter to close.");
+    let mut line = String::new();
+    let _ = std::io::stdin().read_line(&mut line);
+}
+
+fn run_command(raw: &[std::ffi::OsString]) -> ExitCode {
+    let command = match args::parse(raw) {
         Ok(command) => command,
         Err(reason) => {
             eprintln!("ow-host: {reason}\n{}", args::USAGE);
