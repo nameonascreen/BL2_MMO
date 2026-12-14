@@ -2607,6 +2607,7 @@ dependencies = [
  "ow-save",
  "ow-script",
  "ow-skills",
+ "ow-steam",
  "ow-ui",
  "ow-vm",
  "ow-world",
@@ -2737,6 +2738,10 @@ dependencies = [
  "ow-vm",
  "ow-world",
 ]
+
+[[package]]
+name = "ow-steam"
+version = "0.0.0"
 
 [[package]]
 name = "ow-ui"

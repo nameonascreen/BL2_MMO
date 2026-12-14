@@ -547,6 +547,10 @@ impl<S: Simulation> ApplicationHandler for App<S> {
         if event_loop.exiting() {
             return;
         }
+        // BL2_MMO fork (decision 2026-12-14-08): Steam's queued callbacks, once a loop turn.
+        if let Some(steam) = crate::steam::client() {
+            steam.run_callbacks();
+        }
         // Wake for the next try after a skipped frame, and in any case by the deadline.
         let retry = self.backing_off.then(|| Instant::now() + SKIP_WAIT);
         // Lane R2-OPTIONS hook: under a frame cap, wake for the next frame instead of drawing at once.

@@ -1,0 +1,18 @@
+[package]
+name = "ow-steam"
+description = "BL2_MMO fork: Steam through the player's own Steamworks redistributable (steam_api64.dll), loaded at run time (allowed `unsafe`, for the FFI)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# BL2_MMO fork (maintainer decision in chat 2026-12-14; decision 2026-12-14-08; THIRD_PARTY.md "Steamworks
+# redistributable"): the workspace forbids `unsafe` code; this crate, like ow-ffmpeg, allows it, because calling a C
+# library loaded at run time cannot be done without it. Every `unsafe` block is here and carries a SAFETY note; the
+# crate's API is safe. No dependency, not even a workspace crate.
+[lints.rust]
+unsafe_code = "allow"
+unsafe_op_in_unsafe_fn = "deny"
+
+[dependencies]

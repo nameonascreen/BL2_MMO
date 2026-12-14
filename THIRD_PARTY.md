@@ -467,6 +467,28 @@ proprietary). Decision file: `docs/decisions/2026-12/2026-12-12-13-*`.
   points `OW_FFMPEG_DIR` at their folder). The project does not distribute them. Without them, movies are skipped, as
   before, and the host says why.
 
+## Steamworks redistributable, loaded at run time for Steam (BL2_MMO fork; maintainer decision in chat 2026-12-14)
+
+The fork's maintainer (nameonascreen) approved adding Steam support in chat on 2026-12-14 ("steam support should work
+1:1 with how the original game works"). Decision file: `docs/decisions/2026-12/2026-12-14-08-*`.
+
+- **Valve's Steamworks API library** `steam_api64.dll` (Windows) / `libsteam_api.so` (Linux), the redistributable
+  of the Steamworks SDK (interface versions `SteamUser023`, `SteamFriends018`, `SteamUtils010`, `SteamApps008`). The
+  copy used while writing this came with the crate below (`lib/steam/redistributable_bin/win64/steam_api64.dll`,
+  SHA-256 `e082bf5c9f881c822b1540a76b74f9d15e18019a73ebd206a559595badcb7f65`).
+- **Licence:** the Steamworks SDK Access Agreement (Valve). Its redistributables may ship with a Steam game; this
+  project does not ship it. The DLL is not in the repository and nothing is linked against it at build time.
+- **What was read:** the flat C API header (`steam_api_flat.h`) and the interface headers bundled in the crate
+  `steamworks-sys` 0.12.0 (MIT / Apache-2.0, https://github.com/Noxime/steamworks-rs), kept outside the repository.
+  `crates/ow-steam` declares the dozen flat functions it calls itself; no code from the crate or the SDK is copied, and
+  the crate is not a dependency.
+- **Use:** `crates/ow-steam`, used by `crates/ow-host` (`steam` module): sign-in state, Steam ID, persona name,
+  friends list, app ownership, overlay, rich presence and callbacks, for the game's `OnlineSubsystemSteamworks`. The
+  app id is the original game's (49520), set through `SteamAppId`; the account must own it (AGENTS.md rule 11).
+- **How it is obtained:** the player puts the DLL next to `Borderlands2.exe` (or points `OW_STEAM_DIR` at its folder);
+  their own Steam install's copy, or the one from the SDK. Without it the game does not start, as the original does
+  not start without Steam.
+
 ## Tools CI installs for the tests (Node.js, numpy, Pillow)
 
 Since PR #222 (lane ci-test-deps, 2026-11-11) CI installs these three tools only to run tests, and ctest registers the

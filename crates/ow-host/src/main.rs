@@ -38,6 +38,12 @@ fn main() -> ExitCode {
     let mut raw: Vec<_> = std::env::args_os().skip(1).collect();
     // BL2_MMO fork (decision 2026-12-13-20): no arguments (a double-click) starts the game as Borderlands 2 does:
     // the startup movies, then the title screens (ow_host::launch). A failure waits for Enter so it can be read.
+    // BL2_MMO fork (decision 2026-12-14-08): started by Steam in front of the original game (the game's Launch
+    // Options set to `"<this exe>" %command%`): the first argument is the original Borderlands2.exe. Ask which to
+    // play, as a game with several launch options does; the original is started as Steam would have, and waited for.
+    if let Some(code) = ow_host::launch::steam_front(&raw) {
+        return code;
+    }
     let double_click = raw.is_empty();
     if double_click {
         match ow_host::launch::default_args() {
@@ -125,6 +131,17 @@ fn run_command(raw: &[std::ffi::OsString]) -> ExitCode {
                      this program, or set OW_FFMPEG_DIR to their folder."
                 );
                 return ExitCode::from(3);
+            }
+            // BL2_MMO fork (decision 2026-12-14-08): the original starts only through Steam (as app 49520); the host
+            // initialises Steam before its window, and a windowed game does not start without it. Scripted runs are
+            // exempt. Steam in offline mode initialises and plays offline.
+            if script.is_none() && ow_host::steam::client().is_none() {
+                eprintln!(
+                    "Borderlands 2 needs Steam: start Steam, sign in with the account that owns Borderlands 2, and put \
+                     steam_api64.dll (the Steamworks SDK's redistributable, win64) next to this program or set \
+                     OW_STEAM_DIR to its folder."
+                );
+                return ExitCode::from(4);
             }
             ow_host::grenade::set_file(grenade); // Lane R5-MELEE-GRENADE hook
             match check(&game) {

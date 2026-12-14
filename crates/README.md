@@ -40,6 +40,7 @@ Each module file names its owner lane in its first line; a lane fills its own fi
 | `ow-assets` | host data | textures, TFC, PNG, static meshes, OBJ | `src/assets.*` |
 | `ow-cli` | tools | the Rust `ow-package` binary: every C++ flag, one `cmd/` file per command family | `src/cli.cpp` |
 | `ow-ffmpeg` | host (fork) | BL2_MMO fork: loads the player's own FFmpeg shared libraries at run time and decodes the game's Bink movies to RGBA and stereo `f32`; the one crate allowed `unsafe` (decision 2026-12-12-13) | none |
+| `ow-steam` | host (fork) | BL2_MMO fork: loads the player's own Steamworks redistributable (`steam_api64.dll`) at run time and calls Steam's flat C interface (sign-in, persona, friends, overlay); allowed `unsafe` like `ow-ffmpeg` (decision 2026-12-14-08) | none |
 | `ow-host` | host | the install check; later the engine route, the only unit/axis conversion, `HostRng`, the `MoviePlayer` implementation | none |
 
 ## Allowed dependency edges
@@ -71,6 +72,7 @@ ow-ui              ow-mission
 ow-assets          ow-defs
 ow-cli             everything except ow-host
 ow-ffmpeg          nothing (BL2_MMO fork; only ow-host depends on it)
+ow-steam           nothing (BL2_MMO fork; only ow-host depends on it)
 ow-host            everything except ow-cli; engine crates (after the pick) only here
 ```
 

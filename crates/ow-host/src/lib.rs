@@ -116,6 +116,7 @@ pub mod weapon;
 pub mod world;
 pub mod level_load; // Lane R6-TRAVEL: loading a level, and changing level in the window
 pub mod bink;
+pub mod steam; // BL2_MMO fork: the Steam client (decision 2026-12-14-08)
 pub mod fade; // BL2_MMO fork: the screen fade of cinematics (decision 2026-12-12-14) // BL2_MMO fork: the game's Bink movies through the player's FFmpeg (decision 2026-12-12-13)
 pub mod loading_screen; // Lane R6-TRAVEL: the loading screen shown while a level loads
 pub mod movie_overlay;

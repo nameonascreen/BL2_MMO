@@ -63,8 +63,10 @@ EDGES['ow-host'] = list(_LIBRARIES)  # everything except ow-cli
 # only ow-host may depend on it. It is the one crate whose manifest allows `unsafe` (UNSAFE_CRATES below).
 EDGES['ow-ffmpeg'] = []
 EDGES['ow-host'].append('ow-ffmpeg')
+EDGES['ow-steam'] = []  # BL2_MMO fork (decision 2026-12-14-08)
+EDGES['ow-host'].append('ow-steam')
 CRATES = set(EDGES)
-UNSAFE_CRATES = {'ow-ffmpeg'}
+UNSAFE_CRATES = {'ow-ffmpeg', 'ow-steam'}
 
 # Third-party crates the maintainer approved, by name: (the one crate that may declare it, the exact version). Each
 # needs its THIRD_PARTY.md entry before it is added here (AGENTS.md rule 6).
@@ -355,7 +357,7 @@ class WorkspaceShape(unittest.TestCase):
         self.assertEqual(locked, {(name, version) for name, (_, version) in ENGINE_CRATES.items()})
 
     def test_the_table_itself(self):
-        self.assertEqual(len(CRATES), 23)  # 22 ported, plus the fork's ow-ffmpeg (decision 2026-12-12-13)
+        self.assertEqual(len(CRATES), 24)  # 22 ported, plus the fork's ow-ffmpeg and ow-steam (decisions 2026-12-12-13, 2026-12-14-08)
         for forbidden_user in ('ow-attr', 'ow-balance', 'ow-items'):
             self.assertNotIn('ow-vm', closure(forbidden_user))
         self.assertNotIn('ow-object', closure('ow-package'))

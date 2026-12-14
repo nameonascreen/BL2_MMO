@@ -270,6 +270,11 @@ fn steamworks_login_status_follows_the_filled_state() {
     assert_eq!(t.call(STEAMWORKS_LOGIN_STATUS, Some(sub), vec![Value::Byte(255)]).unwrap(), Value::Byte(2), "widened");
     t.set(sub, "LoggedInPlayerNum", Value::Int(-1));
     assert_eq!(t.call(STEAMWORKS_LOGIN_STATUS, Some(sub), vec![Value::Byte(255)]).unwrap(), Value::Byte(0), "not -1");
+    // An int argument (`WillowPlayerController.GetLoginStatus` passes `GetMyControllerId()` uncast) keeps its low byte.
+    t.set(sub, "LoggedInPlayerNum", Value::Int(1));
+    assert_eq!(t.call(STEAMWORKS_LOGIN_STATUS, Some(sub), vec![Value::Int(1)]).unwrap(), Value::Byte(2), "int 1");
+    assert_eq!(t.call(STEAMWORKS_LOGIN_STATUS, Some(sub), vec![Value::Int(257)]).unwrap(), Value::Byte(2), "low byte");
+    assert_eq!(t.call(STEAMWORKS_LOGIN_STATUS, Some(sub), vec![Value::Int(0)]).unwrap(), Value::Byte(0), "int 0");
 }
 
 /// The world's pack binds both natives in Off and neither in Reference (R3), so Reference keeps the stub policy.

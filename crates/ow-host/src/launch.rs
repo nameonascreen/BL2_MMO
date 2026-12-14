@@ -134,8 +134,82 @@ pub fn default_args() -> Result<Vec<OsString>, String> {
     Ok(vec!["--game".into(), game.into_os_string(), "--map".into(), "Menumap".into(), "--play".into()])
 }
 
+/// The original game's program as Steam passes it to a program in front of it (the game's Launch Options set to
+/// `"<this exe>" %command%`): the first argument, an `.exe` that is not this program, inside an install (a folder up
+/// to three levels above it holds `WillowGame/CookedPCConsole`). Its install folder with it.
+pub fn steam_original(raw: &[OsString]) -> Option<(PathBuf, PathBuf)> {
+    let first = PathBuf::from(raw.first()?);
+    if !first.extension()?.to_string_lossy().eq_ignore_ascii_case("exe") {
+        return None;
+    }
+    let it = first.canonicalize().ok()?;
+    let me = std::env::current_exe().ok().and_then(|e| e.canonicalize().ok());
+    if me.as_ref() == Some(&it) {
+        return None;
+    }
+    let install = it.ancestors().skip(1).take(3).find(|d| is_install(d))?.to_path_buf();
+    Some((it, install))
+}
+
+/// BL2_MMO fork (decision 2026-12-14-08): started by Steam in front of the original game ([`steam_original`]). Asks
+/// which game to play, as a Steam game with several launch options does: the original is started with Steam's
+/// arguments, in its own folder, with the environment Steam gave this program, and waited for, so Steam sees one
+/// session; this project starts as a double-click does, on that install. `None` when not started that way.
+pub fn steam_front(raw: &[OsString]) -> Option<std::process::ExitCode> {
+    use std::process::ExitCode;
+    let (original, install) = steam_original(raw)?;
+    let choice = ow_steam::ask_launch(
+        "Borderlands 2",
+        "Which game do you want to play?\n\nYes: BL2_MMO\nNo: Borderlands 2 (the original game)\nCancel: neither",
+    );
+    let code = match choice {
+        ow_steam::LaunchChoice::Cancel => return Some(ExitCode::SUCCESS),
+        ow_steam::LaunchChoice::Original => std::process::Command::new(&original)
+            .args(&raw[1..])
+            .current_dir(original.parent().unwrap_or(&install))
+            .status()
+            .map(|s| s.code().unwrap_or(1))
+            .unwrap_or_else(|e| {
+                eprintln!("cannot start {}: {e}", original.display());
+                1
+            }),
+        ow_steam::LaunchChoice::Mod => {
+            let _ = std::fs::write(
+                std::env::current_exe().ok()?.parent()?.join(PATH_FILE),
+                format!("{}\n", install.display()),
+            );
+            let args: Vec<OsString> = vec!["--game".into(), install.into_os_string(), "--map".into(), "Menumap".into(), "--play".into()];
+            run_logged(&args).unwrap_or_else(|e| {
+                eprintln!("{e}");
+                1
+            })
+        }
+    };
+    Some(ExitCode::from(u8::try_from(code).unwrap_or(1)))
+}
+
 #[cfg(test)]
 mod tests {
+    /// Invented install (AGENTS.md rule 9): an exe two folders below an install is the original game Steam passes;
+    /// a flag, or an exe outside any install, is not.
+    #[test]
+    fn steam_front_recognises_the_original_program() {
+        let root = std::env::temp_dir().join(format!("ow-steam-front-{}", std::process::id()));
+        let bin = root.join("Binaries/Win32");
+        std::fs::create_dir_all(root.join("WillowGame/CookedPCConsole")).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("Borderlands2.exe"), b"x").unwrap();
+        std::fs::write(root.join("other.exe"), b"x").unwrap();
+        let got = super::steam_original(&[bin.join("Borderlands2.exe").into_os_string(), "-NoLauncher".into()]);
+        assert_eq!(got.map(|(_, i)| i), Some(root.canonicalize().unwrap()));
+        assert!(super::steam_original(&["--map".into()]).is_none());
+        let outside = std::env::temp_dir().join(format!("ow-steam-front-out-{}.exe", std::process::id()));
+        std::fs::write(&outside, b"x").unwrap();
+        assert!(super::steam_original(&[outside.clone().into_os_string()]).is_none());
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_file(&outside);
+    }
+
     /// Invented paths (AGENTS.md rule 9): the `path` lines of a library file, unescaped; other keys ignored.
     #[test]
     fn library_paths_are_read_from_the_vdf_text() {

@@ -36,6 +36,7 @@ members = [
     # BL2_MMO fork (maintainer decision 2026-12-12, decision 2026-12-12-13): the FFmpeg loader, the one crate that
     # allows `unsafe` (its own manifest says so); only ow-host depends on it.
     "crates/ow-ffmpeg",
+    "crates/ow-steam",
 ]
 
 [workspace.package]

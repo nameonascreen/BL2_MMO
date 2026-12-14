@@ -1770,6 +1770,7 @@ pub mod matinee;
 pub mod movies;
 pub mod travel;
 pub mod saves;
+pub mod steam_online; // BL2_MMO fork: the signed-in online subsystem (decision 2026-12-14-08)
 pub mod serials; // BL2_MMO fork: a save's packed weapons resolved (decision 2026-12-14-07)
 pub mod stand_in;
 pub mod challenges;

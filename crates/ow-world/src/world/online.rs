@@ -390,6 +390,9 @@ fn steamworks_login_status(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     };
     let number = match c.arg(0)? {
         Value::Byte(b) => i32::from(*b),
+        // BL2_MMO fork (decision 2026-12-14-08): `WillowPlayerController.GetLoginStatus` passes `GetMyControllerId()`,
+        // an int, with no cast in the bytecode; the engine stores it into the byte parameter, which keeps its low byte.
+        Value::Int(i) => i32::from(*i as u8),
         other => return Err(bad(&format!("GetLoginStatus: LocalUserNum holds a {}, not a byte", other.kind_name()))),
     };
     let player = match field(c.vm, this, "LoggedInPlayerNum")? {
