@@ -495,8 +495,12 @@ pub struct KismetReport {
     pub ak_events_posted: usize,
     /// BL2_MMO fork (decision 2026-12-13-09): behavior track keys fired.
     pub behavior_keys: usize,
-    /// Latent ops finished by `ClearLatentAction` releases (decision 2026-12-13-11).
+    /// Latent ops released from their holders' `LatentActions` (decisions 2026-12-13-11 and -12).
     pub latent_finished: usize,
+    pub walk_arrivals: usize,
+    pub walk_ends: usize,
+    pub walk_behaviors_skipped: usize,
+    pub walk_events: usize,
     /// Activations cut by [`EXECUTION_LIMIT`].
     pub over_limit: usize,
     /// Toggle and visibility keys applied, and property or material-parameter values written.
@@ -540,8 +544,14 @@ impl KismetReport {
         if self.anim_poses > 0 {
             out.push(format!("kismet anim-control poses: {}", self.anim_poses));
         }
+        if self.walk_arrivals > 0 || self.walk_ends > 0 {
+            out.push(format!(
+                "kismet scripted walks (host stand-in): {} node arrivals, {} node events fired, {} walks ended, {} node behaviors not run",
+                self.walk_arrivals, self.walk_events, self.walk_ends, self.walk_behaviors_skipped
+            ));
+        }
         if self.latent_finished > 0 {
-            out.push(format!("kismet latent ops released by ClearLatentAction: {}", self.latent_finished));
+            out.push(format!("kismet latent ops released: {}", self.latent_finished));
         }
         if self.behavior_keys > 0 {
             out.push(format!("kismet behavior track keys fired: {}", self.behavior_keys));
@@ -582,16 +592,9 @@ pub fn register(vm: &mut Vm) -> Result<(), ow_vm::error::VmError> {
     ow_combat::hit::bind_fn(vm, "Engine.SequenceEvent.CheckActivate", check_activate)?;
     ow_combat::hit::bind_fn(vm, "Engine.SequenceOp.PopulateLinkedVariableValues", populate_linked_variables)?;
     ow_combat::hit::bind_fn(vm, "Engine.SequenceOp.GetObjectVars", get_object_vars)?;
-    if vm.service::<LatentClears>().is_none() {
-        vm.add_service(LatentClears::default())?;
-    }
-    ow_combat::hit::bind_fn(vm, "Engine.Actor.ClearLatentAction", clear_latent_action)?;
+    ow_combat::hit::bind_fn(vm, "Engine.Actor.ActivateEventClass", activate_event_class)?;
     Ok(())
 }
-
-/// Releases of latent ops made by `Actor.ClearLatentAction` since the runner last looked: (actor, op, aborted).
-#[derive(Default)]
-pub struct LatentClears(pub Vec<(ObjRef, ObjRef, bool)>);
 
 /// Appends `op` to `actor`'s `LatentActions` (when declared), as stock UE3's latent action does on activation.
 fn add_latent_action(vm: &mut Vm, actor: ObjRef, op: ObjRef) {
@@ -607,52 +610,7 @@ fn add_latent_action(vm: &mut Vm, actor: ObjRef, op: ObjRef) {
     write(&mut vm.space, actor, "LatentActions", Value::Array(std::rc::Rc::new(v)));
 }
 
-/// `Actor.ClearLatentAction(class<SeqAct_Latent> actionClass, optional bool bAborted, optional SeqAct_Latent
-/// exceptionAction)` (BL2_MMO fork, decision 2026-12-13-11): every entry of the actor's `LatentActions` of that class
-/// (or below), except `exceptionAction`, is removed, its `bAborted` set when `bAborted` is, and the release queued for
-/// the Kismet runner, which fires the op's output once no actor holds it. Stock UE3's documented meaning. UNVERIFIED.
-fn clear_latent_action(c: &mut ow_vm::api::NativeCall<'_>) -> Result<Value, ow_vm::error::VmError> {
-    let Some(me) = c.this else { return Ok(Value::None) };
-    let wanted = match c.arg(0)? {
-        Value::Class(k) => *k,
-        _ => None,
-    };
-    let aborted = c.arg_count() > 1 && matches!(c.arg(1)?, Value::Bool(true));
-    let except = if c.arg_count() > 2 {
-        match c.arg(2)? {
-            Value::Object(o) => *o,
-            _ => None,
-        }
-    } else {
-        None
-    };
-    let list = match read(&c.vm.space, me, "LatentActions") {
-        Some(Value::Array(a)) => (*a).clone(),
-        _ => return Ok(Value::None),
-    };
-    let mut kept = Vec::new();
-    let mut released = Vec::new();
-    for v in list {
-        let Value::Object(Some(op)) = v else { continue };
-        let matches = Some(op) != except
-            && wanted.is_none_or(|w| c.vm.space.heap.get(op).is_ok_and(|o| c.vm.space.classes.is_child_of(o.class, w)));
-        if matches {
-            released.push(op);
-        } else {
-            kept.push(Value::Object(Some(op)));
-        }
-    }
-    write(&mut c.vm.space, me, "LatentActions", Value::Array(std::rc::Rc::new(kept)));
-    for &op in &released {
-        if aborted {
-            write(&mut c.vm.space, op, "bAborted", Value::Bool(true));
-        }
-    }
-    if let Some(q) = c.vm.service::<LatentClears>() {
-        q.borrow_mut().0.extend(released.into_iter().map(|op| (me, op, aborted)));
-    }
-    Ok(Value::None)
-}
+
 
 /// `SequenceOp.GetObjectVars(out array<Object> objVars, optional string inDesc)` (BL2_MMO fork, decision
 /// 2026-12-13-10): the objects of the op's variable links, only the links whose `LinkDesc` is `inDesc` when it is
@@ -759,7 +717,12 @@ fn check_activate(c: &mut ow_vm::api::NativeCall<'_>) -> Result<Value, ow_vm::er
         _ => None,
     };
     let test = ow_combat::hit::arg_truth(c, 2)?;
-    let indices: Vec<usize> = match c.arg(3)? {
+    let indices = int_list(c.arg(3)?);
+    Ok(Value::Bool(check_activate_on(c.vm, event, originator, instigator, test, indices)?))
+}
+
+fn int_list(v: &Value) -> Vec<usize> {
+    match v {
         Value::Array(a) => a
             .iter()
             .filter_map(|v| match v {
@@ -768,11 +731,60 @@ fn check_activate(c: &mut ow_vm::api::NativeCall<'_>) -> Result<Value, ow_vm::er
             })
             .collect(),
         _ => Vec::new(),
+    }
+}
+
+/// `Actor.ActivateEventClass(class InClass, Actor InInstigator, const out array<SequenceEvent> EventList, optional
+/// const array<int> ActivateIndices, optional bool bTest, optional out array<SequenceEvent> ActivatedEvents)` (BL2_MMO
+/// fork, decision 2026-12-13-12): `CheckActivate` (the rule above) on each event of `EventList` of that class or
+/// below, with the receiver as originator; the events that activated (or would, with `bTest`) go to
+/// `ActivatedEvents`; true when any did. Stock UE3's documented meaning; `Actor.TriggerEventClass` (script) calls it
+/// with the actor's `GeneratedEvents`. UNVERIFIED.
+fn activate_event_class(c: &mut ow_vm::api::NativeCall<'_>) -> Result<Value, ow_vm::error::VmError> {
+    let me = c.this;
+    let class = match c.arg(0)? {
+        Value::Class(k) => *k,
+        _ => None,
     };
-    let vm = &mut *c.vm;
+    let instigator = match c.arg(1)? {
+        Value::Object(o) => *o,
+        _ => None,
+    };
+    let list: Vec<ObjRef> = match c.arg(2)? {
+        Value::Array(a) => a.iter().filter_map(|v| if let Value::Object(Some(o)) = v { Some(*o) } else { None }).collect(),
+        _ => Vec::new(),
+    };
+    let indices = if c.arg_count() > 3 { int_list(c.arg(3)?) } else { Vec::new() };
+    let test = c.arg_count() > 4 && ow_combat::hit::arg_truth(c, 4)?;
+    let mut activated = Vec::new();
+    for ev in list {
+        let _ = c.vm.defs.ensure_loaded(&mut c.vm.space, ev);
+        let fits = match class {
+            Some(k) => c.vm.space.heap.get(ev).is_ok_and(|o| c.vm.space.classes.is_child_of(o.class, k)),
+            None => false,
+        };
+        if fits && check_activate_on(c.vm, ev, me, instigator, test, indices.clone())? {
+            activated.push(Value::Object(Some(ev)));
+        }
+    }
+    let any = !activated.is_empty();
+    if c.arg_count() > 5 {
+        let _ = c.set_out(5, Value::Array(std::rc::Rc::new(activated)));
+    }
+    Ok(Value::Bool(any))
+}
+
+fn check_activate_on(
+    vm: &mut Vm,
+    event: ObjRef,
+    originator: Option<ObjRef>,
+    instigator: Option<ObjRef>,
+    test: bool,
+    indices: Vec<usize>,
+) -> Result<bool, ow_vm::error::VmError> {
     let _ = vm.defs.ensure_loaded(&mut vm.space, event);
     if read_bool(&vm.space, event, "bEnabled") == Some(false) {
-        return Ok(Value::Bool(false));
+        return Ok(false);
     }
     let int = |space: &ObjectSpace, name: &str| match read(space, event, name) {
         Some(Value::Int(i)) => i,
@@ -781,7 +793,7 @@ fn check_activate(c: &mut ow_vm::api::NativeCall<'_>) -> Result<Value, ow_vm::er
     let max = int(&vm.space, "MaxTriggerCount");
     let count = int(&vm.space, "TriggerCount");
     if max > 0 && count >= max {
-        return Ok(Value::Bool(false));
+        return Ok(false);
     }
     let now = originator
         .and_then(|o| match read(&vm.space, o, "WorldInfo") {
@@ -792,10 +804,10 @@ fn check_activate(c: &mut ow_vm::api::NativeCall<'_>) -> Result<Value, ow_vm::er
     let delay = read_float(&vm.space, event, "ReTriggerDelay").unwrap_or(0.0);
     let last = read_float(&vm.space, event, "ActivationTime").unwrap_or(0.0);
     if delay > 0.0 && count > 0 && now - last < delay {
-        return Ok(Value::Bool(false));
+        return Ok(false);
     }
     if test {
-        return Ok(Value::Bool(true));
+        return Ok(true);
     }
     write(&mut vm.space, event, "TriggerCount", Value::Int(count.saturating_add(1)));
     write(&mut vm.space, event, "ActivationTime", Value::Float(now));
@@ -808,7 +820,7 @@ fn check_activate(c: &mut ow_vm::api::NativeCall<'_>) -> Result<Value, ow_vm::er
         None => vm.add_service(PendingEvents::default())?,
     };
     cell.borrow_mut().0.push((event, indices));
-    Ok(Value::Bool(true))
+    Ok(true)
 }
 
 /// Kismet over the loaded map (module notes).
@@ -832,6 +844,10 @@ pub struct Kismet {
     ak_posts: Vec<(ObjRef, Vec<i32>, f64, Option<f32>)>,
     /// Latent ops held by actors until `ClearLatentAction` releases them: (op, holders left, aborted).
     latents: Vec<(ObjRef, Vec<ObjRef>, bool)>,
+    /// The scripted walks of the minds holding a `WillowSeqAct_AIScripted` (decision 2026-12-13-12).
+    walks: super::scripted_walk::Walks,
+    /// The map's Kismet events by their `Originator` (decision 2026-12-13-12; the scripted walk's node events).
+    by_originator: DetMap<ObjRef, Vec<ObjRef>>,
     /// The time dilation each slomo-playing Matinee found (decision 2026-12-13-04), put back when it stops.
     slomo_saved: DetMap<ObjRef, f32>,
     interps: DetMap<ObjRef, Interp>,
@@ -870,6 +886,17 @@ impl Kismet {
                 && let Some(outer) = vm.space.heap.get(op).ok().and_then(|o| o.outer)
             {
                 activation_events.entry(outer).or_default().push(op);
+            }
+        }
+        let mut by_originator: DetMap<ObjRef, Vec<ObjRef>> = DetMap::new();
+        if let Ok(event_class) = vm.find_class("Engine.SequenceEvent") {
+            for &op in graph.ops.keys() {
+                if !is(&vm.space, op, Some(event_class)) {
+                    continue;
+                }
+                if let Some(Value::Object(Some(o))) = read(&vm.space, op, "Originator") {
+                    by_originator.entry(o).or_default().push(op);
+                }
             }
         }
         let named = named_variables(vm, packages);
@@ -917,6 +944,8 @@ impl Kismet {
             dialogs: Vec::new(),
             ak_posts: Vec::new(),
             latents: Vec::new(),
+            walks: super::scripted_walk::Walks::default(),
+            by_originator,
             slomo_saved: DetMap::new(),
             interps: DetMap::new(),
             bound,
@@ -1415,6 +1444,10 @@ impl Kismet {
                 // "Aborted" when a release was an abort and the op has such an output, else the first output.
                 // UNVERIFIED in BL2's build (which actors hold it).
                 _ if !handlers.is_empty() => {
+                    write(&mut vm.space, op, "bAborted", Value::Bool(false));
+                    // The op's own `LatentActors` (which the native `AbortFor` checks) lists its holders.
+                    let actors = handlers.iter().map(|&h| Value::Object(Some(h))).collect();
+                    write(&mut vm.space, op, "LatentActors", Value::Array(std::rc::Rc::new(actors)));
                     for &a in &handlers {
                         add_latent_action(vm, a, op);
                     }
@@ -1944,13 +1977,41 @@ impl Kismet {
         for op in ended {
             self.fire_output(vm, op, 0);
         }
-        let clears = vm.service::<LatentClears>().map(|c| std::mem::take(&mut c.borrow_mut().0)).unwrap_or_default();
-        if !clears.is_empty() {
-            for (actor, op, aborted) in clears {
-                if let Some(entry) = self.latents.iter_mut().find(|(o, _, _)| *o == op) {
-                    entry.1.retain(|&h| h != actor);
-                    entry.2 |= aborted;
+        let minds: Vec<ObjRef> = self
+            .latents
+            .iter()
+            .filter(|(op, _, _)| self.class_of(vm, *op) == "WillowGame.WillowSeqAct_AIScripted")
+            .flat_map(|(_, h, _)| h.iter().copied())
+            .collect();
+        if !minds.is_empty() || !self.walks.is_idle() {
+            self.walks.step(vm, &minds, dt);
+            for n in std::mem::take(&mut self.walks.notes) {
+                self.report.note(format!("scripted walk: {n}"));
+            }
+            for (node, class, instigator) in std::mem::take(&mut self.walks.triggers) {
+                let Ok(k) = vm.find_class(class) else { continue };
+                for ev in self.by_originator.get(&node).cloned().unwrap_or_default() {
+                    if !vm.space.heap.get(ev).is_ok_and(|o| vm.space.classes.is_child_of(o.class, k)) {
+                        continue;
+                    }
+                    match check_activate_on(vm, ev, Some(node), Some(instigator), false, Vec::new()) {
+                        Ok(true) => self.report.walk_events += 1,
+                        Ok(false) => {}
+                        Err(e) => self.report.note(format!("scripted walk {class}: {}", first_line(&e.to_string()))),
+                    }
                 }
+            }
+        }
+        // Decision 2026-12-13-12: BL2's `Actor.ClearLatentAction` is script; it removes the op from the actor's
+        // `LatentActions` (calling `AbortFor` first when aborting). An op no holder still lists is released;
+        // aborted when its `bAborted` is set.
+        for (op, holders, aborted) in self.latents.iter_mut() {
+            holders.retain(|&h| match read(&vm.space, h, "LatentActions") {
+                Some(Value::Array(a)) => a.iter().any(|v| matches!(v, Value::Object(Some(o)) if o == op)),
+                _ => false,
+            });
+            if holders.is_empty() {
+                *aborted |= read_bool(&vm.space, *op, "bAborted").unwrap_or(false);
             }
         }
         let mut done = Vec::new();
@@ -1962,6 +2023,9 @@ impl Kismet {
                 true
             }
         });
+        self.report.walk_arrivals = self.walks.arrivals;
+        self.report.walk_ends = self.walks.ends;
+        self.report.walk_behaviors_skipped = self.walks.behaviors_skipped;
         for (op, aborted) in done {
             self.report.latent_finished += 1;
             if std::env::var_os("OW_KISMET_TRACE").is_some() {
