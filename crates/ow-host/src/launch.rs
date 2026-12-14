@@ -1,4 +1,4 @@
-//! BL2_MMO fork (decision 2026-12-13-21): starting the host with no arguments (a double-click on the exe) starts the
+//! BL2_MMO fork (decision 2026-12-13-20): starting the host with no arguments (a double-click on the exe) starts the
 //! game as Borderlands 2 does: the install's startup movies, then the title screens of `Menumap`
 //! (`--game <install> --map Menumap --play`). AI-assisted (Claude Code).
 //!

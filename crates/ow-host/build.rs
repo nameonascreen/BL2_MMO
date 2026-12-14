@@ -1,4 +1,4 @@
-//! BL2_MMO fork (decision 2026-12-13-22): embeds the exe's icon on Windows GNU builds. AI-assisted (Claude Code).
+//! BL2_MMO fork (decision 2026-12-13-21): embeds the exe's icon on Windows GNU builds. AI-assisted (Claude Code).
 //!
 //! The icon is the maintainer's own file, kept out of the repository under ignored `local/branding/icon.ico` (or the
 //! path in `OW_ICON`). With no icon file, or a target that is not `windows`/`gnu`, nothing is embedded. The resource

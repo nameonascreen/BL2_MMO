@@ -250,7 +250,7 @@ impl<S: Simulation> App<S> {
 
     fn open(&mut self, event_loop: &ActiveEventLoop) {
         let attributes = Window::default_attributes().with_title(WINDOW_TITLE);
-        // BL2_MMO fork (decision 2026-12-13-22): the exe's embedded icon (resource 1, build.rs) on the window and the
+        // BL2_MMO fork (decision 2026-12-13-21): the exe's embedded icon (resource 1, build.rs) on the window and the
         // taskbar, when the build embedded one.
         #[cfg(windows)]
         let attributes = {

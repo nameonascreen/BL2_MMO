@@ -36,7 +36,7 @@ use std::time::Duration;
 
 fn main() -> ExitCode {
     let mut raw: Vec<_> = std::env::args_os().skip(1).collect();
-    // BL2_MMO fork (decision 2026-12-13-21): no arguments (a double-click) starts the game as Borderlands 2 does:
+    // BL2_MMO fork (decision 2026-12-13-20): no arguments (a double-click) starts the game as Borderlands 2 does:
     // the startup movies, then the title screens (ow_host::launch). A failure waits for Enter so it can be read.
     let double_click = raw.is_empty();
     if double_click {
