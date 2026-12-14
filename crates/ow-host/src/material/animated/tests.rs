@@ -3,7 +3,7 @@
 use super::*;
 
 fn clock(start: f32, rate: f32, length: f32, looping: bool) -> Clock {
-    Clock { start, rate, length, looping, normalize: false }
+    Clock { start, rate, length, looping, normalize: false, pause_at: None }
 }
 
 fn linear(points: &[(f32, f32)]) -> Curve {
@@ -135,4 +135,16 @@ fn motion_names_are_counted_not_panels() {
     assert!(is_motion_name("p_moonRotation"));
     assert!(!is_motion_name("p_PanelBrightness"));
     assert!(!is_motion_name("p_DiffMod"));
+}
+
+/// BL2_MMO fork (decision 2026-12-14-02), invented values: a clock with a pause key stops there, also one loop later
+/// when it starts past the key.
+#[test]
+fn a_day_night_clock_stops_at_its_pause_key() {
+    let c = Clock { pause_at: Some(0.5), ..clock(0.0, 0.1, 200.0, true) };
+    assert!((c.input(2.0) - 0.2).abs() < 1e-6);
+    assert!((c.input(1000.0) - 0.5).abs() < 1e-6);
+    let late = Clock { pause_at: Some(0.5), ..clock(150.0, 1.0, 200.0, true) };
+    assert!((late.input(10.0) - 160.0).abs() < 1e-4);
+    assert!((late.input(1000.0) - 0.5).abs() < 1e-4);
 }

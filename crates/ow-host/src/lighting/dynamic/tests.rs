@@ -170,7 +170,7 @@ fn tracks_drive_the_sun_and_a_light_and_a_gate_holds_them() {
     d.records.push(point(0, [0.0; 3], Treatment::Sun, false));
     d.records.push(point(1, [0.0; 3], Treatment::RunTime, true));
     d.sun = Some((0, [1.0, 1.0, 1.0], 3.0));
-    let clock = Clock { start: 0.0, rate: 1.0, length: 10.0, looping: true, normalize: false };
+    let clock = Clock { start: 0.0, rate: 1.0, length: 10.0, looping: true, normalize: false, pause_at: None };
     let driver = |parameter: &str, curve: Curve, gate: Option<animated::Gate>| Driver {
         source: Source::Matinee { level: "L".into(), track: "T".into(), op: "O".into() },
         parameter: parameter.into(),
