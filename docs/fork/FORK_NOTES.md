@@ -36,6 +36,54 @@ Runs once per world tick before the actor pass (Off only):
 The run report (`play world kismet ...` lines from `ow-host --map <map> --play-script <file>`) lists every op class
 that was entered but not run and every Matinee track class not played, with counts. UNVERIFIED in game: all of it.
 
+### In-engine cutscenes: state on 2026-12-13 (decisions 2026-12-13-01 to -19)
+
+AI-assisted (Claude Code). Host runs only; nothing here was checked in the running game.
+
+**What a Matinee plays now.**
+- Move tracks, including sub-track axes and look-at groups.
+- Director cuts with the camera's FOV, its aspect-ratio bars and its post-process override (depth of field, bloom).
+- Fade, slomo and colour-scale tracks.
+- AkEvent tracks, through the dialog audio bridge.
+- Property tracks on lights (the dominant sun), on components and on struct members.
+- Toggle and visibility tracks.
+- Event tracks and Behaviors tracks, with a director group's behaviors using the player controller.
+- Not played: float particle parameters (the renderer reads no particle instance parameters).
+
+**Kismet around the cutscenes.**
+- Latent ops: `SeqAct_AkPostEvent` waits for its sound. `WillowSeqAct_AIScripted` is released through the holders'
+  `LatentActions`.
+- Scripted AI moves: a straight-line stand-in of the mind's FollowMoveNodes loop. It covers arrival, the node
+  events, hold time, the next node and `ClearScriptedMove`. There is no nav mesh, no stance speeds and no node
+  behaviors.
+- A pawn target's handler also reaches its controller.
+- Natives bound: `GetObjectVars`, `ActivateEventClass`, `IncrementFloat`/`IncrementInt`, `IsPIE`, and the
+  RandomSwitch auto-disable, among others.
+
+**Physics and attachment.** `SetPhysics`, `SetBase` and `FindBase` follow NATIVE_SET_PHYSICS_GAPS.md's census of all 410
+actor classes (decision -18).
+
+**The sweep method.** `OW_KISMET_ACTIVATE=@director` forces every Matinee with a director group; 20 s headless per
+map; then read the report's "op not run" and "kismet note" lines.
+
+**Sweep results.** Every installed map (37) runs with no halt.
+
+**Still open:**
+
+| Area | What stops | Where |
+|---|---|---|
+| Level collision | The world VM has no collision service, so base-search floor traces refuse. | Destroys of interp actors (Grass_Cliffs, IceCanyon) |
+| Untouch | `SetLocation`'s un-touch step. | A teleport in Grass_Cliffs |
+| Component bounds | A live component's bounds need the attach record. | A teleport in Interlude, Lynchwood |
+| SetHardAttach | Not resolved for controllers and AI pawns. | Interlude |
+| Bone pose | `GetBoneQuaternion` needs the live bone pose. | VOGChamber |
+| APEX destructibles | `TakeDamage` is unbound. | Glacial |
+| Mission behaviour | `Behavior_ActivateInstancedMissionBehaviorSequence` has no record. | HyperionCity |
+| Boss bar | `InitBossBar` is unbound. | Cove |
+| Marketing unlock | The marketing-unlock condition needs entitlements. | PandoraPark |
+| Movie screens | In-world movie textures are not drawn: the material planner does not route `TextureSampleParameterMovie` samples. | Work in progress on branch `movie-textures-wip` |
+| Subtitles | In Wwise streamed data, not available in the cloud copy. | — |
+
 ### Physics (`crates/ow-host/src/world.rs`, `crates/ow-world/src/world.rs`)
 
 In Off:
