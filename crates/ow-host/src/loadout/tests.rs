@@ -71,8 +71,8 @@ fn slots_follow_the_default_order_and_weapon_ready_max() {
 fn a_loadout_file_names_slots_and_files() {
     let l = parse_loadout("# invented\n2 b.txt\na.txt  # first free\n", Path::new("/x")).expect("parses");
     assert_eq!(l, vec![
-        LoadoutEntry { slot: Some(2), file: PathBuf::from("/x/b.txt") },
-        LoadoutEntry { slot: None, file: PathBuf::from("/x/a.txt") },
+        LoadoutEntry { slot: Some(2), file: PathBuf::from("/x/b.txt"), text: None, backpack: false },
+        LoadoutEntry { slot: None, file: PathBuf::from("/x/a.txt"), text: None, backpack: false },
     ]);
     assert!(parse_loadout("5 a.txt", Path::new("/")).is_err());
     assert!(parse_loadout("# nothing\n", Path::new("/")).is_err());

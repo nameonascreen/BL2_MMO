@@ -625,6 +625,14 @@ fn play(
             return ExitCode::from(2);
         }
     };
+    // BL2_MMO fork (decision 2026-12-14-11): with no weapon files, the save's own weapons (ow_host::loadout::save_entries).
+    let entries = if entries.is_empty() {
+        let (e, lines) = ow_host::loadout::save_entries(&install.cooked);
+        lines.iter().for_each(|l| println!("{l}"));
+        e
+    } else {
+        entries
+    };
     let built = if entries.is_empty() {
         let not_yet = ow_host::weapon::equipped_weapon();
         println!("weapon: {not_yet}");

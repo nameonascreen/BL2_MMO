@@ -9,9 +9,8 @@
 //! `SetCurrentValue`), the numbers from the installed packages and the player's own save. **Every rule is
 //! UNVERIFIED in the running game.**
 //!
-//! **Where the weapons come from.** The save's weapons are not read: the fork's save reader (`ow_save::model`,
-//! `crate::world::saves`) has not checked the field that holds them, and they are stored packed (an item serial whose
-//! decoding is not ported). So the weapons come from weapon files (`--weapon FILE`, repeatable, or `--loadout FILE`,
+//! **Where the weapons come from.** BL2_MMO fork (decision 2026-12-14-11): with no weapon files, the save's own weapons
+//! ([`save_entries`], their serials decoded as decision 2026-12-14-07 reads them). Otherwise the weapons come from weapon files (`--weapon FILE`, repeatable, or `--loadout FILE`,
 //! [`parse_loadout`]), each evaluated as `crate::weapon::evaluate` evaluates the single weapon. What the save gives,
 //! where one is read ([`read_save`]): `InventorySlotData.WeaponReadyMax` (the open slots) and every `ResourceData`
 //! entry (resource, pool definition, `Amount`, `UpgradeLevel`), the fields `ow_save::model` checked.
@@ -200,6 +199,91 @@ pub fn segment_request(name: &str) -> Option<Request> {
 pub struct LoadoutEntry {
     pub slot: Option<u8>,
     pub file: PathBuf,
+    /// BL2_MMO fork (decision 2026-12-14-11): the weapon file's text held in memory (a save's weapon,
+    /// [`save_entries`]); `file` is then only its name in the report.
+    pub text: Option<String>,
+    /// BL2_MMO fork (decision 2026-12-14-11): a save's weapon with no quick slot: straight to the backpack.
+    pub backpack: bool,
+}
+
+impl LoadoutEntry {
+    /// The weapon file's text: the held text, else the file read.
+    fn text(&self) -> Result<String, String> {
+        match &self.text {
+            Some(t) => Ok(t.clone()),
+            None => std::fs::read_to_string(&self.file).map_err(|err| format!("the weapon file {}: {err}", self.file.display())),
+        }
+    }
+}
+
+/// BL2_MMO fork (decision 2026-12-14-11): the chosen save's weapons as loadout entries, for a play start with no
+/// `--weapon` or `--loadout` (Continue, a double-click start). Each packed weapon (field 54) is decoded and resolved as
+/// the menu figure's are (`crate::world::serials`, decision 2026-12-14-07) and written as a weapon file's text:
+/// definition, balance, manufacturer, the parts, prefix, title, and its game stage as the level (1 to 80). A weapon in
+/// quick slot 1 to 4 asks for that slot; any other goes to the backpack. A weapon whose type does not resolve is
+/// left out and reported. Returns the entries and report lines.
+pub fn save_entries(cooked: &Path) -> (Vec<LoadoutEntry>, Vec<String>) {
+    let mut lines = Vec::new();
+    let Some(file) = choose_save_file() else { return (Vec::new(), lines) };
+    let packed = std::fs::read(&file)
+        .ok()
+        .and_then(|b| ow_save::sav::read(&b).ok())
+        .and_then(|raw| ow_save::proto::Message::parse(&raw).ok())
+        .map(|m| ow_save::model::packed(&m, ow_save::model::PACKED_WEAPONS))
+        .unwrap_or_default();
+    if packed.is_empty() {
+        lines.push(format!("loadout: the save {} holds no weapon", file.display()));
+        return (Vec::new(), lines);
+    }
+    let Ok(mut defs) = DefStore::open(cooked.to_path_buf(), IdentityPolicy::FirstInScanOrder, ParityMode::Off) else {
+        return (Vec::new(), lines);
+    };
+    let mut space = ObjectSpace::new();
+    let mut libs = match crate::world::serials::Libraries::open(&mut defs, &mut space) {
+        Ok(l) => l,
+        Err(e) => {
+            lines.push(format!("loadout: the asset libraries did not open: {e}"));
+            return (Vec::new(), lines);
+        }
+    };
+    let mut out = Vec::new();
+    for (n, p) in packed.iter().enumerate() {
+        let w = match libs.weapon(&mut defs, &mut space, p) {
+            Ok(w) => w,
+            Err(e) => {
+                lines.push(format!("loadout: save weapon {n} not decoded: {e}"));
+                continue;
+            }
+        };
+        let Some(definition) = w.weapon_type.clone() else {
+            lines.push(format!("loadout: save weapon {n} left out: its type did not resolve ({})", w.missing.join("; ")));
+            continue;
+        };
+        let mut text = format!("definition {definition}\n");
+        if let Some(b) = &w.balance {
+            text.push_str(&format!("balance {b}\n"));
+        }
+        if let Some(m) = &w.manufacturer {
+            text.push_str(&format!("manufacturer {m}\n"));
+        }
+        for (slot, path) in &w.parts {
+            match slot.as_str() {
+                "Prefix" => text.push_str(&format!("prefix {path}\n")),
+                "Title" => text.push_str(&format!("title {path}\n")),
+                _ => text.push_str(&format!("part {slot} {path}\n")),
+            }
+        }
+        text.push_str(&format!("level {}\n", w.game_stage.clamp(1, 80)));
+        let slot = u8::try_from(p.quick_slot).ok().filter(|s| (1..=4).contains(s));
+        out.push(LoadoutEntry {
+            slot,
+            file: PathBuf::from(format!("{} weapon {n}", file.display())),
+            text: Some(text),
+            backpack: slot.is_none(),
+        });
+    }
+    lines.push(format!("loadout: {} of {} weapons from the save {}", out.len(), packed.len(), file.display()));
+    (out, lines)
 }
 
 /// A loadout file: one weapon file per line, optionally after its quick slot (`2 local/weapons/smg.txt`); `#` starts
@@ -226,7 +310,7 @@ pub fn parse_loadout(text: &str, base: &Path) -> Result<Vec<LoadoutEntry>, Strin
             return Err(format!("line {}: no weapon file", n + 1));
         }
         let p = PathBuf::from(file);
-        out.push(LoadoutEntry { slot, file: if p.is_absolute() { p } else { base.join(p) } });
+        out.push(LoadoutEntry { slot, file: if p.is_absolute() { p } else { base.join(p) }, text: None, backpack: false });
     }
     if out.is_empty() {
         return Err("the loadout names no weapon".into());
@@ -295,25 +379,15 @@ pub struct SaveLoadout {
     pub resources: Vec<SavedResource>,
 }
 
-/// The save file the loadout reads: `OW_SAVE_FILE` when set, else the newest `.sav` in the save folder
-/// (`crate::world::saves::save_dir`; the menu's stand-in takes the same one). Which character the player loads is
-/// their choice in the menu: this is a stand-in for it.
+/// The save file the loadout reads: `OW_SAVE_FILE` when set (or handed over by a travel), else the save Continue loads.
+/// Picking another character in the menu does not rebuild the loadout yet (it is built once per process).
 pub fn choose_save_file() -> Option<PathBuf> {
-    if let Some(f) = std::env::var_os(crate::world::saves::SAVE_FILE_ENV) {
+    if let Some(f) = crate::world::travel::var(crate::world::saves::SAVE_FILE_ENV) {
         return Some(PathBuf::from(f));
     }
-    let dir = crate::world::saves::save_dir()?;
-    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
-    for f in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-        let p = f.path();
-        if p.extension().is_some_and(|x| x.eq_ignore_ascii_case("sav"))
-            && let Ok(t) = f.metadata().and_then(|m| m.modified())
-            && best.as_ref().is_none_or(|(b, _)| t > *b)
-        {
-            best = Some((t, p));
-        }
-    }
-    best.map(|(_, p)| p)
+    // BL2_MMO fork (decision 2026-12-14-11): the save Continue loads (the profile's last saved game, else the newest),
+    // the same choice as the menu's figure (`crate::menu::scene::stand_in_save`).
+    crate::menu::scene::stand_in_save().map(|(p, _)| p)
 }
 
 /// The loadout's fields of a save message (`ow_save::model`: 11 `ResourceData`, 13 `InventorySlotData`).
@@ -627,7 +701,7 @@ pub(crate) fn set_up_globals(world: &mut ow_world::world::World) -> Result<(), S
 
 /// The weapon files of `--weapon` (each with no slot) then the loadout file's.
 pub fn entries(weapons: &[PathBuf], loadout: Option<&Path>) -> Result<Vec<LoadoutEntry>, String> {
-    let mut out: Vec<LoadoutEntry> = weapons.iter().map(|f| LoadoutEntry { slot: None, file: f.clone() }).collect();
+    let mut out: Vec<LoadoutEntry> = weapons.iter().map(|f| LoadoutEntry { slot: None, file: f.clone(), text: None, backpack: false }).collect();
     if let Some(path) = loadout {
         let text = std::fs::read_to_string(path).map_err(|e| format!("the loadout file {}: {e}", path.display()))?;
         let base = path.parent().unwrap_or(Path::new("."));
@@ -760,8 +834,20 @@ pub fn build(cooked: &Path, entries: &[LoadoutEntry]) -> Result<Built, String> {
         }
     };
     let _ = swap_from;
-    let named: Vec<Option<u8>> = entries.iter().map(|e| e.slot).collect();
-    let placements = assign_slots(&named, ready_max);
+    // A save's weapon with no quick slot goes to the backpack; the others take slots as before.
+    let slotted: Vec<&LoadoutEntry> = entries.iter().filter(|e| !e.backpack).collect();
+    let named: Vec<Option<u8>> = slotted.iter().map(|e| e.slot).collect();
+    let mut placements_of = assign_slots(&named, ready_max).into_iter();
+    let placements: Vec<Placement> = entries
+        .iter()
+        .map(|e| {
+            if e.backpack {
+                Placement::Backpack("no quick slot in the save".into())
+            } else {
+                placements_of.next().unwrap_or(Placement::Backpack("no slot".into()))
+            }
+        })
+        .collect();
     // Each slotted weapon evaluated as the single weapon is.
     let mut evaluated = Vec::new();
     let mut backpack = Vec::new(); // Lane R8-UPINV hook
@@ -771,14 +857,14 @@ pub fn build(cooked: &Path, entries: &[LoadoutEntry]) -> Result<Built, String> {
             Placement::Backpack(why) => {
                 lines.push(format!("loadout: {} not readied: {why}", e.file.display()));
                 // Lane R8-UPINV hook: a weapon not readied is the inventory's backpack (crate::inventory::model).
-                if let Ok(spec) = std::fs::read_to_string(&e.file).map_err(|e| e.to_string()).and_then(|t| crate::weapon::parse_spec(&t).map_err(|e| e.to_string())) {
+                if let Ok(spec) = e.text().and_then(|t| crate::weapon::parse_spec(&t).map_err(|e| e.to_string())) {
                     let stats = crate::weapon::evaluate(cooked, &spec).ok();
                     backpack.push((spec, stats));
                 }
                 continue;
             }
         };
-        let text = std::fs::read_to_string(&e.file).map_err(|err| format!("the weapon file {}: {err}", e.file.display()))?;
+        let text = e.text()?;
         let spec = crate::weapon::parse_spec(&text).map_err(|err| format!("the weapon file {}: {err}", e.file.display()))?;
         let started = std::time::Instant::now();
         let stats = crate::weapon::evaluate(cooked, &spec).map_err(|err| format!("the weapon {}: {err}", spec.definition))?;

@@ -41,6 +41,8 @@ pub struct SavedWeapon {
     pub manufacturer: Option<String>,
     pub grade: u32,
     pub game_stage: u32,
+    /// The serial's unique id (`WeaponDefinitionData.UniqueId`).
+    pub unique_id: u32,
     /// `(slot, part path)`, slots as `ow_save::sav::serial::PART_SLOTS` and `Prefix` / `Title`.
     pub parts: Vec<(String, String)>,
     /// Indices that did not resolve (`slot: reason`).
@@ -204,7 +206,7 @@ impl Libraries {
             Decoded::Weapon(w) => w,
             Decoded::Item { .. } => return Err("the serial is an item's".into()),
         };
-        let mut out = SavedWeapon { quick_slot: p.quick_slot, grade: w.grade, game_stage: w.game_stage, ..Default::default() };
+        let mut out = SavedWeapon { quick_slot: p.quick_slot, grade: w.grade, game_stage: w.game_stage, unique_id: w.unique_id, ..Default::default() };
         let mut get = |ty: usize, what: &str, i: Option<LibIndex>, missing: &mut Vec<String>| -> Option<String> {
             match self.resolve(defs, space, ty, i?) {
                 Ok(p) => Some(p),

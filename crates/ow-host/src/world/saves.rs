@@ -470,17 +470,83 @@ fn make_save_game(vm: &mut Vm, path: PathBuf, m: Message, id: i32) -> Result<Obj
         write(vm, save, "UIPreferences", v)?;
     }
     load_progress(vm, save, &m)?;
+    let weapons = load_weapons(vm, save, &m)?;
+    svc.borrow_mut().count(format!("save weapons into WeaponData: {} of {}", weapons.0, weapons.1));
     svc.borrow_mut().loaded.insert(save, (path, m));
     // The loaded save is the controller's cached one from here: `FinishSaveGameLoad` reads it back through
     // `GetCachedSaveGame` without setting it (UNVERIFIED: that the native caches it is read from that use).
     svc.borrow_mut().cached.insert(id, save);
-    svc.borrow_mut().count("made a PlayerSaveGame from a save (level, class, name, skills, missions, ammo, slots, money; not items or weapons)");
+    svc.borrow_mut().count("made a PlayerSaveGame from a save (level, class, name, skills, missions, ammo, slots, money, weapons; not items)");
     Ok(save)
 }
 
 // ------------------------------------------------------------------------------------------------- progress
 //
 // The character's progress the save carries and this host loads (BL2_MMO fork; field meanings in `ow_save::model`):
+/// BL2_MMO fork (decision 2026-12-14-11): the save's packed weapons (field 54) into `PlayerSaveGame.WeaponData`, as the
+/// original's save loading unpacks them: each serial decoded and its asset-library indices resolved
+/// (`crate::world::serials`, decision 2026-12-14-07) into a `WeaponSaveGameData`. That is a `WeaponDefinitionData`
+/// (type, balance, manufacturer, grade, the nine parts, prefix, title, game stage, unique id), the entry's `QuickSlot`
+/// and its `Mark`. A weapon whose type or balance does not resolve is left out, as the script's
+/// `ValidateWeaponDefinition` would refuse it. Returns (written, packed). The script's `ApplyWeaponSaveGameData` does the
+/// rest.
+fn load_weapons(vm: &mut Vm, save: ObjRef, m: &Message) -> Result<(usize, usize), VmError> {
+    let packed = ow_save::model::packed(m, ow_save::model::PACKED_WEAPONS);
+    if packed.is_empty() {
+        return Ok((0, 0));
+    }
+    let Some(PropKind::Array(inner)) = prop_kind(vm, save, "WeaponData") else { return Ok((0, packed.len())) };
+    let PropKind::Struct(entry_ty) = inner.as_ref().clone() else { return Ok((0, packed.len())) };
+    let Some(PropKind::Struct(def_ty)) = member_kind(vm, entry_ty, "WeaponDefinitionData") else { return Ok((0, packed.len())) };
+    let mut libs = match super::serials::Libraries::open(&mut vm.defs, &mut vm.space) {
+        Ok(l) => l,
+        Err(e) => {
+            note(vm, &format!("save weapons: the asset libraries did not open: {e}"));
+            return Ok((0, packed.len()));
+        }
+    };
+    let mut out = Vec::new();
+    for p in &packed {
+        let w = match libs.weapon(&mut vm.defs, &mut vm.space, p) {
+            Ok(w) => w,
+            Err(e) => {
+                note(vm, &format!("save weapons: a serial did not decode: {e}"));
+                continue;
+            }
+        };
+        let (Some(ty), Some(bal)) = (w.weapon_type.clone(), w.balance.clone()) else { continue };
+        let obj = |vm: &mut Vm, path: Option<String>| Value::Object(path.and_then(|p| find_object(vm, &p)));
+        let mut fields: Vec<(String, Value)> = vec![
+            ("WeaponTypeDefinition".into(), obj(vm, Some(ty))),
+            ("BalanceDefinition".into(), obj(vm, Some(bal))),
+            ("ManufacturerDefinition".into(), obj(vm, w.manufacturer.clone())),
+            ("ManufacturerGradeIndex".into(), Value::Int(w.grade as i32)),
+            ("GameStage".into(), Value::Int(w.game_stage as i32)),
+            ("UniqueId".into(), Value::Int(w.unique_id as i32)),
+        ];
+        for (slot, path) in &w.parts {
+            fields.push((format!("{slot}PartDefinition"), obj(vm, Some(path.clone()))));
+        }
+        let refs: Vec<(&str, Value)> = fields.iter().map(|(n, v)| (n.as_str(), v.clone())).collect();
+        let Some(def) = build_struct(vm, &PropKind::Struct(def_ty), &refs) else { continue };
+        let Some(entry) = build_struct(
+            vm,
+            &PropKind::Struct(entry_ty),
+            &[
+                ("WeaponDefinitionData", def),
+                ("QuickSlot", Value::Byte(u8::try_from(p.quick_slot).unwrap_or(0))),
+                ("Mark", Value::Byte(u8::try_from(p.mark).unwrap_or(0))),
+            ],
+        ) else {
+            continue;
+        };
+        out.push(entry);
+    }
+    let n = out.len();
+    write(vm, save, "WeaponData", Value::Array(std::rc::Rc::new(out)))?;
+    Ok((n, packed.len()))
+}
+
 // the currencies, the skills, the ammo resources and the inventory slots. Each goes into the `PlayerSaveGame` field of
 // the same name, so the game's own load script applies it. Written back only when the object's value differs from the
 // file's, and not at all for a list one of whose entries named an object the install does not hold.
