@@ -495,6 +495,8 @@ pub struct KismetReport {
     pub ak_events_posted: usize,
     /// BL2_MMO fork (decision 2026-12-13-09): behavior track keys fired.
     pub behavior_keys: usize,
+    /// Latent ops finished by `ClearLatentAction` releases (decision 2026-12-13-11).
+    pub latent_finished: usize,
     /// Activations cut by [`EXECUTION_LIMIT`].
     pub over_limit: usize,
     /// Toggle and visibility keys applied, and property or material-parameter values written.
@@ -538,6 +540,9 @@ impl KismetReport {
         if self.anim_poses > 0 {
             out.push(format!("kismet anim-control poses: {}", self.anim_poses));
         }
+        if self.latent_finished > 0 {
+            out.push(format!("kismet latent ops released by ClearLatentAction: {}", self.latent_finished));
+        }
         if self.behavior_keys > 0 {
             out.push(format!("kismet behavior track keys fired: {}", self.behavior_keys));
         }
@@ -577,7 +582,76 @@ pub fn register(vm: &mut Vm) -> Result<(), ow_vm::error::VmError> {
     ow_combat::hit::bind_fn(vm, "Engine.SequenceEvent.CheckActivate", check_activate)?;
     ow_combat::hit::bind_fn(vm, "Engine.SequenceOp.PopulateLinkedVariableValues", populate_linked_variables)?;
     ow_combat::hit::bind_fn(vm, "Engine.SequenceOp.GetObjectVars", get_object_vars)?;
+    if vm.service::<LatentClears>().is_none() {
+        vm.add_service(LatentClears::default())?;
+    }
+    ow_combat::hit::bind_fn(vm, "Engine.Actor.ClearLatentAction", clear_latent_action)?;
     Ok(())
+}
+
+/// Releases of latent ops made by `Actor.ClearLatentAction` since the runner last looked: (actor, op, aborted).
+#[derive(Default)]
+pub struct LatentClears(pub Vec<(ObjRef, ObjRef, bool)>);
+
+/// Appends `op` to `actor`'s `LatentActions` (when declared), as stock UE3's latent action does on activation.
+fn add_latent_action(vm: &mut Vm, actor: ObjRef, op: ObjRef) {
+    let list = match read(&vm.space, actor, "LatentActions") {
+        Some(Value::Array(a)) => a,
+        _ => return,
+    };
+    if list.iter().any(|v| matches!(v, Value::Object(Some(o)) if *o == op)) {
+        return;
+    }
+    let mut v = (*list).clone();
+    v.push(Value::Object(Some(op)));
+    write(&mut vm.space, actor, "LatentActions", Value::Array(std::rc::Rc::new(v)));
+}
+
+/// `Actor.ClearLatentAction(class<SeqAct_Latent> actionClass, optional bool bAborted, optional SeqAct_Latent
+/// exceptionAction)` (BL2_MMO fork, decision 2026-12-13-11): every entry of the actor's `LatentActions` of that class
+/// (or below), except `exceptionAction`, is removed, its `bAborted` set when `bAborted` is, and the release queued for
+/// the Kismet runner, which fires the op's output once no actor holds it. Stock UE3's documented meaning. UNVERIFIED.
+fn clear_latent_action(c: &mut ow_vm::api::NativeCall<'_>) -> Result<Value, ow_vm::error::VmError> {
+    let Some(me) = c.this else { return Ok(Value::None) };
+    let wanted = match c.arg(0)? {
+        Value::Class(k) => *k,
+        _ => None,
+    };
+    let aborted = c.arg_count() > 1 && matches!(c.arg(1)?, Value::Bool(true));
+    let except = if c.arg_count() > 2 {
+        match c.arg(2)? {
+            Value::Object(o) => *o,
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let list = match read(&c.vm.space, me, "LatentActions") {
+        Some(Value::Array(a)) => (*a).clone(),
+        _ => return Ok(Value::None),
+    };
+    let mut kept = Vec::new();
+    let mut released = Vec::new();
+    for v in list {
+        let Value::Object(Some(op)) = v else { continue };
+        let matches = Some(op) != except
+            && wanted.is_none_or(|w| c.vm.space.heap.get(op).is_ok_and(|o| c.vm.space.classes.is_child_of(o.class, w)));
+        if matches {
+            released.push(op);
+        } else {
+            kept.push(Value::Object(Some(op)));
+        }
+    }
+    write(&mut c.vm.space, me, "LatentActions", Value::Array(std::rc::Rc::new(kept)));
+    for &op in &released {
+        if aborted {
+            write(&mut c.vm.space, op, "bAborted", Value::Bool(true));
+        }
+    }
+    if let Some(q) = c.vm.service::<LatentClears>() {
+        q.borrow_mut().0.extend(released.into_iter().map(|op| (me, op, aborted)));
+    }
+    Ok(Value::None)
 }
 
 /// `SequenceOp.GetObjectVars(out array<Object> objVars, optional string inDesc)` (BL2_MMO fork, decision
@@ -756,6 +830,8 @@ pub struct Kismet {
     /// `SeqAct_AkPostEvent`s waiting for their sounds: (op, tracked event ids, seconds left once every length is in).
     /// (op, ids whose length is not in yet, the longest length so far, seconds left once every length is in).
     ak_posts: Vec<(ObjRef, Vec<i32>, f64, Option<f32>)>,
+    /// Latent ops held by actors until `ClearLatentAction` releases them: (op, holders left, aborted).
+    latents: Vec<(ObjRef, Vec<ObjRef>, bool)>,
     /// The time dilation each slomo-playing Matinee found (decision 2026-12-13-04), put back when it stops.
     slomo_saved: DetMap<ObjRef, f32>,
     interps: DetMap<ObjRef, Interp>,
@@ -840,6 +916,7 @@ impl Kismet {
             timed_outputs: Vec::new(),
             dialogs: Vec::new(),
             ak_posts: Vec::new(),
+            latents: Vec::new(),
             slomo_saved: DetMap::new(),
             interps: DetMap::new(),
             bound,
@@ -1223,11 +1300,31 @@ impl Kismet {
         // Kismet handlers (UNVERIFIED in BL2's build). Before this the handler was simply not called.
         let handler = read_name(vm, op, "HandlerName").filter(|h| h != "None").or_else(|| default_handler(&class));
         let mut handled = 0usize;
+        let mut handlers: Vec<ObjRef> = Vec::new();
+        // Decision 2026-12-13-11: a pawn target's controller gets the handler too, after the pawns (stock UE3's
+        // Kismet rule; NATIVE_KISMET_MATINEE.md: `WillowSeqAct_AIScripted` reaches each target pawn's mind through
+        // `WillowMind.OnAIScripted`). UNVERIFIED in BL2's build.
+        let mut targets = targets;
+        let controllers: Vec<ObjRef> = targets
+            .iter()
+            .filter_map(|&t| match read(&vm.space, t, "Controller") {
+                Some(Value::Object(Some(c))) if !targets.contains(&c) => Some(c),
+                _ => None,
+            })
+            .collect();
+        for c in controllers {
+            if !targets.contains(&c) {
+                targets.push(c);
+            }
+        }
         if call_handler && let Some(h) = handler.as_deref() {
             for t in &targets {
                 let _ = vm.defs.ensure_loaded(&mut vm.space, *t);
                 match ow_world::actors::send_event(vm, *t, h, vec![Value::Object(Some(op))]) {
-                    Ok(true) => handled += 1,
+                    Ok(true) => {
+                        handled += 1;
+                        handlers.push(*t);
+                    }
                     Ok(false) => {}
                     Err(e) => {
                         failed = true;
@@ -1311,6 +1408,17 @@ impl Kismet {
                     } else {
                         self.ak_posts.push((op, ids, 0.0, None));
                     }
+                }
+                // Decision 2026-12-13-11: stock UE3's latent bookkeeping. The op is put on the `LatentActions` of the
+                // actors whose handler took it (the AI mind for `WillowSeqAct_AIScripted`; a target with no handler
+                // would never release it), and finishes when `Actor.ClearLatentAction` has released it on all of them:
+                // "Aborted" when a release was an abort and the op has such an output, else the first output.
+                // UNVERIFIED in BL2's build (which actors hold it).
+                _ if !handlers.is_empty() => {
+                    for &a in &handlers {
+                        add_latent_action(vm, a, op);
+                    }
+                    self.latents.push((op, handlers.clone(), false));
                 }
                 _ => self.report.note(format!("{class}: latent; its completion is not tracked, outputs not fired")),
             }
@@ -1634,8 +1742,21 @@ impl Kismet {
                 let limit = i32::try_from(open.len()).unwrap_or(i32::MAX);
                 let pick = usize::try_from(vm.rng.engine_seeded().rand_limit(limit)).unwrap_or(0);
                 let index = open[pick.min(open.len() - 1)];
+                // Decision 2026-12-13-11: the picked output is disabled, so the switch picks each once (public UE3's
+                // meaning of the flag; its re-enable is the op's own `Reset` input, not handled here). UNVERIFIED.
                 if read_bool(&vm.space, op, "bAutoDisableLinks").unwrap_or(false) {
-                    self.report.note(format!("{class}: bAutoDisableLinks is not applied"));
+                    let updated = match read(&vm.space, op, "OutputLinks") {
+                        Some(Value::Array(a)) => a.get(index).and_then(|l| with_fields(&vm.space, l, &["bDisabled"], &[Value::Bool(true)])).map(|l| {
+                            let mut v = (*a).clone();
+                            v[index] = l;
+                            Value::Array(std::rc::Rc::new(v))
+                        }),
+                        _ => None,
+                    };
+                    match updated {
+                        Some(v) => write(&mut vm.space, op, "OutputLinks", v),
+                        None => self.report.note(format!("{class}: bAutoDisableLinks: the link could not be disabled")),
+                    }
                 }
                 self.fire_output(vm, op, index);
                 Some(true)
@@ -1822,6 +1943,33 @@ impl Kismet {
         });
         for op in ended {
             self.fire_output(vm, op, 0);
+        }
+        let clears = vm.service::<LatentClears>().map(|c| std::mem::take(&mut c.borrow_mut().0)).unwrap_or_default();
+        if !clears.is_empty() {
+            for (actor, op, aborted) in clears {
+                if let Some(entry) = self.latents.iter_mut().find(|(o, _, _)| *o == op) {
+                    entry.1.retain(|&h| h != actor);
+                    entry.2 |= aborted;
+                }
+            }
+        }
+        let mut done = Vec::new();
+        self.latents.retain(|(op, left, aborted)| {
+            if left.is_empty() {
+                done.push((*op, *aborted));
+                false
+            } else {
+                true
+            }
+        });
+        for (op, aborted) in done {
+            self.report.latent_finished += 1;
+            if std::env::var_os("OW_KISMET_TRACE").is_some() {
+                eprintln!("kismet:   latent {} released (aborted {aborted})", self.class_of(vm, op));
+            }
+            if !(aborted && self.fire_outputs_named(vm, op, "Aborted")) {
+                self.fire_output(vm, op, 0);
+            }
         }
         let mut posted = Vec::new();
         self.ak_posts.retain_mut(|(op, ids, longest, left)| {

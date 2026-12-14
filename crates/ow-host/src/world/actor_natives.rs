@@ -547,6 +547,9 @@ fn read(vm: &Vm, o: ObjRef, name: &str) -> Option<Value> {
 
 /// Writes `name` on `o` when its class declares it; a class without it is skipped.
 fn write(vm: &mut Vm, o: ObjRef, name: &str, v: Value) -> Result<(), VmError> {
+    // Decision 2026-12-13-11: a lazy handle (a component not yet loaded, such as a kill volume's brush component)
+    // is loaded first; its slots are short until then.
+    let _ = vm.defs.ensure_loaded(&mut vm.space, o);
     let class = vm.space.heap.get(o)?.class;
     if let Some(p) = vm.space.prop(class, name) {
         vm.space.write(o, PropAddr::scalar(p), v)?;
