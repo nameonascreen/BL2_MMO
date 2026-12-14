@@ -78,6 +78,33 @@ fn floats_pack_the_uniform_block() {
     assert_eq!(&f[4..9], &[1.0, 2.0, 3.0, 4.0, 2.0]);
     assert_eq!(&f[12..16], &[0.5; 4]);
     assert_eq!(&f[48..52], &[7.0, 8.0, 9.0, 1.0]);
+    // Decision 2026-12-14-06: the decal block, only with its texture.
+    s.decal = Some(DecalRule { colour: [1.0, 2.0, 3.0, 4.0], place: [5.0; 4], channels: [6.0; 4], intensity: 0.25 });
+    assert_eq!(&s.floats()[52..68], &[0.0; 16]);
+    s.decal_texture = Some(2);
+    let f = s.floats();
+    assert_eq!(&f[52..56], &[1.0, 2.0, 3.0, 4.0]);
+    assert_eq!(&f[56..60], &[5.0; 4]);
+    assert_eq!(&f[60..64], &[6.0; 4]);
+    assert_eq!(&f[64..66], &[0.25, 1.0]);
+}
+
+#[test]
+fn the_decal_needs_an_intensity_and_its_three_vectors() {
+    let v = |n: &str| match n {
+        DECAL_COLOR => Some([0.1, 0.2, 0.3, 1.0]),
+        DECAL_PLACE => Some([2.0, 2.0, 0.0, 0.0]),
+        DECAL_CHANNELS => Some([0.0, 1.0, 0.0, 0.0]),
+        _ => None,
+    };
+    let on = |n: &str| (n == DECAL_INTENSITY).then_some(0.5);
+    let off = |n: &str| (n == DECAL_INTENSITY).then_some(0.0);
+    let d = decide_decal(&v, &on).unwrap();
+    assert_eq!((d.intensity, d.place), (0.5, [2.0, 2.0, 0.0, 0.0]));
+    assert_eq!(decide_decal(&v, &off), None);
+    assert_eq!(decide_decal(&v, &|_| None), None);
+    let no_place = |n: &str| if n == DECAL_PLACE { None } else { v(n) };
+    assert_eq!(decide_decal(&no_place, &on), None);
 }
 
 #[test]

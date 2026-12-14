@@ -992,8 +992,9 @@ impl GunLook {
                         step_mode: wgpu::VertexStepMode::Vertex,
                         attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4],
                     }),
+                    // The skin mesh's UV buffer: set 0 then set 1 per vertex (decision 2026-12-14-06); set 0 read here.
                     Some(wgpu::VertexBufferLayout {
-                        array_stride: 8,
+                        array_stride: crate::anim::gpu::UV_VERTEX_BYTES,
                         step_mode: wgpu::VertexStepMode::Vertex,
                         attributes: &wgpu::vertex_attr_array![2 => Float32x2],
                     }),

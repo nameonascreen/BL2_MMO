@@ -391,6 +391,10 @@ pub struct ExtraMesh {
     /// `CustomHead` entry is: `ParentAttachmentIdentifier` "Parent"): for each of its bones, the body bone of the same
     /// name. `None`: drawn in its own bind pose, as before.
     pub follow: Option<Vec<Option<usize>>>,
+    /// BL2_MMO fork (decision 2026-12-14-06): per material slot, a scene material whose chain gives the colour
+    /// zones' values (`crate::anim::materials::recolour`) while the slot's own material gives the textures: a skin's
+    /// head colours on a head that keeps its own textures. Empty: none.
+    pub colours_from: Vec<Option<String>>,
 }
 
 /// Lane R7-POLISH: each bone of `extra`, the bone of `body` with the same name (case ignored), as UE3 matches a parent
@@ -442,6 +446,7 @@ pub fn follower_extra(
         component_placement: body.def.component_placement,
         sections: Vec::new(),
         follow: Some(follow),
+        colours_from: Vec::new(),
     })
 }
 
@@ -718,6 +723,7 @@ fn load_def(
                     component_placement: a.placement,
                     sections: Vec::new(),
                     follow: None, // Lane R7-POLISH
+                    colours_from: Vec::new(),
                 });
             }
             Err(e) => extras_skipped.push(format!("{} ({path}): {e}", a.component)),
@@ -987,6 +993,15 @@ impl PawnLayer {
             for extra in &mut p.extras {
                 let list = section_list(&extra.mesh, &extra.materials);
                 extra.sections = look::choose(&list, scene, library, p.kind.color, &mut self.textures, decode);
+                // BL2_MMO fork (decision 2026-12-14-06): a slot's colours from another material.
+                for (section, (material, _, _)) in extra.sections.iter_mut().zip(&list) {
+                    let from = material.as_ref().and_then(|m| {
+                        extra.materials.iter().position(|x| x.as_ref() == Some(m)).and_then(|i| extra.colours_from.get(i).cloned().flatten())
+                    });
+                    if let Some(from) = from {
+                        crate::anim::materials::recolour(&mut section.character, &from, library);
+                    }
+                }
             }
         }
     }

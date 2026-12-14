@@ -777,7 +777,18 @@ pub fn load_stand_in(
                 if let Some(h) = head_mat
                     && let Some(extra) = pawn.extras.iter_mut().find(|x| x.name == "CustomHead")
                 {
+                    let before = extra.materials.clone();
                     apply("head", &mut extra.materials, h, &mut lines);
+                    // Decision 2026-12-14-06: a slot that keeps its own material (another head's textures) takes the
+                    // skin head material's colours.
+                    if let Ok(skin) = scene.add_material(defs, space, h) {
+                        extra.colours_from =
+                            extra.materials.iter().zip(&before).map(|(now, was)| (now == was && now.is_some()).then(|| skin.clone())).collect();
+                        let n = extra.colours_from.iter().flatten().count();
+                        if n > 0 {
+                            lines.push(format!("menu scene: the save's skin {path}: head colours on {n} slot(s) that keep their own textures"));
+                        }
+                    }
                 }
             }
             (Some(pawn), lines)

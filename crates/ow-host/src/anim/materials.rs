@@ -69,8 +69,17 @@ pub const SHADOWS: &str = "p_shadowsintensity";
 pub const EMISSIVE_SCALE: &str = "p_emissivescale";
 /// The one master whose compiled shader the records read (the emissive term is applied for it alone).
 pub const CREATURE_MASTER: &str = "Master_Creature";
-/// Floats of the section uniform's character block: four `vec4`s and nine zone colours.
-pub const CHAR_FLOATS: usize = 52;
+/// Floats of the section uniform's character block: four `vec4`s, nine zone colours, then the decal's four `vec4`s
+/// (BL2_MMO fork, decision 2026-12-14-06).
+pub const CHAR_FLOATS: usize = 68;
+/// BL2_MMO fork (decision 2026-12-14-06): the decal layer's texture, vectors and scalar (folded), and the one master
+/// whose compiled shader was read for it.
+pub const DECAL_PARAM: &str = "p_decal";
+pub const DECAL_COLOR: &str = "p_decalcolor";
+pub const DECAL_PLACE: &str = "p_decalscaleposition";
+pub const DECAL_CHANNELS: &str = "p_decalchannelscale";
+pub const DECAL_INTENSITY: &str = "p_decalintensity";
+pub const PLAYER_MASTER: &str = "Master_Player";
 /// Bytes of the status block at the end of the skin globals: tint and glow.
 pub const STATUS_BYTES: usize = 32;
 
@@ -105,12 +114,38 @@ pub struct ZoneRule {
     pub named: usize,
 }
 
+/// BL2_MMO fork (decision 2026-12-14-06): the decal layer of `Master_Player`, in our words from its compiled pixel
+/// shader (read locally from the install's shader cache; the listing stays under ignored `local/`). After the zone
+/// colour (and the pattern layer, which is off unless `p_PatternIntensity` is set, and is not drawn here), the
+/// decal texture is read at UV set 1 placed by `p_DecalScalePosition` (`(uv1 + P.zw) x P.xy + (1 - P.xy) / 2`: scaled
+/// about the centre and shifted). Its weight is `saturate(|zone mask x p_DecalChannelScale|^2 x p_DecalIntensity)`
+/// times the decal's alpha, and the colour is mixed toward `p_DecalColor x decal` by it. UNVERIFIED against the
+/// running game.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecalRule {
+    pub colour: [f32; 4],
+    pub place: [f32; 4],
+    pub channels: [f32; 4],
+    pub intensity: f32,
+}
+
+/// The decal rule of a chain, from its vectors and scalars; `None` unless its intensity is above zero and it names
+/// the decal's colour, placement and channel scale (the master's defaults count).
+pub fn decide_decal(vector: &dyn Fn(&str) -> Option<[f32; 4]>, scalar: &dyn Fn(&str) -> Option<f32>) -> Option<DecalRule> {
+    let intensity = scalar(DECAL_INTENSITY).filter(|i| *i > 0.0)?;
+    Some(DecalRule { colour: vector(DECAL_COLOR)?, place: vector(DECAL_PLACE)?, channels: vector(DECAL_CHANNELS)?, intensity })
+}
+
 /// What one section draws beyond its diffuse.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct CharSection {
     pub master: Option<String>,
     pub rule: CharRule,
     pub zones: Option<ZoneRule>,
+    /// BL2_MMO fork (decision 2026-12-14-06): the decal layer (with zones only) and its texture's index.
+    pub decal: Option<DecalRule>,
+    pub decal_texture: Option<usize>,
+    pub decal_note: String,
     /// The mask's and the normal map's indices into the layer's decoded textures.
     pub mask: Option<usize>,
     pub normal: Option<usize>,
@@ -142,6 +177,13 @@ impl CharSection {
             for (k, c) in z.zones.iter().enumerate() {
                 out[16 + 4 * k..20 + 4 * k].copy_from_slice(c);
             }
+            if let (Some(d), Some(_)) = (&self.decal, self.decal_texture) {
+                out[52..56].copy_from_slice(&d.colour);
+                out[56..60].copy_from_slice(&d.place);
+                out[60..64].copy_from_slice(&d.channels);
+                out[64] = d.intensity;
+                out[65] = 1.0;
+            }
         } else {
             out[12..16].copy_from_slice(&[1.0; 4]);
         }
@@ -160,7 +202,15 @@ pub fn char_look<'a>(c: &CharSection, views: &'a [Option<wgpu::TextureView>]) ->
     if view(c.mask).is_none() {
         section.mask = None;
     }
-    crate::anim::gpu::CharLook { floats: section.floats(), normal: view(c.normal), mask: view(c.mask) }
+    if view(c.decal_texture).is_none() {
+        section.decal_texture = None;
+    }
+    crate::anim::gpu::CharLook {
+        floats: section.floats(),
+        normal: view(c.normal),
+        mask: view(c.mask),
+        decal: view(section.decal_texture),
+    }
 }
 
 /// A chain's vector parameter `name` (case folded).
@@ -276,6 +326,27 @@ pub fn decide_zones(
     })
 }
 
+/// BL2_MMO fork (decision 2026-12-14-06): the zone values of `c` taken from the chain of the scene material `from`
+/// (its zone vectors, `p_ColorD` and light/dark scales), keeping `c`'s own mask, layout and textures. `Master_Player`'s
+/// head and body read the same parameters, so a skin's head material colours a head that keeps its own textures;
+/// that the game combines them so is UNVERIFIED (its native was not read). No change where `c` draws no zones or
+/// `from` names no zone vector; `zone_note` says which.
+pub fn recolour(c: &mut CharSection, from: &str, library: &MaterialLibrary) {
+    let (CharRule::Zones, Some(own)) = (c.rule, c.zones.as_ref()) else {
+        c.zone_note = format!("{}; colours from {from} not applied (no zones drawn)", c.zone_note);
+        return;
+    };
+    let scalar = |n: &str| library.materials.get(from).and_then(|i| i.scalar(n));
+    match decide_zones(&|n| vector(library, from, n), &scalar, c.master.as_deref(), own.layout) {
+        Some(mut z) => {
+            z.emissive = own.emissive;
+            c.zones = Some(z);
+            c.honoured.push(format!("colours from {}", crate::material::masters::short(from)));
+        }
+        None => c.zone_note = format!("colours from {from} not applied (it names no zone vector)"),
+    }
+}
+
 /// The parameter names the zone rule honours (folded).
 fn zone_names() -> Vec<String> {
     let mut v: Vec<String> = (0..9).map(|k| zone_name(k / 3, k % 3)).collect();
@@ -367,8 +438,34 @@ pub fn choose(
             None => out.zone_note = "p_Masks did not decode".into(),
         },
     }
+    // BL2_MMO fork (decision 2026-12-14-06): the decal layer, on `Master_Player` only (the master whose shader was
+    // read), with the zones drawn.
+    let player = out.master.as_deref().is_some_and(|m| m.rsplit('.').next() == Some(PLAYER_MASTER));
+    if out.rule != CharRule::Zones {
+        out.decal_note = "no zones".into();
+    } else if !player {
+        out.decal_note = "not Master_Player (no compiled shader read for this master)".into();
+    } else if sampled(&chain, material, DECAL_PARAM) == Some(false) {
+        out.decal_note = "p_Decal not sampled by the drawn permutation".into();
+    } else {
+        match (decide_decal(&|n| vector(library, path, n), &scalar), nearest(material, DECAL_PARAM)) {
+            (None, _) => out.decal_note = "decal off (p_DecalIntensity 0) or a decal vector unnamed".into(),
+            (_, None) => out.decal_note = "no p_Decal texture".into(),
+            (Some(_), Some(t)) if crate::draw::is_stub(&t) => out.decal_note = "p_Decal is a stub".into(),
+            (Some(d), Some(t)) => match cache.fetch(&t, decode) {
+                Some(i) => {
+                    out.decal = Some(d);
+                    out.decal_texture = Some(i);
+                }
+                None => out.decal_note = "p_Decal did not decode".into(),
+            },
+        }
+    }
     // What is honoured and what is not.
-    let honoured_names: Vec<String> = if out.rule == CharRule::Zones { zone_names() } else { Vec::new() };
+    let mut honoured_names: Vec<String> = if out.rule == CharRule::Zones { zone_names() } else { Vec::new() };
+    if out.decal.is_some() {
+        honoured_names.extend([DECAL_PARAM, DECAL_COLOR, DECAL_PLACE, DECAL_CHANNELS, DECAL_INTENSITY].map(String::from));
+    }
     let mut names: Vec<String> = Vec::new();
     if let Some(c) = library.params.materials.get(path) {
         names.extend(c.vectors.iter().map(|(n, _)| n.to_lowercase()));
@@ -575,6 +672,12 @@ pub fn census_lines(sections: &[CensusSection<'_>], library: &MaterialLibrary) -
                 z.zones[1]
             ),
             _ => format!("no zones ({})", c.zone_note),
+        };
+        // BL2_MMO fork (decision 2026-12-14-06).
+        let zones = match &c.decal {
+            Some(d) => format!("{zones}; decal (intensity {})", d.intensity),
+            None if c.rule == CharRule::Zones => format!("{zones}; no decal ({})", c.decal_note),
+            None => zones,
         };
         // The permutation evidence for the mask: its list index and the lookups on it.
         let chain = library.masters.materials.get(path);

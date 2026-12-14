@@ -48,6 +48,8 @@ pub const SKIN_COLOR: [f32; 3] = [0.55, 0.42, 0.36];
 /// Bytes of one skinned vertex in the output buffer: position (vec4) and normal (vec4). Lane V1-CHARMAT hook: then
 /// the skinned tangent (vec4: TangentX, w its sign; `crate::anim::materials`).
 pub const OUT_VERTEX_BYTES: u64 = 48;
+/// BL2_MMO fork (decision 2026-12-14-06): the UV buffer's stride: UV set 0 then UV set 1.
+pub const UV_VERTEX_BYTES: u64 = 16;
 /// Bytes of the compute uniform: the placement (mat4) and the vertex count (vec4<u32>).
 const PARAMS_BYTES: u64 = 80;
 /// Bytes of the draw uniform: view-projection, sun direction, sun, sky upper, sky lower, exposure, colour.
@@ -148,6 +150,7 @@ struct Globals {
 // Lane V1-CHARMAT hook: the section's normal map and colour-zone mask (white placeholders without).
 @group(1) @binding(4) var section_normal: texture_2d<f32>;
 @group(1) @binding(5) var section_mask: texture_2d<f32>;
+@group(1) @binding(6) var section_decal: texture_2d<f32>; // BL2_MMO fork (decision 2026-12-14-06)
 
 struct Section {
     tint: vec4<f32>,
@@ -164,6 +167,11 @@ struct Section {
     char_mask: vec4<f32>,
     char_colour_d: vec4<f32>,
     char_zones: array<vec4<f32>, 9>,
+    // BL2_MMO fork (decision 2026-12-14-06): the decal's colour, placement, channel scale, (intensity, on).
+    char_decal_colour: vec4<f32>,
+    char_decal_place: vec4<f32>,
+    char_decal_channels: vec4<f32>,
+    char_decal: vec4<f32>,
 };
 
 struct VertexOut {
@@ -174,23 +182,25 @@ struct VertexOut {
     @location(2) world: vec3<f32>,
     // Lane V1-CHARMAT hook: the skinned tangent.
     @location(3) tangent: vec4<f32>,
+    @location(4) uv1: vec2<f32>, // BL2_MMO fork (decision 2026-12-14-06): UV set 1 (set 0 where the mesh has one)
 };
 
 @vertex
 fn vs_main(@location(0) position: vec4<f32>, @location(1) normal: vec4<f32>, @location(2) uv: vec2<f32>,
-    @location(3) tangent: vec4<f32>) -> VertexOut {
+    @location(3) tangent: vec4<f32>, @location(4) uv1: vec2<f32>) -> VertexOut {
     var out: VertexOut;
     out.clip = globals.view_proj * vec4<f32>(position.xyz, 1.0);
     out.normal = normal.xyz;
     out.uv = uv;
     out.world = position.xyz; // Lane V1-SPEC hook
     out.tangent = tangent; // Lane V1-CHARMAT hook
+    out.uv1 = uv1;
     return out;
 }
 
 // Lane V1-CHARMAT: the colour-zone multiplier (rgb) and emissive amount (a) at `uv` (crate::anim::materials,
 // rule 2; the earlier host's model, UNVERIFIED).
-fn char_zone_colour(uv: vec2<f32>) -> vec4<f32> {
+fn char_zone_colour(uv: vec2<f32>, uv1: vec2<f32>) -> vec4<f32> {
     // char_mask.x: 0 the whole mask is the zone mask; 1 split (light/dark left half, zones right half); 2 the zones
     // from the right half alone.
     let split = section.char_mask.x > 0.5 && section.char_mask.x < 1.5;
@@ -216,6 +226,17 @@ fn char_zone_colour(uv: vec2<f32>) -> vec4<f32> {
             section.char_zones[3u * z].rgb, sh);
         c = mix(c, zone, mask[z]);
     }
+    // BL2_MMO fork (decision 2026-12-14-06): Master_Player's decal layer (crate::anim::materials::DecalRule), its
+    // texture clamped at the edge texels (the decal textures read are TA_Clamp).
+    if (section.char_decal.y > 0.5) {
+        let p = section.char_decal_place;
+        let size = vec2<f32>(textureDimensions(section_decal));
+        let duv = clamp((uv1 + p.zw) * p.xy + (vec2<f32>(1.0) - p.xy) * 0.5, 0.5 / size, vec2<f32>(1.0) - 0.5 / size);
+        let decal = textureSampleLevel(section_decal, section_sampler, duv, 0.0);
+        let m = zm.rgb * section.char_decal_channels.rgb;
+        let w = clamp(dot(m, m) * section.char_decal.x, 0.0, 1.0) * decal.a;
+        c = mix(c, section.char_decal_colour.rgb * decal.rgb, w);
+    }
     return vec4<f32>(c, ld.b * section.char_zone.w);
 }
 
@@ -224,7 +245,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     var texel = textureSample(section_texture, section_sampler, in.uv);
     let spec_texel = textureSample(section_spec, section_sampler, in.uv); // Lane V1-SPEC hook
     let normal_texel = textureSample(section_normal, section_sampler, in.uv); // Lane V1-CHARMAT hook
-    let zone = char_zone_colour(in.uv); // Lane V1-CHARMAT hook
+    let zone = char_zone_colour(in.uv, in.uv1); // Lane V1-CHARMAT hook
     if (section.flags.x == 0.0) {
         texel = vec4<f32>(1.0);
     }
@@ -334,6 +355,8 @@ pub struct CharLook<'a> {
     pub floats: [f32; crate::anim::materials::CHAR_FLOATS],
     pub normal: Option<&'a wgpu::TextureView>,
     pub mask: Option<&'a wgpu::TextureView>,
+    /// BL2_MMO fork (decision 2026-12-14-06): the decal texture.
+    pub decal: Option<&'a wgpu::TextureView>,
 }
 
 /// Lane V1-CHARMAT hook: a fragment texture entry of the section layout.
@@ -697,6 +720,7 @@ impl SkinnedMesh {
                 // Lane V1-CHARMAT hook: the normal map and the colour-zone mask.
                 char_texture_entry(4),
                 char_texture_entry(5),
+                char_texture_entry(6), // BL2_MMO fork (decision 2026-12-14-06): the decal
             ],
         });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -722,9 +746,20 @@ impl SkinnedMesh {
                 view_formats: &[],
             })
             .create_view(&Default::default());
+        // BL2_MMO fork (decision 2026-12-14-06): UV set 0 then UV set 1 (set 0 again where the mesh has no set 1).
+        let has_uv1 = mesh.uv1.len() == mesh.vertices.len();
+        let uv_floats: Vec<f32> = mesh
+            .vertices
+            .iter()
+            .enumerate()
+            .flat_map(|(i, v)| {
+                let uv1 = if has_uv1 { mesh.uv1[i] } else { v.uv };
+                [v.uv[0], v.uv[1], uv1[0], uv1[1]]
+            })
+            .collect();
         let uvs = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("skin uvs"),
-            contents: &floats(&mesh.vertices.iter().flat_map(|v| v.uv).collect::<Vec<f32>>()),
+            contents: &floats(&uv_floats),
             usage: wgpu::BufferUsages::VERTEX,
         });
         let draw_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -747,9 +782,9 @@ impl SkinnedMesh {
                         attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 3 => Float32x4],
                     }),
                     Some(wgpu::VertexBufferLayout {
-                        array_stride: 8,
+                        array_stride: UV_VERTEX_BYTES,
                         step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &wgpu::vertex_attr_array![2 => Float32x2],
+                        attributes: &wgpu::vertex_attr_array![2 => Float32x2, 4 => Float32x2],
                     }),
                 ],
             },
@@ -872,6 +907,12 @@ impl SkinnedMesh {
                         binding: 5,
                         resource: wgpu::BindingResource::TextureView(
                             look.character.as_ref().and_then(|c| c.mask).unwrap_or(&self.white),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: wgpu::BindingResource::TextureView(
+                            look.character.as_ref().and_then(|c| c.decal).unwrap_or(&self.white),
                         ),
                     },
                 ],
