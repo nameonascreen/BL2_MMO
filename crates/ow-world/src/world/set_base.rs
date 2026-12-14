@@ -50,7 +50,7 @@ pub const KEY: &str = "Actor.SetBase(object,vector,object,name)";
 const PACKAGE: &str = "Engine";
 const WHAT: &str = "Actor.SetBase";
 /// The first native classes whose tables the note read.
-pub const READ_CLASSES: [&str; 12] = [
+pub const READ_CLASSES: [&str; 13] = [
     "Engine.Actor",
     "Engine.Inventory",
     "Engine.Weapon",
@@ -71,6 +71,9 @@ pub const READ_CLASSES: [&str; 12] = [
     "WillowGame.WillowInteractiveObject",
     // Decision 2026-12-13-13: Matinee-driven actors (`InterpActor`), on the same footing. UNVERIFIED.
     "Engine.InterpActor",
+    // Decision 2026-12-13-14: dynamic population points attached to a moving actor (FinalBossAscent_P), on the same
+    // footing. UNVERIFIED.
+    "WillowGame.WillowPopulationPoint_Dynamic",
 ];
 pub const NOT_RESOLVED: &str = "SetBase: the class's own implementation is not resolved";
 pub const NOT_LOADED: &str = "SetBase: an object the store has not loaded (a load is a write)";

@@ -848,6 +848,8 @@ pub struct Kismet {
     walks: super::scripted_walk::Walks,
     /// The map's Kismet events by their `Originator` (decision 2026-12-13-12; the scripted walk's node events).
     by_originator: DetMap<ObjRef, Vec<ObjRef>>,
+    /// While a director group's tracks are built: the local player's controller (decision 2026-12-13-14).
+    director_consumer: Option<ObjRef>,
     /// The time dilation each slomo-playing Matinee found (decision 2026-12-13-04), put back when it stops.
     slomo_saved: DetMap<ObjRef, f32>,
     interps: DetMap<ObjRef, Interp>,
@@ -946,6 +948,7 @@ impl Kismet {
             latents: Vec::new(),
             walks: super::scripted_walk::Walks::default(),
             by_originator,
+            director_consumer: None,
             slomo_saved: DetMap::new(),
             interps: DetMap::new(),
             bound,
@@ -1308,6 +1311,24 @@ impl Kismet {
         if std::env::var_os("OW_KISMET_TRACE").is_some() {
             let local = vm.service::<ow_world::actors::Actors>().and_then(|a| a.try_borrow().ok().map(|a| a.local_players().len()));
             eprintln!("kismet:   {class}: {} targets {:?} (local players {local:?})", targets.len(), targets.iter().map(|t| ow_attr::eval::class_path(&vm.space, *t)).collect::<Vec<_>>());
+        }
+        // Decision 2026-12-13-14: the targets' and linked objects' components loaded before the handlers run (in
+        // the game every placed actor's components are loaded; a lazy handle is the host's deferred load, which
+        // natives such as `GetBoundingCylinder` refuse rather than load).
+        let mut touched: Vec<ObjRef> = targets.clone();
+        for (_, vars) in raw_variable_links(vm, op) {
+            for var in vars {
+                let _ = vm.defs.ensure_loaded(&mut vm.space, var);
+                if let Some(Value::Object(Some(o))) = read(&vm.space, var, "ObjValue") {
+                    touched.push(o);
+                }
+            }
+        }
+        for o in touched {
+            let _ = vm.defs.ensure_loaded(&mut vm.space, o);
+            for comp in objects(read(&vm.space, o, "Components").as_ref()) {
+                let _ = vm.defs.ensure_loaded(&mut vm.space, comp);
+            }
         }
         set_input_impulse(vm, op, input, true);
         let mut failed = false;
@@ -2721,10 +2742,18 @@ impl Kismet {
                     let _ = vm.defs.ensure_loaded(&mut vm.space, a);
                 }
                 let mut insts = Vec::new();
+                // Decision 2026-12-13-14: a director group's actor is the local player's controller in stock UE3;
+                // its behavior track takes that controller as the provider's consumer. UNVERIFIED for BL2.
+                self.director_consumer = if director {
+                    vm.service::<ow_world::actors::Actors>().and_then(|a| a.try_borrow().ok().and_then(|a| a.local_players().first().copied()))
+                } else {
+                    None
+                };
                 for &track in &tracks {
                     let _ = vm.defs.ensure_loaded(&mut vm.space, track);
                     insts.push(self.track_inst(vm, track, actor, st.position));
                 }
+                self.director_consumer = None;
                 out.push(GroupInst { name: name.clone(), actor, tracks: insts });
             }
         }
@@ -2857,7 +2886,7 @@ impl Kismet {
                 let _ = vm.defs.ensure_loaded(&mut vm.space, d);
                 match ow_behavior::kernel::Provider::new(vm, d) {
                     Ok(mut p) => {
-                        p.set_consumer(actor);
+                        p.set_consumer(actor.or(self.director_consumer));
                         if let Err(e) = p.register_consumer(vm) {
                             self.report.note(format!("{class}: the provider did not register: {e}"));
                         }

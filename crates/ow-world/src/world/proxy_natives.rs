@@ -48,7 +48,7 @@ pub const EVENT_NOT_LOADED: &str = "Actor.SetCollisionSize: the code of Collisio
 pub const HARD_ATTACH_UNRESOLVED: &str = "Actor.SetHardAttach: the class's own implementation is not resolved";
 pub const DESTROYED: &str = "Actor.SetHardAttach: the receiver was destroyed by its BaseChange";
 /// The first native classes whose `SetHardAttach` the note read (section 4).
-pub const HARD_ATTACH_CLASSES: [&str; 6] = [
+pub const HARD_ATTACH_CLASSES: [&str; 7] = [
     "Engine.Actor",
     "Engine.Trigger",
     "WillowGame.InteractionProxy",
@@ -59,6 +59,8 @@ pub const HARD_ATTACH_CLASSES: [&str; 6] = [
     // Decision 2026-12-13-13: Matinee-driven actors (an `InterpActor` attached by `SeqAct_AttachToActor` in
     // VOGChamber_P), on the same footing. UNVERIFIED.
     "Engine.InterpActor",
+    // Decision 2026-12-13-14: dynamic population points, on the same footing. UNVERIFIED.
+    "WillowGame.WillowPopulationPoint_Dynamic",
 ];
 /// The harness line of the touch update's stand-in, once per call.
 pub const NOTHING_TOUCHED_LINE: &str = "harness input: Actor.SetCollisionSize's touch update found nothing (a world \
