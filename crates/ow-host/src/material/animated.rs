@@ -95,8 +95,6 @@ use crate::world::matinee::track::{Curve, Key, Mode};
 /// The Matinee op class and the day-night op class (a subclass in `WillowGame`).
 pub const MATINEE_OP: &str = "Engine.SeqAct_Interp";
 pub const DAY_NIGHT_OP: &str = "WillowGame.WillowSeqAct_DayNightCycle";
-/// BL2_MMO fork (decision 2026-12-14-02): the event key name at which a day-night Matinee pauses itself.
-pub const PAUSE_EVENT: &str = "Pause";
 /// The variable classes whose value is the replication info's time of day and day-night rate.
 pub const TIME_OF_DAY_VAR: &str = "WillowGame.WillowSeqVar_TimeOfDay";
 pub const DAY_NIGHT_RATE_VAR: &str = "WillowGame.WillowSeqVar_DayNightCycleRate";
@@ -137,27 +135,14 @@ pub struct Clock {
     pub looping: bool,
     /// Divide the wrapped input by `length` (a time-varying entry's `bNormalizeTime`).
     pub normalize: bool,
-    /// BL2_MMO fork (decision 2026-12-14-02): the position where the op pauses itself, a day-night Matinee's own
-    /// event key named `Pause` ([`PAUSE_EVENT`]); the input stops there the first time the clock reaches it.
-    pub pause_at: Option<f32>,
 }
 
 impl Clock {
     /// The curve input at `t` (module documentation): `start + rate t`, wrapped into the loop when looping, held at
     /// the ends otherwise (a non-looping Matinee stops at its end), then normalized when asked.
     pub fn input(&self, t: f64) -> f32 {
-        let mut raw = f64::from(self.start) + f64::from(self.rate) * t;
+        let raw = f64::from(self.start) + f64::from(self.rate) * t;
         let length = f64::from(self.length);
-        if let Some(at) = self.pause_at.map(f64::from)
-            && self.rate > 0.0
-        {
-            // The first time the playing position reaches the key: at it, or one loop later when it starts past it.
-            let start = f64::from(self.start);
-            let first = if at >= start || !(self.looping && length > 0.0) { at } else { at + length * ((start - at) / length).ceil() };
-            if first >= start {
-                raw = raw.min(first);
-            }
-        }
         let p = if length > 0.0 && self.looping {
             raw.rem_euclid(length)
         } else if length > 0.0 {
@@ -597,7 +582,6 @@ pub fn read_time_varying(
                             length,
                             looping: flag("bLoop") && length > 0.0,
                             normalize: flag("bNormalizeTime") && length > 0.0,
-                            pause_at: None,
                         },
                         gate: None,
                     });
@@ -657,13 +641,11 @@ struct Op {
     notes: Vec<String>,
     /// Lane V3-DYNLIGHTS hook: `VariableLinks` as (`LinkDesc`, variables).
     links: Vec<(String, Vec<i32>)>,
-    /// BL2_MMO fork (decision 2026-12-14-02): a `WillowSeqAct_DayNightCycle`.
-    day_night: bool,
 }
 
 impl Default for Clock {
     fn default() -> Self {
-        Clock { start: 0.0, rate: 1.0, length: 0.0, looping: false, normalize: false, pause_at: None }
+        Clock { start: 0.0, rate: 1.0, length: 0.0, looping: false, normalize: false }
     }
 }
 
@@ -820,8 +802,7 @@ pub fn read_matinee(defs: &mut DefStore, space: &mut ObjectSpace, scene: &Scene)
                 })
                 .or(interp_length)
                 .unwrap_or(0.0);
-            op.clock = Clock { start: start_pos, rate: play_rate, length, looping, normalize: false, pause_at: None };
-            op.day_night = class == DAY_NIGHT_OP;
+            op.clock = Clock { start: start_pos, rate: play_rate, length, looping, normalize: false };
             ops.push(op);
         }
         // Level-load events that play an op.
@@ -876,19 +857,6 @@ pub fn read_matinee(defs: &mut DefStore, space: &mut ObjectSpace, scene: &Scene)
                         events.entry(data).or_default().push((*time, name.clone()));
                     }
                 }
-            }
-        }
-        // BL2_MMO fork (decision 2026-12-14-02): a day-night Matinee pauses itself at its own event key named
-        // `Pause` (UNVERIFIED as native behaviour: the key sits 0.29 s into the day-night template of every level and
-        // of the menu map with its `Pause` output linked to nothing, and the executable holds the name; the original's
-        // menu shows the sky at that position).
-        for op in ops.iter_mut().filter(|o| o.day_night) {
-            let pause = op.data.and_then(|d| events.get(&d)).and_then(|keys| {
-                keys.iter().filter(|(_, n)| n.eq_ignore_ascii_case(PAUSE_EVENT)).map(|(t, _)| *t).min_by(|a, b| a.total_cmp(b))
-            });
-            if let Some(at) = pause {
-                op.clock.pause_at = Some(at);
-                op.notes.push(format!("pauses itself at its {PAUSE_EVENT} event key, {at}"));
             }
         }
         // Gates: ops played or paused by a started op's event outputs.
