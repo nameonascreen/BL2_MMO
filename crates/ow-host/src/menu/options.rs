@@ -614,8 +614,6 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         ("WillowGame.WillowPlayerController.DirtyViewPoint", "view point marked dirty (no-op)"),
         ("WillowGame.WillowPlayerController.UnpackBadassRewardArray", "badass rewards unpacked (the profile holds none)"),
         ("WillowGame.WillowPlayerController.SetAudioProfileAkRtpc", "an audio volume RTPC set (no audio)"),
-        ("GearboxFramework.GearboxPlayerController.SetDataStoreStringValue", "a data store string set (no-op)"),
-        ("WillowGame.WillowPlayerController.SetDataStoreStringValue", "a data store string set (no-op)"),
         ("Engine.DecalManager.ClearAllPoolComponents", "the decal pool cleared (no-op)"),
     ] {
         bind_noop_if_unbound(vm, path, what, Value::None);

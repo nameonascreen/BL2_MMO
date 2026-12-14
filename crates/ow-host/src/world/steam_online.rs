@@ -158,10 +158,81 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         Ok(Value::Byte(if signed_in(c, u)? { FPL_ENABLED } else { FPL_DISABLED }))
     };
     vm.register_native("OnlineGameInterfaceSteamworks.GetGameSettings(name)", Rc::new(get_game_settings))?;
-    for f in ["CanPlayOnline", "CanCommunicate", "CanDownloadUserContent", "CanPurchaseContent", "CanViewPlayerProfiles", "CanShowPresenceInformation"] {
-        vm.register_native(&format!("OnlineSubsystemSteamworks.{f}(byte)"), Rc::new(privilege))?;
+    // Decision 2026-12-14-09: read from the executable, `CanPlayOnline` and `CanCommunicate` (the only two privilege
+    // queries the Steamworks class declares native) both return `FPL_Enabled` whatever the argument.
+    let _ = privilege;
+    for f in ["CanPlayOnline", "CanCommunicate"] {
+        vm.register_native(&format!("OnlineSubsystemSteamworks.{f}(byte)"), Rc::new(|_c: &mut NativeCall<'_>| Ok(Value::Byte(FPL_ENABLED))))?;
+    }
+    crate::world::steam_misc::register(vm)?;
+    // Decision 2026-12-14-09, each in our words from the executable (the exec wrapper calls one virtual of the class):
+    // - `HasLinkConnection()`: asks the engine's network layer whether a network device exists; with Steam signed in
+    //   there is one, so true (the layer itself is not modelled).
+    // - `IsControllerConnected(ControllerId)`: always true.
+    // - `GetNATType()`: `NAT_Open` (1), or `NAT_Moderate` (2) when the user interface the subsystem holds answers
+    //   true at the slot where `ISteamUser::BIsBehindNAT` sits; `NAT_Unknown` (0) without it. The interface's identity
+    //   is fitted from that slot, UNVERIFIED.
+    // - `AutoLogin()`: does nothing and returns false.
+    vm.register_native("OnlineSubsystemSteamworks.HasLinkConnection()", Rc::new(|_c: &mut NativeCall<'_>| Ok(Value::Bool(true))))?;
+    vm.register_native("OnlineSubsystemSteamworks.IsControllerConnected(int)", Rc::new(|_c: &mut NativeCall<'_>| Ok(Value::Bool(true))))?;
+    vm.register_native(
+        "OnlineSubsystemSteamworks.GetNATType()",
+        Rc::new(|_c: &mut NativeCall<'_>| {
+            Ok(Value::Byte(match crate::steam::client() {
+                Some(c) if c.behind_nat() => 2,
+                Some(_) => 1,
+                None => 0,
+            }))
+        }),
+    )?;
+    vm.register_native("OnlineSubsystemSteamworks.AutoLogin()", Rc::new(|_c: &mut NativeCall<'_>| Ok(Value::Bool(false))))?;
+    // The Borderlands 3 ("Oak") upsell (decision 2026-12-14-09), in our words from the executable:
+    // - `CheckOakUpsellProductsStatus(LocalUserNum, Delegate)`: without the SHiFT service object it returns false and
+    //   calls nothing. With it, it reads a product app id the service holds; when there is one, Steam's
+    //   `BIsSubscribedApp` gives ownership and the check counts as successful. The command line
+    //   `-OakForceOwnership=true` also makes it successful and owned. It then calls the delegate with
+    //   (bWasSuccessful, bOwns, bReleased = true) and returns true. The host has no SHiFT service, so there is no
+    //   product id: (false, false, true), unless the command line forces ownership. UNVERIFIED which app id SHiFT gives.
+    // - `OwnsOakUpsell()`: a global flag the check does not write; false here (its writer was not found, UNVERIFIED).
+    // - `GetOakProductStatus()`: always 1.
+    vm.register_native("OnlineSubsystemSteamworks.CheckOakUpsellProductsStatus(byte,delegate)", Rc::new(oak_check))?;
+    vm.register_native("OnlineSubsystemSteamworks.OwnsOakUpsell()", Rc::new(|_c: &mut NativeCall<'_>| Ok(Value::Bool(false))))?;
+    vm.register_native("OnlineSubsystemSteamworks.GetOakProductStatus()", Rc::new(|_c: &mut NativeCall<'_>| Ok(Value::Byte(1))))?;
+    vm.register_native("OnlineSubsystemSteamworks.SetOnlineStatus(byte,int,array,array)", Rc::new(set_online_status))?;
+    vm.register_native("OnlineSubsystemSteamworks.ReadFriendsList(byte,int,int)", Rc::new(read_friends_list))?;
+    // `GetHostStatGuid()`: an empty string (the virtual it calls returns one; Steam has no stats GUID).
+    vm.register_native("OnlineSubsystemSteamworks.GetHostStatGuid()", Rc::new(|_c: &mut NativeCall<'_>| Ok(Value::Str("".into()))))?;
+    vm.register_native("OnlineSubsystemSteamworks.GetFriendsList(byte,array,int,int)", Rc::new(get_friends_list))?;
+    // `HasPendingInvitations()`: whether a count of pending invites (which Steam's invite callbacks fill) is above
+    // zero. The host takes no invites yet (decision 2026-12-14-09), so false.
+    vm.register_native("OnlineSubsystemSteamworks.HasPendingInvitations()", Rc::new(|_c: &mut NativeCall<'_>| Ok(Value::Bool(false))))?;
+    // A diagnostic: `OW_LIST_UNBOUND=<path prefix>[,...]` prints the declared natives under those prefixes that have no
+    // implementation.
+    if let Ok(list) = std::env::var("OW_LIST_UNBOUND") {
+        for prefix in list.split(',') {
+            for k in vm.unbound_native_keys(prefix.trim()) {
+                eprintln!("unbound native declared: {k}");
+            }
+        }
     }
     Ok(())
+}
+
+/// `CheckOakUpsellProductsStatus` (notes in [`register`]).
+fn oak_check(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let forced = std::env::args().any(|a| a.eq_ignore_ascii_case("-OakForceOwnership=true"));
+    let delegate = c.arg(1)?.clone();
+    let Value::Delegate(Some(d)) = delegate else { return Ok(Value::Bool(true)) };
+    let Some(target) = d.object.or(c.this) else { return Ok(Value::Bool(true)) };
+    let fname = c.vm.space.names.text(d.function).to_string();
+    let (class, state) = {
+        let o = c.vm.space.heap.get(target)?;
+        (o.class, o.state)
+    };
+    if let Some(f) = c.vm.find_method(class, &fname, state)? {
+        c.vm.call(f, Some(target), vec![Value::Bool(forced), Value::Bool(forced), Value::Bool(true)])?;
+    }
+    Ok(Value::Bool(true))
 }
 
 fn read_prop(vm: &Vm, o: ObjRef, name: &str) -> Option<Value> {
@@ -191,4 +262,242 @@ fn get_game_settings(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         }
     }
     Ok(Value::Object(None))
+}
+
+/// A struct field by name.
+fn sfield(vm: &Vm, v: &Value, name: &str) -> Option<Value> {
+    let Value::Struct(st) = v else { return None };
+    let layout = vm.space.classes.struct_layout(st.ty)?;
+    let id = vm.space.names.find(name)?;
+    let (i, _) = layout.field(id)?;
+    st.fields.get(i as usize).cloned()
+}
+
+fn int_of(v: Option<Value>) -> Option<i32> {
+    match v? {
+        Value::Int(i) => Some(i),
+        Value::Byte(b) => Some(i32::from(b)),
+        _ => None,
+    }
+}
+
+fn str_of(v: Option<Value>) -> Option<String> {
+    match v? {
+        Value::Str(s) => Some(s.to_string()),
+        Value::Name(_) => None,
+        _ => None,
+    }
+}
+
+/// `Object.Localize(Section, Key, Package)` through the script-visible native; empty when it does not answer.
+fn localize(vm: &mut Vm, section: &str, key: &str, package: &str) -> String {
+    let Ok(Some(f)) = vm.find_function_if_any("Core.Object.Localize") else { return String::new() };
+    match vm.call(f, None, vec![Value::Str(section.into()), Value::Str(key.into()), Value::Str(package.into())]).map(|r| r.ret) {
+        Ok(Value::Str(s)) => s.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// A `SettingsData` value as text (`ESettingsDataType`: 1 int, 2 int64, 3 double, 4 string, 5 float, 8 byte). The
+/// host's settings data carries no string or 64-bit payload (`Value2` is a native pointer), so those are empty:
+/// UNVERIFIED.
+fn settings_text(vm: &Vm, data: &Value) -> String {
+    let ty = int_of(sfield(vm, data, "Type")).unwrap_or(0);
+    let v1 = int_of(sfield(vm, data, "Value1")).unwrap_or(0);
+    match ty {
+        1 | 8 => v1.to_string(),
+        5 => format!("{}", f32::from_bits(v1 as u32)),
+        _ => String::new(),
+    }
+}
+
+/// The status text a `presence` string stands for (the original runs this for its own status and for each friend's),
+/// in our words from the executable. `sid=` picks the `StatusMappings` entry whose `StatusString` names a key of the
+/// `[Presence]` section of `Presence.int` (`DefaultStatus` when none). Each `%KEY%` in it becomes `p<EncodeId>=`'s text
+/// for a `StatusPropertyMappings` entry, or the localized `<KEY>_<c<ContextId>= value>` (else `<KEY>_UNKNOWN`) for a
+/// `StatusContextMappings` entry.
+pub fn status_text(vm: &mut Vm, sub: ObjRef, presence: &str) -> String {
+    let options: Vec<(String, String)> = presence
+        .split(['?', ' '])
+        .filter_map(|o| o.split_once('=').map(|(k, v)| (k.to_ascii_lowercase(), v.to_string())))
+        .collect();
+    let get = |k: &str| options.iter().find(|(x, _)| x == k).map(|(_, v)| v.clone());
+    let list = |vm: &Vm, n: &str| -> Vec<Value> {
+        match read_prop(vm, sub, n) {
+            Some(Value::Array(a)) => a.as_ref().clone(),
+            _ => Vec::new(),
+        }
+    };
+    let (status_map, prop_map, ctx_map) = (list(vm, "StatusMappings"), list(vm, "StatusPropertyMappings"), list(vm, "StatusContextMappings"));
+    let sid = get("sid").and_then(|v| v.parse::<i32>().ok());
+    let template_key = sid.and_then(|sid| {
+        status_map.iter().find(|m| int_of(sfield(vm, m, "StatusId")) == Some(sid)).and_then(|m| str_of(sfield(vm, m, "StatusString")))
+    });
+    let mut status = match template_key {
+        Some(k) => localize(vm, "Presence", &k, "Presence"),
+        None => String::new(),
+    };
+    if status.is_empty() || status.starts_with('?') {
+        status = str_of(read_prop(vm, sub, "DefaultStatus")).unwrap_or_default();
+    }
+    for m in &prop_map {
+        let key = str_of(sfield(vm, m, "KeyString")).unwrap_or_default();
+        let encode = int_of(sfield(vm, m, "EncodeId")).unwrap_or(0);
+        if let Some(v) = get(&format!("p{encode}")) {
+            status = status.replace(&format!("%{key}%"), &v);
+        }
+    }
+    for m in &ctx_map {
+        let key = str_of(sfield(vm, m, "KeyString")).unwrap_or_default();
+        let id = int_of(sfield(vm, m, "ContextId")).unwrap_or(0);
+        if let Some(v) = get(&format!("c{id}")) {
+            let mut text = localize(vm, "Presence", &format!("{key}_{v}"), "Presence");
+            if text.is_empty() || text.starts_with('?') {
+                text = localize(vm, "Presence", &format!("{key}_UNKNOWN"), "Presence");
+            }
+            status = status.replace(&format!("%{key}%"), &text);
+        }
+    }
+    status.replace("\\n", "\n")
+}
+
+/// `OnlineSubsystemSteamworks.SetOnlineStatus(LocalUserNum, StatusId, LocalizedStringSettings, Properties)`
+/// (decision 2026-12-14-09), in our words from the executable, for the signed-in player:
+/// - **`presence`**: URL options: `sid=<StatusId>`, then `c<ContextId>=<ValueIndex>` for each context setting whose id
+///   a `StatusContextMappings` entry names, then `p<EncodeId>=<value as text>` for each property whose id a
+///   `StatusPropertyMappings` entry names. Another Borderlands 2 reads it to show the player's status in its own
+///   language. Here the options are `?`-joined with no map part; the engine's URL text was not read: UNVERIFIED.
+/// - **`status`**: what Steam's friends list shows: [`status_text`] of that string.
+/// - Both through `ISteamFriends::SetRichPresence`. The `MyShiftId` key (SHiFT) is not set: the host has no SHiFT
+///   account.
+fn set_online_status(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let user = user_arg(c);
+    if !signed_in(c, user)? {
+        return Ok(Value::None);
+    }
+    let Some(this) = c.this else { return Ok(Value::None) };
+    let status_id = int_of(Some(c.arg(1)?.clone())).unwrap_or(0);
+    let contexts = match c.arg(2)? {
+        Value::Array(a) => a.as_ref().clone(),
+        _ => Vec::new(),
+    };
+    let props = match c.arg(3)? {
+        Value::Array(a) => a.as_ref().clone(),
+        _ => Vec::new(),
+    };
+    let list = |vm: &Vm, n: &str| -> Vec<Value> {
+        match read_prop(vm, this, n) {
+            Some(Value::Array(a)) => a.as_ref().clone(),
+            _ => Vec::new(),
+        }
+    };
+    let (prop_map, ctx_map) = (list(c.vm, "StatusPropertyMappings"), list(c.vm, "StatusContextMappings"));
+    let mut presence = format!("?sid={status_id}");
+    for ctx in &contexts {
+        let id = int_of(sfield(c.vm, ctx, "Id")).unwrap_or(-1);
+        let value = int_of(sfield(c.vm, ctx, "ValueIndex")).unwrap_or(0);
+        if ctx_map.iter().any(|m| int_of(sfield(c.vm, m, "ContextId")) == Some(id)) {
+            presence.push_str(&format!("?c{id}={value}"));
+        }
+    }
+    for p in &props {
+        let id = int_of(sfield(c.vm, p, "PropertyId")).unwrap_or(-1);
+        if let Some(m) = prop_map.iter().find(|m| int_of(sfield(c.vm, m, "PropertyId")) == Some(id)) {
+            let encode = int_of(sfield(c.vm, m, "EncodeId")).unwrap_or(0);
+            let text = sfield(c.vm, p, "Data").map(|d| settings_text(c.vm, &d)).unwrap_or_default();
+            presence.push_str(&format!("?p{encode}={text}"));
+        }
+    }
+    let status = status_text(c.vm, this, &presence);
+    if let Some(client) = crate::steam::client() {
+        client.set_rich_presence("presence", &presence);
+        client.set_rich_presence("status", &status);
+    }
+    eprintln!("steam rich presence: status \"{}\", presence \"{presence}\"", status.replace('\n', " / "));
+    Ok(Value::None)
+}
+
+/// `ReadFriendsList(LocalUserNum, Count, StartingAt)`, in our words from the executable: successful when Steam is up
+/// and `LocalUserNum` is the signed-in player's; calls `ReadFriendsDelegates(bWasSuccessful)` either way and returns
+/// whether it succeeded (Steam keeps the list itself, so there is nothing to wait for).
+fn read_friends_list(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let user = user_arg(c);
+    let ok = signed_in(c, user)?;
+    if let Some(this) = c.this {
+        crate::world::steam_sessions::fire_all(c.vm, this, "ReadFriendsDelegates", vec![Value::Bool(ok)])?;
+    }
+    Ok(Value::Bool(ok))
+}
+
+/// `EPersonaState.k_EPersonaStateAway`.
+const PERSONA_AWAY: i32 = 3;
+
+/// `GetFriendsList(LocalUserNum, out Friends, Count, StartingAt)` (decision 2026-12-14-09), in our words from the
+/// executable: the player's regular friends from Steam, from `StartingAt`, at most `Count` (0: all). Each
+/// `OnlineFriend` gets:
+/// - `UniqueId`: the Steam id; `NickName` and `FirstPartyName`: the persona name;
+/// - `bIsOnline`: online and not away; `bIsPlaying`: online;
+/// - `bIsPlayingThisGame`: their current game is this app; then `bShowInGame`, `SessionId` from their `SessionId`
+///   rich presence, `bIsJoinable` from their `bAllowJoinViaPresence` (UNVERIFIED: the native also checks a session
+///   it finds; read as "true"), and `bHasVoiceSupport` from their `bHasVoice`;
+/// - `PresenceInfo`: [`status_text`] of their `presence` rich presence, when they have one.
+///
+/// `FriendPlatform` 0 (Steam) and `ShiftName` empty: the cross-play keys (`PlatformString`, `MyShiftId`) are SHiFT's,
+/// which the host does not model. Returns true when signed in.
+fn get_friends_list(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let user = user_arg(c);
+    if !signed_in(c, user)? {
+        return Ok(Value::Bool(false));
+    }
+    let Some(this) = c.this else { return Ok(Value::Bool(false)) };
+    let count = int_of(Some(c.arg(2)?.clone())).unwrap_or(0).max(0) as usize;
+    let start = int_of(Some(c.arg(3)?.clone())).unwrap_or(0).max(0) as usize;
+    let Some(client) = crate::steam::client() else { return Ok(Value::Bool(false)) };
+    let app = 49520u32;
+    let mut friends: Vec<ow_steam::Friend> = client.friends().into_iter().skip(start).collect();
+    if count > 0 {
+        friends.truncate(count);
+    }
+    // The element type of the out array: `OnlineSubsystem.OnlineFriend`.
+    let ty = c.vm.space.classes.struct_by_path("Engine.OnlineSubsystem.OnlineFriend").ok_or_else(|| bad("OnlineFriend is not loaded".into()))?;
+    let id_class = vm_struct(c.vm, "Engine.OnlineSubsystem.UniqueNetId")?;
+    let mut out = Vec::with_capacity(friends.len());
+    for f in &friends {
+        let online = f.state != 0;
+        let this_game = f.playing == Some(app);
+        let rp = |k: &str| if this_game { client.friend_rich_presence(f.id, k) } else { String::new() };
+        let presence = rp("presence");
+        let info = if presence.is_empty() { String::new() } else { status_text(c.vm, this, &presence).replace('\n', " ") };
+        let Value::Struct(idz) = c.vm.space.classes.zero_value(&ow_object::layout::PropKind::Struct(id_class)) else { continue };
+        let uid = with_uid(c.vm, Value::Struct(idz), f.id)?;
+        let set: Vec<(&str, Value)> = vec![
+            ("UniqueId", uid),
+            ("NickName", Value::Str(f.name.clone().into())),
+            ("FirstPartyName", Value::Str(f.name.clone().into())),
+            ("PresenceInfo", Value::Str(info.into())),
+            ("SessionId", Value::Str(rp("SessionId").into())),
+            ("bIsOnline", Value::Bool(online && f.state != PERSONA_AWAY)),
+            ("bIsPlaying", Value::Bool(online)),
+            ("bIsPlayingThisGame", Value::Bool(this_game)),
+            ("bShowInGame", Value::Bool(this_game)),
+            ("bIsJoinable", Value::Bool(this_game && rp("bAllowJoinViaPresence").eq_ignore_ascii_case("true"))),
+            ("bHasVoiceSupport", Value::Bool(this_game && rp("bHasVoice").eq_ignore_ascii_case("true"))),
+        ];
+        let Value::Struct(zero) = c.vm.space.classes.zero_value(&ow_object::layout::PropKind::Struct(ty)) else { continue };
+        let layout = c.vm.space.classes.struct_layout(ty).ok_or_else(|| bad("no OnlineFriend layout".into()))?;
+        let mut fields = zero.fields.clone();
+        for (n, v) in set {
+            let Some(id) = c.vm.space.names.find(n) else { continue };
+            if let Some((i, _)) = layout.field(id) {
+                fields[i as usize] = v;
+            }
+        }
+        out.push(Value::structure(ty, fields));
+    }
+    c.set_out(1, Value::array(out))?;
+    Ok(Value::Bool(true))
+}
+
+fn vm_struct(vm: &Vm, path: &str) -> Result<ow_object::ids::StructId, VmError> {
+    vm.space.classes.struct_by_path(path).ok_or_else(|| bad(format!("{path} is not loaded")))
 }

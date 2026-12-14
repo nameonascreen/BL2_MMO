@@ -126,6 +126,7 @@ functions! {
     SteamAPI_SteamApps_v008: fn() -> P;
     SteamAPI_ISteamUser_BLoggedOn: fn(P) -> bool;
     SteamAPI_ISteamUser_GetSteamID: fn(P) -> u64;
+    SteamAPI_ISteamUser_BIsBehindNAT: fn(P) -> bool;
     SteamAPI_ISteamFriends_GetPersonaName: fn(P) -> *const c_char;
     SteamAPI_ISteamFriends_GetPersonaState: fn(P) -> c_int;
     SteamAPI_ISteamFriends_GetFriendCount: fn(P, c_int) -> c_int;
@@ -134,7 +135,10 @@ functions! {
     SteamAPI_ISteamFriends_GetFriendPersonaState: fn(P, u64) -> c_int;
     SteamAPI_ISteamFriends_GetFriendGamePlayed: fn(P, u64, *mut FriendGameInfo) -> bool;
     SteamAPI_ISteamFriends_ActivateGameOverlay: fn(P, *const c_char);
+    SteamAPI_ISteamFriends_ActivateGameOverlayToUser: fn(P, *const c_char, u64);
+    SteamAPI_ISteamFriends_ActivateGameOverlayToStore: fn(P, u32, c_int);
     SteamAPI_ISteamFriends_SetRichPresence: fn(P, *const c_char, *const c_char) -> bool;
+    SteamAPI_ISteamFriends_GetFriendRichPresence: fn(P, u64, *const c_char) -> *const c_char;
     SteamAPI_ISteamUtils_GetAppID: fn(P) -> u32;
     SteamAPI_ISteamApps_BIsSubscribedApp: fn(P, u32) -> bool;
 }
@@ -247,6 +251,12 @@ impl Steam {
     }
 
     /// The player's 64-bit Steam id.
+    /// `ISteamUser::BIsBehindNAT`: whether Steam sees the user behind a NAT.
+    pub fn behind_nat(&self) -> bool {
+        // SAFETY: `user` is the interface `SteamAPI_SteamUser_v023` returned, valid for the process.
+        unsafe { (self.f.SteamAPI_ISteamUser_BIsBehindNAT)(self.user) }
+    }
+
     pub fn steam_id(&self) -> u64 {
         // SAFETY: `self.user` is the live ISteamUser.
         unsafe { (self.f.SteamAPI_ISteamUser_GetSteamID)(self.user) }
@@ -296,6 +306,27 @@ impl Steam {
                 Friend { id, name, state, playing: app, lobby }
             })
             .collect()
+    }
+
+    /// A friend's rich presence value for `key` (`ISteamFriends::GetFriendRichPresence`; empty when unset).
+    pub fn friend_rich_presence(&self, id: u64, key: &str) -> String {
+        let Ok(k) = std::ffi::CString::new(key) else { return String::new() };
+        // SAFETY: `self.friends` is the live ISteamFriends and `k` a NUL-terminated string that outlives the call;
+        // the returned text is copied at once.
+        text(unsafe { (self.f.SteamAPI_ISteamFriends_GetFriendRichPresence)(self.friends, id, k.as_ptr()) })
+    }
+
+    /// Opens the Steam overlay at `dialog` for the user `id` (`"steamid"`, `"chat"`, ...).
+    pub fn open_overlay_to_user(&self, dialog: &str, id: u64) {
+        let Ok(d) = std::ffi::CString::new(dialog) else { return };
+        // SAFETY: `self.friends` is the live ISteamFriends; `d` outlives the call.
+        unsafe { (self.f.SteamAPI_ISteamFriends_ActivateGameOverlayToUser)(self.friends, d.as_ptr(), id) }
+    }
+
+    /// Opens the Steam overlay at the store page of `app` (flag 0: no "add to cart").
+    pub fn open_overlay_to_store(&self, app: u32) {
+        // SAFETY: `self.friends` is the live ISteamFriends.
+        unsafe { (self.f.SteamAPI_ISteamFriends_ActivateGameOverlayToStore)(self.friends, app, 0) }
     }
 
     /// Opens the Steam overlay at `dialog` (`"Friends"`, `"Community"`, `"Players"`, `"Settings"`,

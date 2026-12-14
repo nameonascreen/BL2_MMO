@@ -1126,6 +1126,23 @@ impl Vm {
         bound
     }
 
+    /// BL2_MMO fork (decision 2026-12-14-09, a diagnostic): the keys of the declared native functions whose path starts
+    /// with `prefix` (case-insensitively) and that have no implementation, sorted.
+    pub fn unbound_native_keys(&self, prefix: &str) -> Vec<String> {
+        let prefix = prefix.to_ascii_lowercase();
+        let mut out: Vec<String> = (0..self.functions.len())
+            .filter_map(|i| {
+                let f = FuncId::new(u32::try_from(i).ok()?);
+                let d = self.function(f)?;
+                let key = d.native_key.as_ref()?;
+                (d.path.as_str().to_ascii_lowercase().starts_with(&prefix) && self.native_of(f).is_none()).then(|| key.clone())
+            })
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+
     /// [`Vm::is_bound`] without the shadow audit's record (review of #748): for read-only callers that ask whether a
     /// call would have an implementation, not set-up code keeping an existing binding. The audit is for set-up only.
     pub fn is_bound_unaudited(&self, f: FuncId) -> bool {

@@ -37,6 +37,13 @@ impl Client {
             Client::StandIn { name } => name.clone(),
         }
     }
+    /// Whether Steam sees the user behind a NAT (the stand-in: no).
+    pub fn behind_nat(&self) -> bool {
+        match self {
+            Client::Real(s) => s.behind_nat(),
+            Client::StandIn { .. } => false,
+        }
+    }
     pub fn steam_id(&self) -> u64 {
         match self {
             Client::Real(s) => s.steam_id(),
@@ -57,6 +64,29 @@ impl Client {
     pub fn open_overlay(&self, dialog: &str) {
         if let Client::Real(s) = self {
             s.open_overlay(dialog);
+        }
+    }
+    /// `ISteamFriends::SetRichPresence` (the stand-in keeps nothing).
+    pub fn set_rich_presence(&self, key: &str, value: &str) {
+        if let Client::Real(s) = self {
+            let _ = s.set_rich_presence(key, value);
+        }
+    }
+    /// A friend's rich presence value (the stand-in has no friends).
+    pub fn friend_rich_presence(&self, id: u64, key: &str) -> String {
+        match self {
+            Client::Real(s) => s.friend_rich_presence(id, key),
+            Client::StandIn { .. } => String::new(),
+        }
+    }
+    pub fn open_overlay_to_user(&self, dialog: &str, id: u64) {
+        if let Client::Real(s) = self {
+            s.open_overlay_to_user(dialog, id);
+        }
+    }
+    pub fn open_overlay_to_store(&self, app: u32) {
+        if let Client::Real(s) = self {
+            s.open_overlay_to_store(app);
         }
     }
     pub fn is_stand_in(&self) -> bool {

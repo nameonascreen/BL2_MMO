@@ -191,6 +191,7 @@ pub fn register_packs(world: &mut World) -> Result<(), VmError> {
     // BL2_MMO fork (decision 2026-12-14-08): with Steam signed in, the engine's subsystem is Steamworks'.
     super::steam_online::install(&mut world.vm)?;
     super::steam_online::register(&mut world.vm)?;
+    super::steam_sessions::register(&mut world.vm)?;
     ow_world::world::physx_level::set_physx_level(&mut world.vm, ow_world::world::physx_level::HARNESS_PHYSX_LEVEL)?;
     // Upstream's whole inventory pack (the manager, equip, pickup and spawn natives) when it binds cleanly; otherwise
     // only the pieces the host bound before (BL2_MMO fork: loading a save reaches the manager's natives).

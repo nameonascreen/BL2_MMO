@@ -519,6 +519,24 @@ pub fn registry_string(vm: &Vm, key: &str) -> Option<String> {
     })
 }
 
+/// The first of the engine's local players' controllers (`GamePlayers[0].Actor`), if any.
+fn first_local_controller(vm: &Vm) -> Result<Option<ObjRef>, VmError> {
+    let Some(engine) = vm.service::<ow_world::world::online::EngineObject>().and_then(|e| e.try_borrow().ok().map(|e| e.0)) else {
+        return Ok(None);
+    };
+    let class = vm.space.heap.get(engine)?.class;
+    let Some(p) = vm.space.prop(class, "GamePlayers") else { return Ok(None) };
+    let Value::Array(players) = vm.space.read(engine, PropAddr::scalar(p))? else { return Ok(None) };
+    for lp in players.iter() {
+        if let Value::Object(Some(lp)) = lp
+            && let Some(pc) = object_field(vm, *lp, "Actor")?
+        {
+            return Ok(Some(pc));
+        }
+    }
+    Ok(None)
+}
+
 fn object_field(vm: &Vm, o: ObjRef, name: &str) -> Result<Option<ObjRef>, VmError> {
     let class = vm.space.heap.get(o)?.class;
     match vm.space.prop(class, name) {
@@ -1418,6 +1436,94 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
             return Ok(Value::Bool(true));
         }
         Err(ow_core::NotYet::not_read(format!("UIRoot.SetDataStoreFieldValue of {markup}"), "docs/fork/FORK_NOTES.md").into())
+    })?;
+    // BL2_MMO fork (decision 2026-12-14-09): the player controller's string helpers,
+    // `GearboxPlayerController.GetDataStoreStringValue(Markup)` / `SetDataStoreStringValue(Markup, Value)` (Willow's
+    // inherit them). In our words from the executable: the getter finds the engine's data store client and resolves the
+    // markup to its field value's string, an empty string when it does not resolve. For a `<Registry:Key>` markup that
+    // is the registry above: read its `StringValue`, as `UIRoot.GetDataStoreStringValue` does. The setter stores what
+    // `UIRoot.SetDataStoreStringValue`'s script stores, a `UIProviderScriptFieldValue` with `StringValue` and
+    // `PropertyType` 0, so both paths see one value. The setter's native was not read: UNVERIFIED that it is this.
+    // Any other data store is `NotYet { NotRead }`.
+    for class in ["GearboxFramework.GearboxPlayerController", "WillowGame.WillowPlayerController"] {
+        bind_fn(vm, &format!("{class}.GetDataStoreStringValue"), |c| {
+            let markup = match c.arg(0)? {
+                Value::Str(s) => s.to_string(),
+                _ => String::new(),
+            };
+            if let Some(key) = registry_key(&markup) {
+                return Ok(Value::Str(registry_string(c.vm, &key).unwrap_or_default().into()));
+            }
+            Err(ow_core::NotYet::not_read(format!("GetDataStoreStringValue of {markup}"), "docs/fork/FORK_NOTES.md").into())
+        })?;
+        bind_fn(vm, &format!("{class}.SetDataStoreStringValue"), |c| {
+            let markup = match c.arg(0)? {
+                Value::Str(s) => s.to_string(),
+                _ => String::new(),
+            };
+            let text = match c.arg(1)? {
+                Value::Str(s) => s.clone(),
+                other => return Err(VmError::Script { function: "SetDataStoreStringValue".into(), message: format!("a {} value", other.kind_name()) }),
+            };
+            let Some(key) = registry_key(&markup) else {
+                return Err(ow_core::NotYet::not_read(format!("SetDataStoreStringValue of {markup}"), "docs/fork/FORK_NOTES.md").into());
+            };
+            let ty = c.vm.space.classes.struct_by_path("Engine.UIRoot.UIProviderScriptFieldValue").ok_or_else(|| VmError::Script {
+                function: "SetDataStoreStringValue".into(),
+                message: "UIRoot.UIProviderScriptFieldValue is not loaded".into(),
+            })?;
+            let Value::Struct(zero) = c.vm.space.classes.zero_value(&ow_object::layout::PropKind::Struct(ty)) else {
+                return Ok(Value::None);
+            };
+            let layout = c.vm.space.classes.struct_layout(ty).ok_or_else(|| VmError::Script {
+                function: "SetDataStoreStringValue".into(),
+                message: "no layout for UIProviderScriptFieldValue".into(),
+            })?;
+            let mut fields = zero.fields.clone();
+            for (slot, d) in layout.fields() {
+                let n = c.vm.space.names.text(d.name);
+                if n.eq_ignore_ascii_case("StringValue") {
+                    fields[slot as usize] = Value::Str(text.clone());
+                } else if n.eq_ignore_ascii_case("PropertyType") {
+                    fields[slot as usize] = Value::Byte(0);
+                }
+            }
+            let svc = match c.vm.service::<Registry>() {
+                Some(r) => r,
+                None => c.vm.add_service(Registry::default())?,
+            };
+            svc.borrow_mut().0.insert(key, Value::structure(ty, fields));
+            Ok(Value::None)
+        })?;
+    }
+    // BL2_MMO fork (decision 2026-12-14-09): `WillowGameViewportClient.IsPCSplitscreenEnabled()` returns a global flag
+    // (read from the executable); its writer was not found, so the flag's default, false (no PC split-screen):
+    // UNVERIFIED.
+    bind_fn(vm, "WillowGame.WillowGameViewportClient.IsPCSplitscreenEnabled", |_c| Ok(Value::Bool(false)))?;
+    // BL2_MMO fork (decision 2026-12-14-09): `WillowOnlineGameSettings_DataStore.GetLevel()` / `GetPlaythrough()`, in
+    // our words from the executable. GetLevel: the first of the engine's local players whose controller is a
+    // `WillowPlayerController` with a replication info gives that info's `ExpLevel` (0 when none). GetPlaythrough: the
+    // first local player's controller answers its native `GetCurrentPlaythrough()` (0 when none). Both read through
+    // the engine's `GamePlayers` here.
+    bind_fn(vm, "WillowGame.WillowOnlineGameSettings_DataStore.GetLevel", |c| {
+        let Some(pc) = first_local_controller(c.vm)? else { return Ok(Value::Int(0)) };
+        let Some(pri) = object_field(c.vm, pc, "PlayerReplicationInfo")? else { return Ok(Value::Int(0)) };
+        let class = c.vm.space.heap.get(pri)?.class;
+        Ok(match c.vm.space.prop(class, "ExpLevel") {
+            Some(p) => c.vm.space.read(pri, PropAddr::scalar(p))?.clone(),
+            None => Value::Int(0),
+        })
+    })?;
+    bind_fn(vm, "WillowGame.WillowOnlineGameSettings_DataStore.GetPlaythrough", |c| {
+        let Some(pc) = first_local_controller(c.vm)? else { return Ok(Value::Int(0)) };
+        let (class, state) = {
+            let o = c.vm.space.heap.get(pc)?;
+            (o.class, o.state)
+        };
+        match c.vm.find_method(class, "GetCurrentPlaythrough", state)? {
+            Some(f) => Ok(c.vm.call(f, Some(pc), Vec::new())?.ret),
+            None => Ok(Value::Int(0)),
+        }
     })?;
     bind_fn(vm, "Engine.UIInteraction.GetPlayerCount", |c| {
         let n = c.vm.service::<ow_world::actors::Actors>().and_then(|a| a.try_borrow().ok().map(|a| a.local_players().len())).unwrap_or(0);

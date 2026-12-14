@@ -1147,6 +1147,19 @@ fn xp_err(message: String) -> VmError {
     VmError::Script { function: "WillowPlayerController.GetExpPointsRequiredForLevel".to_string(), message }
 }
 
+/// The manager's per-player "needs a profile write" flags (decision 2026-12-14-09).
+#[derive(Default)]
+pub struct ProfileWrite(pub [bool; 4]);
+
+/// The local player number argument (a byte), within the four players the manager keeps flags for.
+fn profile_user(c: &NativeCall<'_>) -> usize {
+    match c.arg(0) {
+        Ok(Value::Byte(b)) => usize::from(*b).min(3),
+        Ok(Value::Int(i)) => (*i).clamp(0, 3) as usize,
+        _ => 0,
+    }
+}
+
 /// Binds the manager natives and installs the service (module notes).
 pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     use ow_combat::hit::bind_fn;
@@ -1163,6 +1176,44 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         vm.add_service(Saves { dir: save_dir(), handed_over, ..Saves::default() })?;
     }
     const M: &str = "WillowGame.WillowSaveGameManager.";
+    // BL2_MMO fork (decision 2026-12-14-09): the profile-write flags, in our words from the executable. The manager
+    // keeps one "needs a profile write" flag per local player; `GetNeedsProfileWrite(User)` / `SetNeedsProfileWrite(User,
+    // b)` read and write it. `NotifyProfileWriteComplete(User, bOk)` records the write's end and, when it succeeded,
+    // clears the flag. `AttemptProfileWriteIfNecessary(User)` does nothing while the flag is clear. When it is set, it
+    // finds that player's controller and starts the write there by calling a script function (its name is a runtime
+    // name, not read; the controller's `WriteProfile` is the candidate), and returns whether it started. The host does
+    // not write `profile.bin` yet: the original game's own profile sits in the same folder and the host's encoder is not
+    // verified. So the attempt returns false and keeps the flag (reported), a deliberate difference, UNVERIFIED.
+    bind_fn(vm, &format!("{M}GetNeedsProfileWrite"), |c| {
+        let u = profile_user(c);
+        Ok(Value::Bool(c.vm.service::<ProfileWrite>().is_some_and(|p| p.borrow().0[u])))
+    })?;
+    bind_fn(vm, &format!("{M}SetNeedsProfileWrite"), |c| {
+        let u = profile_user(c);
+        let b = matches!(c.arg(1)?, Value::Bool(true));
+        let svc = match c.vm.service::<ProfileWrite>() {
+            Some(p) => p,
+            None => c.vm.add_service(ProfileWrite::default())?,
+        };
+        svc.borrow_mut().0[u] = b;
+        Ok(Value::None)
+    })?;
+    bind_fn(vm, &format!("{M}NotifyProfileWriteComplete"), |c| {
+        let u = profile_user(c);
+        if matches!(c.arg(1)?, Value::Bool(true))
+            && let Some(p) = c.vm.service::<ProfileWrite>()
+        {
+            p.borrow_mut().0[u] = false;
+        }
+        Ok(Value::None)
+    })?;
+    bind_fn(vm, &format!("{M}AttemptProfileWriteIfNecessary"), |c| {
+        let u = profile_user(c);
+        if c.vm.service::<ProfileWrite>().is_some_and(|p| p.borrow().0[u]) {
+            eprintln!("saves: a profile write was asked for player {u}; not written (the host does not write profile.bin yet)");
+        }
+        Ok(Value::Bool(false))
+    })?;
     bind_fn(vm, "WillowGame.WillowGlobals.GetWillowSaveGameManager", manager)?;
     bind_fn(vm, &format!("{M}GetSaveGameList"), get_save_game_list)?;
     bind_fn(vm, &format!("{M}BeginGetSaveGameDataFromList"), begin_get_data)?;
