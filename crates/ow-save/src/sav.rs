@@ -341,6 +341,93 @@ pub fn sha1(data: &[u8]) -> [u8; 20] {
     out
 }
 
+// ---------------------------------------------------------------------------------------------- the profile
+
+/// BL2_MMO fork (decision 2026-12-14-03): one setting of the player's `profile.bin`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProfileSetting {
+    /// The owner byte (the file has 1 and 2).
+    pub owner: u8,
+    /// The profile setting id (`WillowProfileSettings` ids; 116 is the last saved game's id).
+    pub id: i32,
+    pub value: ProfileData,
+}
+
+/// A profile setting's value, by UE3's settings data types (`ESettingsDataType`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum ProfileData {
+    Empty,
+    Int(i32),
+    Int64(i64),
+    Double(f64),
+    Text(Vec<u8>),
+    Float(f32),
+    Blob(Vec<u8>),
+    DateTime(u64),
+    Byte(u8),
+}
+
+/// The settings of the player's `profile.bin` (BL2_MMO fork, decision 2026-12-14-03; read only, never written).
+///
+/// **The layers, as read from the maintainer's own profile** (checked on that one file, which stays in `local/`):
+/// the SHA-1 of the rest, a big-endian `u32` length, and an LZO1X stream, as a `.sav`. The decompressed block is a
+/// big-endian `u32` count, then that many records: an owner byte, a big-endian `i32` setting id, a type byte, the
+/// value, and one trailing byte (0 in every record seen). Values are big-endian: types 1 (int) and 5 (float) four
+/// bytes, 2, 3 and 7 eight, 8 (byte) one, 4 (string) and 6 (blob) a big-endian `i32` length and that many bytes, 0
+/// none. The structural check: the records use the block exactly (68 records, 2307 bytes on that file). Types 2, 3, 5
+/// and 7 did not occur there; their sizes are UE3's and UNVERIFIED here.
+pub fn read_profile(file: &[u8]) -> Result<Vec<ProfileSetting>, SavError> {
+    if file.len() < 24 {
+        return Err(err("shorter than its hash and length"));
+    }
+    if sha1(&file[20..]) != file[..20] {
+        return Err(err("the SHA-1 at its start does not match the rest"));
+    }
+    let n = be32(file, 20)? as usize;
+    if n > MAX_MESSAGE {
+        return Err(err(format!("an LZO length of {n} bytes")));
+    }
+    let block = ow_container::lzo::decompress(&file[24..], n).map_err(|e| err(e.to_string()))?;
+    let count = be32(&block, 0)? as usize;
+    let mut at = 4usize;
+    let take = |at: &mut usize, len: usize| -> Result<&[u8], SavError> {
+        let end = at.checked_add(len).filter(|e| *e <= block.len()).ok_or_else(|| err("a record runs past the block"))?;
+        let s = &block[*at..end];
+        *at = end;
+        Ok(s)
+    };
+    let mut out = Vec::with_capacity(count.min(4096));
+    for _ in 0..count {
+        let owner = take(&mut at, 1)?[0];
+        let id = i32::from_be_bytes(take(&mut at, 4)?.try_into().map_err(|_| err("id"))?);
+        let kind = take(&mut at, 1)?[0];
+        let four = |at: &mut usize| -> Result<[u8; 4], SavError> { take(at, 4)?.try_into().map_err(|_| err("value")) };
+        let eight = |at: &mut usize| -> Result<[u8; 8], SavError> { take(at, 8)?.try_into().map_err(|_| err("value")) };
+        let value = match kind {
+            0 => ProfileData::Empty,
+            1 => ProfileData::Int(i32::from_be_bytes(four(&mut at)?)),
+            2 => ProfileData::Int64(i64::from_be_bytes(eight(&mut at)?)),
+            3 => ProfileData::Double(f64::from_be_bytes(eight(&mut at)?)),
+            5 => ProfileData::Float(f32::from_be_bytes(four(&mut at)?)),
+            7 => ProfileData::DateTime(u64::from_be_bytes(eight(&mut at)?)),
+            8 => ProfileData::Byte(take(&mut at, 1)?[0]),
+            4 | 6 => {
+                let len = i32::from_be_bytes(four(&mut at)?);
+                let len = usize::try_from(len).map_err(|_| err(format!("a negative length {len}")))?;
+                let bytes = take(&mut at, len)?.to_vec();
+                if kind == 4 { ProfileData::Text(bytes) } else { ProfileData::Blob(bytes) }
+            }
+            k => return Err(err(format!("setting {id}: unknown data type {k}"))),
+        };
+        take(&mut at, 1)?;
+        out.push(ProfileSetting { owner, id, value });
+    }
+    if at != block.len() {
+        return Err(err(format!("the records end at {at} of {} bytes", block.len())));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -381,6 +468,28 @@ mod tests {
         bad[last] ^= 1;
         assert!(read(&bad).is_err());
     }
+
+    /// BL2_MMO fork (decision 2026-12-14-03), invented settings: a profile built in the layout reads back, and a
+    /// count that does not use the block exactly is refused.
+    #[test]
+    fn an_invented_profile_reads_and_a_short_count_is_refused() {
+        let build = |count: u32| {
+            let mut b = count.to_be_bytes().to_vec();
+            b.extend([2, 0, 0, 0, 116, 1, 0, 0, 0, 9, 0]); // int 9
+            b.extend([2, 0, 0, 0, 7, 8, 3, 0]); // byte 3
+            b.extend([1, 0, 0, 0, 40, 4, 0, 0, 0, 2, b'h', b'i', 0]); // string "hi"
+            let mut body = (b.len() as u32).to_be_bytes().to_vec();
+            body.extend(lzo_literals(&b));
+            let mut file = sha1(&body).to_vec();
+            file.extend(body);
+            file
+        };
+        let p = read_profile(&build(3)).unwrap();
+        assert_eq!(p[0], ProfileSetting { owner: 2, id: 116, value: ProfileData::Int(9) });
+        assert_eq!(p[1].value, ProfileData::Byte(3));
+        assert_eq!(p[2].value, ProfileData::Text(b"hi".to_vec()));
+        assert!(read_profile(&build(2)).is_err());
+    }
 }
 
 /// On the player's own saves (`OW_SAVE_DIR`, a folder of `.sav` files; never in the repository): every file reads,
@@ -407,5 +516,21 @@ mod real_saves {
             n += 1;
         }
         assert!(n > 0, "no .sav file in OW_SAVE_DIR");
+    }
+}
+
+/// BL2_MMO fork (decision 2026-12-14-03): the player's own `profile.bin` (beside the saves in `OW_SAVE_DIR`; never in
+/// the repository) reads, every record using the block exactly.
+#[cfg(test)]
+mod real_profile {
+    #[test]
+    #[ignore = "needs the player's own profile (OW_SAVE_DIR)"]
+    fn the_players_profile_reads() {
+        let dir = std::env::var("OW_SAVE_DIR").expect("OW_SAVE_DIR");
+        let file = std::fs::read(std::path::Path::new(&dir).join("profile.bin")).unwrap();
+        let p = super::read_profile(&file).unwrap();
+        let last = p.iter().find(|s| s.id == 116).map(|s| s.value.clone());
+        eprintln!("{} settings; setting 116: {last:?}", p.len());
+        assert!(!p.is_empty());
     }
 }

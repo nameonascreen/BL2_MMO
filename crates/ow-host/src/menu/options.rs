@@ -243,11 +243,20 @@ fn profile_object(vm: &mut Vm, pc: Option<ObjRef>) -> Result<Option<ObjRef>, VmE
             let class = vm.find_class(PROFILE_CLASS)?;
             let o = ow_vm::interp::instantiate_from_defaults(vm, class)?;
             let (mappings, defaults) = read_schema(vm, o);
+            let from_file = player_profile();
             let s = service(vm)?;
             let mut s = s.borrow_mut();
             s.object = Some(o);
             s.mappings = mappings;
             s.defaults = defaults;
+            for (id, v) in from_file.values {
+                if !settings::kept_in_file(id) {
+                    s.extra.insert(id, v);
+                }
+            }
+            for line in from_file.notes {
+                s.count(line);
+            }
             o
         }
     };
@@ -255,6 +264,51 @@ fn profile_object(vm: &mut Vm, pc: Option<ObjRef>) -> Result<Option<ObjRef>, VmE
         set_prop(vm, pc, "CachedProfileSettings", Value::Object(Some(o)))?;
     }
     Ok(Some(o))
+}
+
+/// What the player's own `profile.bin` gave (BL2_MMO fork, decision 2026-12-14-03).
+#[derive(Default)]
+struct FromFile {
+    values: Vec<(i32, ProfileValue)>,
+    notes: Vec<String>,
+}
+
+/// BL2_MMO fork (decision 2026-12-14-03): the player's `profile.bin` beside the saves (`crate::world::saves::save_dir`)
+/// seeds the profile's values, as the game reads its profile at start (read only; the file is never written). Ints,
+/// floats and bytes are taken, strings as text; blobs and the 64-bit types are skipped and counted. The settings the
+/// host's settings file keeps (the options pages) stay the file's.
+fn player_profile() -> FromFile {
+    let mut out = FromFile::default();
+    let Some(dir) = crate::world::saves::save_dir() else {
+        out.notes.push("profile.bin: no save folder".into());
+        return out;
+    };
+    let path = dir.join("profile.bin");
+    let Ok(bytes) = std::fs::read(&path) else {
+        out.notes.push("profile.bin: not found beside the saves".into());
+        return out;
+    };
+    match ow_save::sav::read_profile(&bytes) {
+        Ok(list) => {
+            let mut skipped = 0usize;
+            for p in &list {
+                let v = match &p.value {
+                    ow_save::sav::ProfileData::Int(i) => ProfileValue::Int(*i),
+                    ow_save::sav::ProfileData::Byte(b) => ProfileValue::Int(i32::from(*b)),
+                    ow_save::sav::ProfileData::Float(f) => ProfileValue::Float(*f),
+                    ow_save::sav::ProfileData::Text(t) => ProfileValue::Text(String::from_utf8_lossy(t).trim_end_matches('\0').to_string()),
+                    _ => {
+                        skipped += 1;
+                        continue;
+                    }
+                };
+                out.values.push((p.id, v));
+            }
+            out.notes.push(format!("profile.bin: {} settings read, {skipped} blob or 64-bit values skipped", list.len()));
+        }
+        Err(e) => out.notes.push(format!("profile.bin: not read: {e}")),
+    }
+    out
 }
 
 fn profile_get(vm: &Vm, id: i32) -> Option<ProfileValue> {

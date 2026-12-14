@@ -2066,7 +2066,9 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     })?;
     // Per-controller flags the front end sets and reads (not read; kept for the run; UNVERIFIED stand-ins).
     for (setter, getter, key) in [
-        ("WillowGame.WillowPlayerController.SetHasSaveGamesAvailable", Some("WillowGame.WillowPlayerController.HasSaveGamesAvailable"), "save games available"),
+        // BL2_MMO fork (decision 2026-12-14-03): the getter is `GetHasSaveGamesAvailable` (the name the front end's
+        // `Start` calls); `HasSaveGamesAvailable` is not a function of the class, so the getter answered false.
+        ("WillowGame.WillowPlayerController.SetHasSaveGamesAvailable", Some("WillowGame.WillowPlayerController.GetHasSaveGamesAvailable"), "save games available"),
     ] {
         bind_fn(vm, setter, move |c| {
             let me = this(c)?;
