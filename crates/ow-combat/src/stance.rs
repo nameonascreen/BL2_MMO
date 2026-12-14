@@ -962,6 +962,65 @@ pub fn ai_set_default_stance(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     }
 }
 
+/// `WillowAIPawn.SetStance(NewStance) -> bool` (BL2_MMO fork, decision 2026-12-13-19): the same transition as
+/// [`ai_set_default_stance`]'s steps 3 and 4 with `NewStance` given in place of the pick
+/// (`NATIVE_STAGE15_ARM_AND_TECH_DEATH.md` §5.2, `NATIVE_STANCE_AND_DEATH_TOSS_GAPS.md` §2.3): the early-exit gates
+/// (no `Mesh` or stance, not the authority, the stance already current, a non-override stance under a held override)
+/// answer false with no write; otherwise the base `WillowPawn::SetStance` and the four post-base AI hooks, and true.
+/// The stance source (`BodyClass`, then its parents while `bUseParentStances`) decides which stances are the five
+/// non-override ones; with no source every stance is an override. UNVERIFIED in game.
+pub fn ai_set_stance(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let pawn = c.this.ok_or_else(|| bad_ai("called without a pawn"))?;
+    resident(c.vm, pawn)?;
+    if !is_a(c.vm, pawn, "WillowGame.WillowAIPawn")? {
+        return Err(bad_ai("receiver is not a WillowAIPawn"));
+    }
+    let stance = match c.arg(0)? {
+        Value::Object(o) => *o,
+        _ => None,
+    };
+    let mesh = object(c.vm, pawn, "Mesh")?;
+    let current = object(c.vm, pawn, "CurrentStance")?;
+    let override_stance = object(c.vm, pawn, "OverrideStance")?;
+    let is_authority = is_enum_value(c.vm, pawn, "Role", "ROLE_Authority")?;
+    let (Some(_mesh), Some(stance_obj)) = (mesh, stance) else {
+        return Ok(Value::Bool(false));
+    };
+    if !is_authority || Some(stance_obj) == current {
+        return Ok(Value::Bool(false));
+    }
+    let Some(body_class) = object(c.vm, pawn, "BodyClass")? else {
+        return Ok(Value::Bool(false));
+    };
+    let source = resolve_stance_source(c.vm, pawn, false)?;
+    let mut five = Vec::with_capacity(FIVE.len());
+    if let Some(source) = source {
+        for f in FIVE {
+            if let Some(s) = object(c.vm, source, f)? {
+                five.push(s);
+            }
+        }
+    }
+    let is_override = !five.contains(&stance_obj);
+    if !is_override && override_stance.is_some() {
+        return Ok(Value::Bool(false));
+    }
+    let Some(source) = source else {
+        return Ok(Value::Bool(false));
+    };
+    let Some(base_plan) = plan_set(c.vm, pawn, source, Some(stance_obj))? else {
+        return Ok(Value::Bool(false));
+    };
+    preflight_ai_hooks(c.vm, pawn, body_class, stance_obj)?;
+    let before = marks(c.vm);
+    apply(c.vm, pawn, base_plan)?;
+    match run_ai_hooks(c.vm, pawn) {
+        Ok(()) => Ok(Value::Bool(true)),
+        Err(VmError::NotYet(n)) if marks(c.vm) != before => Err(n.after_partial_writes().into()),
+        Err(e) => Err(e),
+    }
+}
+
 /// `WillowPawn.SetDefaultStance()`, dispatched on the receiver's class metadata (read-only superclass walk;
 /// the hub's ruling on review of #781, item 3): a `WillowPlayerPawn` gets the player body's rule (which checks
 /// residency), a `WillowAIPawn` gets the AI body's rule (§5, which checks residency), any other pawn nothing.
@@ -984,6 +1043,7 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     }
     crate::hit::bind_fn(vm, PLAYER_SET_DEFAULT_STANCE, set_default_stance)?;
     crate::hit::bind_fn(vm, AI_SET_DEFAULT_STANCE, ai_set_default_stance)?;
+    crate::hit::bind_fn(vm, "WillowGame.WillowAIPawn.SetStance", ai_set_stance)?;
     crate::hit::bind_fn(vm, PAWN_SET_DEFAULT_STANCE, pawn_set_default_stance)?;
     Ok(())
 }

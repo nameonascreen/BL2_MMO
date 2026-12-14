@@ -75,6 +75,7 @@ struct Env {
     sm_data_ty: ow_object::ids::StructId,
     set_default: FuncId,
     ai_default: FuncId,
+    ai_set: FuncId,
     pawn_default: FuncId,
 }
 
@@ -240,6 +241,17 @@ fn env_with(handle_declared: bool) -> Env {
                 .with_owner(ai),
         )
         .unwrap();
+    // Decision 2026-12-13-19: `WillowAIPawn.SetStance(NewStance) -> bool`.
+    let new_stance = decl(&mut vm, "NewStance", PropKind::Object { class: stance }).with_flags(PropertyDecl::PARAM);
+    let set_result = decl(&mut vm, "ReturnValue", PropKind::Bool);
+    let ai_set = vm
+        .declare_function(
+            FunctionDecl::native(ObjectPath::parse("WillowGame.WillowAIPawn.SetStance").unwrap(), "WillowGame.WillowAIPawn.SetStance")
+                .with_owner(ai)
+                .with_params(vec![new_stance])
+                .with_result(set_result),
+        )
+        .unwrap();
     // The kernel's RegisterBehaviorConsumer, so a test can make a kernel-owned consumer.
     let consumer = decl(&mut vm, "Consumer", PropKind::Object { class: bare }).with_flags(PropertyDecl::PARAM);
     let result = decl(&mut vm, "ReturnValue", PropKind::Struct(handle));
@@ -280,6 +292,7 @@ fn env_with(handle_declared: bool) -> Env {
         sm_data_ty,
         set_default,
         ai_default,
+        ai_set,
         pawn_default,
     }
 }
@@ -1025,6 +1038,30 @@ fn willow_ai_pawn_set_default_stance_priority_early_exits_refusals_and_reference
 /// Review r1 of #873 (item 3): `WillowPawn.SetDefaultStance` dispatches via read-only class metadata so a cold plain
 /// `WillowPawn` (outside `WillowPlayerPawn` / `WillowAIPawn`) returns clean no-op, while cold `WillowPlayerPawn` and
 /// cold `WillowAIPawn` receivers still enforce residency inside their handlers.
+/// Decision 2026-12-13-19: `WillowAIPawn.SetStance(NewStance)` takes the given stance through the AI body's gates and
+/// transition: false with no write without a mesh or for the current stance; true and `CurrentStance` set otherwise;
+/// an override stance (not one of the body's five) is held in `OverrideStance`.
+#[test]
+fn willow_ai_pawn_set_stance_takes_the_given_stance() {
+    let mut e = env();
+    let (b, five) = e.body("BanditBody");
+    let ai = e.ai_pawn(e.ai, "Bandit", None);
+    e.set(ai, "BodyClass", Value::Object(Some(b)));
+    let w = e.writes();
+    assert_eq!(e.vm.call(e.ai_set, Some(ai), vec![Value::Object(Some(five[1]))]).unwrap().ret, Value::Bool(false));
+    assert_eq!(e.writes(), w, "no mesh: no write");
+    let mesh = e.make(e.mesh, "BanditMesh");
+    e.set(ai, "Mesh", Value::Object(Some(mesh)));
+    e.set(ai, "Role", Value::Byte(3));
+    e.set(ai, "CurrentStance", Value::Object(Some(five[0])));
+    assert_eq!(e.vm.call(e.ai_set, Some(ai), vec![Value::Object(Some(five[0]))]).unwrap().ret, Value::Bool(false));
+    assert_eq!(e.vm.call(e.ai_set, Some(ai), vec![Value::Object(Some(five[1]))]).unwrap().ret, Value::Bool(true));
+    assert_eq!(e.get(ai, "CurrentStance"), Value::Object(Some(five[1])));
+    let special = e.stance("Cutscene", true);
+    assert_eq!(e.vm.call(e.ai_set, Some(ai), vec![Value::Object(Some(special))]).unwrap().ret, Value::Bool(true));
+    assert_eq!(e.get(ai, "OverrideStance"), Value::Object(Some(special)), "an override is held");
+}
+
 #[test]
 fn pawn_set_default_stance_skips_cold_plain_pawn_and_checks_residency_for_player_and_ai() {
     let mut e = env();
