@@ -41,6 +41,23 @@ fn main() -> ExitCode {
     let double_click = raw.is_empty();
     if double_click {
         match ow_host::launch::default_args() {
+            // Decision 2026-12-13-22: the game runs as a child of this window with its output in
+            // `Borderlands2-log.txt` next to the exe (ow_host::launch::run_logged).
+            Ok(args) if std::env::var_os(ow_host::launch::CHILD_ENV).is_none() => {
+                return match ow_host::launch::run_logged(&args) {
+                    Ok(0) => ExitCode::SUCCESS,
+                    Ok(code) => {
+                        eprintln!("The game stopped with an error (code {code}); the end of the log is above.");
+                        wait_for_enter();
+                        ExitCode::from(u8::try_from(code).unwrap_or(1))
+                    }
+                    Err(e) => {
+                        eprintln!("{e}");
+                        wait_for_enter();
+                        ExitCode::from(2)
+                    }
+                };
+            }
             Ok(args) => raw = args,
             Err(reason) => {
                 eprintln!("{reason}");
@@ -96,6 +113,19 @@ fn run_command(raw: &[std::ffi::OsString]) -> ExitCode {
             Err(code) => code,
         },
         Command::Play { game, map, script, vsync, size, screenshot, weapon, loadout, grenade, arms, pawns, world, world_pawns } => {
+            // BL2_MMO fork (decision 2026-12-13-22, maintainer's ruling): the game does not start without the FFmpeg
+            // libraries its movies play through. Scripted runs (tests, screenshots), which play no movies, are exempt.
+            if script.is_none()
+                && let Err(e) = ow_host::bink::ffmpeg()
+            {
+                eprintln!(
+                    "The game needs FFmpeg's libraries for its movies, and they did not load: {e}\n\
+                     Put the five DLLs from an LGPL shared FFmpeg 8.1 or 7.1 build (avutil, swresample, swscale, avcodec, \
+                     avformat; for example BtbN's ffmpeg-n8.1-latest-win64-lgpl-shared-8.1.zip, its bin folder) next to \
+                     this program, or set OW_FFMPEG_DIR to their folder."
+                );
+                return ExitCode::from(3);
+            }
             ow_host::grenade::set_file(grenade); // Lane R5-MELEE-GRENADE hook
             match check(&game) {
                 Ok(()) => play(

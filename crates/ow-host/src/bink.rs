@@ -47,7 +47,7 @@ pub fn ffmpeg() -> Result<Arc<Ffmpeg>, String> {
         let r = Ffmpeg::load(&folder);
         match &r {
             Ok(l) => eprintln!("movies: FFmpeg {} from {}", l.version(), folder.display()),
-            Err(e) => eprintln!("movies: no FFmpeg, movies are skipped: {e}"),
+            Err(e) => eprintln!("movies: no FFmpeg (a play window will not start; scripted runs skip the movies): {e}"),
         }
         r
     })

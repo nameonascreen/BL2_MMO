@@ -7,9 +7,10 @@
 //! [`Movie::next`].
 //!
 //! **What is loaded.** The five libraries of an LGPL shared FFmpeg build, from one folder: `avutil`, `swresample`,
-//! `swscale`, `avcodec`, `avformat`, in that order (each needs the ones before it). On Windows `avutil-59.dll` and the
-//! rest (FFmpeg 7.1) or `avutil-58.dll` and the rest (6.1); on Linux `libavutil.so.59` / `.58` and the rest. Each
-//! library's own version function is asked, and anything but those two sets of major versions is refused: the few
+//! `swscale`, `avcodec`, `avformat`, in that order (each needs the ones before it). On Windows `avutil-60.dll` and the
+//! rest (FFmpeg 8.1), `avutil-59.dll` and the rest (7.1) or `avutil-58.dll` and the rest (6.1); on Linux
+//! `libavutil.so.60` / `.59` / `.58` and the rest. Each
+//! library's own version function is asked, and anything but those three sets of major versions is refused: the few
 //! struct fields read below sit at offsets that depend on the version.
 //!
 //! **What is read from FFmpeg's structs** (the public headers at tags `n6.1` and `n7.1`; offsets computed by compiling
@@ -201,7 +202,33 @@ struct Layout {
 }
 
 /// The library major versions (avutil, swresample, swscale, avcodec, avformat) and their layout.
-const VERSIONS: [([u32; 5], Layout); 2] = [
+const VERSIONS: [([u32; 5], Layout); 3] = [
+    // FFmpeg 8.1 (BL2_MMO fork, decision 2026-12-13-22): the public headers shipped in BtbN's
+    // `ffmpeg-n8.1-latest-win64-lgpl-shared-8.1.zip` (`include/`), offsets by `offsetof` for x86-64 Linux (gcc) and
+    // Windows (mingw-w64), which agreed on every one; the constants below (`AV_PIX_FMT_RGBA` and the rest) are the same
+    // in those headers, and every function this crate calls is exported by its DLLs.
+    (
+        [60, 6, 9, 62, 62],
+        Layout {
+            fmt_nb_streams: 44,
+            fmt_streams: 48,
+            st_codecpar: 16,
+            st_time_base: 32,
+            st_avg_frame_rate: 88,
+            par_width: 72,
+            par_height: 76,
+            pkt_stream_index: 36,
+            fr_data: 0,
+            fr_linesize: 64,
+            fr_width: 104,
+            fr_height: 108,
+            fr_nb_samples: 112,
+            fr_format: 116,
+            fr_best_effort_timestamp: 304,
+            fr_sample_rate: 180,
+            fr_ch_layout: 384,
+        },
+    ),
     // FFmpeg 7.1 (tag n7.1).
     (
         [59, 5, 8, 61, 61],
@@ -322,7 +349,7 @@ impl Ffmpeg {
             let version = format!("avutil {} / avcodec {} / avformat {}", got[0], got[3], got[4]);
             return Ok(Arc::new(Ffmpeg { fns, layout, folder: folder.to_path_buf(), version }));
         }
-        Err(format!("no FFmpeg 7.1 or 6.1 shared libraries in {} (looked for {})", folder.display(), tried.join(", ")))
+        Err(format!("no FFmpeg 8.1, 7.1 or 6.1 shared libraries in {} (looked for {})", folder.display(), tried.join(", ")))
     }
 
     /// The versions found, for a report line.

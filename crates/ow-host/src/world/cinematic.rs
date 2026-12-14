@@ -117,8 +117,8 @@ impl CameraView {
             Some(a) if window_aspect > a => a,
             _ => window_aspect,
         };
-        let half = (f64::from(h).to_radians() / 2.0).tan() / f64::from(frame.max(1e-3));
-        Some((2.0 * half.atan()).to_degrees() as f32)
+        let half = ow_core::num::tan_f64(f64::from(h).to_radians() / 2.0) / f64::from(frame.max(1e-3));
+        Some((2.0 * ow_core::num::atan_f64(half)).to_degrees() as f32)
     }
 
     /// The part of a `width` x `height` window the constrained frame covers, as (x, y, w, h) pixels; `None` when the

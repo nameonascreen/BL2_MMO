@@ -14,6 +14,38 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+/// Set on the logged child of a double-click start (decision 2026-12-13-22).
+pub const CHILD_ENV: &str = "OW_LAUNCH_CHILD";
+/// The log of a double-click start, next to the exe.
+pub const LOG_FILE: &str = "Borderlands2-log.txt";
+
+/// Runs this program again with `args`, its output in [`LOG_FILE`] next to the exe; its exit code. A code other than
+/// 0 prints the log's last lines here first.
+pub fn run_logged(args: &[OsString]) -> Result<i32, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("this program's path: {e}"))?;
+    let log_path = exe.parent().map(|d| d.join(LOG_FILE)).unwrap_or_else(|| PathBuf::from(LOG_FILE));
+    let log = std::fs::File::create(&log_path).map_err(|e| format!("cannot write {}: {e}", log_path.display()))?;
+    let err = log.try_clone().map_err(|e| e.to_string())?;
+    println!("Starting Borderlands 2 (log: {}).", log_path.display());
+    let status = std::process::Command::new(&exe)
+        .args(args)
+        .env(CHILD_ENV, "1")
+        .stdout(log)
+        .stderr(err)
+        .status()
+        .map_err(|e| format!("cannot start the game: {e}"))?;
+    let code = status.code().unwrap_or(1);
+    if code != 0
+        && let Ok(text) = std::fs::read_to_string(&log_path)
+    {
+        let lines: Vec<&str> = text.lines().collect();
+        for l in &lines[lines.len().saturating_sub(25)..] {
+            eprintln!("{l}");
+        }
+    }
+    Ok(code)
+}
+
 /// The file next to the exe that remembers the install.
 pub const PATH_FILE: &str = "game-path.txt";
 

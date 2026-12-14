@@ -20,7 +20,7 @@ fn file_names_follow_the_platform_and_the_majors() {
 #[test]
 fn a_folder_without_the_libraries_is_refused_with_the_names_looked_for() {
     let e = Ffmpeg::load(Path::new("/nonexistent-ffmpeg-folder")).unwrap_err();
-    assert!(e.contains("no FFmpeg 7.1 or 6.1"), "{e}");
+    assert!(e.contains("no FFmpeg 8.1, 7.1 or 6.1"), "{e}");
     assert!(e.contains("avutil"), "{e}");
 }
 

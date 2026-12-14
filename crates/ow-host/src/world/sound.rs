@@ -23,7 +23,7 @@ use ow_vm::error::VmError;
 /// `radius`, heard from `eye` facing `rotation`; `None` beyond the radius.
 pub fn spatial(pos: [f32; 3], radius: f32, eye: [f32; 3], rotation: ow_core::units::Rotator) -> Option<(f32, f32)> {
     let d = [pos[0] - eye[0], pos[1] - eye[1], pos[2] - eye[2]];
-    let dist = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    let dist = ow_core::num::sqrt_f64(f64::from(d[0] * d[0] + d[1] * d[1] + d[2] * d[2])) as f32;
     let gain = if radius > 0.0 {
         if dist > radius {
             return None;
@@ -33,8 +33,8 @@ pub fn spatial(pos: [f32; 3], radius: f32, eye: [f32; 3], rotation: ow_core::uni
         1.0
     };
     let yaw = (rotation.yaw as f32) * std::f32::consts::TAU / 65536.0;
-    let right = [-yaw.sin(), yaw.cos()];
-    let flat = (d[0] * d[0] + d[1] * d[1]).sqrt();
+    let right = [-(ow_core::num::sin_f64(f64::from(yaw)) as f32), ow_core::num::cos_f64(f64::from(yaw)) as f32];
+    let flat = ow_core::num::sqrt_f64(f64::from(d[0] * d[0] + d[1] * d[1])) as f32;
     let pan = if flat > 1.0 { (d[0] * right[0] + d[1] * right[1]) / flat } else { 0.0 };
     Some((gain, pan.clamp(-1.0, 1.0)))
 }

@@ -2473,7 +2473,7 @@ impl Kismet {
             && let Some(rgb) = sun_light(vm, sun)
         {
             if std::env::var_os("OW_CINEMATIC_TRACE").is_some() && super::cinematic::sun() != Some(rgb) {
-                eprintln!("matinee sun at {new:.2}: {rgb:?}");
+                eprintln!("matinee sun at {new:?}: {rgb:?}");
             }
             super::cinematic::set_sun(op, rgb);
         }
@@ -2484,7 +2484,7 @@ impl Kismet {
             let view = camera.and_then(|c| super::cinematic::camera_view(vm, c));
             if std::env::var_os("OW_CINEMATIC_TRACE").is_some() {
                 let names: Vec<&str> = groups.iter().map(|g| g.name.as_str()).collect();
-                eprintln!("director at {new:.2}: camera {:?} view {view:?} fade {fade:?} (groups {names:?})", camera.map(|_| ()));
+                eprintln!("director at {new:?}: camera {:?} view {view:?} fade {fade:?} (groups {names:?})", camera.map(|_| ()));
             }
             super::cinematic::set_director(op, view, fade);
             super::cinematic::set_post(op, camera.and_then(|c| super::cinematic::camera_post(vm, c)));
@@ -2528,7 +2528,8 @@ impl Kismet {
                 };
                 let d = [f("X")? - f64::from(location[0]), f("Y")? - f64::from(location[1]), f("Z")? - f64::from(location[2])];
                 let units = |rad: f64| ow_core::num::trunc_i32_f64(rad * 32768.0 / std::f64::consts::PI);
-                Some(Rotator::new(units(d[2].atan2((d[0] * d[0] + d[1] * d[1]).sqrt())), units(d[1].atan2(d[0])), 0))
+                let flat = ow_core::num::sqrt_f64(d[0] * d[0] + d[1] * d[1]);
+                Some(Rotator::new(units(ow_core::num::atan2_f64(d[2], flat)), units(ow_core::num::atan2_f64(d[1], d[0])), 0))
             }),
             _ => None,
         };

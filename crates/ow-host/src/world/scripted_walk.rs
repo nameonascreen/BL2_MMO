@@ -161,7 +161,7 @@ impl Walks {
                 None => {
                     let (Some(at), Some(goal)) = (location(vm, pawn), location(vm, target)) else { continue };
                     let (dx, dy) = (goal[0] - at[0], goal[1] - at[1]);
-                    let dist = (dx * dx + dy * dy).sqrt();
+                    let dist = ow_core::num::sqrt_f64(f64::from(dx * dx + dy * dy)) as f32;
                     let radius = float(vm, target, "PawnArrivalRadius").filter(|r| *r > 0.0).unwrap_or(DEFAULT_ARRIVAL);
                     if dist <= radius {
                         self.arrivals += 1;
@@ -195,7 +195,7 @@ impl Walks {
                         {
                             write(vm, pawn, "Location", v);
                         }
-                        let yaw = (dy.atan2(dx) * 32768.0 / std::f32::consts::PI).round() as i32;
+                        let yaw = ow_core::num::round_half_away_f32((ow_core::num::atan2_f64(f64::from(dy), f64::from(dx)) * 32768.0 / std::f64::consts::PI) as f32) as i32;
                         if let Some(rot) = read(vm, pawn, "Rotation")
                             && let Some(v) = with_fields(vm, &rot, &["Yaw"], &[Value::Int(yaw)])
                         {
