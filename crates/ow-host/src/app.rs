@@ -250,6 +250,16 @@ impl<S: Simulation> App<S> {
 
     fn open(&mut self, event_loop: &ActiveEventLoop) {
         let attributes = Window::default_attributes().with_title(WINDOW_TITLE);
+        // BL2_MMO fork (decision 2026-12-13-22): the exe's embedded icon (resource 1, build.rs) on the window and the
+        // taskbar, when the build embedded one.
+        #[cfg(windows)]
+        let attributes = {
+            use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
+            match (winit::window::Icon::from_resource(1, None), winit::window::Icon::from_resource(1, None)) {
+                (Ok(small), Ok(big)) => attributes.with_window_icon(Some(small)).with_taskbar_icon(Some(big)),
+                _ => attributes,
+            }
+        };
         let attributes = match self.drawer.as_ref().and_then(|d| d.window_size()) {
             Some((w, h)) => attributes.with_inner_size(PhysicalSize::new(w, h)),
             None => attributes.with_inner_size(LogicalSize::new(WINDOW_SIZE.0, WINDOW_SIZE.1)),
