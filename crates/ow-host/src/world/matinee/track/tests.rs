@@ -78,6 +78,8 @@ fn the_key_pose_turns_euler_degrees_into_truncated_rotator_units() {
         rot_mode: RotMode::Keyframed,
         disable_movement: false,
         quat: false,
+        axes: None,
+        look_at: None,
     };
     assert_eq!(track.key_pose(0.0), ([1.0, 2.0, 3.0], Rotator::new(-8192, 182, 16384)));
     assert_eq!(track.length(), 0.0);
@@ -93,6 +95,8 @@ fn disabled_movement_evaluates_at_time_zero() {
         rot_mode: RotMode::Ignore,
         disable_movement: false,
         quat: false,
+        axes: None,
+        look_at: None,
     };
     assert_eq!(track.key_pose(0.5).0, [5.0, 0.0, 0.0]);
     track.disable_movement = true;
@@ -112,4 +116,34 @@ fn quaternion_keys_slerp_between_neighbours() {
     assert!(near(super::slerp_euler(&curve, 9.0), [0.0, 0.0, 90.0]));
     let tilted = super::Curve { keys: vec![key(0.0, [20.0, -30.0, 45.0]), key(1.0, [20.0, -30.0, 45.0])], broken: false };
     assert!(near(super::slerp_euler(&tilted, 0.5), [20.0, -30.0, 45.0]));
+}
+
+/// BL2_MMO fork (decision 2026-12-13-09): with sub-tracks each axis comes from its own float curve (an axis with no
+/// keys is 0), the rotation axes as Euler degrees (X roll, Y pitch, Z yaw); the length covers every axis.
+#[test]
+fn sub_track_axes_drive_the_pose() {
+    let key = |time: f32, v: f32| super::Key { time, value: [v, 0.0, 0.0], arrive: [0.0; 3], leave: [0.0; 3], mode: super::Mode::Linear };
+    let curve = |keys: Vec<super::Key>| super::Curve { keys, broken: false };
+    let empty = || curve(Vec::new());
+    let m = super::MoveTrack {
+        position: empty(),
+        euler: empty(),
+        frame: super::MoveFrame::World,
+        rot_mode: super::RotMode::Keyframed,
+        disable_movement: false,
+        quat: false,
+        axes: Some(Box::new([
+            curve(vec![key(0.0, 0.0), key(2.0, 200.0)]),
+            empty(),
+            curve(vec![key(0.0, 50.0)]),
+            empty(),
+            empty(),
+            curve(vec![key(0.0, 0.0), key(4.0, 90.0)]),
+        ])),
+        look_at: None,
+    };
+    let (loc, rot) = m.key_pose(2.0);
+    assert_eq!(loc, [200.0, 0.0, 50.0]);
+    assert_eq!((rot.pitch, rot.yaw, rot.roll), (0, 8192, 0));
+    assert_eq!(m.length(), 4.0);
 }

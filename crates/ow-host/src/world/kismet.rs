@@ -95,6 +95,7 @@ struct Classes {
     fade_track: Option<ClassId>,
     ak_event_track: Option<ClassId>,
     slomo_track: Option<ClassId>,
+    behaviors_track: Option<ClassId>,
     colour_scale_track: Option<ClassId>,
     float_var: Option<ClassId>,
     action: Option<ClassId>,
@@ -126,6 +127,7 @@ impl Classes {
             fade_track: c("Engine.InterpTrackFade"),
             ak_event_track: c("AkAudio.InterpTrackAkEvent"),
             slomo_track: c("Engine.InterpTrackSlomo"),
+            behaviors_track: c("WillowGame.InterpTrackBehaviors"),
             colour_scale_track: c("Engine.InterpTrackColorScale"),
             float_var: c("Engine.SeqVar_Float"),
             action: c("Engine.SequenceAction"),
@@ -316,6 +318,9 @@ enum TrackKind {
     /// track's curve (the camera's colour multiplier).
     Slomo { curve: Curve },
     ColourScale { curve: Curve },
+    /// BL2_MMO fork (decision 2026-12-13-09): a Gearbox behavior track's keys (time, event name) and its provider (the
+    /// track's `BehaviorProviderDefinition` as a kernel provider, its consumer the group's actor).
+    Behaviors { keys: Vec<EventKey>, last: f32, provider: Option<std::rc::Rc<std::cell::RefCell<ow_behavior::kernel::Provider>>> },
     /// Not played (counted by class in the report).
     Other,
 }
@@ -488,6 +493,8 @@ pub struct KismetReport {
     pub director_updates: usize,
     /// BL2_MMO fork (decision 2026-12-13-04): AkEvent track keys posted.
     pub ak_events_posted: usize,
+    /// BL2_MMO fork (decision 2026-12-13-09): behavior track keys fired.
+    pub behavior_keys: usize,
     /// Activations cut by [`EXECUTION_LIMIT`].
     pub over_limit: usize,
     /// Toggle and visibility keys applied, and property or material-parameter values written.
@@ -530,6 +537,9 @@ impl KismetReport {
         )];
         if self.anim_poses > 0 {
             out.push(format!("kismet anim-control poses: {}", self.anim_poses));
+        }
+        if self.behavior_keys > 0 {
+            out.push(format!("kismet behavior track keys fired: {}", self.behavior_keys));
         }
         if self.ak_events_posted > 0 {
             out.push(format!("kismet AkEvent keys posted: {}", self.ak_events_posted));
@@ -1932,6 +1942,8 @@ impl Kismet {
         let length = st.length;
         let mut groups = std::mem::take(&mut st.groups);
         groups.retain(|g| g.actor.is_none_or(|a| vm.space.heap.get(a).is_ok_and(|o| !o.destroyed)));
+        // Decision 2026-12-13-09: each group's actor by group name, for a look-at track's target.
+        let group_actors: Vec<(String, Option<ObjRef>)> = groups.iter().map(|g| (g.name.clone(), g.actor)).collect();
         // Decision 2026-12-13-05: a dominant directional light a property track wrote this update.
         let mut sun_actor: Option<ObjRef> = None;
         // Decision 2026-12-13-02: what the director group asks this update (`None`: no director track).
@@ -1953,7 +1965,8 @@ impl Kismet {
                 match &mut t.kind {
                     TrackKind::Move { track, initial } => {
                         if let Some(actor) = g.actor {
-                            self.apply_move(vm, actor, track, initial.as_ref(), new);
+                            let target = track.look_at.as_ref().and_then(|n| group_actors.iter().find(|(g, _)| g == n).and_then(|(_, a)| *a));
+                            self.apply_move(vm, actor, track, initial.as_ref(), new, target);
                         }
                     }
                     TrackKind::Event { keys, forwards, backwards, jump_forwards, last } => {
@@ -1989,6 +2002,27 @@ impl Kismet {
                         let v = curve.eval(new);
                         for &m in materials.iter() {
                             self.apply_mat_param(vm, m, param, v, *vector);
+                        }
+                    }
+                    TrackKind::Behaviors { keys, last, provider } => {
+                        let advanced = (new - *last).max(0.0);
+                        let fire = crossed(keys, last, new, length, reverse, jump, playing, true, false, false);
+                        if let Some(p) = provider.as_ref()
+                            && let Ok(mut p) = p.try_borrow_mut()
+                        {
+                            // The provider's clock runs with the Matinee's forward position (its delayed links).
+                            let dt = advanced;
+                            for name in fire {
+                                match p.fire_event(vm, &name, &DetMap::new(), -1, &[]) {
+                                    Ok(()) => self.report.behavior_keys += 1,
+                                    Err(e) => self.report.note(format!("InterpTrackBehaviors event {name}: {e}")),
+                                }
+                            }
+                            if dt > 0.0
+                                && let Err(e) = p.tick(vm, f64::from(dt))
+                            {
+                                self.report.note(format!("InterpTrackBehaviors tick: {e}"));
+                            }
                         }
                     }
                     TrackKind::AkEvent { keys, last } => {
@@ -2067,7 +2101,7 @@ impl Kismet {
         st.position = new;
     }
 
-    fn apply_move(&mut self, vm: &mut Vm, actor: ObjRef, track: &MoveTrack, initial: Option<&Mat>, t: f32) {
+    fn apply_move(&mut self, vm: &mut Vm, actor: ObjRef, track: &MoveTrack, initial: Option<&Mat>, t: f32, look_target: Option<ObjRef>) {
         let (loc, rot) = track.key_pose(t);
         let key = matrix(loc, rot);
         let world = match (track.frame, initial) {
@@ -2089,8 +2123,22 @@ impl Kismet {
         {
             write(&mut vm.space, actor, "Location", v);
         }
-        if track.rot_mode == RotMode::Keyframed {
-            let r = rotator_of_matrix(&world);
+        // Decision 2026-12-13-09: a look-at track faces its target group's actor (yaw and pitch toward its current
+        // location, no roll: UE3's look-at rotation, UNVERIFIED for BL2); with no target it keeps its rotation.
+        let look = match (track.rot_mode, look_target) {
+            (RotMode::LookAtGroup, Some(target)) => read(&vm.space, target, "Location").and_then(|l| {
+                let f = |n: &str| match field(&vm.space, &l, n) {
+                    Some(Value::Float(x)) => Some(f64::from(*x)),
+                    _ => None,
+                };
+                let d = [f("X")? - f64::from(location[0]), f("Y")? - f64::from(location[1]), f("Z")? - f64::from(location[2])];
+                let units = |rad: f64| ow_core::num::trunc_i32_f64(rad * 32768.0 / std::f64::consts::PI);
+                Some(Rotator::new(units(d[2].atan2((d[0] * d[0] + d[1] * d[1]).sqrt())), units(d[1].atan2(d[0])), 0))
+            }),
+            _ => None,
+        };
+        if track.rot_mode == RotMode::Keyframed || look.is_some() {
+            let r = look.unwrap_or_else(|| rotator_of_matrix(&world));
             if let Some(cur) = read(&vm.space, actor, "Rotation")
                 && let Some(v) = with_fields(
                     &vm.space,
@@ -2379,6 +2427,10 @@ impl Kismet {
     }
 
     fn track_inst(&mut self, vm: &mut Vm, track: ObjRef, actor: Option<ObjRef>, position: f32) -> TrackInst {
+        // Decision 2026-12-13-09: a move track's sub-tracks are their own objects; loaded before they are read.
+        for sub in objects(read(&vm.space, track, "SubTracks").as_ref()) {
+            let _ = vm.defs.ensure_loaded(&mut vm.space, sub);
+        }
         let space = &vm.space;
         let disabled = read_bool(space, track, "bDisableTrack").unwrap_or(false);
         let direction = match read_enum(space, track, "TrackPlayDirection").as_deref() {
@@ -2429,6 +2481,41 @@ impl Kismet {
             }
             keys.sort_by(|a, b| a.time.total_cmp(&b.time));
             TrackKind::AkEvent { keys, last: position }
+        } else if is(space, track, self.classes.behaviors_track) {
+            // Decision 2026-12-13-09: `BehaviorEvents` keys, an event name then a time (read by position: the cooked
+            // struct carries the name before `KeyTime`).
+            let mut keys = Vec::new();
+            if let Some(Value::Array(a)) = read(space, track, "BehaviorEvents") {
+                for k in a.iter() {
+                    let Value::Struct(sv) = k else { continue };
+                    let time = sv.fields.iter().find_map(|f| if let Value::Float(t) = f { Some(*t) } else { None });
+                    let name = sv.fields.iter().find_map(|f| if let Value::Name(n) = f { Some(space.names.text(*n).into_owned()) } else { None });
+                    let (Some(time), Some(name)) = (time, name) else { continue };
+                    keys.push(EventKey { time, name });
+                }
+            }
+            keys.sort_by(|a, b| a.time.total_cmp(&b.time));
+            let definition = match read(space, track, "BehaviorProviderDefinition") {
+                Some(Value::Object(Some(d))) => Some(d),
+                _ => None,
+            };
+            let provider = definition.and_then(|d| {
+                let _ = vm.defs.ensure_loaded(&mut vm.space, d);
+                match ow_behavior::kernel::Provider::new(vm, d) {
+                    Ok(mut p) => {
+                        p.set_consumer(actor);
+                        if let Err(e) = p.register_consumer(vm) {
+                            self.report.note(format!("{class}: the provider did not register: {e}"));
+                        }
+                        Some(std::rc::Rc::new(std::cell::RefCell::new(p)))
+                    }
+                    Err(e) => {
+                        self.report.note(format!("{class}: the provider does not decode: {e}"));
+                        None
+                    }
+                }
+            });
+            TrackKind::Behaviors { keys, last: position, provider }
         } else if is(space, track, self.classes.slomo_track) || is(space, track, self.classes.colour_scale_track) {
             let slomo = is(space, track, self.classes.slomo_track);
             match read_curve(&vm.space, track, if slomo { "FloatTrack" } else { "VectorTrack" }) {

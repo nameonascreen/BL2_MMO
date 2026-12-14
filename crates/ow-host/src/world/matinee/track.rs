@@ -109,6 +109,9 @@ pub enum MoveFrame {
 pub enum RotMode {
     Keyframed,
     Ignore,
+    /// BL2_MMO fork (decision 2026-12-13-09): `IMR_LookAtGroup`: the actor turns to face the actor of the group
+    /// [`MoveTrack::look_at`] names.
+    LookAtGroup,
 }
 
 /// A movement track, read (module notes).
@@ -122,6 +125,12 @@ pub struct MoveTrack {
     /// BL2_MMO fork (decision 2026-12-13-02): `bUseQuatInterpolation`: the orientation is slerped between the two
     /// neighbouring Euler keys, ignoring their modes and tangents (the record's rule).
     pub quat: bool,
+    /// BL2_MMO fork (decision 2026-12-13-09): the six `InterpTrackMoveAxis` sub-tracks' curves when the track has
+    /// them (translation X, Y, Z, then rotation X roll, Y pitch, Z yaw in degrees); they replace `position` and
+    /// `euler`.
+    pub axes: Option<Box<[Curve; 6]>>,
+    /// BL2_MMO fork (decision 2026-12-13-09): `LookAtGroupName` for [`RotMode::LookAtGroup`].
+    pub look_at: Option<String>,
 }
 
 impl MoveTrack {
@@ -129,8 +138,14 @@ impl MoveTrack {
     /// evaluates at time 0.
     pub fn key_pose(&self, t: f32) -> ([f32; 3], Rotator) {
         let t = if self.disable_movement { 0.0 } else { t };
-        let location = self.position.eval(t);
-        let e = if self.quat { slerp_euler(&self.euler, t) } else { self.euler.eval(t) };
+        let (location, e) = match &self.axes {
+            // Decision 2026-12-13-09: each axis from its own float curve (an axis with no keys gives 0).
+            Some(a) => {
+                let v = |c: &Curve| if c.keys.is_empty() { 0.0 } else { c.eval(t)[0] };
+                ([v(&a[0]), v(&a[1]), v(&a[2])], [v(&a[3]), v(&a[4]), v(&a[5])])
+            }
+            None => (self.position.eval(t), if self.quat { slerp_euler(&self.euler, t) } else { self.euler.eval(t) }),
+        };
         let units = |deg: f32| ow_core::num::trunc_i32_f64(f64::from(deg * 65536.0 / 360.0));
         (location, Rotator::new(units(e[1]), units(e[2]), units(e[0])))
     }
@@ -138,7 +153,8 @@ impl MoveTrack {
     /// The last key time of either curve (0 with no keys).
     pub fn length(&self) -> f32 {
         let last = |c: &Curve| c.keys.last().map_or(0.0, |k| k.time);
-        last(&self.position).max(last(&self.euler))
+        let axes = self.axes.as_ref().map_or(0.0, |a| a.iter().map(last).fold(0.0, f32::max));
+        last(&self.position).max(last(&self.euler)).max(axes)
     }
 }
 
@@ -316,10 +332,49 @@ pub fn read_curve(space: &ObjectSpace, track: ObjRef, name: &str) -> Result<Curv
 pub fn read_move(space: &ObjectSpace, track: ObjRef) -> Result<MoveTrack, NotYet> {
     let not_yet = |what: String| NotYet::not_read(what, RECORD);
     let data = |e: String| NotYet::not_read(format!("an InterpTrackMove the reader refuses: {e}"), RECORD);
+    // Decision 2026-12-13-09: sub-tracks (`InterpTrackMoveAxis`, one per axis, each a `FloatTrack` and its `MoveAxis`)
+    // replace the track's own curves; a sub-track with lookup keys or an axis read twice is refused. The caller loads
+    // the sub-track objects first.
+    let mut axes: Option<Box<[Curve; 6]>> = None;
     if let Some(Value::Array(subs)) = read(space, track, "SubTracks")
         && !subs.is_empty()
     {
-        return Err(not_yet("an InterpTrackMove with sub-tracks".into()));
+        let mut out: [Option<Curve>; 6] = Default::default();
+        for sub in subs.iter() {
+            let Value::Object(Some(sub)) = sub else { continue };
+            let axis = match enum_name(space, *sub, "MoveAxis").as_deref() {
+                Some("AXIS_TranslationX") => 0,
+                Some("AXIS_TranslationY") => 1,
+                Some("AXIS_TranslationZ") => 2,
+                Some("AXIS_RotationX") => 3,
+                Some("AXIS_RotationY") => 4,
+                Some("AXIS_RotationZ") => 5,
+                other => return Err(not_yet(format!("an InterpTrackMoveAxis with MoveAxis {other:?}"))),
+            };
+            if let Some(look) = read(space, *sub, "LookupTrack")
+                && let Some(Value::Array(points)) = field(space, &look, "Points")
+                && points.iter().any(|p| match field(space, p, "GroupName") {
+                    Some(Value::Name(n)) => space.names.text(*n) != "None",
+                    _ => true,
+                })
+            {
+                return Err(not_yet("an InterpTrackMoveAxis with lookup keys (a key that names a group)".into()));
+            }
+            if out[axis].is_some() {
+                return Err(not_yet(format!("an InterpTrackMove with two sub-tracks for axis {axis}")));
+            }
+            out[axis] = Some(curve(space, *sub, "FloatTrack").map_err(data)?);
+        }
+        let [a, b, c, d, e, f] = out;
+        let empty = || Curve { keys: Vec::new(), broken: false };
+        axes = Some(Box::new([
+            a.unwrap_or_else(empty),
+            b.unwrap_or_else(empty),
+            c.unwrap_or_else(empty),
+            d.unwrap_or_else(empty),
+            e.unwrap_or_else(empty),
+            f.unwrap_or_else(empty),
+        ]));
     }
     // The lookup track runs beside the keys; a key is a lookup key when its point names a group (not `None`).
     if let Some(look) = read(space, track, "LookupTrack")
@@ -339,7 +394,12 @@ pub fn read_move(space: &ObjectSpace, track: ObjRef) -> Result<MoveTrack, NotYet
     let rot_mode = match enum_name(space, track, "RotMode").as_deref() {
         Some("IMR_Keyframed") => RotMode::Keyframed,
         Some("IMR_Ignore") => RotMode::Ignore,
+        Some("IMR_LookAtGroup") => RotMode::LookAtGroup,
         other => return Err(not_yet(format!("an InterpTrackMove with RotMode {other:?}"))),
+    };
+    let look_at = match (rot_mode, read(space, track, "LookAtGroupName")) {
+        (RotMode::LookAtGroup, Some(Value::Name(n))) => Some(space.names.text(n).into_owned()).filter(|n| n != "None"),
+        _ => None,
     };
     Ok(MoveTrack {
         position: curve(space, track, "PosTrack").map_err(data)?,
@@ -348,6 +408,8 @@ pub fn read_move(space: &ObjectSpace, track: ObjRef) -> Result<MoveTrack, NotYet
         rot_mode,
         disable_movement: matches!(read(space, track, "bDisableMovement"), Some(Value::Bool(true))),
         quat: matches!(read(space, track, "bUseQuatInterpolation"), Some(Value::Bool(true))),
+        axes,
+        look_at,
     })
 }
 
