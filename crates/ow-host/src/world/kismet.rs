@@ -1753,6 +1753,32 @@ impl Kismet {
                 }
                 Some(true)
             }
+            // Decision 2026-12-13-15: public UE3's increment conditions: A (the "Counter" link, else `ValueA`) plus
+            // `IncrementAmount`, written back to the linked counter variables and to `ValueA`; then "A <= B" or
+            // "A > B" against B (the "Comparison" link, else `ValueB`). UNVERIFIED for BL2.
+            "Engine.SeqCond_IncrementFloat" | "Engine.SeqCond_IncrementInt" => {
+                let links = self.variable_links(vm, op);
+                let a_desc = if !linked(&links, "Counter").is_empty() { "Counter" } else { "A" };
+                let b_desc = if !linked(&links, "Comparison").is_empty() { "Comparison" } else { "B" };
+                let a = self.operand(vm, op, &links, a_desc, "ValueA")?;
+                let b = self.operand(vm, op, &links, b_desc, "ValueB")?;
+                let step = match read(&vm.space, op, "IncrementAmount") {
+                    Some(Value::Int(n)) => f64::from(n),
+                    Some(Value::Float(f)) => f64::from(f),
+                    _ => 1.0,
+                };
+                let r = a + step;
+                for var in linked(&links, a_desc) {
+                    set_var_number(vm, var, r);
+                }
+                if class.ends_with("Int") {
+                    write(&mut vm.space, op, "ValueA", Value::Int(r as i32));
+                } else {
+                    write(&mut vm.space, op, "ValueA", Value::Float(r as f32));
+                }
+                self.fire_outputs_named(vm, op, if r <= b { "A <= B" } else { "A > B" });
+                Some(true)
+            }
             "Engine.SeqAct_AddFloat" | "Engine.SeqAct_SubtractFloat" | "Engine.SeqAct_MultiplyFloat"
             | "Engine.SeqAct_DivideFloat" | "Engine.SeqAct_AddInt" | "Engine.SeqAct_SubtractInt"
             | "Engine.SeqAct_MultiplyInt" | "Engine.SeqAct_DivideInt" => {

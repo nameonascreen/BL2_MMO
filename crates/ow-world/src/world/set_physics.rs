@@ -254,6 +254,15 @@ fn layers(vm: &Vm, o: ObjRef) -> Result<Layers, VmError> {
                 _ if is("WillowGame.WillowPickup") && vm.service::<crate::fork_spawn::SpawnFallbacks>().is_some() => {
                     Ok(Layers { ai: false, willow: false, pawn: false })
                 }
+                // BL2_MMO fork (decision 2026-12-13-15): any other native class outside the `Pawn` subtree (interp,
+                // skeletal mesh, decal and waypoint actors that Kismet destroys or attaches) takes the Actor layer
+                // only, under the same switch: the record's layers above `Actor` are the pawns'. Its own table was not
+                // read. UNVERIFIED.
+                _ if vm.service::<crate::fork_spawn::SpawnFallbacks>().is_some()
+                    && vm.space.classes.by_path("Engine.Pawn").is_some_and(|p| !vm.space.classes.is_child_of(c, p)) =>
+                {
+                    Ok(Layers { ai: false, willow: false, pawn: false })
+                }
                 _ => Err(NotYet::not_read(format!("Actor.SetPhysics: the physics change of {path}"), RECORD).into()),
             };
         }
