@@ -26,6 +26,7 @@ fn the_file_round_trips() {
     s.profile.insert(ids::PLAYER_FOV, ProfileValue::Int(104));
     s.profile.insert(9001, ProfileValue::Text("a \"quoted\" text".into()));
     s.window = WindowSettings { width: 1600, height: 900, fullscreen: false, windowed_fullscreen: true };
+    s.steam_achievements = true;
     s.unknown.push("mystery line".into());
     let text = s.to_text();
     let (back, problems) = Settings::parse(&text);
@@ -34,6 +35,18 @@ fn the_file_round_trips() {
     assert!(!back.fxaa());
     assert_eq!(back.window.mode(), 2);
     assert_eq!(back.fov_h_deg(), 104.0);
+    assert!(back.steam_achievements);
+}
+
+/// Decision 2026-12-14-17: achievements stay off unless the file turns them on.
+#[test]
+fn steam_achievements_are_off_by_default() {
+    assert!(!Settings::seeded().steam_achievements);
+    let (s, problems) = Settings::parse("steam.achievements = 1\n");
+    assert!(problems.is_empty() && s.steam_achievements);
+    let (s, problems) = Settings::parse("steam.achievements = maybe\n");
+    assert_eq!(problems.len(), 1);
+    assert!(!s.steam_achievements);
 }
 
 #[test]

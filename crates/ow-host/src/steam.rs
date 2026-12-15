@@ -89,23 +89,64 @@ impl Client {
             s.open_overlay_to_store(app);
         }
     }
+    /// Whether achievement `name` is unlocked (`None`: Steam has no such achievement, or the stats have not arrived).
+    /// The stand-in keeps its unlocks for the process only.
+    pub fn achievement(&self, name: &str) -> Option<bool> {
+        match self {
+            Client::Real(s) => s.achievement(name),
+            Client::StandIn { .. } => Some(stand_in_unlocks().lock().is_ok_and(|u| u.iter().any(|n| n == name))),
+        }
+    }
+    /// Sets achievement `name` and sends it to Steam: (set, store started).
+    pub fn unlock_achievement(&self, name: &str) -> (bool, bool) {
+        match self {
+            Client::Real(s) => {
+                let set = s.set_achievement(name);
+                (set, set && s.store_stats())
+            }
+            Client::StandIn { .. } => {
+                if let Ok(mut u) = stand_in_unlocks().lock() {
+                    u.push(name.to_string());
+                }
+                (true, true)
+            }
+        }
+    }
+    /// The game's achievements' API names (the stand-in: none).
+    pub fn achievement_names(&self) -> Vec<String> {
+        match self {
+            Client::Real(s) => s.achievement_names(),
+            Client::StandIn { .. } => Vec::new(),
+        }
+    }
     pub fn is_stand_in(&self) -> bool {
         matches!(self, Client::StandIn { .. })
     }
     /// One line for the run report.
     pub fn line(&self) -> String {
         match self {
-            Client::Real(s) => format!(
-                "steam: {} (app {}), signed in {}, persona \"{}\", {} friends",
-                s.library().display(),
-                s.app_id(),
-                s.logged_on(),
-                s.persona_name(),
-                s.friends().len()
-            ),
+            Client::Real(s) => {
+                let names = s.achievement_names();
+                format!(
+                    "steam: {} (app {}), signed in {}, persona \"{}\", {} friends, {} achievements known yet{}",
+                    s.library().display(),
+                    s.app_id(),
+                    s.logged_on(),
+                    s.persona_name(),
+                    s.friends().len(),
+                    names.len(),
+                    names.first().map(|n| format!(" (the first: {n})")).unwrap_or_default()
+                )
+            }
             Client::StandIn { name } => format!("steam: stand-in (OW_STEAM_STAND_IN), persona \"{name}\", signed in, no friends"),
         }
     }
+}
+
+/// The stand-in's unlocked achievements (this process only).
+fn stand_in_unlocks() -> &'static std::sync::Mutex<Vec<String>> {
+    static UNLOCKS: OnceLock<std::sync::Mutex<Vec<String>>> = OnceLock::new();
+    UNLOCKS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
 
 fn folder() -> PathBuf {

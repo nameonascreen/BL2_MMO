@@ -124,6 +124,7 @@ functions! {
     SteamAPI_SteamFriends_v018: fn() -> P;
     SteamAPI_SteamUtils_v010: fn() -> P;
     SteamAPI_SteamApps_v008: fn() -> P;
+    SteamAPI_SteamUserStats_v013: fn() -> P;
     SteamAPI_ISteamUser_BLoggedOn: fn(P) -> bool;
     SteamAPI_ISteamUser_GetSteamID: fn(P) -> u64;
     SteamAPI_ISteamUser_BIsBehindNAT: fn(P) -> bool;
@@ -141,6 +142,11 @@ functions! {
     SteamAPI_ISteamFriends_GetFriendRichPresence: fn(P, u64, *const c_char) -> *const c_char;
     SteamAPI_ISteamUtils_GetAppID: fn(P) -> u32;
     SteamAPI_ISteamApps_BIsSubscribedApp: fn(P, u32) -> bool;
+    SteamAPI_ISteamUserStats_GetNumAchievements: fn(P) -> u32;
+    SteamAPI_ISteamUserStats_GetAchievementName: fn(P, u32) -> *const c_char;
+    SteamAPI_ISteamUserStats_GetAchievement: fn(P, *const c_char, *mut bool) -> bool;
+    SteamAPI_ISteamUserStats_SetAchievement: fn(P, *const c_char) -> bool;
+    SteamAPI_ISteamUserStats_StoreStats: fn(P) -> bool;
 }
 
 /// `FriendGameInfo_t` (`isteamfriends.h`, packed as the SDK packs its callback structs on Windows: 8; the fields are
@@ -179,6 +185,7 @@ pub struct Steam {
     friends: P,
     utils: P,
     apps: P,
+    stats: P,
     from: PathBuf,
 }
 
@@ -222,15 +229,21 @@ impl Steam {
             return Err(format!("SteamAPI_InitFlat returned {r}: {msg}"));
         }
         // SAFETY: Steam is initialised; each accessor returns the process-wide interface or null.
-        let (user, friends, utils, apps) = unsafe {
-            ((f.SteamAPI_SteamUser_v023)(), (f.SteamAPI_SteamFriends_v018)(), (f.SteamAPI_SteamUtils_v010)(), (f.SteamAPI_SteamApps_v008)())
+        let (user, friends, utils, apps, stats) = unsafe {
+            (
+                (f.SteamAPI_SteamUser_v023)(),
+                (f.SteamAPI_SteamFriends_v018)(),
+                (f.SteamAPI_SteamUtils_v010)(),
+                (f.SteamAPI_SteamApps_v008)(),
+                (f.SteamAPI_SteamUserStats_v013)(),
+            )
         };
-        if user.is_null() || friends.is_null() || utils.is_null() || apps.is_null() {
+        if user.is_null() || friends.is_null() || utils.is_null() || apps.is_null() || stats.is_null() {
             // SAFETY: Steam was initialised above.
             unsafe { (f.SteamAPI_Shutdown)() };
             return Err("a Steam interface accessor returned null".into());
         }
-        Ok(Steam { f, user, friends, utils, apps, from: path })
+        Ok(Steam { f, user, friends, utils, apps, stats, from: path })
     }
 
     /// The library file loaded.
@@ -342,6 +355,40 @@ impl Steam {
         let (Ok(k), Ok(v)) = (CString::new(key), CString::new(value)) else { return false };
         // SAFETY: both are NUL-terminated and outlive the call.
         unsafe { (self.f.SteamAPI_ISteamFriends_SetRichPresence)(self.friends, k.as_ptr(), v.as_ptr()) }
+    }
+}
+
+impl Steam {
+    /// The game's achievements' API names (`ISteamUserStats::GetNumAchievements` / `GetAchievementName`; Steam fetches
+    /// the player's stats itself at start-up in this SDK, so the list can be empty for a moment).
+    pub fn achievement_names(&self) -> Vec<String> {
+        // SAFETY: `self.stats` is the live ISteamUserStats.
+        let n = unsafe { (self.f.SteamAPI_ISteamUserStats_GetNumAchievements)(self.stats) };
+        // SAFETY: `i` is below the count Steam just gave; the name is copied at once.
+        (0..n).map(|i| text(unsafe { (self.f.SteamAPI_ISteamUserStats_GetAchievementName)(self.stats, i) })).collect()
+    }
+
+    /// `ISteamUserStats::GetAchievement`: `Some(unlocked)`, or `None` when Steam has no such achievement or the
+    /// player's stats have not arrived.
+    pub fn achievement(&self, name: &str) -> Option<bool> {
+        let c = CString::new(name).ok()?;
+        let mut achieved = false;
+        // SAFETY: `c` is NUL-terminated and `achieved` writable; both outlive the call.
+        let ok = unsafe { (self.f.SteamAPI_ISteamUserStats_GetAchievement)(self.stats, c.as_ptr(), &mut achieved) };
+        ok.then_some(achieved)
+    }
+
+    /// `ISteamUserStats::SetAchievement` (held locally until [`Steam::store_stats`]).
+    pub fn set_achievement(&self, name: &str) -> bool {
+        let Ok(c) = CString::new(name) else { return false };
+        // SAFETY: `c` is NUL-terminated and outlives the call.
+        unsafe { (self.f.SteamAPI_ISteamUserStats_SetAchievement)(self.stats, c.as_ptr()) }
+    }
+
+    /// `ISteamUserStats::StoreStats`: sends the changed stats and achievements to Steam (true when the send started).
+    pub fn store_stats(&self) -> bool {
+        // SAFETY: `self.stats` is the live ISteamUserStats.
+        unsafe { (self.f.SteamAPI_ISteamUserStats_StoreStats)(self.stats) }
     }
 }
 

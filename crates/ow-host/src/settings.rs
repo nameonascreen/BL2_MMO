@@ -384,6 +384,10 @@ pub struct Settings {
     pub system: BTreeMap<String, i32>,
     pub profile: BTreeMap<i32, ProfileValue>,
     pub window: WindowSettings,
+    /// BL2_MMO fork (decision 2026-12-14-17): whether the game's achievement unlocks are written to the player's
+    /// Steam account. Off unless the file turns it on (`steam.achievements = true`): this host does not yet run the
+    /// whole game, so an unlock it reaches early would be a real, lasting change to the account.
+    pub steam_achievements: bool,
     /// Lines the reader did not take, kept as they are.
     pub unknown: Vec<String>,
 }
@@ -400,7 +404,7 @@ impl Settings {
         let system =
             SYSTEM_OPTIONS.iter().filter(|o| o.count > 0).map(|o| (o.name.to_string(), o.seed)).collect();
         let profile = PROFILE_OPTIONS.iter().map(|o| (o.id, ProfileValue::Int(o.seed))).collect();
-        Settings { system, profile, window: WindowSettings::default(), unknown: Vec::new() }
+        Settings { system, profile, window: WindowSettings::default(), steam_achievements: false, unknown: Vec::new() }
     }
 
     /// A system option's choice, clamped to its count; `None` for a name the table does not hold.
@@ -499,6 +503,8 @@ impl Settings {
                     }
                     _ => false,
                 }
+            } else if key == "steam.achievements" {
+                parse_bool(value).map(|v| s.steam_achievements = v).is_some()
             } else if let Some(field) = key.strip_prefix("window.") {
                 let w = &mut s.window;
                 match field {
@@ -548,6 +554,8 @@ impl Settings {
         let _ = writeln!(out, "window.height = {}", w.height);
         let _ = writeln!(out, "window.fullscreen = {}", w.fullscreen);
         let _ = writeln!(out, "window.windowed_fullscreen = {}", w.windowed_fullscreen);
+        out.push_str("\n# Steam: write the game's achievement unlocks to your Steam account (true or false).\n");
+        let _ = writeln!(out, "steam.achievements = {}", self.steam_achievements);
         if !self.unknown.is_empty() {
             out.push_str("\n# Lines the host did not understand, kept.\n");
             for l in &self.unknown {
@@ -897,6 +905,11 @@ pub fn summary_line(s: &Settings) -> String {
 
 fn on_off(b: bool) -> &'static str {
     if b { "on" } else { "off" }
+}
+
+/// Whether achievement unlocks go to the player's Steam account ([`Settings::steam_achievements`]).
+pub fn steam_achievements() -> bool {
+    with_live(|l| l.saved.steam_achievements)
 }
 
 /// The play camera's horizontal FOV when the settings were loaded at start-up (`None` otherwise: the play mode keeps

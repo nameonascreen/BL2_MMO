@@ -186,6 +186,7 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         }),
     )?;
     vm.register_native("OnlineSubsystemSteamworks.AutoLogin()", Rc::new(|_c: &mut NativeCall<'_>| Ok(Value::Bool(false))))?;
+    vm.register_native("OnlineSubsystemSteamworks.UnlockAchievement(byte,int)", Rc::new(unlock_achievement))?;
     // The Borderlands 3 ("Oak") upsell (decision 2026-12-14-09), in our words from the executable:
     // - `CheckOakUpsellProductsStatus(LocalUserNum, Delegate)`: without the SHiFT service object it returns false and
     //   calls nothing. With it, it reads a product app id the service holds; when there is one, Steam's
@@ -499,4 +500,78 @@ fn get_friends_list(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
 
 fn vm_struct(vm: &Vm, path: &str) -> Result<ow_object::ids::StructId, VmError> {
     vm.space.classes.struct_by_path(path).ok_or_else(|| bad(format!("{path} is not loaded")))
+}
+
+/// `UnlockAchievement(LocalUserNum, AchievementId)` (decision 2026-12-14-17), in our words from the executable:
+/// - Nothing happens unless Steam is up and `LocalUserNum` is the signed-in player.
+/// - The Steam name is the `AchievementName` of the `AchievementMappings` entry whose `Id` is the id; with no
+///   mappings at all (the installed configuration declares none) it is `Achievement_<id>`. With mappings but none
+///   for the id, nothing happens.
+/// - Already unlocked on Steam: nothing more.
+/// - Otherwise Steam's `SetAchievement`, then `StoreStats`. A failed set or store calls the
+///   `AchievementDelegates` with false at once. A started store leaves them to Steam's "stats stored" callback,
+///   which the host does not receive yet: they are called with true at once instead (UNVERIFIED timing).
+///
+/// The host writes to the player's Steam account only when `steam.achievements = true` in its settings file
+/// (`crate::settings::steam_achievements`); otherwise the unlock is reported and not sent. The return value is
+/// true when the unlock was sent (UNVERIFIED: the executable's wrapper passes on what the call leaves in a register).
+fn unlock_achievement(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let Some(this) = c.this else { return Ok(Value::Bool(false)) };
+    let user = user_arg(c);
+    let id = match c.arg(1)? {
+        Value::Int(i) => *i,
+        Value::Byte(b) => i32::from(*b),
+        _ => return Ok(Value::Bool(false)),
+    };
+    let Some(client) = crate::steam::client() else { return Ok(Value::Bool(false)) };
+    if !signed_in(c, user)? {
+        return Ok(Value::Bool(false));
+    }
+    let name = {
+        let vm: &Vm = c.vm;
+        let mappings = match crate::inventory::world_items::read(vm, this, "AchievementMappings") {
+            Some(Value::Array(a)) => a.iter().cloned().collect::<Vec<_>>(),
+            _ => Vec::new(),
+        };
+        if mappings.is_empty() {
+            Some(format!("Achievement_{}", id as u32))
+        } else {
+            mappings.iter().find_map(|m| {
+                let mid = crate::inventory::world_items::field(vm, m, "Id");
+                (matches!(mid, Some(Value::Int(x)) if x == id)).then(|| match crate::inventory::world_items::field(vm, m, "AchievementName") {
+                    Some(Value::Name(n)) => vm.space.names.text(n).to_string(),
+                    Some(Value::Str(s)) => s.to_string(),
+                    _ => String::new(),
+                })
+            })
+        }
+    };
+    let Some(name) = name.filter(|n| !n.is_empty()) else {
+        println!("steam achievement {id}: no mapping names it; nothing sent");
+        return Ok(Value::Bool(false));
+    };
+    match client.achievement(&name) {
+        Some(true) => {
+            println!("steam achievement {id} ({name}): already unlocked");
+            return Ok(Value::Bool(false));
+        }
+        Some(false) => {}
+        None => {
+            let names = client.achievement_names();
+            println!(
+                "steam achievement {id} ({name}): Steam does not know it ({} achievements known{}); nothing sent",
+                names.len(),
+                names.first().map(|n| format!(", the first {n}")).unwrap_or_default()
+            );
+            return Ok(Value::Bool(false));
+        }
+    }
+    if !crate::settings::steam_achievements() {
+        println!("steam achievement {id} ({name}): reached, not sent (steam.achievements is off in the host settings)");
+        return Ok(Value::Bool(false));
+    }
+    let (set, stored) = client.unlock_achievement(&name);
+    println!("steam achievement {id} ({name}): unlock sent (set {set}, store {stored})");
+    crate::world::steam_sessions::fire_all(c.vm, this, "AchievementDelegates", vec![Value::Bool(set && stored)])?;
+    Ok(Value::Bool(set && stored))
 }
