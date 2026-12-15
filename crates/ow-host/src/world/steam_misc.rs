@@ -357,7 +357,7 @@ mod tests {
         assert_eq!(super::wtoi64("  -42abc"), -42);
         assert_eq!(super::wtoi64("+7"), 7);
         assert_eq!(super::wtoi64("x1"), 0);
-        assert_eq!(super::wtoi64("76561190000000001") as u64, 76_561_190_000_000_001);
+        assert_eq!(super::wtoi64("1234567890123456789"), 1_234_567_890_123_456_789);
     }
 
     /// Invented characters: the sub-URL filter of `ShowProfileUI`.
