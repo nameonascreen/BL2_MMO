@@ -31,3 +31,7 @@ nothing is sent. Turning it on is the maintainer's call.
 **Verified, how.** Synthetic settings tests (the key parses, round-trips and is off by default). A headless run lists
 `UnlockAchievement` as bound. No unlock was reached in a run here, and nothing has been sent to a Steam account:
 UNVERIFIED in the running game, including that Borderlands 2's Steam names are `Achievement_<id>`.
+
+**Checked later the same day.** The maintainer's Steam start of build `9fbe038d` or later logged "75 achievements
+known yet (the first: Achievement_1)" from his Steam client: Borderlands 2's Steam names have the `Achievement_<id>`
+form the executable builds. Unlocks themselves stay off and untested.
