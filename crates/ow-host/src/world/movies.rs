@@ -2054,6 +2054,9 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     })?;
     // Whether the online service's matchmaking backend is on: offline, no (UNVERIFIED stand-in).
     bind_fn(vm, "GearboxFramework.SparkInterfaceImpl.WithBifrost", |_| Ok(Value::Bool(false)))?;
+    // BL2_MMO fork (decision 2026-12-14-23): `SparkInterfaceImpl.WithShift()` (static): the executable's native is a
+    // shared stub that returns 1, so true: the build has SHiFT. The Extras menu asks it to build its list.
+    bind_fn(vm, "GearboxFramework.SparkInterfaceImpl.WithShift", |_| Ok(Value::Bool(true)))?;
     // HasSignedAllEulas: not read; the EULAs are the online service's (SHiFT), which this offline host never reaches:
     // true, so the front end does not stop for them (UNVERIFIED stand-in; counted).
     bind_fn(vm, "WillowGame.WillowPlayerController.HasSignedAllEulas", |c| {

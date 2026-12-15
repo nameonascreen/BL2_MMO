@@ -199,8 +199,57 @@ fn get_country_string(_c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     Ok(Value::Str(s.as_str().into()))
 }
 
+/// `OnlineEnumerationReadState` values kept in `DLCListCache.ReadState`.
+const READ_IN_PROGRESS: u8 = 1;
+const READ_FAILED: u8 = 3;
+
+/// `ReadDownloadableContentList(LocalUserNum, TitleId)` (decision 2026-12-14-23), in our words from the executable:
+/// for the signed-in player, a read already in progress returns false and does nothing. Otherwise the native starts an
+/// online request for the store's offers (Gearbox's marketplace service, keyed by app and language); when that
+/// starts, the read is in progress and it returns true, and the completion delegates run when it ends. When it cannot
+/// start, or for another player, it marks the read failed, calls `DLCListCache.ReadCompleteDelegates` with false and
+/// returns false. The host has no marketplace service, so it always takes the failure path (UNVERIFIED stand-in:
+/// the request itself is not modelled).
+fn read_downloadable_content_list(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let Some(this) = c.this else { return Ok(Value::Bool(false)) };
+    let Some(Value::Struct(cache)) = crate::inventory::world_items::read(c.vm, this, "DLCListCache") else {
+        return Ok(Value::Bool(false));
+    };
+    let mut cache = Value::Struct(cache);
+    let state = match crate::inventory::world_items::field(c.vm, &cache, "ReadState") {
+        Some(Value::Byte(b)) => b,
+        _ => 0,
+    };
+    if is_signed_in_user(c, 0) && state == READ_IN_PROGRESS {
+        return Ok(Value::Bool(false));
+    }
+    if is_signed_in_user(c, 0) {
+        let _ = crate::inventory::world_items::set_field(c.vm, &mut cache, "ReadState", Value::Byte(READ_FAILED));
+        let class = c.vm.space.heap.get(this)?.class;
+        if let Some(p) = c.vm.space.prop(class, "DLCListCache") {
+            c.vm.space.write(this, ow_object::ids::PropAddr::scalar(p), cache.clone())?;
+        }
+    }
+    let delegates = match crate::inventory::world_items::field(c.vm, &cache, "ReadCompleteDelegates") {
+        Some(Value::Array(a)) => a.iter().cloned().collect::<Vec<_>>(),
+        _ => Vec::new(),
+    };
+    crate::world::steam_sessions::fire_list(c.vm, this, &delegates, vec![Value::Bool(false)])?;
+    Ok(Value::Bool(false))
+}
+
+/// `GetDownloadableContentList(LocalUserNum, out Content)` (decision 2026-12-14-23): the executable fills the list
+/// only for the signed-in player once the read is done; the host's read never completes (above), so the list stays
+/// as it is and the answer is the return type's zero (UNVERIFIED).
+fn get_downloadable_content_list(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let kind = c.vm.function(c.function).and_then(|d| d.result.as_ref()).map(|r| r.kind.clone());
+    Ok(kind.map(|k| c.vm.space.classes.zero_value(&k)).unwrap_or(Value::None))
+}
+
 pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     const S: &str = "OnlineSubsystemSteamworks.";
+    vm.register_native(&format!("{S}ReadDownloadableContentList(byte,int)"), Rc::new(read_downloadable_content_list))?;
+    vm.register_native(&format!("{S}GetDownloadableContentList(byte,array)"), Rc::new(get_downloadable_content_list))?;
     vm.register_native(&format!("{S}IsFriend(byte,uniquenetid)"), Rc::new(is_friend))?;
     vm.register_native(&format!("{S}AreAnyFriends(byte,array)"), Rc::new(are_any_friends))?;
     vm.register_native(&format!("{S}UniqueNetIdToPlayerName(uniquenetid)"), Rc::new(unique_net_id_to_player_name))?;

@@ -97,6 +97,11 @@ fn session(vm: &Vm, sub: ObjRef, name: ow_object::ids::NameId) -> Option<(usize,
 /// Calls each delegate of the array property `array` on `owner` with `args` (an unbound one runs on `owner`).
 pub fn fire_all(vm: &mut Vm, owner: ObjRef, array: &str, args: Vec<Value>) -> Result<usize, VmError> {
     let Some(Value::Array(list)) = read(vm, owner, array) else { return Ok(0) };
+    fire_list(vm, owner, &list, args)
+}
+
+/// Calls each delegate of `list` (its own object, else `owner`) with `args`; how many ran.
+pub fn fire_list(vm: &mut Vm, owner: ObjRef, list: &[Value], args: Vec<Value>) -> Result<usize, VmError> {
     let mut n = 0;
     for d in list.iter() {
         let Value::Delegate(Some(d)) = d else { continue };
