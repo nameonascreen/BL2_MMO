@@ -187,6 +187,10 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     )?;
     vm.register_native("OnlineSubsystemSteamworks.AutoLogin()", Rc::new(|_c: &mut NativeCall<'_>| Ok(Value::Bool(false))))?;
     vm.register_native("OnlineSubsystemSteamworks.UnlockAchievement(byte,int)", Rc::new(unlock_achievement))?;
+    vm.register_native("OnlineSubsystemSteamworks.ReadAchievements(byte,int,bool,bool)", Rc::new(read_achievements))?;
+    vm.register_native("OnlineSubsystemSteamworks.GetAchievements(byte,array,int)", Rc::new(get_achievements))?;
+    vm.register_native("OnlineSubsystemSteamworks.ShowAchievementsUI(byte)", Rc::new(show_achievements_ui))?;
+    vm.register_native("OnlineSubsystemSteamworks.DisplayAchievementProgress(int,int,int)", Rc::new(display_achievement_progress))?;
     // The Borderlands 3 ("Oak") upsell (decision 2026-12-14-09), in our words from the executable:
     // - `CheckOakUpsellProductsStatus(LocalUserNum, Delegate)`: without the SHiFT service object it returns false and
     //   calls nothing. With it, it reads a product app id the service holds; when there is one, Steam's
@@ -527,25 +531,7 @@ fn unlock_achievement(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     if !signed_in(c, user)? {
         return Ok(Value::Bool(false));
     }
-    let name = {
-        let vm: &Vm = c.vm;
-        let mappings = match crate::inventory::world_items::read(vm, this, "AchievementMappings") {
-            Some(Value::Array(a)) => a.iter().cloned().collect::<Vec<_>>(),
-            _ => Vec::new(),
-        };
-        if mappings.is_empty() {
-            Some(format!("Achievement_{}", id as u32))
-        } else {
-            mappings.iter().find_map(|m| {
-                let mid = crate::inventory::world_items::field(vm, m, "Id");
-                (matches!(mid, Some(Value::Int(x)) if x == id)).then(|| match crate::inventory::world_items::field(vm, m, "AchievementName") {
-                    Some(Value::Name(n)) => vm.space.names.text(n).to_string(),
-                    Some(Value::Str(s)) => s.to_string(),
-                    _ => String::new(),
-                })
-            })
-        }
-    };
+    let name = achievement_name(c.vm, this, id);
     let Some(name) = name.filter(|n| !n.is_empty()) else {
         println!("steam achievement {id}: no mapping names it; nothing sent");
         return Ok(Value::Bool(false));
@@ -574,4 +560,156 @@ fn unlock_achievement(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     println!("steam achievement {id} ({name}): unlock sent (set {set}, store {stored})");
     crate::world::steam_sessions::fire_all(c.vm, this, "AchievementDelegates", vec![Value::Bool(set && stored)])?;
     Ok(Value::Bool(set && stored))
+}
+
+/// The class's `AchievementMappings` entries (empty: the installed configuration declares none).
+fn achievement_mappings(vm: &Vm, this: ObjRef) -> Vec<Value> {
+    match crate::inventory::world_items::read(vm, this, "AchievementMappings") {
+        Some(Value::Array(a)) => a.iter().cloned().collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// A mapping entry's `AchievementName`.
+fn mapping_name(vm: &Vm, m: &Value) -> String {
+    match crate::inventory::world_items::field(vm, m, "AchievementName") {
+        Some(Value::Name(n)) => vm.space.names.text(n).to_string(),
+        Some(Value::Str(s)) => s.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Achievement `id`'s Steam name ([`unlock_achievement`]): the mapping's, or `Achievement_<id>` with no mappings;
+/// `None` with mappings but none for `id`.
+fn achievement_name(vm: &Vm, this: ObjRef, id: i32) -> Option<String> {
+    let mappings = achievement_mappings(vm, this);
+    if mappings.is_empty() {
+        return Some(format!("Achievement_{}", id as u32));
+    }
+    mappings
+        .iter()
+        .find(|m| matches!(crate::inventory::world_items::field(vm, m, "Id"), Some(Value::Int(x)) if x == id))
+        .map(|m| mapping_name(vm, m))
+}
+
+/// `OnlineEnumerationReadState` values the subsystem keeps in `UserStatsReceivedState`.
+const READ_DONE: u8 = 2;
+
+fn int_arg(c: &NativeCall<'_>, i: usize) -> i32 {
+    match c.arg(i) {
+        Ok(Value::Int(v)) => *v,
+        Ok(Value::Byte(b)) => i32::from(*b),
+        _ => 0,
+    }
+}
+
+/// `ReadAchievements(LocalUserNum, TitleId, bShouldReadText, bShouldReadImages)` (decision 2026-12-14-18), in our
+/// words from the executable: false unless Steam is up and `LocalUserNum` is the signed-in player. When the player's
+/// stats were never asked for, it marks `UserStatsReceivedState` in progress, asks Steam for them and returns true;
+/// Steam's "stats received" callback then marks them read and calls the `AchievementReadDelegates` with the title id.
+/// When they were asked for already, it calls those delegates at once and returns true. The Steam library the host
+/// ships fetches the stats by itself at start-up, so the host marks them read and calls the delegates at once
+/// (UNVERIFIED timing for the first call).
+fn read_achievements(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let Some(this) = c.this else { return Ok(Value::Bool(false)) };
+    let user = user_arg(c);
+    let title = int_arg(c, 1);
+    if crate::steam::client().is_none() || !signed_in(c, user)? {
+        return Ok(Value::Bool(false));
+    }
+    let class = c.vm.space.heap.get(this)?.class;
+    if let Some(p) = c.vm.space.prop(class, "UserStatsReceivedState") {
+        c.vm.space.write(this, PropAddr::scalar(p), Value::Byte(READ_DONE))?;
+    }
+    crate::world::steam_sessions::fire_all(c.vm, this, "AchievementReadDelegates", vec![Value::Int(title)])?;
+    Ok(Value::Bool(true))
+}
+
+/// `GetAchievements(LocalUserNum, out Achievements, TitleId)` (decision 2026-12-14-18), in our words from the
+/// executable: the list is emptied; unless Steam is up and `LocalUserNum` is the signed-in player it returns 0
+/// (not started). Otherwise it returns `UserStatsReceivedState`, and when that is 2 (done) fills the list first.
+/// With no mappings it walks `Achievement_1`, `Achievement_2`, ... and stops at the first one Steam gives no display
+/// name for; each entry's `Id` is that number. With mappings it walks them in order (`Id` is the entry's index).
+/// Each entry: `AchievementName` and `Description` from Steam's display attributes `name` and `desc`, and both
+/// `bWasAchievedOnline` and `bWasAchievedOffline` when Steam has it unlocked. The executable also makes the icon
+/// texture (`Image`); the host leaves it None (UNVERIFIED stand-in). `HowTo`, `MonetaryValue` and `bIsSecret` are
+/// not written.
+fn get_achievements(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let Some(this) = c.this else { return Ok(Value::Byte(0)) };
+    let user = user_arg(c);
+    c.set_out(1, Value::Array(Rc::new(Vec::new())))?;
+    let Some(client) = crate::steam::client() else { return Ok(Value::Byte(0)) };
+    if !signed_in(c, user)? {
+        return Ok(Value::Byte(0));
+    }
+    let state = match crate::inventory::world_items::read(c.vm, this, "UserStatsReceivedState") {
+        Some(Value::Byte(b)) => b,
+        _ => 0,
+    };
+    if state != READ_DONE {
+        return Ok(Value::Byte(state));
+    }
+    let Some(ty) = c.vm.space.classes.struct_by_path("Engine.OnlineSubsystem.AchievementDetails") else {
+        return Err(VmError::Script { function: "OnlineSubsystemSteamworks.GetAchievements".into(), message: "no AchievementDetails struct".into() });
+    };
+    let template = c.vm.space.classes.struct_defaults(ty).map_err(|e| VmError::Script {
+        function: "OnlineSubsystemSteamworks.GetAchievements".into(),
+        message: e.to_string(),
+    })?;
+    let mappings = achievement_mappings(c.vm, this);
+    let names: Vec<(i32, String)> = if mappings.is_empty() {
+        (1..=1000).map(|i| (i, format!("Achievement_{i}"))).collect()
+    } else {
+        mappings.iter().enumerate().map(|(i, m)| (i as i32, mapping_name(c.vm, m))).collect()
+    };
+    let mut out = Vec::new();
+    for (id, name) in names {
+        let shown = client.achievement_display(&name, "name");
+        if shown.is_empty() {
+            break;
+        }
+        let achieved = client.achievement(&name) == Some(true);
+        let mut entry = template.clone();
+        let set = |vm: &Vm, e: &mut Value, f: &str, v: Value| {
+            let _ = crate::inventory::world_items::set_field(vm, e, f, v);
+        };
+        set(c.vm, &mut entry, "Id", Value::Int(id));
+        set(c.vm, &mut entry, "AchievementName", Value::Str(shown.as_str().into()));
+        set(c.vm, &mut entry, "Description", Value::Str(client.achievement_display(&name, "desc").as_str().into()));
+        if achieved {
+            set(c.vm, &mut entry, "bWasAchievedOnline", Value::Bool(true));
+            set(c.vm, &mut entry, "bWasAchievedOffline", Value::Bool(true));
+        }
+        out.push(entry);
+    }
+    c.set_out(1, Value::Array(Rc::new(out)))?;
+    Ok(Value::Byte(state))
+}
+
+/// `ShowAchievementsUI(LocalUserNum)` (decision 2026-12-14-18), in our words from the executable: when Steam is up
+/// and `LocalUserNum` is the signed-in player, opens the Steam overlay's "achievements" page for the player's own
+/// Steam id and returns true; otherwise false.
+fn show_achievements_ui(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let user = user_arg(c);
+    let Some(client) = crate::steam::client() else { return Ok(Value::Bool(false)) };
+    if !signed_in(c, user)? {
+        return Ok(Value::Bool(false));
+    }
+    client.open_own_overlay("achievements");
+    Ok(Value::Bool(true))
+}
+
+/// `DisplayAchievementProgress(AchievementId, ProgressCount, MaxProgress)` (decision 2026-12-14-18), in our words
+/// from the executable: when Steam is up, the achievement's Steam name (as [`unlock_achievement`] finds it) and
+/// Steam's `IndicateAchievementProgress` with the two counts. It shows Steam's pop-up and writes nothing to the
+/// account. The return value is UNVERIFIED (the wrapper passes on what the call leaves in a register): true when
+/// Steam took it.
+fn display_achievement_progress(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let Some(this) = c.this else { return Ok(Value::Bool(false)) };
+    let (id, current, max) = (int_arg(c, 0), int_arg(c, 1), int_arg(c, 2));
+    let Some(client) = crate::steam::client() else { return Ok(Value::Bool(false)) };
+    let Some(name) = achievement_name(c.vm, this, id).filter(|n| !n.is_empty()) else { return Ok(Value::Bool(false)) };
+    let ok = client.indicate_achievement_progress(&name, current.max(0) as u32, max.max(0) as u32);
+    println!("steam achievement {id} ({name}): progress {current} of {max} shown ({ok})");
+    Ok(Value::Bool(ok))
 }

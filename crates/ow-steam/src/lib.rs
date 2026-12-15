@@ -147,6 +147,8 @@ functions! {
     SteamAPI_ISteamUserStats_GetAchievement: fn(P, *const c_char, *mut bool) -> bool;
     SteamAPI_ISteamUserStats_SetAchievement: fn(P, *const c_char) -> bool;
     SteamAPI_ISteamUserStats_StoreStats: fn(P) -> bool;
+    SteamAPI_ISteamUserStats_GetAchievementDisplayAttribute: fn(P, *const c_char, *const c_char) -> *const c_char;
+    SteamAPI_ISteamUserStats_IndicateAchievementProgress: fn(P, *const c_char, u32, u32) -> bool;
 }
 
 /// `FriendGameInfo_t` (`isteamfriends.h`, packed as the SDK packs its callback structs on Windows: 8; the fields are
@@ -383,6 +385,21 @@ impl Steam {
         let Ok(c) = CString::new(name) else { return false };
         // SAFETY: `c` is NUL-terminated and outlives the call.
         unsafe { (self.f.SteamAPI_ISteamUserStats_SetAchievement)(self.stats, c.as_ptr()) }
+    }
+
+    /// `ISteamUserStats::GetAchievementDisplayAttribute`: `key` is `"name"`, `"desc"` or `"hidden"`; empty when Steam
+    /// has no such achievement.
+    pub fn achievement_display(&self, name: &str, key: &str) -> String {
+        let (Ok(n), Ok(k)) = (CString::new(name), CString::new(key)) else { return String::new() };
+        // SAFETY: both are NUL-terminated and outlive the call; the text is copied at once.
+        text(unsafe { (self.f.SteamAPI_ISteamUserStats_GetAchievementDisplayAttribute)(self.stats, n.as_ptr(), k.as_ptr()) })
+    }
+
+    /// `ISteamUserStats::IndicateAchievementProgress`: Steam's progress pop-up (`current` of `max`).
+    pub fn indicate_achievement_progress(&self, name: &str, current: u32, max: u32) -> bool {
+        let Ok(n) = CString::new(name) else { return false };
+        // SAFETY: `n` is NUL-terminated and outlives the call.
+        unsafe { (self.f.SteamAPI_ISteamUserStats_IndicateAchievementProgress)(self.stats, n.as_ptr(), current, max) }
     }
 
     /// `ISteamUserStats::StoreStats`: sends the changed stats and achievements to Steam (true when the send started).

@@ -119,6 +119,26 @@ impl Client {
             Client::StandIn { .. } => Vec::new(),
         }
     }
+    /// An achievement's display attribute (`"name"`, `"desc"`, `"hidden"`; the stand-in: empty).
+    pub fn achievement_display(&self, name: &str, key: &str) -> String {
+        match self {
+            Client::Real(s) => s.achievement_display(name, key),
+            Client::StandIn { .. } => String::new(),
+        }
+    }
+    /// Steam's achievement progress pop-up (the stand-in shows nothing).
+    pub fn indicate_achievement_progress(&self, name: &str, current: u32, max: u32) -> bool {
+        match self {
+            Client::Real(s) => s.indicate_achievement_progress(name, current, max),
+            Client::StandIn { .. } => false,
+        }
+    }
+    /// The player's own Steam overlay page `dialog` (`"achievements"`, ...).
+    pub fn open_own_overlay(&self, dialog: &str) {
+        if let Client::Real(s) = self {
+            s.open_overlay_to_user(dialog, s.steam_id());
+        }
+    }
     pub fn is_stand_in(&self) -> bool {
         matches!(self, Client::StandIn { .. })
     }
