@@ -2057,6 +2057,83 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     // BL2_MMO fork (decision 2026-12-14-23): `SparkInterfaceImpl.WithShift()` (static): the executable's native is a
     // shared stub that returns 1, so true: the build has SHiFT. The Extras menu asks it to build its list.
     bind_fn(vm, "GearboxFramework.SparkInterfaceImpl.WithShift", |_| Ok(Value::Bool(true)))?;
+    // BL2_MMO fork (decision 2026-12-14-24): `WillowGFxMovieCredits.GetNewCreditsDef()`, in our words from the
+    // executable: the loaded object named `Credits_DEF_New` of the credits definition class, in any package (None
+    // before the engine is up). The installed one is `UI_Credits_New.Credits_DEF_New` (`UI_Credits_New_SF`); the
+    // host looks it up by that path, which loads it if the credits movie's start has not already.
+    // BL2_MMO fork (decision 2026-12-14-24): `LoadMiddlewareTexture()` / `LoadSplatTexture()`, in our words from the
+    // executable: with the movie's credits definition set, each starts an async load of the package its definition
+    // names (`MiddlewareLogosPackageName` / `SplatPackageName`); when that finishes, the callback sets the movie's
+    // `MiddlewareTexture` / `SplatTexture` to the texture at `MiddlewareTexturePath` / `SplatTexturePath` and raises
+    // `OnMiddlewareTextureLoaded` / `OnSplatTextureLoaded`. The host loads packages on demand, so it finds the texture
+    // by its path and raises the event on the next frame (`crate::world::deferred`). Which of the movie's two
+    // definition fields the native reads was not pinned down: `CreditsDef`, else `NewCreditsDef` (UNVERIFIED).
+    for (native, package_field, path_field, texture_field, event) in [
+        ("LoadMiddlewareTexture", "MiddlewareLogosPackageName", "MiddlewareTexturePath", "MiddlewareTexture", "OnMiddlewareTextureLoaded"),
+        ("LoadSplatTexture", "SplatPackageName", "SplatTexturePath", "SplatTexture", "OnSplatTextureLoaded"),
+    ] {
+        bind_fn(vm, &format!("WillowGame.WillowGFxMovieCredits.{native}"), move |c| {
+            let me = this(c)?;
+            let def = [read(c.vm, me, "CreditsDef"), read(c.vm, me, "NewCreditsDef")]
+                .into_iter()
+                .find_map(|v| match v {
+                    Some(Value::Object(Some(o))) => Some(o),
+                    _ => None,
+                });
+            let Some(def) = def else {
+                counted(c, &format!("{native}: the movie has no credits definition"))?;
+                return Ok(Value::None);
+            };
+            let text = |f: &str| match read(c.vm, def, f) {
+                Some(Value::Str(p)) => p.to_string(),
+                _ => String::new(),
+            };
+            // The texture path is relative to the package the definition names.
+            let (package, relative) = (text(package_field), text(path_field));
+            let path = if package.is_empty() { relative } else { format!("{package}.{relative}") };
+            counted(c, &format!("{native}: texture {path}"))?;
+            crate::world::deferred::later(c.vm, move |vm| {
+                if let Ok(parsed) = ow_core::ObjectPath::parse(&path) {
+                    let found = vm.defs.find(&mut vm.space, &parsed);
+                    vm.log.extend(vm.defs.take_log());
+                    if let Ok(Some(t)) = found {
+                        let _ = vm.defs.ensure_loaded(&mut vm.space, t);
+                        vm.log.extend(vm.defs.take_log());
+                        let class = vm.space.heap.get(me)?.class;
+                        if let Some(p) = vm.space.prop(class, texture_field) {
+                            vm.space.write(me, PropAddr::scalar(p), Value::Object(Some(t)))?;
+                        }
+                    }
+                }
+                let (class, state) = {
+                    let o = vm.space.heap.get(me)?;
+                    (o.class, o.state)
+                };
+                let f = vm.find_method(class, event, state)?;
+                if std::env::var_os("OW_MENU_TRACE").is_some() {
+                    eprintln!("credits: {event} found {}", f.is_some());
+                }
+                if let Some(f) = f {
+                    vm.call(f, Some(me), Vec::new())?;
+                }
+                Ok(())
+            })?;
+            Ok(Value::None)
+        })?;
+    }
+    bind_fn(vm, "WillowGame.WillowGFxMovieCredits.GetNewCreditsDef", |c| {
+        let Ok(path) = ow_core::ObjectPath::parse("UI_Credits_New.Credits_DEF_New") else { return Ok(Value::Object(None)) };
+        let found = c.vm.defs.find(&mut c.vm.space, &path);
+        c.vm.log.extend(c.vm.defs.take_log());
+        Ok(match found {
+            Ok(Some(o)) => {
+                let _ = c.vm.defs.ensure_loaded(&mut c.vm.space, o);
+                c.vm.log.extend(c.vm.defs.take_log());
+                Value::Object(Some(o))
+            }
+            _ => Value::Object(None),
+        })
+    })?;
     // HasSignedAllEulas: not read; the EULAs are the online service's (SHiFT), which this offline host never reaches:
     // true, so the front end does not stop for them (UNVERIFIED stand-in; counted).
     bind_fn(vm, "WillowGame.WillowPlayerController.HasSignedAllEulas", |c| {

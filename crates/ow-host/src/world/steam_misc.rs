@@ -246,8 +246,63 @@ fn get_downloadable_content_list(c: &mut NativeCall<'_>) -> Result<Value, VmErro
     Ok(kind.map(|k| c.vm.space.classes.zero_value(&k)).unwrap_or(Value::None))
 }
 
+/// The per-controller counts `SetNumCrossTitleSaveGames` / `GetNumCrossTitleSaveGames` keep (the executable keeps
+/// one process-wide int per controller).
+#[derive(Default)]
+pub struct CrossTitleCounts(pub std::collections::BTreeMap<i32, i32>);
+
+fn cross_title_counts(vm: &mut Vm) -> Result<std::rc::Rc<std::cell::RefCell<CrossTitleCounts>>, VmError> {
+    if let Some(c) = vm.service::<CrossTitleCounts>() {
+        return Ok(c);
+    }
+    vm.add_service(CrossTitleCounts::default())
+}
+
+fn int_of(c: &NativeCall<'_>, i: usize) -> i32 {
+    match c.arg(i) {
+        Ok(Value::Int(n)) => *n,
+        Ok(Value::Byte(b)) => i32::from(*b),
+        _ => 0,
+    }
+}
+
+/// `WillowSaveGameManager.BeginCountNumCrossTitleSaveGames(ControllerId, ...)` (decision 2026-12-14-24), in our words
+/// from the executable: it lists the controller's saves of the other title (the first Borderlands, for the Player
+/// Loyalty Rewards), stores their number as the controller's count and marks the count done; the manager then calls
+/// its `OnCountNumCrossTitleSaveGamesComplete` delegate on a following frame. How the listing finds those saves (a
+/// further virtual) was not traced, so the host counts 0 (UNVERIFIED stand-in) and calls the delegate on the next
+/// frame ([`crate::world::deferred`]).
+fn begin_count_cross_title(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let Some(me) = c.this else { return Ok(Value::None) };
+    let controller = int_of(c, 0);
+    cross_title_counts(c.vm)?.borrow_mut().0.insert(controller, 0);
+    crate::world::deferred::later(c.vm, move |vm| {
+        let Some(Value::Delegate(Some(d))) = crate::inventory::world_items::read(vm, me, "__OnCountNumCrossTitleSaveGamesComplete__Delegate") else {
+            return Ok(());
+        };
+        crate::world::steam_sessions::fire_list(vm, me, &[Value::Delegate(Some(d))], Vec::new()).map(|_| ())
+    })?;
+    Ok(Value::None)
+}
+
 pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     const S: &str = "OnlineSubsystemSteamworks.";
+    vm.register_native("WillowSaveGameManager.BeginCountNumCrossTitleSaveGames(byte,int)", Rc::new(begin_count_cross_title))?;
+    vm.register_native(
+        "WillowSaveGameManager.GetNumCrossTitleSaveGames(byte)",
+        Rc::new(|c: &mut NativeCall<'_>| {
+            let k = int_of(c, 0);
+            Ok(Value::Int(cross_title_counts(c.vm)?.borrow().0.get(&k).copied().unwrap_or(0)))
+        }),
+    )?;
+    vm.register_native(
+        "WillowSaveGameManager.SetNumCrossTitleSaveGames(byte,int)",
+        Rc::new(|c: &mut NativeCall<'_>| {
+            let (k, n) = (int_of(c, 0), int_of(c, 1));
+            cross_title_counts(c.vm)?.borrow_mut().0.insert(k, n);
+            Ok(Value::None)
+        }),
+    )?;
     vm.register_native(&format!("{S}ReadDownloadableContentList(byte,int)"), Rc::new(read_downloadable_content_list))?;
     vm.register_native(&format!("{S}GetDownloadableContentList(byte,array)"), Rc::new(get_downloadable_content_list))?;
     vm.register_native(&format!("{S}IsFriend(byte,uniquenetid)"), Rc::new(is_friend))?;

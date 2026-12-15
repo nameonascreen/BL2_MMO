@@ -871,6 +871,11 @@ fn step(world: &mut World, frame: &mut WorldFrame, dt: f32) {
                     frame.kismet.push(format!("script sounds posted: {}", n.0));
                 }
             }
+            if let Err(e) = deferred::run(&mut world.vm)
+                && report_now
+            {
+                frame.kismet.push(format!("deferred completion stopped: {}", e.to_string().lines().next().unwrap_or_default()));
+            }
             let t_movies = Instant::now();
             // The fork's UI movies: advanced on the real delta, then their report.
             if let Err(e) = movies::tick(&mut world.vm, if dt.is_finite() { f64::from(dt) } else { 0.0 }) {
@@ -1778,7 +1783,8 @@ pub mod steam_sessions;
 pub mod steam_misc; // BL2_MMO fork: the signed-in online subsystem (decision 2026-12-14-08)
 pub mod serials; // BL2_MMO fork: a save's packed weapons resolved (decision 2026-12-14-07)
 pub mod stand_in;
-pub mod day_and_touch; // BL2_MMO fork: IsDaytime and TouchDenied (decision 2026-12-14-20)
+pub mod day_and_touch;
+pub mod deferred; // BL2_MMO fork: completions delivered on the next frame (decision 2026-12-14-24) // BL2_MMO fork: IsDaytime and TouchDenied (decision 2026-12-14-20)
 pub mod challenges;
 pub mod skill_effects;
 pub mod player_stats;
