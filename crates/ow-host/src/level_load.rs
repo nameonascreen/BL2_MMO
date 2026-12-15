@@ -357,7 +357,7 @@ pub fn load(spec: &LevelSpec) -> Result<(LevelParts, Option<TextureData>), LoadE
     let movement = crate::movement::pawn_data::read_player(
         &mut loaded.defs,
         &mut loaded.space,
-        crate::movement::pawn_data::MAYA_CLASS,
+        &crate::player_class::class_path(), // BL2_MMO fork: the chosen class (decision 2026-12-15-13)
         crate::movement::MovementParams::maya(),
     );
     for line in &movement.lines {
@@ -590,9 +590,11 @@ pub fn load(spec: &LevelSpec) -> Result<(LevelParts, Option<TextureData>), LoadE
     }
     // Lane V2-VIEWMODEL hook: with a weapon type named, the first-person view model from the packages (arms and gun,
     // crate::weapon::view); its arms replace the `--arms` layer (whose folder then only overrides clips).
+    // BL2_MMO fork (decision 2026-12-15-13): the chosen class's body class (its arms and holds).
+    let body_class = crate::player_class::body_class(&mut defs, &mut space);
     let view_model = combat_sources.weapon.as_ref().and_then(|t| {
         let sources = crate::weapon::view::ViewSources {
-            body_class: crate::weapon::view::BODY_CLASS.to_string(),
+            body_class: body_class.clone(),
             weapon_type: Some(t.clone()),
             parts: combat_sources.parts.clone(),
             balance: None,
@@ -618,7 +620,7 @@ pub fn load(spec: &LevelSpec) -> Result<(LevelParts, Option<TextureData>), LoadE
         .filter(|(slot, _)| *slot != held_slot && view_model.is_some())
         .map(|(slot, spec)| {
             let sources = crate::weapon::view::ViewSources {
-                body_class: crate::weapon::view::BODY_CLASS.to_string(),
+                body_class: body_class.clone(),
                 weapon_type: Some(spec.definition.clone()),
                 parts: spec.parts.clone(),
                 balance: None,

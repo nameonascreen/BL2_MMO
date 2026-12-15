@@ -49,8 +49,19 @@ pub fn resolve(choice: &str) -> Option<String> {
 
 /// Writes the chosen class into the play controller class's default `DefaultPlayerCharacterClassName` (module
 /// notes). Returns the report line.
+/// The class the choice below names, as a path (Maya's for `default` or an unknown short name).
+pub fn chosen_class_path() -> String {
+    let choice = super::travel::var("OW_CHARACTER").or_else(save_class).unwrap_or_else(|| "maya".into());
+    resolve(&choice).unwrap_or_else(|| ow_mission::bridge::PLAYER_CLASS_PATH.to_string())
+}
+
 pub fn choose(vm: &mut Vm, game: ow_object::ids::ObjRef) -> Result<String, VmError> {
-    let choice = super::travel::var("OW_CHARACTER").unwrap_or_else(|| "maya".into()); // R6-TRAVEL: handed over in-process
+    // BL2_MMO fork (decision 2026-12-15-13): with no `OW_CHARACTER`, a save handed over (`saves::SAVE_FILE_ENV`, the
+    // save the front end or a travel loads) names the class: its `PlayerClassDefinition` (field 1), as the save load
+    // itself would. Maya only when there is neither.
+    let choice = super::travel::var("OW_CHARACTER") // R6-TRAVEL: handed over in-process
+        .or_else(save_class)
+        .unwrap_or_else(|| "maya".into());
     let Some(path) = resolve(&choice) else {
         return Ok(format!("character: the class default's own (OW_CHARACTER={choice})"));
     };
@@ -91,6 +102,14 @@ pub fn choose(vm: &mut Vm, game: ow_object::ids::ObjRef) -> Result<String, VmErr
     };
     vm.space.write(defaults, addr, Value::Str(path.as_str().into()))?;
     Ok(format!("character: {path} (OW_CHARACTER={choice}; the class default had {before:?})"))
+}
+
+/// The class path of the save handed over (field 1 of its message), when there is one and it reads.
+fn save_class() -> Option<String> {
+    let file = super::travel::var(super::saves::SAVE_FILE_ENV)?;
+    let bytes = std::fs::read(file).ok()?;
+    let message = ow_save::proto::Message::parse(&ow_save::sav::read(&bytes).ok()?).ok()?;
+    message.text(ow_save::model::CLASS).filter(|p| p.contains('.'))
 }
 
 /// `WillowGlobals.GetDefaultPlayerSaveGame(CharacterName)`: the save a new character starts from (`LoadGame "default

@@ -519,7 +519,11 @@ fn read_spec(r: &mut ReadWorld, file: &GrenadeFile) -> Result<GrenadeSpec, Strin
     let p = r.object(m, "DefaultProjectileDefinition").ok_or("the grenade mod names no DefaultProjectileDefinition")?;
     // The throw's moves.
     let code = action_code(r, crate::melee::BWA_THROW)?;
-    let body = r.find(crate::weapon::view::BODY_CLASS)?;
+    let body_class = {
+        let vm = r.vm();
+        crate::player_class::body_class(&mut vm.defs, &mut vm.space)
+    };
+    let body = r.find(&body_class)?; // BL2_MMO fork: the chosen class's (decision 2026-12-15-13)
     let (third, _) = hold_move(r, body, "WeaponHoldDefs", "DefaultWeaponHoldDef", None, code);
     let third = third.ok_or("no third-person hold names a throw move (GetBodyWeaponSMD(BWA_ThrowGrenade))")?;
     let (release, collection) = notify_with(r, third.object, "Behavior_RunBehaviorCollection")

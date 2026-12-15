@@ -379,7 +379,8 @@ pub struct ReadWorld {
 
 impl ReadWorld {
     pub fn open(cooked: &Path, level: i32) -> Result<ReadWorld, String> {
-        let defs = DefStore::open(cooked.to_path_buf(), IdentityPolicy::FirstInScanOrder, ParityMode::Off).map_err(|e| e.to_string())?;
+        // BL2_MMO fork (decision 2026-12-15-13): with the DLC folders, as the world's store (a DLC class's body).
+        let defs = DefStore::new(ow_assets::movement::sanctuary::installed_store(cooked)?, IdentityPolicy::FirstInScanOrder, ParityMode::Off);
         let sys = Rc::new(AttributeSystem::standard().map_err(|e| e.to_string())?);
         let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::clone(&sys), ParityMode::Off);
         ow_vm::natives_core::register(&mut vm).map_err(|e| e.to_string())?;
@@ -756,7 +757,11 @@ impl MeleeSpec {
 /// documentation): the action code, the holds' moves, the hit's time, the melee definition and its damage.
 pub fn read_melee(r: &mut ReadWorld, weapon_type: Option<&str>) -> Result<MeleeSpec, String> {
     let code = action_code(r, BWA_MELEE)?;
-    let body = r.find(crate::weapon::view::BODY_CLASS)?;
+    let body_class = {
+        let vm = r.vm();
+        crate::player_class::body_class(&mut vm.defs, &mut vm.space)
+    };
+    let body = r.find(&body_class)?; // BL2_MMO fork: the chosen class's (decision 2026-12-15-13)
     let hold_name = match weapon_type {
         Some(t) => {
             let t = r.find(t)?;

@@ -66,7 +66,8 @@ thread_local! {
 
 pub(crate) fn open_store() -> Result<(DefStore, ObjectSpace, Scene), String> {
     let cooked = COOKED.get().ok_or("the install's cooked folder was not given")?.clone();
-    let defs = DefStore::open(cooked.clone(), IdentityPolicy::FirstInScanOrder, ParityMode::Off).map_err(|e| e.to_string())?;
+    // BL2_MMO fork (decision 2026-12-15-13): with the DLC folders (DLC items and a DLC class's body).
+    let defs = DefStore::new(ow_assets::movement::sanctuary::installed_store(&cooked)?, IdentityPolicy::FirstInScanOrder, ParityMode::Off);
     let scene = Scene::empty("ItemPickups", crate::scene::SceneAssets::new(cooked));
     Ok((defs, ObjectSpace::new(), scene))
 }

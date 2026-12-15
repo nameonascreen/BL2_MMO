@@ -299,3 +299,20 @@ pub fn read_player(defs: &mut DefStore, space: &mut ObjectSpace, class_path: &st
     ));
     PawnData { params: p, lines: r.lines, read: r.read, missed: r.missed }
 }
+
+/// BL2_MMO fork (decision 2026-12-15-13): the path of the `BodyClass` of the pawn archetype that the player class
+/// definition at `class_path` names (`PawnArchetypePath`), the body class the first-person arms, the holds and the
+/// melee are read from.
+pub fn body_class_of(defs: &mut DefStore, space: &mut ObjectSpace, class_path: &str) -> Result<String, String> {
+    let class = find(defs, space, class_path)?;
+    let archetype = match read(space, class, "PawnArchetypePath")? {
+        Some(Value::Str(s)) => s.to_string(),
+        Some(v) => return Err(format!("PawnArchetypePath is a {}", v.kind_name())),
+        None => return Err("no PawnArchetypePath".into()),
+    };
+    let pawn = find(defs, space, &archetype)?;
+    let body = object(space, pawn, "BodyClass")?.ok_or_else(|| format!("{archetype} has no BodyClass"))?;
+    let path = defs.handle_path(body);
+    defs.ensure_loaded(space, body).map_err(|e| format!("{}: {e}", path.clone().unwrap_or_default()))?;
+    Ok(path.unwrap_or_else(|| path_of(space, body)))
+}

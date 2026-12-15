@@ -11,6 +11,7 @@
 pub mod ammo; // Lane R3-AMMO: the held weapon's magazine, reserve and reload
 pub mod loadout; // Lane R4-LOADOUT: the weapon loadout, switching and shared ammo pools
 pub mod action_skill; // Lane R5-PHASELOCK: Maya's action skill (Phaselock) in play
+pub mod player_class; // BL2_MMO fork: the player's class for the play side (decision 2026-12-15-13)
 pub mod melee; // Lane R5-MELEE-GRENADE: melee and the shared weapon action
 pub mod grenade; // Lane R5-MELEE-GRENADE: the grenade throw, flight and explosion
 pub mod app;

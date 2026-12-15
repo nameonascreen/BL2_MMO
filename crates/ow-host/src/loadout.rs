@@ -626,7 +626,7 @@ pub fn read_ready_max_default(vm: &mut Vm) -> Result<i32, String> {
 /// else the player pawn class default's.
 pub fn read_swap_multiplier(vm: &mut Vm) -> Result<(f64, String), String> {
     let mut from = Vec::new();
-    if let Ok(class) = find(vm, ow_assets::movement::pawn_data::MAYA_CLASS)
+    if let Ok(class) = find(vm, &crate::player_class::class_path())
         && let Ok(Some(Value::Str(arch))) = read(&vm.space, class, "PawnArchetypePath")
     {
         let arch = arch.to_string();
@@ -819,7 +819,8 @@ pub fn build(cooked: &Path, entries: &[LoadoutEntry]) -> Result<Built, String> {
     // The world (its engine globals) is what the pools' upgrade formula reads; at level 1 (the pools' numbers here
     // do not depend on the level).
     let t0 = std::time::Instant::now();
-    let defs = DefStore::open(cooked.to_path_buf(), IdentityPolicy::FirstInScanOrder, ParityMode::Off).map_err(|e| e.to_string())?;
+    // BL2_MMO fork (decision 2026-12-15-13): with the DLC folders (a DLC class's pawn).
+    let defs = DefStore::new(ow_assets::movement::sanctuary::installed_store(cooked)?, IdentityPolicy::FirstInScanOrder, ParityMode::Off);
     let t_store = t0.elapsed().as_millis();
     let sys = Rc::new(AttributeSystem::standard().map_err(|e| e.to_string())?);
     let mut vm = Vm::new(ObjectSpace::new(), defs, Rc::clone(&sys), ParityMode::Off);

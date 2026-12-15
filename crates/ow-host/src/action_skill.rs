@@ -1106,6 +1106,11 @@ pub fn skill_tree_modifiers(cooked: &Path, data: &PhaselockData, grades: &[(Stri
 /// `pawn_archetypes`, the saved grades and the skill tree's modifiers. `None` with the reason in the lines when it is
 /// not castable.
 pub fn build(cooked: &Path, pawn_archetypes: &[String]) -> (Option<ActionSkill>, Vec<String>) {
+    // BL2_MMO fork (decision 2026-12-15-13): Phaselock is Maya's action skill; another class's is not ported yet, so
+    // that character has no action skill here (rather than Maya's).
+    if !crate::player_class::is_maya() {
+        return (None, vec![format!("action skill: the class {} has an action skill this host does not port yet", crate::player_class::class_path())]);
+    }
     let (data, mut lines) = match read(cooked, pawn_archetypes) {
         Ok(x) => x,
         Err(e) => return (None, vec![format!("phaselock: the store did not open ({e}): not castable")]),

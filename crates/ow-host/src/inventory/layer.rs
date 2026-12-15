@@ -84,7 +84,7 @@ impl GunLoader {
         let store = self.store.get_or_insert_with(super::item_draw::open_store);
         let (defs, space, scene) = store.as_mut().map_err(|e| e.clone())?;
         let sources = crate::weapon::view::ViewSources {
-            body_class: crate::weapon::view::BODY_CLASS.to_string(),
+            body_class: crate::player_class::body_class(defs, space),
             weapon_type: Some(spec.weapon_type.clone()),
             parts: spec.parts.clone(),
             balance: spec.balance.clone(),
