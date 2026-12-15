@@ -345,48 +345,6 @@ impl Steam {
     }
 }
 
-/// What the player picked when Steam started the host in front of the original game (`ask_launch`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LaunchChoice {
-    /// Play this project.
-    Mod,
-    /// Play the original game.
-    Original,
-    /// Start nothing.
-    Cancel,
-}
-
-/// Asks the player which game to start, in a Windows message box (Yes: this project, No: the original game, Cancel:
-/// nothing). Elsewhere there is no box: [`LaunchChoice::Mod`].
-pub fn ask_launch(title: &str, text: &str) -> LaunchChoice {
-    #[cfg(windows)]
-    {
-        #[link(name = "user32")]
-        unsafe extern "system" {
-            fn MessageBoxW(owner: *mut c_void, text: *const u16, caption: *const u16, kind: u32) -> i32;
-        }
-        const MB_YESNOCANCEL: u32 = 0x3;
-        const MB_ICONQUESTION: u32 = 0x20;
-        const MB_SETFOREGROUND: u32 = 0x10000;
-        const IDYES: i32 = 6;
-        const IDNO: i32 = 7;
-        let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
-        let (t, c) = (wide(text), wide(title));
-        // SAFETY: both strings are NUL-terminated UTF-16 that outlive the call; a null owner is allowed.
-        let r = unsafe { MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), MB_YESNOCANCEL | MB_ICONQUESTION | MB_SETFOREGROUND) };
-        match r {
-            IDYES => LaunchChoice::Mod,
-            IDNO => LaunchChoice::Original,
-            _ => LaunchChoice::Cancel,
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (title, text);
-        LaunchChoice::Mod
-    }
-}
-
 impl Drop for Steam {
     fn drop(&mut self) {
         // SAFETY: Steam was initialised by `load` and is shut down once, here.

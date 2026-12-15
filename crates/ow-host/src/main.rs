@@ -38,12 +38,8 @@ fn main() -> ExitCode {
     let mut raw: Vec<_> = std::env::args_os().skip(1).collect();
     // BL2_MMO fork (decision 2026-12-13-20): no arguments (a double-click) starts the game as Borderlands 2 does:
     // the startup movies, then the title screens (ow_host::launch). A failure waits for Enter so it can be read.
-    // BL2_MMO fork (decision 2026-12-14-08): started by Steam in front of the original game (the game's Launch
-    // Options set to `"<this exe>" %command%`): the first argument is the original Borderlands2.exe. Ask which to
-    // play, as a game with several launch options does; the original is started as Steam would have, and waited for.
-    if let Some(code) = ow_host::launch::steam_front(&raw) {
-        return code;
-    }
+    // BL2_MMO fork (decision 2026-12-14-16): Steam starts this as its own launch option of Borderlands 2
+    // (`tools/steam_launch_option.py`), with no arguments, so it starts as a double-click does.
     let double_click = raw.is_empty();
     if double_click {
         match ow_host::launch::default_args() {

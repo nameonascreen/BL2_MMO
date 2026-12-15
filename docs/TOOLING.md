@@ -413,6 +413,11 @@ Notes:
   (`--window`, `--frames`, `--play`) is a heavy run too (GATES.md, H1); a bare `--window` or `--frames` run without
   `--map` draws the stand-in world and loads no scene. Take the machine's lock first ("The run lock" below). `ow-host` does not take it itself. Run the release build
   (`cargo build --release -p ow-host --locked`) for timings.
+- **Starting it from Steam (BL2_MMO fork, decision 2026-12-14-16).** The Windows build ships as `Borderlands2.exe` with
+  `steam_api64.dll` and the FFmpeg DLLs in a `BL2_MMO` folder inside the game's install. `python
+  tools/steam_launch_option.py apply <Steam>/appcache/appinfo.vdf`, run while Steam is fully exited, adds "Play
+  BL2_MMO" as a second launch option of Borderlands 2, so Steam asks which to start; `remove` takes it out and `show`
+  lists the options. A Borderlands 2 update on Steam's side replaces the entry: apply it again.
 - **The slice gate is not an `ow-host` flag.** The 14-link slice gate runs headless in the Rust `ow-package`
   (`ow-package --slice-gate --cooked <dir>`, `crates/ow-cli`). Running the same links in `ow-host --play` is planned in
   [SLICE_RUN_PLAN.md](rust-port/SLICE_RUN_PLAN.md) (SLICE-GATE-HOST) and does not exist yet.
