@@ -1328,7 +1328,7 @@ impl DefinitionEventCall<'_> {
 }
 
 /// The other definition events [`definition_event`] answers, with their event names (BL2_MMO fork).
-const DEFINITION_EVENTS: [(&str, &str); 17] = [
+const DEFINITION_EVENTS: [(&str, &str); 18] = [
     // BL2_MMO fork (decision 2026-12-11-08): a shop's purchase raises it (`OnDispense(Handle, Buyer)`).
     ("WillowGame.InteractiveObjectDefinition.OnDispense", "OnDispense"),
     ("WillowGame.ItemDefinition.OnCreate", "OnCreate"),
@@ -1342,6 +1342,9 @@ const DEFINITION_EVENTS: [(&str, &str); 17] = [
     ("WillowGame.EquipableItemDefinition.OnUnequipped", "OnUnequipped"),
     ("WillowGame.EquipableItemPartDefinition.OnUnequipped", "OnUnequipped"),
     ("WillowGame.InteractiveObjectDefinition.OnUsedBy", "OnUsedBy"),
+    // BL2_MMO fork (decision 2026-12-14-20): closing an interactive object's screen (a vending machine's) raises it
+    // (`OnClosing(Handle, Instigator)`); read from the executable, the same event firing as `OnUsedBy`.
+    ("WillowGame.InteractiveObjectDefinition.OnClosing", "OnClosing"),
     ("WillowGame.InteractiveObjectDefinition.OnSecondaryUsedBy", "OnSecondaryUsedBy"),
     ("WillowGame.InteractiveObjectDefinition.OnTouch", "OnTouch"),
     ("WillowGame.InteractiveObjectDefinition.OnUnTouch", "OnUnTouch"),

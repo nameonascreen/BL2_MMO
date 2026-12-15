@@ -1698,6 +1698,7 @@ pub fn build_installed(cooked: PathBuf, map: String, mode: ParityMode) -> Result
         saves::register(&mut world.vm).map_err(|e| e.to_string())?;
         saves::set_game_dir(&mut world.vm, &game).map_err(|e| e.to_string())?;
         stand_in::register(&mut world.vm).map_err(|e| e.to_string())?;
+        day_and_touch::register(&mut world.vm).map_err(|e| e.to_string())?;
         challenges::register(&mut world.vm).map_err(|e| e.to_string())?;
         skill_effects::register(&mut world.vm).map_err(|e| e.to_string())?;
         player_stats::register(&mut world.vm).map_err(|e| e.to_string())?;
@@ -1777,6 +1778,7 @@ pub mod steam_sessions;
 pub mod steam_misc; // BL2_MMO fork: the signed-in online subsystem (decision 2026-12-14-08)
 pub mod serials; // BL2_MMO fork: a save's packed weapons resolved (decision 2026-12-14-07)
 pub mod stand_in;
+pub mod day_and_touch; // BL2_MMO fork: IsDaytime and TouchDenied (decision 2026-12-14-20)
 pub mod challenges;
 pub mod skill_effects;
 pub mod player_stats;
