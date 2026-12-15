@@ -50,7 +50,7 @@ pub const SAVE_GAME_ID: u32 = 20;
 pub const TOTAL_PLAY_TIME: u32 = 25;
 pub const LAST_SAVED_DATE: u32 = 26;
 /// BL2_MMO fork (decision 2026-12-15-09): 36, `BlackMarketUpgrades`, packed varints, one level per upgrade in the
-/// globals' `BlackMarketUpgrades` order (in the maintainer's Siren save nine values whose first seven are the seven
+/// globals' `BlackMarketUpgrades` order (in the maintainer's save nine values whose first seven are the seven
 /// ammo levels the resource entries carry, in the black market's assault rifle, pistol, SMG, shotgun, rocket launcher,
 /// sniper, grenade order).
 pub const BLACK_MARKET_UPGRADES: u32 = 36;

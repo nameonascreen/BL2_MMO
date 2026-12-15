@@ -359,9 +359,31 @@ pub struct Fed {
 }
 
 /// One tick with the StatusMenu `movie` open: the card once per movie, then the cells' bounds.
+/// Whether the inventory page is the one shown: its clip and each clip above it visible.
+fn inventory_shown(vm: &mut Vm, movie: ObjRef) -> bool {
+    if std::env::var_os("OW_CELL_TRACE").is_some() {
+        for p in ["_level1", INVENTORY, "_level1.inventory.equippedPanel"] {
+            eprintln!("inventory page {p}: _visible {:?} _alpha {:?} _x {:?}", get(vm, movie, p, "_visible"), get(vm, movie, p, "_alpha"), get(vm, movie, p, "_x"));
+        }
+    }
+    !["_level1", INVENTORY].iter().any(|p| matches!(get(vm, movie, p, "_visible"), Some(Ext::Bool(false))))
+}
+
 pub fn tick(vm: &mut Vm, movie: ObjRef, inv: Option<&Inventory>, fed: &mut Fed, counts: &mut dyn FnMut(String)) {
     if !ready(vm, movie) {
         counts("ticks while the StatusMenu streams in or has no inventory clip".into());
+        // BL2_MMO fork (decision 2026-12-15-11): no inventory page, so no cells to lay thumbnails on.
+        publish_rects(Vec::new());
+        publish_backpack(Vec::new());
+        return;
+    }
+    // BL2_MMO fork (decision 2026-12-15-11): on the status menu's other pages (skills, mission log, map...) the
+    // inventory page's clip is hidden, but its cells keep their bounds, so the thumbnails were laid over those pages.
+    // While it is hidden nothing is laid out.
+    if !inventory_shown(vm, movie) {
+        counts("ticks on another status-menu page (no thumbnails laid out)".into());
+        publish_rects(Vec::new());
+        publish_backpack(Vec::new());
         return;
     }
     let key = (movie.index(), movie.generation());
