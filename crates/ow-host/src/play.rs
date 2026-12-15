@@ -315,9 +315,11 @@ impl InputCollector {
                         true
                     }
                     // Lane R8-UPINV hook: the inventory's actions run the game's ShowStatusMenu_Inventory (crate::inventory).
-                    "Inventory" | "StatusMenu" => {
-                        if press {
-                            crate::inventory::status_menu::request_open();
+                    // BL2_MMO fork (decision 2026-12-14-25): the other status menu screens by their own actions and
+                    // the controller's own functions (Tab, K, L, M by default).
+                    a @ ("Inventory" | "StatusMenu" | "Skills" | "Logs" | "Map" | "Challenges") => {
+                        if press && !crate::world::movies::captures_input() {
+                            crate::inventory::status_menu::request_screen(a);
                         }
                         true
                     }
@@ -372,7 +374,27 @@ impl InputCollector {
             }
         }
         match code {
-            KeyCode::Escape if press => self.want_grab = false,
+            KeyCode::Escape if press => {
+                self.want_grab = false;
+                if std::env::var_os("OW_MENU_TRACE").is_some() {
+                    eprintln!(
+                        "ow escape: interactive={} captures={} bound={:?}",
+                        self.interactive,
+                        crate::world::movies::captures_input(),
+                        crate::settings::bindings::key_name(code).map(crate::settings::bindings::actions_for_key)
+                    );
+                }
+                // BL2_MMO fork (decision 2026-12-14-25): Escape is bound to the game's `PauseMenu` action; with no
+                // menu movie taking the key, the game's pause menu opens (the host still lets the cursor go).
+                if self.interactive
+                    && !crate::world::movies::captures_input()
+                    && crate::settings::bindings::key_name(code)
+                        .map(crate::settings::bindings::actions_for_key)
+                        .is_some_and(|a| a.iter().any(|x| x == "PauseMenu"))
+                {
+                    crate::inventory::status_menu::request_pause();
+                }
+            }
             KeyCode::F1 if press => self.toggle_fly = true,
             _ if !self.interactive => {}
             KeyCode::KeyW => self.held.forward = down,

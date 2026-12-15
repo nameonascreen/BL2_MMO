@@ -2469,7 +2469,11 @@ pub fn tick(vm: &mut Vm, dt: f64) -> Result<(), VmError> {
             let Some(c) = class else { break };
             let Some(layout) = vm.space.classes.get_layout(c) else { break };
             let path = layout.path().as_str().to_string();
-            if path.ends_with(".WillowHUDGFxMovie") || path.ends_with(".WeaponScopeGFxMovie") {
+            // BL2_MMO fork (decision 2026-12-14-25): the version overlay only shows text; it never takes the keys.
+            if path.ends_with(".WillowHUDGFxMovie")
+                || path.ends_with(".WeaponScopeGFxMovie")
+                || path.ends_with(".EchoVersionGFxMovie")
+            {
                 return true;
             }
             class = layout.super_class();
@@ -2479,6 +2483,21 @@ pub fn tick(vm: &mut Vm, dt: f64) -> Result<(), VmError> {
     let capturing = owners
         .iter()
         .any(|o| matches!(read(vm, *o, "bCaptureInput"), Some(Value::Bool(true))) || !passive(*o));
+    // BL2_MMO fork (decision 2026-12-14-25): which movies take the keys, when that changes (`OW_MENU_TRACE`).
+    if capturing != CAPTURES_INPUT.load(std::sync::atomic::Ordering::Relaxed)
+        && std::env::var_os("OW_MENU_TRACE").is_some()
+    {
+        let class_of = |o: ObjRef| -> String {
+            let class = vm.space.heap.get(o).ok().map(|h| h.class);
+            class.and_then(|c| vm.space.classes.get_layout(c)).map(|l| l.path().as_str().to_string()).unwrap_or_default()
+        };
+        let who: Vec<String> = owners
+            .iter()
+            .filter(|o| matches!(read(vm, **o, "bCaptureInput"), Some(Value::Bool(true))) || !passive(**o))
+            .map(|o| class_of(*o))
+            .collect();
+        eprintln!("ow movies: captures input {capturing} by {who:?}");
+    }
     VISIBLE.store(!all.is_empty(), std::sync::atomic::Ordering::Relaxed);
     CAPTURES_INPUT.store(capturing, std::sync::atomic::Ordering::Relaxed);
     let key = all.iter().fold(all.len(), |k, (id, _)| k.wrapping_mul(31).wrapping_add(id + 1));

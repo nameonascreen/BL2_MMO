@@ -29,12 +29,44 @@ pub const OPEN_FUNCTION: &str = "WillowGame.WillowPlayerController.ShowStatusMen
 pub const CLOSE_FUNCTION: &str = "WillowGame.WillowHUD.CloseStatusMenu";
 
 static OPEN_REQUESTS: AtomicU32 = AtomicU32::new(0);
+/// BL2_MMO fork (decision 2026-12-14-25): which screen the last open request asked for ([`SCREENS`]; 0 is the
+/// inventory).
+static OPEN_SCREEN: AtomicU32 = AtomicU32::new(0);
+static PAUSE_REQUESTS: AtomicU32 = AtomicU32::new(0);
+/// The pause menu's script entry (the `PauseMenu` action).
+pub const PAUSE_FUNCTION: &str = "WillowGame.WillowPlayerController.ShowPauseMenu";
+
+/// BL2_MMO fork (decision 2026-12-14-25): the status menu's screens by the action bound to their key, each opened by
+/// the controller's own script function (each sets `QuickAccessScreen` and calls `ShowStatusMenu`).
+pub const SCREENS: [(&str, &str); 6] = [
+    ("Inventory", OPEN_FUNCTION),
+    ("StatusMenu", "WillowGame.WillowPlayerController.ShowStatusMenu"),
+    ("Skills", "WillowGame.WillowPlayerController.ShowStatusMenu_Skills"),
+    ("Logs", "WillowGame.WillowPlayerController.ShowStatusMenu_Logs"),
+    ("Map", "WillowGame.WillowPlayerController.ShowMap"),
+    ("Challenges", "WillowGame.WillowPlayerController.ShowStatusMenu_Challenges"),
+];
+
+/// Asks for the status menu to open at the screen of `action` (a [`SCREENS`] action name; carried out on the world
+/// thread). Returns whether the action names a screen.
+pub fn request_screen(action: &str) -> bool {
+    let Some(i) = SCREENS.iter().position(|(a, _)| *a == action) else { return false };
+    OPEN_SCREEN.store(i as u32, Ordering::Relaxed);
+    OPEN_REQUESTS.fetch_add(1, Ordering::Relaxed);
+    true
+}
+
+/// Asks for the game's pause menu (the controller's `ShowPauseMenu`; carried out on the world thread).
+pub fn request_pause() {
+    PAUSE_REQUESTS.fetch_add(1, Ordering::Relaxed);
+}
 static CLOSE_REQUESTS: AtomicU32 = AtomicU32::new(0);
 /// Whether the StatusMenu movie was open at the last world tick (the window's input and the play screenshots read it).
 static OPEN: AtomicBool = AtomicBool::new(false);
 
 /// Asks for the inventory to open (carried out on the world thread).
 pub fn request_open() {
+    OPEN_SCREEN.store(0, Ordering::Relaxed);
     OPEN_REQUESTS.fetch_add(1, Ordering::Relaxed);
 }
 
@@ -366,11 +398,21 @@ pub fn tick(vm: &mut Vm, controller: Option<ObjRef>) {
         if let Some(note) = ensure_viewport_ui(vm, pc) {
             svc.borrow_mut().count(note);
         }
-        run(vm, &svc, OPEN_FUNCTION, pc, "ShowStatusMenu_Inventory");
+        let (_, function) = SCREENS[(OPEN_SCREEN.load(Ordering::Relaxed) as usize).min(SCREENS.len() - 1)];
+        let label = function.rsplit('.').next().unwrap_or(function);
+        run(vm, &svc, function, pc, label);
         let d = diagnosis(vm, pc);
-        svc.borrow_mut().count(format!("after ShowStatusMenu_Inventory: {d}"));
+        svc.borrow_mut().count(format!("after {label}: {d}"));
     } else if open_asked {
         svc.borrow_mut().count("open asked while the StatusMenu is open (ignored)");
+    }
+    // BL2_MMO fork (decision 2026-12-14-25): the pause menu, by the game's own entry, when no status menu is open.
+    if PAUSE_REQUESTS.swap(0, Ordering::Relaxed) > 0 {
+        if movie.is_none() {
+            run(vm, &svc, PAUSE_FUNCTION, pc, "ShowPauseMenu");
+        } else {
+            svc.borrow_mut().count("pause asked while the StatusMenu is open (the menu takes the key)");
+        }
     }
     if close_asked && movie.is_some() {
         if let Some(hud) = object(vm, pc, "myHUD") {
