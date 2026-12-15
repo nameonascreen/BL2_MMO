@@ -34,8 +34,179 @@ fn reg(vm: &mut Vm, key: &str, v: Value) -> Result<(), VmError> {
     vm.register_native(key, Rc::new(move |_c: &mut NativeCall<'_>| Ok(v.clone())))
 }
 
+/// A `UniqueNetId` value's 64-bit id (`Uid.A` low, `Uid.B` high).
+fn uid_of(vm: &Vm, v: &Value) -> Option<u64> {
+    let Value::Struct(s) = v else { return None };
+    let layout = vm.space.classes.struct_layout(s.ty)?;
+    let (at, _) = layout.field(vm.space.names.find("Uid")?)?;
+    let Value::Struct(q) = s.fields.get(at as usize)? else { return None };
+    let ql = vm.space.classes.struct_layout(q.ty)?;
+    let a = ql.field(vm.space.names.find("A")?)?.0;
+    let b = ql.field(vm.space.names.find("B")?)?.0;
+    let (Some(Value::Int(a)), Some(Value::Int(b))) = (q.fields.get(a as usize), q.fields.get(b as usize)) else { return None };
+    Some(u64::from(*a as u32) | (u64::from(*b as u32) << 32))
+}
+
+/// `v` (a `UniqueNetId`) with its id set to `id`.
+fn with_uid(vm: &Vm, v: &Value, id: u64) -> Option<Value> {
+    let Value::Struct(s) = v else { return None };
+    let layout = vm.space.classes.struct_layout(s.ty)?;
+    let (at, _) = layout.field(vm.space.names.find("Uid")?)?;
+    let Value::Struct(q) = s.fields.get(at as usize)? else { return None };
+    let ql = vm.space.classes.struct_layout(q.ty)?;
+    let a = ql.field(vm.space.names.find("A")?)?.0;
+    let b = ql.field(vm.space.names.find("B")?)?.0;
+    let mut q = q.clone();
+    let qf = &mut Rc::make_mut(&mut q).fields;
+    *qf.get_mut(a as usize)? = Value::Int(id as u32 as i32);
+    *qf.get_mut(b as usize)? = Value::Int((id >> 32) as u32 as i32);
+    let mut s = s.clone();
+    *Rc::make_mut(&mut s).fields.get_mut(at as usize)? = Value::Struct(q);
+    Some(Value::Struct(s))
+}
+
+/// Whether `LocalUserNum` (argument `i`) is the subsystem's signed-in player.
+fn is_signed_in_user(c: &NativeCall<'_>, i: usize) -> bool {
+    let user = match c.arg(i) {
+        Ok(Value::Byte(b)) => i32::from(*b),
+        Ok(Value::Int(n)) => *n,
+        _ => return false,
+    };
+    let Some(this) = c.this else { return false };
+    let status = matches!(crate::inventory::world_items::read(c.vm, this, "LoggedInStatus"), Some(Value::Byte(2)));
+    let num = matches!(crate::inventory::world_items::read(c.vm, this, "LoggedInPlayerNum"), Some(Value::Int(n)) if n == user);
+    status && num
+}
+
+/// `IsFriend(LocalUserNum, PlayerId)` (decision 2026-12-14-19), in our words from the executable: false unless Steam
+/// is up, `LocalUserNum` is the signed-in player and the player is logged in. An id with the top bit of its high
+/// half set is not a Steam id: the executable asks its SHiFT friend list, which the host does not have (false,
+/// UNVERIFIED stand-in). Otherwise Steam's friend relationship is "friend" (3).
+fn is_friend(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let Some(client) = crate::steam::client() else { return Ok(Value::Bool(false)) };
+    if !is_signed_in_user(c, 0) || !client.logged_on() {
+        return Ok(Value::Bool(false));
+    }
+    let Some(id) = uid_arg(c, 1) else { return Ok(Value::Bool(false)) };
+    Ok(Value::Bool(id & (1 << 63) == 0 && client.is_friend(id)))
+}
+
+/// `AreAnyFriends(LocalUserNum, out Query)` (decision 2026-12-14-19): each `FriendsQuery` entry whose `UniqueId` is
+/// a friend (as [`is_friend`]) gets `bIsFriend` set; others are left as they are. The return value is not set by the
+/// executable for a non-empty query (UNVERIFIED): true when the query had entries, false for an empty one.
+fn are_any_friends(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let Value::Array(list) = c.arg(1)?.clone() else { return Ok(Value::Bool(false)) };
+    if list.is_empty() {
+        return Ok(Value::Bool(false));
+    }
+    let client = crate::steam::client();
+    let ok = client.is_some_and(|cl| cl.logged_on()) && is_signed_in_user(c, 0);
+    let mut out = Vec::with_capacity(list.len());
+    for entry in list.iter() {
+        let mut e = entry.clone();
+        let id = crate::inventory::world_items::field(c.vm, entry, "UniqueId").and_then(|u| uid_of(c.vm, &u));
+        if ok && let (Some(cl), Some(id)) = (client, id) && id & (1 << 63) == 0 && cl.is_friend(id) {
+            let _ = crate::inventory::world_items::set_field(c.vm, &mut e, "bIsFriend", Value::Bool(true));
+        }
+        out.push(e);
+    }
+    c.set_out(1, Value::Array(Rc::new(out)))?;
+    Ok(Value::Bool(true))
+}
+
+/// `UniqueNetIdToPlayerName(PlayerId)` (decision 2026-12-14-19): Steam's persona name for the id when Steam is up,
+/// else "".
+fn unique_net_id_to_player_name(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let name = match (crate::steam::client(), uid_arg(c, 0)) {
+        (Some(cl), Some(id)) => cl.persona_name_of(id),
+        _ => String::new(),
+    };
+    Ok(Value::Str(name.as_str().into()))
+}
+
+/// `Int64ToUniqueNetId(UniqueNetIdString, out NetId)` (decision 2026-12-14-19): an empty string is false; otherwise
+/// the string read as a signed decimal 64-bit number (as the C library's `_wtoi64`: leading spaces and sign, then
+/// digits up to the first other character; 0 when there are none) is the id, and true.
+fn int64_to_unique_net_id(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let text = match c.arg(0)? {
+        Value::Str(s) => s.to_string(),
+        _ => String::new(),
+    };
+    if text.is_empty() {
+        return Ok(Value::Bool(false));
+    }
+    let id = wtoi64(&text) as u64;
+    let current = c.arg(1)?.clone();
+    if let Some(v) = with_uid(c.vm, &current, id) {
+        c.set_out(1, v)?;
+    }
+    Ok(Value::Bool(true))
+}
+
+/// The C library's `_wtoi64`: leading white space, an optional sign, then decimal digits up to the first other
+/// character (wrapping on overflow, as the 64-bit arithmetic does).
+fn wtoi64(s: &str) -> i64 {
+    let t = s.trim_start();
+    let (neg, digits) = match t.as_bytes().first() {
+        Some(b'-') => (true, &t[1..]),
+        Some(b'+') => (false, &t[1..]),
+        _ => (false, t),
+    };
+    let mut v: i64 = 0;
+    for b in digits.bytes().take_while(u8::is_ascii_digit) {
+        v = v.wrapping_mul(10).wrapping_add(i64::from(b - b'0'));
+    }
+    if neg { v.wrapping_neg() } else { v }
+}
+
+/// `ShowProfileUI(LocalUserNum, SubURL, PlayerId)` (decision 2026-12-14-19), in our words from the executable: when
+/// Steam is up and `LocalUserNum` is the signed-in player, opens the overlay's web browser at
+/// `http://steamcommunity.com/profiles/<id>/` (the player's own id when `PlayerId` is zero), with `SubURL` added when
+/// every character of it is a letter (A-Z, a-z, or 0xC0-0xFF and three more Latin-1 letters), a digit, or one of
+/// `_ ? = : \ /`. The return value is not set by the executable (UNVERIFIED): true when the page was opened.
+fn show_profile_ui(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let Some(client) = crate::steam::client() else { return Ok(Value::Bool(false)) };
+    if !is_signed_in_user(c, 0) {
+        return Ok(Value::Bool(false));
+    }
+    let id = uid_arg(c, 2).filter(|i| *i != 0).unwrap_or_else(|| client.steam_id());
+    let sub = match c.arg(1)? {
+        Value::Str(s) => s.to_string(),
+        _ => String::new(),
+    };
+    let mut url = format!("http://steamcommunity.com/profiles/{}/", id as i64);
+    if !sub.is_empty() && sub.chars().all(profile_url_char) {
+        url.push_str(&sub);
+    }
+    client.open_overlay_web_page(&url);
+    Ok(Value::Bool(true))
+}
+
+/// The characters `ShowProfileUI` lets through in its sub-URL (module notes).
+fn profile_url_char(ch: char) -> bool {
+    let u = ch as u32;
+    (0x41..=0x5a).contains(&u)
+        || (0x61..=0x7a).contains(&u)
+        || (0xc0..=0xff).contains(&u)
+        || [0x9f, 0x8c, 0x9c].contains(&u)
+        || ch.is_ascii_digit()
+        || "_?=:\\/".contains(ch)
+}
+
+/// `GetCountryString()` (decision 2026-12-14-19): Steam's IP country code when Steam is up, else "".
+fn get_country_string(_c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let s = crate::steam::client().map(|cl| cl.ip_country()).unwrap_or_default();
+    Ok(Value::Str(s.as_str().into()))
+}
+
 pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     const S: &str = "OnlineSubsystemSteamworks.";
+    vm.register_native(&format!("{S}IsFriend(byte,uniquenetid)"), Rc::new(is_friend))?;
+    vm.register_native(&format!("{S}AreAnyFriends(byte,array)"), Rc::new(are_any_friends))?;
+    vm.register_native(&format!("{S}UniqueNetIdToPlayerName(uniquenetid)"), Rc::new(unique_net_id_to_player_name))?;
+    vm.register_native(&format!("{S}Int64ToUniqueNetId(string,uniquenetid)"), Rc::new(int64_to_unique_net_id))?;
+    vm.register_native(&format!("{S}ShowProfileUI(byte,string,uniquenetid)"), Rc::new(show_profile_ui))?;
+    vm.register_native(&format!("{S}GetCountryString()"), Rc::new(get_country_string))?;
     let t = Value::Bool(true);
     let f = Value::Bool(false);
     // Voice (no voice engine): no headset, nobody talking, nobody muted; starting or stopping networked voice and
@@ -175,4 +346,25 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         Rc::new(|c: &mut NativeCall<'_>| Ok(Value::Str(uid_arg(c, 0).unwrap_or(0).to_string().into()))),
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    /// Invented strings: `_wtoi64`'s reading (leading spaces, sign, digits up to the first other character).
+    #[test]
+    fn wtoi64_reads_as_the_c_library_does() {
+        assert_eq!(super::wtoi64("12345"), 12345);
+        assert_eq!(super::wtoi64("  -42abc"), -42);
+        assert_eq!(super::wtoi64("+7"), 7);
+        assert_eq!(super::wtoi64("x1"), 0);
+        assert_eq!(super::wtoi64("76561190000000001") as u64, 76_561_190_000_000_001);
+    }
+
+    /// Invented characters: the sub-URL filter of `ShowProfileUI`.
+    #[test]
+    fn profile_sub_urls_keep_only_the_listed_characters() {
+        assert!("games/?tab=all".chars().all(super::profile_url_char));
+        assert!(!"a b".chars().all(super::profile_url_char));
+        assert!(!"x&y".chars().all(super::profile_url_char));
+    }
 }

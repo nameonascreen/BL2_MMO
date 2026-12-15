@@ -139,6 +139,33 @@ impl Client {
             s.open_overlay_to_user(dialog, s.steam_id());
         }
     }
+    /// The player's IP country code (the stand-in: empty).
+    pub fn ip_country(&self) -> String {
+        match self {
+            Client::Real(s) => s.ip_country(),
+            Client::StandIn { .. } => String::new(),
+        }
+    }
+    /// Whether `id` is the player's Steam friend (`EFriendRelationship` 3; the stand-in has none).
+    pub fn is_friend(&self, id: u64) -> bool {
+        match self {
+            Client::Real(s) => s.friend_relationship(id) == 3,
+            Client::StandIn { .. } => false,
+        }
+    }
+    /// The persona name Steam knows for `id` (the stand-in: its own name for its own id, else empty).
+    pub fn persona_name_of(&self, id: u64) -> String {
+        match self {
+            Client::Real(s) => s.persona_name_of(id),
+            Client::StandIn { name } => if id == STAND_IN_ID { name.clone() } else { String::new() },
+        }
+    }
+    /// Opens the overlay's web browser at `url`.
+    pub fn open_overlay_web_page(&self, url: &str) {
+        if let Client::Real(s) = self {
+            s.open_overlay_web_page(url);
+        }
+    }
     pub fn is_stand_in(&self) -> bool {
         matches!(self, Client::StandIn { .. })
     }

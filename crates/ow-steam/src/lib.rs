@@ -141,6 +141,9 @@ functions! {
     SteamAPI_ISteamFriends_SetRichPresence: fn(P, *const c_char, *const c_char) -> bool;
     SteamAPI_ISteamFriends_GetFriendRichPresence: fn(P, u64, *const c_char) -> *const c_char;
     SteamAPI_ISteamUtils_GetAppID: fn(P) -> u32;
+    SteamAPI_ISteamUtils_GetIPCountry: fn(P) -> *const c_char;
+    SteamAPI_ISteamFriends_GetFriendRelationship: fn(P, u64) -> c_int;
+    SteamAPI_ISteamFriends_ActivateGameOverlayToWebPage: fn(P, *const c_char, c_int);
     SteamAPI_ISteamApps_BIsSubscribedApp: fn(P, u32) -> bool;
     SteamAPI_ISteamUserStats_GetNumAchievements: fn(P) -> u32;
     SteamAPI_ISteamUserStats_GetAchievementName: fn(P, u32) -> *const c_char;
@@ -400,6 +403,31 @@ impl Steam {
         let Ok(n) = CString::new(name) else { return false };
         // SAFETY: `n` is NUL-terminated and outlives the call.
         unsafe { (self.f.SteamAPI_ISteamUserStats_IndicateAchievementProgress)(self.stats, n.as_ptr(), current, max) }
+    }
+
+    /// `ISteamUtils::GetIPCountry`: the two-letter country code of the player's IP address.
+    pub fn ip_country(&self) -> String {
+        // SAFETY: `self.utils` is the live ISteamUtils; the text is copied at once.
+        text(unsafe { (self.f.SteamAPI_ISteamUtils_GetIPCountry)(self.utils) })
+    }
+
+    /// `ISteamFriends::GetFriendRelationship` (`EFriendRelationship`: 3 is a friend).
+    pub fn friend_relationship(&self, id: u64) -> i32 {
+        // SAFETY: `self.friends` is the live ISteamFriends.
+        unsafe { (self.f.SteamAPI_ISteamFriends_GetFriendRelationship)(self.friends, id) }
+    }
+
+    /// The persona name Steam knows for `id` (`ISteamFriends::GetFriendPersonaName`).
+    pub fn persona_name_of(&self, id: u64) -> String {
+        // SAFETY: `self.friends` is the live ISteamFriends; the text is copied at once.
+        text(unsafe { (self.f.SteamAPI_ISteamFriends_GetFriendPersonaName)(self.friends, id) })
+    }
+
+    /// Opens the Steam overlay's web browser at `url` (mode 0: the default).
+    pub fn open_overlay_web_page(&self, url: &str) {
+        let Ok(u) = CString::new(url) else { return };
+        // SAFETY: `u` is NUL-terminated and outlives the call.
+        unsafe { (self.f.SteamAPI_ISteamFriends_ActivateGameOverlayToWebPage)(self.friends, u.as_ptr(), 0) }
     }
 
     /// `ISteamUserStats::StoreStats`: sends the changed stats and achievements to Steam (true when the send started).
