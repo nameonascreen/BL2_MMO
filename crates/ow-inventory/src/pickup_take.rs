@@ -36,11 +36,15 @@
 //! `Rotation`, with the stand-in line [`AT_REST_LINE`], UNVERIFIED. Every other world, Reference included, keeps the
 //! `LayerAbsent`. Malformed `Physics`, `CollisionComponent` or `Rotation`: `VmError::Script`.
 //!
-//! **`IsDLCRequirementMet(Other)`** (3.6), for a receiver whose first native class is `WillowGame.WillowWeapon`: no
+//! **`IsDLCRequirementMet(Other)`** (3.6; the 15-class census, NATIVE_INVENTORY_PICKUP_TAKE_AND_HUD_HARNESS_GAPS.md
+//! section 1.2): a receiver whose first native class is `Engine.WillowInventory` or `Engine.Weapon`: true. One whose
+//! first native class is in the `WillowWeapon` family (4 classes) or the `WillowItem` family (9 classes): no
 //! `DefinitionData.BalanceDefinition`, or a balance whose `DlcItemSet` is None: true. `DefinitionData` (a struct),
-//! its `BalanceDefinition` and the balance's `DlcItemSet` (objects) must each be declared, else `VmError::Script`. A set item set is
-//! [`DLC_ITEM_SET`] (`NotRead`); a balance the store has not loaded is [`BALANCE_NOT_LOADED`] (`NotRead`); any other
-//! first native class is [`OTHER_INVENTORY`] (`NotRead`). Reads only.
+//! its `BalanceDefinition` and the balance's `DlcItemSet` (objects) must each be declared, else `VmError::Script`. A
+//! set item set answers `CanUse(Other)`, which is `IsInstalled() && IsLicensed(Other)` (section 1.3), asked of the
+//! set through its own `IsInstalled` and `IsLicensed` (whatever binds them; BL2_MMO fork, decision 2026-12-14-15). A
+//! set that declares neither is [`DLC_ITEM_SET`] (`NotRead`); a balance the store has not loaded is
+//! [`BALANCE_NOT_LOADED`] (`NotRead`); any other first native class is [`OTHER_INVENTORY`] (`NotRead`).
 //!
 //! **`GetResourcePoolContext()`** (3.8): the weapon's `Instigator`'s `Controller`, else that `Instigator`'s
 //! `DrivenVehicle`'s `Controller`; no `Instigator`: None. Each field declared as an object, else `VmError::Script`.
@@ -278,7 +282,11 @@ fn is_dlc_requirement_met(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let vm: &Vm = c.vm;
     let class = vm.space.heap.get(item)?.class;
     let native = ow_world::world::render_hooks::first_native(vm, class);
-    if !native.as_deref().is_some_and(|n| n.eq_ignore_ascii_case("WillowGame.WillowWeapon")) {
+    let is = |names: &[&str]| native.as_deref().is_some_and(|n| names.iter().any(|x| n.eq_ignore_ascii_case(x)));
+    if is(&DLC_TRUE_CLASSES) {
+        return Ok(Value::Bool(true));
+    }
+    if !is(&DLC_BALANCE_CLASSES) {
         let named = native.unwrap_or_else(|| ow_attr::eval::class_path(&vm.space, item));
         return Err(NotYet::not_read(format!("{OTHER_INVENTORY} {named}"), RECORD).into());
     }
@@ -297,10 +305,51 @@ fn is_dlc_requirement_met(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     if unloaded(vm, balance) {
         return Err(NotYet::not_read(BALANCE_NOT_LOADED, RECORD).into());
     }
-    if object_field(vm, balance, "DlcItemSet", WHAT)?.is_some() {
+    let Some(set) = object_field(vm, balance, "DlcItemSet", WHAT)? else {
+        return Ok(Value::Bool(true));
+    };
+    // `CanUse(Other)` = `CanConsume(Other)` = `IsInstalled() && IsLicensed(Other)` (section 1.3).
+    let other = c.arg(0)?.clone();
+    let Some(installed) = ask(c.vm, set, "IsInstalled", Vec::new())? else {
         return Err(NotYet::not_read(DLC_ITEM_SET, RECORD).into());
+    };
+    if !installed {
+        return Ok(Value::Bool(false));
     }
-    Ok(Value::Bool(true))
+    let Some(licensed) = ask(c.vm, set, "IsLicensed", vec![other])? else {
+        return Err(NotYet::not_read(DLC_ITEM_SET, RECORD).into());
+    };
+    Ok(Value::Bool(licensed))
+}
+
+/// The first native classes whose `IsDLCRequirementMet` returns true unconditionally (section 1.2).
+const DLC_TRUE_CLASSES: [&str; 2] = ["Engine.WillowInventory", "Engine.Weapon"];
+
+/// The first native classes whose `IsDLCRequirementMet` reads the balance's `DlcItemSet` (section 1.2).
+const DLC_BALANCE_CLASSES: [&str; 13] = [
+    "WillowGame.WillowWeapon",
+    "WillowGame.WillowBuzzaxeWeapon",
+    "WillowGame.WillowTurretWeapon",
+    "WillowGame.WillowVehicleWeapon",
+    "WillowGame.WillowItem",
+    "WillowGame.WillowEquipAbleItem",
+    "WillowGame.WillowArtifact",
+    "WillowGame.WillowClassMod",
+    "WillowGame.WillowGrenadeMod",
+    "WillowGame.WillowShield",
+    "WillowGame.WillowUsableItem",
+    "WillowGame.WillowMissionItem",
+    "WillowGame.WillowUsableCustomizationItem",
+];
+
+/// Calls `name` on `on` and reads a bool back; `None` when `on`'s class declares no such function.
+fn ask(vm: &mut Vm, on: ObjRef, name: &str, args: Vec<Value>) -> Result<Option<bool>, VmError> {
+    let (class, state) = {
+        let o = vm.space.heap.get(on)?;
+        (o.class, o.state)
+    };
+    let Some(f) = vm.find_method(class, name, state)? else { return Ok(None) };
+    Ok(Some(matches!(vm.call(f, Some(on), args)?.ret, Value::Bool(true))))
 }
 
 /// `GetResourcePoolContext()` (module documentation). Reads only.

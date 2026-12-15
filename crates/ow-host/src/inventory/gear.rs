@@ -336,20 +336,37 @@ use ow_object::ids::ObjRef;
 /// equipment location, definition and balance.
 pub fn item_lines(vm: &mut Vm, manager: ObjRef) -> Vec<String> {
     let Ok(item_class) = vm.find_class(ITEM_CLASS) else { return Vec::new() };
-    let vm: &Vm = vm;
     let mut out = Vec::new();
-    for (o, in_backpack) in super::world_items::manager_weapons(vm, manager) {
+    // The equipped items are on the manager's `ItemChain` (each entry's `Inventory` link), not its `InventoryChain`.
+    let mut held = Vec::new();
+    let mut cursor = object(vm, manager, "ItemChain");
+    while let Some(o) = cursor {
+        if held.iter().any(|(x, _)| *x == o) || held.len() > 256 {
+            break;
+        }
+        held.push((o, false));
+        cursor = object(vm, o, "Inventory");
+    }
+    let rest: Vec<_> = super::world_items::manager_weapons(vm, manager).into_iter().filter(|(o, _)| !held.iter().any(|(x, _)| x == o)).collect();
+    held.extend(rest);
+    for (o, in_backpack) in held {
         let Ok(class) = vm.space.heap.get(o).map(|x| x.class) else { continue };
         if !vm.space.classes.is_child_of(class, item_class) {
             continue;
         }
+        // The card's title, as the game's script names the item (`GetShortHumanReadableName`).
+        let name = match super::natives::call_method(vm, o, "GetShortHumanReadableName", Vec::new()) {
+            Some(Value::Str(s)) => format!("{:?}", s.to_string()),
+            other => format!("not named ({other:?})"),
+        };
+        let vm: &Vm = vm;
         let data = read(vm, o, "DefinitionData");
         let obj = |n: &str| match data.as_ref().and_then(|d| field(vm, d, n)) {
             Some(Value::Object(b)) => path_of(vm, b),
             _ => "None".into(),
         };
         out.push(format!(
-            "manager {}: {} equipped {:?} definition {} balance {} owner set {}",
+            "manager {}: {} {name} equipped {:?} definition {} balance {} owner set {}",
             if in_backpack { "backpack" } else { "chain" },
             ow_attr::eval::class_path(&vm.space, o),
             read(vm, o, "bEquipped"),

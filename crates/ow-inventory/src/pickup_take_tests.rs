@@ -479,7 +479,7 @@ fn the_at_rest_ruling_answers_the_rotation_with_its_line() {
 // ---------------------------------------------------------------------------------------------------------------
 
 /// 3.6: no balance, or a balance with no `DlcItemSet`: true (through a script subclass of the weapon too); a set
-/// item set is its `NotRead`; an unloaded balance its `NotRead`; another first native class names it.
+/// item set that declares no `IsInstalled` is its `NotRead`; an unloaded balance its `NotRead`; another first native class names it.
 #[test]
 fn is_dlc_requirement_met_s_cases() {
     let mut x = fx();
@@ -494,8 +494,11 @@ fn is_dlc_requirement_met_s_cases() {
     let lazy = x.stand_in("WillowGame.WeaponBalanceDefinition");
     let w = x.weapon("WillowGame.WillowWeapon", Some(lazy));
     assert_eq!(not_read(x.dlc(w).unwrap_err()), BALANCE_NOT_LOADED);
+    // The item family reads the same fields (section 1.2): the fixture's item class declares no `DefinitionData`.
     let item = x.make("WillowGame.WillowItem");
-    assert_eq!(not_read(x.dlc(item).unwrap_err()), format!("{OTHER_INVENTORY} WillowGame.WillowItem"));
+    script(x.dlc(item).unwrap_err());
+    let other = x.make("Core.Object");
+    assert_eq!(not_read(x.dlc(other).unwrap_err()), format!("{OTHER_INVENTORY} Core.Object"));
 }
 
 /// 3.6 and the hub's correction on #785: a `DlcItemSet` declared as other than an object is a data error.
