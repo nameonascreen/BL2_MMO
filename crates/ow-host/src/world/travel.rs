@@ -43,6 +43,9 @@ pub struct TravelTo {
     pub from: Option<String>,
 }
 
+/// The engine's default map, the front end (`[URL] Map=MenuMap.umap` in the install's `DefaultEngine.ini`).
+pub const DEFAULT_MAP: &str = "MenuMap";
+
 /// Binds `SetPersistentMap` and installs the kept name.
 pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     if vm.service::<PersistentMap>().is_none() {
@@ -106,6 +109,25 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
             let mut m = cell.borrow_mut();
             m.0 = Some(level.clone());
             m.1 = Some(level);
+        }
+        Ok(Value::None)
+    })?;
+    // PlayerController.ClientTravel(URL, TravelType, bSeamless, MapPackageGuid) (BL2_MMO fork, decision 2026-12-15-09;
+    // stock UE3 behaviour, not read in this executable): the client is sent to `URL`. The host has no server, so the
+    // URL is a travel request like `SeamlessTravel`'s: its map part (before `?`). A URL with no map part (the quit to
+    // the title screen sends `?closed`) is the engine's default map, the install's `[URL] Map` (`MenuMap`), as a
+    // closed connection takes a UE3 client there. UNVERIFIED stand-in.
+    ow_combat::hit::bind_fn(vm, "Engine.PlayerController.ClientTravel", |c| {
+        let url = match c.arg(0)? {
+            Value::Str(s) => s.to_string(),
+            _ => String::new(),
+        };
+        let map = url.split('?').next().unwrap_or_default().trim().to_string();
+        let map = if map.is_empty() { DEFAULT_MAP.to_string() } else { map };
+        if let Some(cell) = c.vm.service::<PersistentMap>() {
+            let mut m = cell.borrow_mut();
+            m.0 = Some(map.clone());
+            m.1 = Some(map);
         }
         Ok(Value::None)
     })?;

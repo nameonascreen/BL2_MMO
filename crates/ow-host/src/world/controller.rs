@@ -1121,6 +1121,32 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
             std::rc::Rc::new(colliding_actors),
         );
     }
+    // BL2_MMO fork (decision 2026-12-15-09): ResourcePoolManager.AllResourcePools(Manager, out Pool, out Definition),
+    // read in the executable (own words): the manager's 16 pool slots in order, empty slots skipped; each step sets
+    // `Pool` to the slot's pool (and the third parameter to that pool's `Definition`, which the one installed caller,
+    // `SaveResourceSaveGameData`, leaves out; the host's iterator gives the pool alone). No manager: nothing.
+    if vm.find_function("Engine.ResourcePoolManager.AllResourcePools").is_ok() {
+        let _ = vm.register_iterator(
+            "ResourcePoolManager.AllResourcePools(object,object,object)",
+            std::rc::Rc::new(|c: &mut NativeCall<'_>| {
+                let items = match c.arg(0)? {
+                    Value::Object(Some(m)) => ow_world::pools::pools_of(&c.vm.space, *m)?
+                        .into_iter()
+                        .map(|(_, p)| Value::Object(Some(p)))
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                Ok(ow_vm::api::IteratorResult::new(1, items))
+            }),
+        );
+    }
+    // ResourcePool.WasCreatedAndNotModified(), read in the executable (own words): the pool's `bCreatedAndNotModified`
+    // flag; on a network client (net mode 3) a set flag is first cleared when `CurrentValue` differs from the value at
+    // creation. The host is never a client, so it is the flag as it stands. UNVERIFIED in the running game.
+    bind_fn(vm, "Engine.ResourcePool.WasCreatedAndNotModified", |c| {
+        let Some(me) = c.this else { return Ok(Value::Bool(false)) };
+        Ok(Value::Bool(matches!(prop_value(c.vm, me, "bCreatedAndNotModified"), Some(Value::Bool(true)))))
+    })?;
     if vm.find_function("Engine.Actor.TouchingActors").is_ok() {
         let _ = vm.register_iterator(
             "Actor.TouchingActors(class,object)",
@@ -1726,6 +1752,43 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         }
         Ok(Value::Bool(false))
     })?;
+    // BL2_MMO fork (decision 2026-12-15-09): WillowPlayerController.Set/GetWaitingForStorageSelection(b) and
+    // Set/GetWaitingForStorageSelectionFailure(b), read in the executable (own words): two process-wide flags per local
+    // player, kept in a four-entry table indexed by the player's controller id; the setters store the bool, the getters
+    // return it (false until set). The host's player is controller id 0 (`local_slot`).
+    for (name, failure, set) in [
+        ("SetWaitingForStorageSelection", false, true),
+        ("GetWaitingForStorageSelection", false, false),
+        ("SetWaitingForStorageSelectionFailure", true, true),
+        ("GetWaitingForStorageSelectionFailure", true, false),
+    ] {
+        bind_fn(vm, &format!("WillowGame.WillowPlayerController.{name}"), move |c| {
+            let slot = local_slot(c.vm, c.this);
+            let svc = match c.vm.service::<StorageWait>() {
+                Some(s) => s,
+                None => c.vm.add_service(StorageWait::default())?,
+            };
+            let mut flags = svc.borrow_mut();
+            let table = if failure { &mut flags.failure } else { &mut flags.waiting };
+            if set {
+                table[slot] = c.arg(0)?.truth(&c.vm.space.names);
+                Ok(Value::None)
+            } else {
+                Ok(Value::Bool(table[slot]))
+            }
+        })?;
+    }
+    // BL2_MMO fork (decision 2026-12-15-09): WillowPlayerController.GetLocalActiveMissionNumber(optional int
+    // PlaythroughIndex), the rule NATIVE_SAVE_LOAD.md and NATIVE_CONTROLLER_HELPERS.md record (`local_active_mission`).
+    // It fills only the save's `ActiveMissionNumber` label, which nothing reads on load. UNVERIFIED.
+    bind_fn(vm, "WillowGame.WillowPlayerController.GetLocalActiveMissionNumber", |c| {
+        let Some(me) = c.this else { return Ok(Value::Int(0)) };
+        let index = match c.arg(0) {
+            Ok(Value::Int(i)) => *i,
+            _ => -1,
+        };
+        local_active_mission(c.vm, me, index).map(Value::Int)
+    })?;
     // BL2_MMO fork (decision 2026-12-15-08): the tracker natives the status menu's mission log and the save path call,
     // read in the executable (own words in each; `mission_log_natives`).
     mission_log_natives(vm)?;
@@ -1970,6 +2033,28 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
             // An info without that slot keeps nothing (the save's amount is not lost: the save is unchanged).
             let _ = ow_combat::down::set_currency_on_hand(c.vm, me, ty, amount.clamp(0, cap));
         }
+        Ok(Value::None)
+    })?;
+    // BL2_MMO fork (decision 2026-12-15-09): WillowPlayerReplicationInfo.GetAllCurrencyOnHand(out int Values[13]),
+    // read in the executable: each of the 13 `Currency` entries' amount copied into the array, in order. The host
+    // keeps no golden-key count on the info (`InitializeAllCurrencyOnHand` above skips that entry, and
+    // `GetCurrencyOnHand` answers 0 for it), so that one entry keeps the value the array already held (the save's own
+    // count, for the save being written): copying the info's 0 would wipe the player's golden keys from the save.
+    bind_fn(vm, "WillowGame.WillowPlayerReplicationInfo.GetAllCurrencyOnHand", |c| {
+        let Some(me) = c.this else { return Ok(Value::None) };
+        let mut values: Vec<Value> = match c.arg(0)? {
+            Value::Array(a) => a.iter().cloned().collect(),
+            _ => return Ok(Value::None),
+        };
+        for (ty, v) in values.iter_mut().enumerate() {
+            let ty = ty as i64;
+            if ty >= ow_combat::down::CURRENCY_TYPES || ty == ow_combat::down::GOLDEN_KEYS {
+                continue;
+            }
+            let amount = ow_combat::down::currency_on_hand(c.vm, me, ty)?;
+            *v = Value::Int(i32::try_from(amount).unwrap_or(i32::MAX));
+        }
+        c.set_out(0, Value::array(values))?;
         Ok(Value::None)
     })?;
     // WillowPlayerController.ResetSkillTree(bIgnoreProficiencies, optional bIsCharacterLoad) (NATIVE_SKILLS.md 3.1):
@@ -2609,4 +2694,104 @@ fn mission_description(vm: &mut Vm, me: ObjRef, mission: ObjRef, turn_in: bool) 
         _ => {}
     }
     Ok(Some((summary, description)))
+}
+
+/// `GetLocalActiveMissionNumber(index)` (decision 2026-12-15-09; NATIVE_SAVE_LOAD.md and NATIVE_CONTROLLER_HELPERS.md,
+/// both UNVERIFIED in the running game):
+/// 1. a negative index is the current playthrough; one out of range of `MissionPlaythroughs` answers 0;
+/// 2. the playthrough's tracked `ActiveMission`, when its record's status is neither NotStarted (0) nor Complete (4)
+///    and every mission in its `Dependencies`, recursively, is Complete: its `MissionNumber`. The objective dependency
+///    the records also name is not checked here (UNVERIFIED: the tracked mission is one the player could pick);
+/// 3. else the lowest `MissionNumber` of a plot-critical, non-DLC record in progress (1, 2, 3), then the lowest of any
+///    other record in progress or Failed (1, 2, 3, 5) that is not filtered (`bFiltered`, when the record has one);
+/// 4. else `GetActivePlotCriticalMissionNumber` for the same playthrough.
+fn local_active_mission(vm: &mut Vm, me: ObjRef, index: i32) -> Result<i32, VmError> {
+    let index = if index < 0 { ow_world::world::mission_numbers::current_playthrough(vm, me).unwrap_or(0) } else { index };
+    let Some(Value::Array(all)) = prop_value(vm, me, "MissionPlaythroughs") else { return Ok(0) };
+    let Some(pt) = usize::try_from(index).ok().and_then(|i| all.get(i)).cloned() else { return Ok(0) };
+    let list: Vec<Value> = match struct_field(vm, &pt, "MissionList") {
+        Some(Value::Array(l)) => l.iter().cloned().collect(),
+        _ => Vec::new(),
+    };
+    let status_of = |vm: &Vm, def: ObjRef| -> Option<u8> {
+        list.iter().find(|r| obj_value(struct_field(vm, r, "MissionDef")) == Some(def)).and_then(|r| match struct_field(vm, r, "Status") {
+            Some(Value::Byte(b)) => Some(b),
+            _ => None,
+        })
+    };
+    let number = |vm: &mut Vm, def: ObjRef| -> Option<i32> {
+        let _ = vm.defs.ensure_loaded(&mut vm.space, def);
+        match prop_value(vm, def, "MissionNumber") {
+            Some(Value::Int(n)) => Some(n),
+            _ => None,
+        }
+    };
+    if let Some(active) = obj_value(struct_field(vm, &pt, "ActiveMission"))
+        && let Some(status) = status_of(vm, active)
+        && status != 0
+        && status != 4
+    {
+        let mut pending = vec![active];
+        let mut seen = std::collections::HashSet::new();
+        let mut met = true;
+        while let Some(def) = pending.pop() {
+            if !seen.insert(def) {
+                continue;
+            }
+            let _ = vm.defs.ensure_loaded(&mut vm.space, def);
+            if let Some(Value::Array(deps)) = prop_value(vm, def, "Dependencies") {
+                for d in deps.iter() {
+                    let Value::Object(Some(d)) = d else { continue };
+                    if status_of(vm, *d) != Some(4) {
+                        met = false;
+                    }
+                    pending.push(*d);
+                }
+            }
+        }
+        if met && let Some(n) = number(vm, active) {
+            return Ok(n);
+        }
+    }
+    let (mut plot, mut side): (Option<i32>, Option<i32>) = (None, None);
+    for r in &list {
+        let Some(def) = obj_value(struct_field(vm, r, "MissionDef")) else { continue };
+        let status = match struct_field(vm, r, "Status") {
+            Some(Value::Byte(b)) => b,
+            _ => continue,
+        };
+        let Some(n) = number(vm, def) else { continue };
+        let is_plot = matches!(prop_value(vm, def, "bPlotCritical"), Some(Value::Bool(true)))
+            && obj_value(prop_value(vm, def, "DlcExpansion")).is_none();
+        if is_plot {
+            if matches!(status, 1..=3) && plot.is_none_or(|p| n < p) {
+                plot = Some(n);
+            }
+        } else if matches!(status, 1 | 2 | 3 | 5)
+            && !matches!(struct_field(vm, r, "bFiltered"), Some(Value::Bool(true)))
+            && side.is_none_or(|p| n < p)
+        {
+            side = Some(n);
+        }
+    }
+    if let Some(n) = plot.or(side) {
+        return Ok(n);
+    }
+    ow_world::world::mission_numbers::plot_critical_mission_number(vm, me, index)
+}
+
+/// The storage-selection flags per local player (decision 2026-12-15-09).
+#[derive(Default)]
+struct StorageWait {
+    waiting: [bool; 4],
+    failure: [bool; 4],
+}
+
+/// `controller`'s place among the local players (0 to 3; 0 when it is not one).
+fn local_slot(vm: &Vm, controller: Option<ObjRef>) -> usize {
+    let Some(pc) = controller else { return 0 };
+    vm.service::<ow_world::actors::Actors>()
+        .and_then(|a| a.try_borrow().ok().and_then(|a| a.local_players().iter().position(|p| *p == pc)))
+        .unwrap_or(0)
+        .min(3)
 }

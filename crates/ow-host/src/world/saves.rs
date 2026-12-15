@@ -630,6 +630,21 @@ fn load_progress(vm: &mut Vm, save: ObjRef, m: &Message) -> Result<(), VmError> 
         }
         write_elements(vm, save, "CurrencyOnHand", &items)?;
     }
+    // BL2_MMO fork (decision 2026-12-15-09): the black market levels, packed varints (`ow_save::model`). The load's
+    // `LoadBlackMarketUpgrades` copies them to the controller, whose list the ammo pools' upgrade-level attributes read.
+    if let Some(Wire::Bytes(b)) = m.get(f::BLACK_MARKET_UPGRADES)
+        && let Some(PropKind::Array(_)) = prop_kind(vm, save, "BlackMarketUpgrades")
+    {
+        let mut at = 0;
+        let mut items = Vec::new();
+        while at < b.len() {
+            match ow_save::proto::read_varint(b, &mut at) {
+                Ok(v) => items.push(Value::Int(signed(v))),
+                Err(_) => break,
+            }
+        }
+        write(vm, save, "BlackMarketUpgrades", Value::Array(std::rc::Rc::new(items)))?;
+    }
     // Skills.
     if let Some(kind @ PropKind::Array(_)) = prop_kind(vm, save, "SkillData") {
         let mut items = Vec::new();
@@ -857,6 +872,17 @@ fn write_progress(vm: &Vm, save: ObjRef, m: &mut Message) {
             m.set(f::CURRENCY_ON_HAND, Wire::Bytes(packed));
         }
     }
+    if !partial(f::BLACK_MARKET_UPGRADES)
+        && let Some(Value::Array(levels)) = read(vm, save, "BlackMarketUpgrades")
+    {
+        let mut packed = Vec::new();
+        for v in levels.iter() {
+            ow_save::proto::write_varint(&mut packed, as_int(Some(v.clone())).unwrap_or(0) as i64 as u64);
+        }
+        if m.get(f::BLACK_MARKET_UPGRADES) != Some(&Wire::Bytes(packed.clone())) {
+            m.set(f::BLACK_MARKET_UPGRADES, Wire::Bytes(packed));
+        }
+    }
     if !partial(f::SKILL_DATA)
         && let Some(Value::Array(skills)) = read(vm, save, "SkillData")
     {
@@ -897,7 +923,9 @@ fn write_progress(vm: &Vm, save: ObjRef, m: &mut Message) {
     if !partial(f::MISSION_PLAYTHROUGHS) {
         write_missions(vm, save, m);
     }
-    if let Some(slots) = read(vm, save, "InventorySlotData") {
+    if !partial(f::INVENTORY_SLOT_DATA)
+        && let Some(slots) = read(vm, save, "InventorySlotData")
+    {
         let mut e = Message::default();
         e.set(1, wire_int(struct_get(vm, &slots, "InventorySlotMax_Misc")));
         e.set(2, wire_int(struct_get(vm, &slots, "WeaponReadyMax")));
@@ -959,7 +987,10 @@ fn fill_message(vm: &Vm, save: ObjRef, m: &mut Message) {
     {
         m.set(f::LAST_VISITED_TELEPORTER, Wire::Bytes(t.into_bytes()));
     }
-    if let Some(Value::Array(items)) = read(vm, save, "VisitedTeleporters") {
+    let kept = |n: u32| vm.service::<Saves>().is_some_and(|s| s.try_borrow().is_ok_and(|s| s.partial.contains(&(save, n))));
+    if !kept(f::VISITED_TELEPORTERS)
+        && let Some(Value::Array(items)) = read(vm, save, "VisitedTeleporters")
+    {
         let list: Vec<String> = items.iter().filter_map(|v| value_text(vm, v)).collect();
         // Written only when the character's list changed, so an unchanged save keeps its fields as they were.
         if list != m.texts(f::VISITED_TELEPORTERS) {
@@ -983,17 +1014,71 @@ fn fill_message(vm: &Vm, save: ObjRef, m: &mut Message) {
     }
 }
 
+/// For a save the game generated (not loaded), marks each list or record the host's natives left empty so the writer
+/// keeps the file's own (`partial`, the set a load uses for the same purpose).
+fn keep_unfilled(vm: &mut Vm, save: ObjRef) -> Result<(), VmError> {
+    use ow_save::model as f;
+    let empty = |vm: &Vm, n: &str| !matches!(read(vm, save, n), Some(Value::Array(a)) if !a.is_empty());
+    let mut keep = Vec::new();
+    for (n, field) in [
+        ("SkillData", f::SKILL_DATA),
+        ("ResourceData", f::RESOURCE_DATA),
+        ("MissionPlaythroughs", f::MISSION_PLAYTHROUGHS),
+        ("VisitedTeleporters", f::VISITED_TELEPORTERS),
+        ("BlackMarketUpgrades", f::BLACK_MARKET_UPGRADES),
+    ] {
+        if empty(vm, n) {
+            keep.push(field);
+        }
+    }
+    let slots_empty = read(vm, save, "InventorySlotData")
+        .is_none_or(|s| matches!(struct_get(vm, &s, "WeaponReadyMax"), None | Some(Value::Int(0))));
+    if slots_empty {
+        keep.push(f::INVENTORY_SLOT_DATA);
+    }
+    let svc = service(vm)?;
+    let mut svc = svc.borrow_mut();
+    for field in keep {
+        svc.partial.insert((save, field));
+    }
+    Ok(())
+}
+
 fn save_game(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     let Some(me) = c.this else { return Ok(Value::None) };
     let Ok(Value::Object(Some(save))) = c.arg(1).cloned() else { return Ok(Value::None) };
     let file = str_arg(c, 2);
     let svc = service(c.vm)?;
-    let (from, mut m) = svc.borrow().loaded.get(&save).cloned().map_or((None, Message::default()), |(p, m)| (Some(p), m));
+    let (mut from, mut m) = svc.borrow().loaded.get(&save).cloned().map_or((None, Message::default()), |(p, m)| (Some(p), m));
     let dir = svc.borrow().dir.clone();
     let path = {
         let p = PathBuf::from(&file);
         if p.is_absolute() { p } else if let Some(d) = &dir { d.join(p.file_name().unwrap_or_default()) } else { p }
     };
+    // BL2_MMO fork (decision 2026-12-15-09): the game saves a new `PlayerSaveGame` (`GeneratePlayerSaveGame` makes one
+    // and each `Save...SaveGameData` fills its part), not the object the file was loaded into. Such a save starts from
+    // the message of the file it overwrites (a save of the same file loaded in this run, else the file on disk), so
+    // every field this host does not model is kept as the file had it. A list or record the host's natives left
+    // empty in it is the file's own, kept (`keep_unfilled`): a part not filled yet must not wipe the character's.
+    if from.is_none() {
+        let same = svc.borrow().loaded.iter().find(|(_, (p, _))| *p == path).map(|(o, (_, m))| (*o, m.clone()));
+        // The fields the load could not take whole (a definition this install does not have, such as a DLC mission
+        // not loaded): the generated save has only what the load took, so it keeps the file's own.
+        let inherited: Vec<u32> = match same {
+            Some((o, _)) => svc.borrow().partial.iter().filter(|(x, _)| *x == o).map(|(_, f)| *f).collect(),
+            None => Vec::new(),
+        };
+        let base = same.map(|(_, m)| m).or_else(|| std::fs::read(&path).ok().and_then(|b| ow_save::sav::read(&b).ok()).and_then(|d| Message::parse(&d).ok()));
+        if let Some(base) = base {
+            m = base;
+            from = Some(path.clone());
+            keep_unfilled(c.vm, save)?;
+            let mut svc = svc.borrow_mut();
+            for field in inherited {
+                svc.partial.insert((save, field));
+            }
+        }
+    }
     if dir.is_none() && from.is_none() {
         svc.borrow_mut().count("a save not written: no save folder");
         return Ok(Value::None);
@@ -1225,6 +1310,65 @@ fn pre_load_fixup(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     Ok(Value::None)
 }
 
+/// `WillowPlayerController.AttemptPostSaveGameCreateFixup(SaveGame)` (decision 2026-12-15-09), read in the executable
+/// (own words; UNVERIFIED in the running game). On the save just generated:
+/// 1. `ExpLevel` and `ExpPoints` raised to the level and experience the load kept (`GetExpLevelLoadedFromSavedGame`,
+///    `GetExpPointsLoadedFromSavedGame`), never lowered;
+/// 2. the backpack size (`InventorySlotData.InventorySlotMax_Misc`) raised to the controller's
+///    `MaxBackpackSlotsLoadedFromSavegame`, and `MaxBankSlots` to its `MaxBankSlotsLoadedFromSavegame`;
+/// 3. each of the 13 currencies clamped to 0 and its cap (`currency_cap`: the game's table, 99,999,999 cash, 500
+///    eridium, 999 for the rest);
+/// 4. `GeneralSkillPoints` set to the level's points (level - 4 from level 5, else 0) less the save's spent grades,
+///    the spent sum taken as 0 when negative and at most the level's points.
+fn post_save_fixup(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let (Some(pc), Ok(Value::Object(Some(save)))) = (c.this, c.arg(0).cloned()) else { return Ok(Value::None) };
+    let vm = &mut *c.vm;
+    let kept = service(vm)?.borrow().loaded_values.get(&pc).copied();
+    let raise = |vm: &mut Vm, o: ObjRef, name: &str, floor: i32| -> Result<(), VmError> {
+        if let Some(v) = as_int(read(vm, o, name))
+            && v < floor
+        {
+            write(vm, o, name, Value::Int(floor))?;
+        }
+        Ok(())
+    };
+    if let Some((level, points)) = kept {
+        raise(vm, save, "ExpLevel", level)?;
+        raise(vm, save, "ExpPoints", points)?;
+    }
+    if let Some(backpack) = as_int(read(vm, pc, "MaxBackpackSlotsLoadedFromSavegame"))
+        && let Some(slots) = read(vm, save, "InventorySlotData")
+        && let Some(misc) = as_int(struct_get(vm, &slots, "InventorySlotMax_Misc"))
+        && misc < backpack
+    {
+        let slots = struct_set(vm, &slots, "InventorySlotMax_Misc", Value::Int(backpack));
+        write(vm, save, "InventorySlotData", slots)?;
+    }
+    if let Some(bank) = as_int(read(vm, pc, "MaxBankSlotsLoadedFromSavegame")) {
+        raise(vm, save, "MaxBankSlots", bank)?;
+    }
+    let money = read_elements(vm, save, "CurrencyOnHand");
+    if !money.is_empty() {
+        let clamped: Vec<Value> = money
+            .iter()
+            .enumerate()
+            .map(|(i, v)| match v {
+                Value::Int(n) => Value::Int((*n).clamp(0, currency_cap(i))),
+                other => other.clone(),
+            })
+            .collect();
+        write_elements(vm, save, "CurrencyOnHand", &clamped)?;
+    }
+    let level = as_int(read(vm, save, "ExpLevel")).unwrap_or(1);
+    let total = if level >= 5 { level - 4 } else { 0 };
+    let spent: i32 = match read(vm, save, "SkillData") {
+        Some(Value::Array(skills)) => skills.iter().filter_map(|s| as_int(struct_get(vm, s, "Grade"))).sum(),
+        _ => 0,
+    };
+    write(vm, save, "GeneralSkillPoints", Value::Int(total - spent.max(0).min(total)))?;
+    Ok(Value::None)
+}
+
 /// Records the install's folder: how many level-cap packs it carries (`LEVEL_CAP_FOLDERS`, counted in order up to the
 /// first missing one).
 pub fn set_game_dir(vm: &mut Vm, game: &std::path::Path) -> Result<(), VmError> {
@@ -1265,7 +1409,41 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         let handed_over = super::travel::var(SAVE_FILE_ENV).map(PathBuf::from); // R6-TRAVEL: handed over in-process
         vm.add_service(Saves { dir: save_dir(), handed_over, ..Saves::default() })?;
     }
+    // BL2_MMO fork (decision 2026-12-15-09): PlayerSkillTree.SaveSkillSaveGameData(SaveGame), read in the executable
+    // (own words): with a save, for each skill record of the tree in the tree's order whose definition is set, one
+    // zeroed entry is added to the end of the save's `SkillData` and given that definition and the record's grade
+    // (`GradePoints` and `EquippedSlotIndex` stay 0). The list is not emptied first. A busy flag is set around the
+    // loop; nothing else is written. The host's records are `ow_skills::tree::Trees`; a tree never initialized adds
+    // nothing.
+    bind_fn(vm, "WillowGame.PlayerSkillTree.SaveSkillSaveGameData", |c| {
+        let (Some(me), Value::Object(Some(save))) = (c.this, c.arg(0)?.clone()) else { return Ok(Value::None) };
+        let Some(kind @ PropKind::Array(_)) = prop_kind(c.vm, save, "SkillData") else { return Ok(Value::None) };
+        let skills: Vec<(ObjRef, i32)> = match c.vm.service::<ow_skills::tree::Trees>() {
+            Some(t) => t.borrow().get(me).map(|t| t.skills().iter().map(|s| (s.definition, s.grade)).collect()).unwrap_or_default(),
+            None => Vec::new(),
+        };
+        let mut items: Vec<Value> = match read(c.vm, save, "SkillData") {
+            Some(Value::Array(a)) => a.iter().cloned().collect(),
+            _ => Vec::new(),
+        };
+        for (def, grade) in skills {
+            let vals = [("SkillDefinition", Value::Object(Some(def))), ("Grade", Value::Int(grade))];
+            if let Some(v) = build_struct(c.vm, &kind, &vals) {
+                items.push(v);
+            }
+        }
+        write(c.vm, save, "SkillData", Value::Array(std::rc::Rc::new(items)))?;
+        Ok(Value::None)
+    })?;
     const M: &str = "WillowGame.WillowSaveGameManager.";
+    // BL2_MMO fork (decision 2026-12-15-09): GetCurrentSaveDateString(), read in the executable (own words): the
+    // manager's own date helper formats the machine's local time as year, month, day, hour, minute and second, the
+    // year in full and the others two digits each, with nothing between them ("YYYYMMDDhhmmss"). The save stores it as
+    // its date label. That the time is local, not UTC, is read from the call it makes, UNVERIFIED in the running game.
+    bind_fn(vm, &format!("{M}GetCurrentSaveDateString"), |_| {
+        let t = local_time();
+        Ok(Value::string(&format!("{}{:02}{:02}{:02}{:02}{:02}", t[0], t[1], t[2], t[3], t[4], t[5])))
+    })?;
     // BL2_MMO fork (decision 2026-12-14-09): the profile-write flags, in our words from the executable. The manager
     // keeps one "needs a profile write" flag per local player; `GetNeedsProfileWrite(User)` / `SetNeedsProfileWrite(User,
     // b)` read and write it. `NotifyProfileWriteComplete(User, bOk)` records the write's end and, when it succeeded,
@@ -1543,6 +1721,43 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         }
         Ok(Value::None)
     })?;
+    // BL2_MMO fork (decision 2026-12-15-09): the save-side fixup and two save natives, read in the executable.
+    bind_fn(vm, "WillowGame.WillowPlayerController.AttemptPostSaveGameCreateFixup", post_save_fixup)?;
+    // WillowBaseStats.ReportDirtyStats(), read in the executable (own words): with the online stats service present and
+    // the stats not already reporting, it builds a report of every stat entry marked changed, sends it to Gearbox's
+    // online statistics service and clears the changed marks. The host has no such service (the same answer as the
+    // other statistics submits, ruling R3 of NATIVE_MISSION_NUMBERS.md): nothing is sent and the marks stay.
+    // UNVERIFIED.
+    bind_fn(vm, "WillowGame.WillowBaseStats.ReportDirtyStats", |_| Ok(Value::None))?;
+    // SaveStatsSaveGameData(SaveGame): with a save and the controller's `PlayerStats` set, the save's `StatsData` is
+    // emptied and the stats object serialized into it (an Unreal archive, not decoded). The host makes no stats object
+    // (`PlayerStats` stays None), so this is the native's own "no stats" case: nothing is written, and the file keeps
+    // the `StatsData` it had (the writer never touches that field). UNVERIFIED: a stats object, if one is ever set,
+    // is left unserialized here and counted.
+    bind_fn(vm, "WillowGame.WillowPlayerController.SaveStatsSaveGameData", |c| {
+        if let Some(me) = c.this
+            && matches!(read(c.vm, me, "PlayerStats"), Some(Value::Object(Some(_))))
+        {
+            service(c.vm)?.borrow_mut().count("player stats not serialized into the save (the archive format is not ported)");
+        }
+        Ok(Value::None)
+    })?;
+    // SaveDLCExpansionData(SaveGame): each entry of the controller's `DLCExpansionData` appended to the save's, a copy
+    // of both fields (the 16-byte entry: an int and a string).
+    bind_fn(vm, "WillowGame.WillowPlayerController.SaveDLCExpansionData", |c| {
+        let (Some(me), Value::Object(Some(save))) = (c.this, c.arg(0)?.clone()) else { return Ok(Value::None) };
+        let Some(Value::Array(mine)) = read(c.vm, me, "DLCExpansionData") else { return Ok(Value::None) };
+        if mine.is_empty() || prop_kind(c.vm, save, "DLCExpansionData").is_none() {
+            return Ok(Value::None);
+        }
+        let mut items: Vec<Value> = match read(c.vm, save, "DLCExpansionData") {
+            Some(Value::Array(a)) => a.iter().cloned().collect(),
+            _ => Vec::new(),
+        };
+        items.extend(mine.iter().cloned());
+        write(c.vm, save, "DLCExpansionData", Value::Array(std::rc::Rc::new(items)))?;
+        Ok(Value::None)
+    })?;
     // The pre-load fixup and the two values it keeps (`pre_load_fixup`).
     bind_fn(vm, "WillowGame.WillowPlayerController.AttemptPreSaveGameLoadFixup", pre_load_fixup)?;
     bind_fn(vm, "WillowGame.WillowPlayerController.GetExpLevelLoadedFromSavedGame", |c| {
@@ -1635,5 +1850,44 @@ mod tests {
         assert_eq!(human_time(3_725), "1:02");
         assert_eq!(file_id(Path::new("Save0007.sav")), 7);
         assert_eq!(file_id(Path::new("Save000a.sav")), 10);
+    }
+}
+
+/// The time now as year, month (1-12), day, hour, minute and second, in UTC. The game formats the machine's local
+/// time; local time needs an operating-system call, which is `unsafe` code, and the workspace forbids that outside
+/// the FFI crates (`ow-ffmpeg`, `ow-steam`). Where it should live is the maintainer's call, so the label is UTC for
+/// now: a known difference of the time-zone offset, recorded in decision 2026-12-15-09.
+pub(crate) fn local_time() -> [u32; 6] {
+    civil_from_unix(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()))
+}
+
+/// Seconds since 1970-01-01 00:00:00 UTC as year, month, day, hour, minute and second.
+fn civil_from_unix(secs: u64) -> [u32; 6] {
+    let days = i64::try_from(secs / 86_400).unwrap_or(0);
+    let rem = secs % 86_400;
+    // Days since 1970-01-01 to a civil date (the proleptic Gregorian calendar).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    let u = |v: i64| u32::try_from(v).unwrap_or(0);
+    [u(year), u(month), u(day), u32::try_from(rem / 3600).unwrap_or(0), u32::try_from(rem / 60 % 60).unwrap_or(0), u32::try_from(rem % 60).unwrap_or(0)]
+}
+
+#[cfg(test)]
+mod date_tests {
+    use super::civil_from_unix;
+
+    #[test]
+    fn unix_seconds_to_a_civil_date() {
+        assert_eq!(civil_from_unix(0), [1970, 1, 1, 0, 0, 0]);
+        // Invented instants: a leap day and a year end.
+        assert_eq!(civil_from_unix(951_782_400 + 3_661), [2000, 2, 29, 1, 1, 1]);
+        assert_eq!(civil_from_unix(1_735_689_599), [2024, 12, 31, 23, 59, 59]);
     }
 }
