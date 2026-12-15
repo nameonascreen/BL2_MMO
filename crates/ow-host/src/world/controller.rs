@@ -2009,13 +2009,20 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         }
         Ok(Value::None)
     })?;
-    // WillowPlayerController.FixupSavedWeapons(out Weapons) (NATIVE_SAVE_LOAD.md: patch-compat for a few known weapons):
-    // an empty list has nothing to patch; a list with weapons stops as NotYet (which weapons it patches is not read).
-    bind_fn(vm, "WillowGame.WillowPlayerController.FixupSavedWeapons", |c| match c.arg(0)? {
-        Value::Array(a) if !a.is_empty() => {
-            Err(ow_core::NotYet::not_read("FixupSavedWeapons on saved weapons (which weapons it patches)", "NATIVE_SAVE_LOAD.md").into())
+    // WillowPlayerController.FixupSavedWeapons(out Weapons) (NATIVE_SAVE_LOAD.md), read in the executable (BL2_MMO
+    // fork, decision 2026-12-15-06; own-words rule in `fixup_saved_weapon`): each saved weapon whose balance is one
+    // of six old definitions gets its current balance or material. Every other weapon is left as it is.
+    bind_fn(vm, "WillowGame.WillowPlayerController.FixupSavedWeapons", |c| {
+        let Value::Array(a) = c.arg(0)?.clone() else { return Ok(Value::None) };
+        let mut items: Vec<Value> = a.iter().cloned().collect();
+        let mut changed = false;
+        for item in &mut items {
+            changed |= fixup_saved_weapon(c.vm, item);
         }
-        _ => Ok(Value::None),
+        if changed {
+            c.set_out(0, Value::array(items))?;
+        }
+        Ok(Value::None)
     })?;
     // WillowPlayerController.ApplyStatsSaveGameData(SaveGame) (NATIVE_SAVE_LOAD.md): nothing when the save's
     // `StatsData` is empty (the note's own condition); a non-empty blob (Unreal archive format) stops as NotYet.
@@ -2354,4 +2361,59 @@ fn movie_name(c: &NativeCall<'_>, i: usize) -> String {
         Ok(Value::Name(n)) => c.vm.space.names.text(*n).to_string(),
         _ => String::new(),
     }
+}
+
+/// BL2_MMO fork (decision 2026-12-15-06): `FixupSavedWeapons`' rule for one `WeaponSaveGameData`, written from the
+/// executable's code (own words). The native compares the object names of the record's `WeaponTypeDefinition` and
+/// `BalanceDefinition`:
+/// - balance `SR_Maliwan_4_Aquamarine` on type `WT_SMG_Maliwan`: the balance becomes
+///   `GD_Aster_Weapons.SMGs.SMG_Maliwan_4_Aquamarine` and the material
+///   `GD_Aster_Weapons.ManufacturerMaterials.Mat_Malwan_4_Aquamarine_SMG` (both only if both load);
+/// - balance `RL_<Maker>_4_VeryRare` for Bandit, Maliwan, Tediore, Torgue and Vladof: the material becomes
+///   `GD_Weap_Launchers.ManufacturerMaterials.Mat_<Maker>_4` (`Mat_BanditMade_4` for Bandit), if it loads.
+/// Returns whether the record changed.
+fn fixup_saved_weapon(vm: &mut Vm, item: &mut Value) -> bool {
+    use crate::inventory::world_items::{field, set_field};
+    let Some(mut data) = field(vm, item, "DefinitionData") else { return false };
+    let name_of = |vm: &Vm, v: Option<Value>| -> Option<String> {
+        let Some(Value::Object(Some(o))) = v else { return None };
+        let path = crate::population::world::path_of(vm, o);
+        Some(path.rsplit('.').next().unwrap_or(&path).to_string())
+    };
+    let Some(balance) = name_of(vm, field(vm, &data, "BalanceDefinition")) else { return false };
+    let kind = name_of(vm, field(vm, &data, "WeaponTypeDefinition"));
+    let find = |vm: &mut Vm, path: &str| -> Option<ObjRef> {
+        let parsed = ow_core::ObjectPath::parse(path).ok()?;
+        let found = vm.defs.find(&mut vm.space, &parsed);
+        vm.log.extend(vm.defs.take_log());
+        let o = found.ok().flatten()?;
+        let _ = vm.defs.ensure_loaded(&mut vm.space, o);
+        vm.log.extend(vm.defs.take_log());
+        Some(o)
+    };
+    let mut writes: Vec<(&str, ObjRef)> = Vec::new();
+    if balance.eq_ignore_ascii_case("SR_Maliwan_4_Aquamarine") && kind.as_deref().is_some_and(|k| k.eq_ignore_ascii_case("WT_SMG_Maliwan")) {
+        let new_balance = find(vm, "GD_Aster_Weapons.SMGs.SMG_Maliwan_4_Aquamarine");
+        let material = find(vm, "GD_Aster_Weapons.ManufacturerMaterials.Mat_Malwan_4_Aquamarine_SMG");
+        let (Some(b), Some(m)) = (new_balance, material) else { return false };
+        writes.push(("BalanceDefinition", b));
+        writes.push(("MaterialPartDefinition", m));
+    } else {
+        let material = match balance.to_ascii_lowercase().as_str() {
+            "rl_bandit_4_veryrare" => "GD_Weap_Launchers.ManufacturerMaterials.Mat_BanditMade_4",
+            "rl_maliwan_4_veryrare" => "GD_Weap_Launchers.ManufacturerMaterials.Mat_Maliwan_4",
+            "rl_tediore_4_veryrare" => "GD_Weap_Launchers.ManufacturerMaterials.Mat_Tediore_4",
+            "rl_torgue_4_veryrare" => "GD_Weap_Launchers.ManufacturerMaterials.Mat_Torgue_4",
+            "rl_vladof_4_veryrare" => "GD_Weap_Launchers.ManufacturerMaterials.Mat_Vladof_4",
+            _ => return false,
+        };
+        let Some(m) = find(vm, material) else { return false };
+        writes.push(("MaterialPartDefinition", m));
+    }
+    for (name, o) in writes {
+        if set_field(vm, &mut data, name, Value::Object(Some(o))).is_err() {
+            return false;
+        }
+    }
+    set_field(vm, item, "DefinitionData", data).is_ok()
 }

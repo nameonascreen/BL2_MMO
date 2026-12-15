@@ -396,12 +396,36 @@ pub(crate) fn health_state_off(c: &mut NativeCall<'_>) -> Result<Value, VmError>
 /// or bound native; returns `NotYet { NotRead }` when undeclared, cold (unloaded class code), or an unbound native.
 fn pawn_get_vehicle(vm: &mut Vm, pawn: ObjRef, who: &str) -> Result<Option<ObjRef>, VmError> {
     let Some(f) = callable_method(vm, pawn, "GetVehicle", who)? else {
-        let cls = ow_attr::eval::class_path(&vm.space, pawn);
-        return Err(NotYet::not_read(
-            format!("{who}: GetVehicle on {cls} (no bound implementation)"),
-            RECORD_MAYA,
-        )
-        .into());
+        // BL2_MMO fork (decision 2026-12-15-06): when no `GetVehicle` is declared on the class chain (no game
+        // package declares one; it is the engine's own C++ virtual), there is nothing to call. The rule
+        // `ow_combat::xp` already applies for it (NATIVE_KILL_XP_AND_MAYA_RESOLVERS.md section 2.2 step 3): the pawn
+        // itself when it is an `Engine.Vehicle`, else None. Refusing here stopped every save load at the skill
+        // tree (`LoadPlayerSaveGame` -> `ApplySkillSaveGameData`).
+        // A declared but unbound `GetVehicle` (no game package has one) still refuses.
+        let mut declared = false;
+        let mut cursor = Some(vm.space.heap.get(pawn)?.class);
+        let mut steps = 0usize;
+        while let Some(c) = cursor
+            && steps < DEPTH_BUDGET
+        {
+            steps += 1;
+            let layout = vm.space.classes.layout(c);
+            let path = format!("{}.GetVehicle", layout.path().as_str());
+            cursor = layout.super_class();
+            if matches!(vm.find_function_if_any(&path), Ok(Some(_))) {
+                declared = true;
+                break;
+            }
+        }
+        if declared {
+            let cls = ow_attr::eval::class_path(&vm.space, pawn);
+            return Err(NotYet::not_read(
+                format!("{who}: GetVehicle on {cls} (no bound implementation)"),
+                RECORD_MAYA,
+            )
+            .into());
+        }
+        return Ok(if is_a_checked(vm, pawn, "Engine.Vehicle", who)? { Some(pawn) } else { None });
     };
     match vm.call(f, Some(pawn), vec![])?.ret {
         Value::Object(o) | Value::Interface(o) => Ok(o),

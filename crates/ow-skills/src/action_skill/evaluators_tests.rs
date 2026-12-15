@@ -724,7 +724,7 @@ fn skill_expression_off_covers_active_paused_deactivated_under_both_run_states_a
 /// `VehiclePassengerExpressionEvaluator.Evaluate` refuses with `NotYet { NotRead }` (no unsupported class fallback)
 /// with zero heap writes and zero loads.
 #[test]
-fn vehicle_passenger_off_refuses_undeclared_get_vehicle_with_not_read() {
+fn vehicle_passenger_off_takes_the_engine_rule_for_an_undeclared_get_vehicle() {
     let mut fx = Fx::new();
     let obj = PropKind::Object { class: fx.object };
     let actor_c = fx.define("Engine.Actor", None, vec![]);
@@ -756,11 +756,11 @@ fn vehicle_passenger_off_refuses_undeclared_get_vehicle_with_not_read() {
         let before_writes = vm.space.heap.committed_writes();
         let before_loads = vm.defs.load_transitions();
         let before_code = vm.class_code_loads();
-        let err = call_eval(&mut vm, NATIVE_PATHS[6], eval, Some(wpc)).unwrap_err();
-        assert!(
-            matches!(err, VmError::NotYet(ref n) if n.missing == Missing::NotRead && n.what.contains("GetVehicle")),
-            "{label}: expected NotRead for undeclared GetVehicle, got {err:?}"
-        );
+        // BL2_MMO fork (decision 2026-12-15-06): no game package declares `GetVehicle` (the engine's C++ virtual),
+        // so an undeclared one takes the section 2.2 rule (a vehicle is its own vehicle, else None): the on-foot
+        // pawn gives bNotInVehicle, the vehicle gives bDriver.
+        let got = call_eval(&mut vm, NATIVE_PATHS[6], eval, Some(wpc)).unwrap();
+        assert_eq!(got, true, "{label}");
         assert_eq!(vm.space.heap.committed_writes(), before_writes, "{label}: 0 writes");
         assert_eq!(vm.defs.load_transitions(), before_loads, "{label}: 0 loads");
         assert_eq!(vm.class_code_loads(), before_code, "{label}: 0 class code loads");
