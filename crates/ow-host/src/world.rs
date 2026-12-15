@@ -30,8 +30,8 @@
 //! question. The Matinee scan ([`matinee_bound`]) runs once, after the map load.
 //!
 //! **What stays `NotYet`** before any tick: W5-MAPLOAD's three pending steps (the begin-play pass, the game info,
-//! the local player), listed in [`LoadSummary::pending`]. Their implementer is a separate lane (NATIVE_MAP_LOAD.md);
-//! this module does not run or stand in for them.
+//! the local player), listed in [`LoadSummary::pending`]. In Off the fork's bring-up (`bringup`) runs them after the
+//! load; each one it ran is taken off that list (BL2_MMO fork), so the list keeps only steps that did not run.
 //!
 //! **Pawns.** A placed actor whose class derives from `Engine.Pawn` is reported with its object path, class, archetype
 //! path (from its export's archetype, when it has one) and its `Location` / `Rotation` after each tick. The drawer
@@ -1725,6 +1725,8 @@ pub fn build_installed(cooked: PathBuf, map: String, mode: ParityMode) -> Result
     phases.push(("bring-up", started.elapsed()));
     let actors = world.actors().borrow().list().len();
     let mut summary = LoadSummary::from_report(&map, mode, &report, actors);
+    // BL2_MMO fork: a pending step the bring-up ran is not pending (its section of NATIVE_MAP_LOAD.md).
+    summary.pending.retain(|p| !bring.done_sections.iter().any(|n| p.contains(&format!("NATIVE_MAP_LOAD.md section {n})"))));
     summary.bringup = bring.lines;
     let packages = level_packages(&mut world.vm, &summary)?;
     let (bindings, graph) = scan_matinee_graph(&mut world.vm, &packages).map_err(|e| format!("{map}: {e}"))?;

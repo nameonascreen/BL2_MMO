@@ -38,6 +38,9 @@ pub const LOCAL_PLAYER_CLASS: &str = "Engine.LocalPlayer";
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct BringUpReport {
     pub lines: Vec<String>,
+    /// BL2_MMO fork: the NATIVE_MAP_LOAD.md sections (2, 3, 4) whose step this bring-up ran, so the load summary
+    /// stops listing them as pending.
+    pub done_sections: Vec<u8>,
 }
 
 fn script(message: String) -> VmError {
@@ -378,6 +381,12 @@ pub fn bring_up(
         r.destroyed,
         up.bring_up.failures.len()
     ));
+    // The begin-play pass (section 2) has run (its failures are counted on the line above); the game info (section 3)
+    // counts once its `InitGame` ran.
+    report.done_sections.push(2);
+    if r.init_game {
+        report.done_sections.push(3);
+    }
     // Failures by step and first line, with counts, so a run shows what to write next.
     let mut by: ow_core::DetMap<String, (usize, String)> = ow_core::DetMap::new();
     for f in &up.bring_up.failures {
@@ -436,6 +445,7 @@ pub fn bring_up(
         Ok(PlayActorOutcome::Spawned(c)) => {
             let class = ow_attr::eval::class_path(&world.vm.space, c.controller);
             report.lines.push(format!("bring-up: local player logged in, play actor {class}"));
+            report.done_sections.push(4);
         }
         Ok(other) => report.lines.push(format!("bring-up: the local-player spawn answered {other:?}")),
         Err(e) => report.lines.push(format!("bring-up: the local-player spawn refused: {e}")),
