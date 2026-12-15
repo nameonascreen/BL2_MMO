@@ -635,6 +635,7 @@ mod tests {
             parts: vec![("Body".into(), "Invented.Body".into()), ("Grip".into(), "Invented.Grip".into())],
             level: 3,
             numbers: None,
+            name: None,
         };
         let k1 = key_of_item(&a);
         a.parts.reverse();

@@ -68,6 +68,9 @@ pub struct Item {
     pub level: i32,
     /// `None` when the weapon did not evaluate.
     pub numbers: Option<CardNumbers>,
+    /// BL2_MMO fork (decision 2026-12-14-14): the game's own name for it
+    /// (`WillowWeapon.GenerateHumanReadableNameFromDefinitionParts`), when it was built; the card's title then.
+    pub name: Option<String>,
 }
 
 /// One formatted stat row of a card.
@@ -279,7 +282,7 @@ pub fn card(item: &Item) -> Card {
     let rarity = rarity(item.balance.as_deref());
     let stats = item.numbers.map(|n| stat_rows(&n)).unwrap_or_default();
     Card {
-        title: format!("{manufacturer} {type_label}"),
+        title: item.name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| format!("{manufacturer} {type_label}")),
         manufacturer,
         type_label: type_label.to_string(),
         type_icon,

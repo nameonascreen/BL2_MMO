@@ -11,6 +11,7 @@ fn item(slot: Option<u8>, def: &str, balance: &str, numbers: Option<CardNumbers>
         parts: Vec::new(),
         level: 7,
         numbers,
+        name: None,
     }
 }
 

@@ -33,6 +33,44 @@ fn bind(vm: &mut Vm, path: &str, what: &'static str, f: impl Fn(&mut NativeCall<
     })
 }
 
+/// BL2_MMO fork (decision 2026-12-14-14): the two natives the weapons' and items' name builder
+/// (`GenerateHumanReadableNameFromDefinitionParts`) calls, bound here and in the loadout's own VM (`crate::loadout`).
+pub fn name_natives(vm: &mut Vm) -> Result<(), VmError> {
+    // `ManufacturerDefinition.GetManufacturerGradeDisplayName(Grade)`, in our words from the executable: the
+    // `DisplayName` of `Grades[Grade]` (the grade as a byte), or, past the end of `Grades`, the text "<the object's
+    // name> INVALID <grade>".
+    bind(vm, "Engine.ManufacturerDefinition.GetManufacturerGradeDisplayName", "ManufacturerDefinition.GetManufacturerGradeDisplayName", |c| {
+        let grade = match c.arg(0)? {
+            Value::Int(i) => i32::from(*i as u8),
+            Value::Byte(b) => i32::from(*b),
+            _ => 0,
+        };
+        let Some(me) = c.this else { return Ok(Value::string("")) };
+        let class = c.vm.space.heap.get(me)?.class;
+        let grades = match c.vm.space.prop(class, "Grades").map(|p| c.vm.space.read(me, ow_object::ids::PropAddr::scalar(p))) {
+            Some(Ok(Value::Array(a))) => a.as_ref().clone(),
+            _ => Vec::new(),
+        };
+        if let Some(Value::Struct(g)) = grades.get(grade as usize)
+            && let Some(layout) = c.vm.space.classes.struct_layout(g.ty)
+            && let Some(id) = c.vm.space.names.find("DisplayName")
+            && let Some((i, _)) = layout.field(id)
+            && let Some(Value::Str(name)) = g.fields.get(i as usize)
+        {
+            return Ok(Value::Str(name.clone()));
+        }
+        let name = c.vm.space.heap.get(me).map(|o| c.vm.space.names.text(o.name).into_owned()).unwrap_or_default();
+        Ok(Value::string(&format!("{name} INVALID {grade}")))
+    })?;
+    // `WillowInventoryPartDefinition.GetRarityLevel()` (not read): the part's `Rarity` init value evaluated with the
+    // part as context, truncated (the term NATIVE_INVENTORY_VALUE.md section 2 adds per part). UNVERIFIED.
+    bind(vm, "Engine.WillowInventoryPartDefinition.GetRarityLevel", "WillowInventoryPartDefinition.GetRarityLevel (stand-in: its Rarity term)", |c| {
+        let Some(me) = c.this else { return Ok(Value::Int(0)) };
+        Ok(Value::Int(i32::try_from(init_trunc(c.vm, me, "Rarity")).unwrap_or(0)))
+    })?;
+    Ok(())
+}
+
 /// A void native bound as a counted no-op, only when its declaration has no return value and no out parameter.
 fn void_noop(vm: &mut Vm, path: &str, what: &'static str) -> Result<(), VmError> {
     let Ok(id) = vm.find_function(path) else { return Ok(()) };
@@ -88,15 +126,7 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     anim_nodes(vm)?;
     card(vm)?;
     held_weapon_queries(vm)?;
-    // `ManufacturerDefinition.GetManufacturerGradeDisplayName(Grade)` (not read), which the weapon's name builder adds
-    // to the name: empty (no grade name shown). UNVERIFIED.
-    bind(vm, "Engine.ManufacturerDefinition.GetManufacturerGradeDisplayName", "ManufacturerDefinition.GetManufacturerGradeDisplayName (stand-in: empty)", |_| Ok(Value::string("")))?;
-    // `WillowInventoryPartDefinition.GetRarityLevel()` (not read): the part's `Rarity` init value evaluated with the
-    // part as context, truncated (the term NATIVE_INVENTORY_VALUE.md section 2 adds per part). UNVERIFIED.
-    bind(vm, "Engine.WillowInventoryPartDefinition.GetRarityLevel", "WillowInventoryPartDefinition.GetRarityLevel (stand-in: its Rarity term)", |c| {
-        let Some(me) = c.this else { return Ok(Value::Int(0)) };
-        Ok(Value::Int(i32::try_from(init_trunc(c.vm, me, "Rarity")).unwrap_or(0)))
-    })?;
+    name_natives(vm)?;
     // `WillowWeapon.PostInitNotify(Component)`: told after a mesh's animation tree is set up (its pair
     // `PreRemoveNotify` is the combat pack's headless no-op). The fork's view model owns the held gun's animation: a
     // counted no-op.

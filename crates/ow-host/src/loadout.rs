@@ -728,6 +728,8 @@ pub struct Built {
     /// Lane R8-UPINV hook: the weapons not readied (no slot left), each evaluated when it evaluates: the inventory's
     /// backpack.
     pub backpack: Vec<(crate::weapon::WeaponSpec, Option<crate::weapon::WeaponStats>)>,
+    /// BL2_MMO fork (decision 2026-12-14-14): each weapon's name as the game's script builds it, where it did.
+    pub names: Vec<(crate::weapon::WeaponSpec, String)>,
 }
 
 impl Built {
@@ -746,9 +748,18 @@ impl Built {
             definition: spec.definition.clone(),
             balance: spec.balance.clone(),
             manufacturer: spec.manufacturer.clone(),
-            parts: spec.parts.clone(),
+            // BL2_MMO fork (decision 2026-12-14-14): the name parts too, so the world's weapon carries the save's
+            // prefix and title (its name) rather than having new ones chosen.
+            parts: spec
+                .parts
+                .iter()
+                .cloned()
+                .chain(spec.prefix.clone().map(|p| ("Prefix".to_string(), p)))
+                .chain(spec.title.clone().map(|t| ("Title".to_string(), t)))
+                .collect(),
             level: spec.level,
             numbers: st.map(numbers),
+            name: self.names.iter().find(|(s, _)| s == spec).map(|(_, n)| n.clone()),
         };
         let mut items: Vec<crate::inventory::model::Item> = self
             .specs
@@ -943,7 +954,7 @@ pub fn build(cooked: &Path, entries: &[LoadoutEntry]) -> Result<Built, String> {
             Err(e) => lines.push(format!("loadout: the pool for {r} not read ({e}); its weapons keep their own StoredAmmo")),
         }
     }
-    drop(world);
+    // (The world is dropped after the names are built, below.)
     // The guns, their ammunition in the pools, and the slots.
     let mut weapons = Vec::new();
     let mut specs = Vec::new();
@@ -997,7 +1008,54 @@ pub fn build(cooked: &Path, entries: &[LoadoutEntry]) -> Result<Built, String> {
     if let Some(l) = &loadout {
         lines.push(format!("loadout: {} weapons readied, holding {}", l.weapons.len(), l.label(l.held())));
     }
-    Ok(Built { loadout, specs, lines, backpack })
+    // BL2_MMO fork (decision 2026-12-14-14): each weapon's name, from the game's script (`WillowWeapon`'s static
+    // `GenerateHumanReadableNameFromDefinitionParts` on its `WeaponDefinitionData`): manufacturer, prefix and title
+    // as the parts' and the manufacturer's localized names give them.
+    let mut names = Vec::new();
+    if let Err(e) = crate::inventory::natives::name_natives(&mut world.vm) {
+        lines.push(format!("loadout names: the name natives did not bind: {e}"));
+    }
+    let all: Vec<crate::weapon::WeaponSpec> = specs.iter().map(|(_, s)| s.clone()).chain(backpack.iter().map(|(s, _)| s.clone())).collect();
+    for spec in all {
+        match weapon_name(&mut world.vm, &spec) {
+            Ok(n) => {
+                lines.push(format!("loadout name: {} (prefix {}, title {}) -> {n:?}", spec.definition, spec.prefix.as_deref().unwrap_or("None"), spec.title.as_deref().unwrap_or("None")));
+                names.push((spec, n));
+            }
+            Err(e) => lines.push(format!("loadout name: {}: not built ({e})", spec.definition)),
+        }
+    }
+    drop(world);
+    Ok(Built { loadout, specs, lines, backpack, names })
+}
+
+/// The name the game's script gives `spec` (decision 2026-12-14-14).
+fn weapon_name(vm: &mut ow_vm::api::Vm, spec: &crate::weapon::WeaponSpec) -> Result<String, String> {
+    let item = crate::inventory::model::Item {
+        slot: None,
+        definition: spec.definition.clone(),
+        balance: spec.balance.clone(),
+        manufacturer: spec.manufacturer.clone(),
+        parts: spec
+            .parts
+            .iter()
+            .cloned()
+            .chain(spec.prefix.clone().map(|p| ("Prefix".to_string(), p)))
+            .chain(spec.title.clone().map(|t| ("Title".to_string(), t)))
+            .collect(),
+        level: spec.level,
+        numbers: None,
+        name: None,
+    };
+    let data = crate::inventory::world_items::definition_data(vm, &item)?;
+    let f = vm.find_function("WillowGame.WillowWeapon.GenerateHumanReadableNameFromDefinitionParts").map_err(|e| e.to_string())?;
+    // As `WillowWeapon.GetShortHumanReadableName` -> `GetInventoryCardString(False, True, True)`, the item card's
+    // title: no manufacturer, the model name, the prefix and title.
+    let r = vm.call(f, None, vec![data, Value::Bool(false), Value::Bool(true), Value::Bool(true)]).map_err(|e| e.to_string())?;
+    match r.ret {
+        Value::Str(s) => Ok(s.to_string()),
+        other => Err(format!("a {} for the name", other.kind_name())),
+    }
 }
 
 /// Lane R4-LOADOUT: the wheel's request when the game's bindings were not read (a run without the world): up asks

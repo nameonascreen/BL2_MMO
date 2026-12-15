@@ -531,6 +531,7 @@ mod tests {
             parts: Vec::new(),
             level: 9,
             numbers: Some(model::CardNumbers { damage: 10.0, projectiles: None, fire_interval: 0.5, clip_size: Some(8), reload_time: Some(2.0) }),
+            name: None,
         };
         let calls = card_calls(&model::card(&item), None);
         let names: Vec<&str> = calls.iter().map(|(f, _)| *f).collect();
