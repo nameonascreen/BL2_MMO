@@ -826,11 +826,16 @@ fn weapon_resource_pool_follows_the_hand() {
         walk(&s.sys, &[Some(r)], Some(off_gun), &mut s.w),
         Ok(Some(off_pool))
     );
-    // A source that is not a weapon: not read.
+    // A source that is not a weapon takes the primary hand's resource (decision 2026-12-15-10).
     let player = s.player;
+    let player_pool = s.w.obj(pool_class, "PlayerPool");
+    s.w.queries.push((
+        (EngineQuery::ResourcePool { resource: main }, player),
+        player_pool,
+    ));
     assert_eq!(
-        missing(walk(&s.sys, &[Some(r)], Some(player), &mut s.w)),
-        Missing::NotRead
+        walk(&s.sys, &[Some(r)], Some(player), &mut s.w),
+        Ok(Some(player_pool))
     );
 }
 

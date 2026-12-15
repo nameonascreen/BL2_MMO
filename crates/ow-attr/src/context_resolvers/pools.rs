@@ -2,11 +2,11 @@
 //! confidence medium). Finding the owner (the resource definition's own owner resolver) and its pool for the resource
 //! is the engine's, through [`EngineQuery::ResourcePool`]. UNVERIFIED in the running game.
 
-use ow_core::{NotYet, ParityMode};
+use ow_core::ParityMode;
 use ow_object::ids::ObjRef;
 use ow_object::value::Value;
 
-use super::{RECORD, ensure_loaded, is_a, not_declared, object_prop};
+use super::{ensure_loaded, is_a, not_declared, object_prop};
 use crate::api::{AttrError, ContextResolver, EngineQuery, EvalCx};
 use crate::registry::AttributeSystem;
 
@@ -117,7 +117,10 @@ impl ContextResolver for ResourcePool {
 
 /// `WeaponResourcePoolAttributeContextResolver`: as [`ResourcePool`] with the resolver's `PrimaryHandResource`, or
 /// its `OffHandResource` when the source weapon's `bOffHand` is set. That the two resources are the resolver's
-/// fields is this port's reading of the record. A source that is not a weapon is `NotYet { NotRead }`.
+/// fields is this port's reading of the record. A source that is not a weapon takes `PrimaryHandResource`: the
+/// executable's resolver (BL2_MMO fork, decision 2026-12-15-10, own words) casts the source to `Engine.Weapon` and
+/// reads its off-hand flag only when the cast succeeds, so a controller or pawn source (as the Badass Rank's ammo
+/// upgrades give) resolves like a primary-hand weapon would. UNVERIFIED in the running game.
 /// Registered as `Engine.WeaponResourcePoolAttributeContextResolver` ([`super::READ_FROM_PACKAGES`]).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WeaponResourcePool;
@@ -139,11 +142,10 @@ impl ContextResolver for WeaponResourcePool {
             is_a(parts.space, s, "Engine.Weapon")?
         };
         if !is_weapon {
-            return Err(NotYet::not_read(
-                format!("{WHO} on a source that is not a weapon"),
-                RECORD,
-            )
-            .into());
+            return match resource_of(cx, resolver, "PrimaryHandResource", WHO, loads_before)? {
+                Some(resource) => query_pool_tracked(cx, resource, s, loads_before),
+                None => Ok(None),
+            };
         }
         if crate::eval::parity(cx) == ParityMode::Off {
             ensure_loaded(cx, s)?;
