@@ -1705,6 +1705,7 @@ pub fn build_installed(cooked: PathBuf, map: String, mode: ParityMode) -> Result
         stand_in::register(&mut world.vm).map_err(|e| e.to_string())?;
         day_and_touch::register(&mut world.vm).map_err(|e| e.to_string())?;
         challenges::register(&mut world.vm).map_err(|e| e.to_string())?;
+        text_list::register(&mut world.vm).map_err(|e| e.to_string())?;
         skill_effects::register(&mut world.vm).map_err(|e| e.to_string())?;
         player_stats::register(&mut world.vm).map_err(|e| e.to_string())?;
         phases.push(("natives", started.elapsed()));
@@ -1786,6 +1787,7 @@ pub mod stand_in;
 pub mod day_and_touch;
 pub mod deferred; // BL2_MMO fork: completions delivered on the next frame (decision 2026-12-14-24) // BL2_MMO fork: IsDaytime and TouchDenied (decision 2026-12-14-20)
 pub mod challenges;
+pub mod text_list; // BL2_MMO fork: GFxTextListContainer and the mission log's list (decision 2026-12-15-12)
 pub mod skill_effects;
 pub mod player_stats;
 pub mod region_stage;

@@ -1752,6 +1752,11 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         }
         Ok(Value::Bool(false))
     })?;
+    // BL2_MMO fork (decision 2026-12-15-12): WillowPlayerController.SystemIsSetToKOROrJPNLocale(), read in the executable
+    // (own words): whether the operating system's user language is Korean (0x412), Japanese (0x411) or Chinese
+    // Traditional (0x7c04). The host runs the English (INT) localization and reads no system language (that needs an
+    // operating-system call the workspace keeps out of this crate), so it answers false. UNVERIFIED stand-in.
+    bind_fn(vm, "WillowGame.WillowPlayerController.SystemIsSetToKOROrJPNLocale", |_| Ok(Value::Bool(false)))?;
     // BL2_MMO fork (decision 2026-12-15-09): WillowPlayerController.Set/GetWaitingForStorageSelection(b) and
     // Set/GetWaitingForStorageSelectionFailure(b), read in the executable (own words): two process-wide flags per local
     // player, kept in a four-entry table indexed by the player's controller id; the setters store the bool, the getters

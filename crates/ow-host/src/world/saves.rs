@@ -168,13 +168,13 @@ fn level_fast_travel_station(vm: &mut Vm) -> Option<ObjRef> {
     travel_stations(vm).into_iter().find(|&o| vm.space.heap.get(o).is_ok_and(|x| vm.space.classes.is_child_of(x.class, ft)))
 }
 
-fn read(vm: &Vm, o: ObjRef, name: &str) -> Option<Value> {
+pub(crate) fn read(vm: &Vm, o: ObjRef, name: &str) -> Option<Value> {
     let class = vm.space.heap.get(o).ok()?.class;
     let p = vm.space.prop(class, name)?;
     vm.space.read(o, PropAddr::scalar(p)).ok().cloned()
 }
 
-fn write(vm: &mut Vm, o: ObjRef, name: &str, v: Value) -> Result<(), VmError> {
+pub(crate) fn write(vm: &mut Vm, o: ObjRef, name: &str, v: Value) -> Result<(), VmError> {
     let class = vm.space.heap.get(o)?.class;
     if let Some(p) = vm.space.prop(class, name) {
         vm.space.write(o, PropAddr::scalar(p), v)?;
@@ -213,7 +213,7 @@ fn fire(vm: &mut Vm, manager: ObjRef, name: &str, args: Vec<Value>) -> Result<()
 }
 
 /// A struct of the type a property's kind names (an array's element type for an array), its fields by name set.
-fn build_struct(vm: &Vm, kind: &PropKind, values: &[(&str, Value)]) -> Option<Value> {
+pub(crate) fn build_struct(vm: &Vm, kind: &PropKind, values: &[(&str, Value)]) -> Option<Value> {
     let ty = match kind {
         PropKind::Struct(t) => *t,
         PropKind::Array(inner) => match inner.as_ref() {
@@ -235,7 +235,7 @@ fn build_struct(vm: &Vm, kind: &PropKind, values: &[(&str, Value)]) -> Option<Va
     Some(Value::structure(ty, fields))
 }
 
-fn prop_kind(vm: &Vm, o: ObjRef, name: &str) -> Option<PropKind> {
+pub(crate) fn prop_kind(vm: &Vm, o: ObjRef, name: &str) -> Option<PropKind> {
     let class = vm.space.heap.get(o).ok()?.class;
     let p = vm.space.prop(class, name)?;
     vm.space.classes.decl(p).map(|d| d.kind.clone())
@@ -1214,7 +1214,7 @@ fn take_handed_over(vm: &mut Vm, id: i32) -> Result<(), VmError> {
 }
 
 /// Field `name` of struct value `v`.
-fn struct_get(vm: &Vm, v: &Value, name: &str) -> Option<Value> {
+pub(crate) fn struct_get(vm: &Vm, v: &Value, name: &str) -> Option<Value> {
     let s = v.as_struct()?;
     let layout = vm.space.classes.struct_layout(s.ty)?;
     let (slot, _) = layout.fields().find(|(_, d)| vm.space.names.text(d.name).eq_ignore_ascii_case(name))?;
@@ -1222,7 +1222,7 @@ fn struct_get(vm: &Vm, v: &Value, name: &str) -> Option<Value> {
 }
 
 /// `v` with its field `name` set to `x` (unchanged when it has no such field).
-fn struct_set(vm: &Vm, v: &Value, name: &str, x: Value) -> Value {
+pub(crate) fn struct_set(vm: &Vm, v: &Value, name: &str, x: Value) -> Value {
     let Some(s) = v.as_struct() else { return v.clone() };
     let Some(layout) = vm.space.classes.struct_layout(s.ty) else { return v.clone() };
     let Some((slot, _)) = layout.fields().find(|(_, d)| vm.space.names.text(d.name).eq_ignore_ascii_case(name)) else {

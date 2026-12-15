@@ -752,6 +752,13 @@ fn ow(vm: &mut Vm, owner: ObjRef, args: Vec<Ext>) -> Result<Option<Ext>, VmError
     Ok(Some(r))
 }
 
+/// BL2_MMO fork (decision 2026-12-15-12): `GFxMoviePlayer.Invoke(path, args)` from the host: the function at `path`
+/// (a movie path, `_level1` when it has no dot) called with `args` on the movie of `owner`.
+pub(crate) fn invoke(vm: &mut Vm, owner: ObjRef, path: &str, args: Vec<Ext>) -> Result<Option<Ext>, VmError> {
+    let (target, method) = split_path(path);
+    ow(vm, owner, vec![Ext::String(target), Ext::String("apply".into()), Ext::String(method), Ext::List(args)])
+}
+
 /// Lane V7-HUD: one wrapper call on the movie of `owner` (`crate::hud` writes the HUD movie's clips through it).
 pub(crate) fn call_movie(vm: &mut Vm, owner: ObjRef, args: Vec<Ext>) -> Result<Option<Ext>, VmError> {
     ow(vm, owner, args)
