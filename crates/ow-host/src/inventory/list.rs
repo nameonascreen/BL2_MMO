@@ -12,7 +12,7 @@
 //!   is an `InventoryDataProviderElement` with a `Kind` (the script treats kinds below 3 as selectable cells);
 //! - the movie's list renderer (`InventoryCellListItemRenderer.setData`, its ActionScript constant pool read under
 //!   ignored `local/analysis/r9-inventory/as/`, nothing reproduced) reads the data fields `label`, `color`, `mark`,
-//!   `frozen`, `bEquipped`, `bSoldOut` and `bUnloadable`, and the multitype list reads `type`
+//!   `frozen`, `bEquipped`, `bSoldOut` and `bUnloadable` (the last by being there at all), and the multitype list reads `type`
 //!   (`MultitypeListType.MAIN` or `SECONDARY`).
 //!
 //! **The stand-in** ([`set_list`]): `SetList(Things, Config)` empties the provider, then makes one element per thing
@@ -168,7 +168,10 @@ fn set_list(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         set_member(c.vm, owner, &path, "label", Ext::String(label));
         set_member(c.vm, owner, &path, "color", Ext::Number(colour));
         set_member(c.vm, owner, &path, "mark", Ext::Number(mark));
-        for flag in ["frozen", "bEquipped", "bSoldOut", "bUnloadable"] {
+        // BL2_MMO fork (decision 2026-12-15-01): `bUnloadable` is left unset. The renderer's `setData` treats the
+        // field being there at all (any value, `false` included) as an unloadable item and shows the "(OFFLINE)"
+        // label; with it absent the cell takes the empty-label rule (`SetEmptyCell(label == "")`).
+        for flag in ["frozen", "bEquipped", "bSoldOut"] {
             set_member(c.vm, owner, &path, flag, Ext::Bool(false));
         }
         set_member(c.vm, owner, &path, "type", main_type.clone());
