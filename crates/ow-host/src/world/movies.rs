@@ -1022,9 +1022,40 @@ fn display_info(c: &mut NativeCall<'_>, set: bool) -> Result<Value, VmError> {
     Ok(if c.vm.function(c.function).is_some_and(|d| d.result.is_some()) { value } else { Value::None })
 }
 
+/// BL2_MMO fork (decision 2026-12-15-04): a `$` markup text given to a text field's `text` whose resolution is HTML
+/// (the PC key aliases for the tab arrows are `<IMG ...>` tags) goes to `htmlText` instead, resolved, as Scaleform's
+/// translator hands back an HTML result (UNVERIFIED stand-in). Anything else is unchanged.
+fn html_markup(vm: &Vm, member: String, value: Ext) -> (String, Ext) {
+    if member != "text" {
+        return (member, value);
+    }
+    let Ext::String(text) = &value else { return (member, value) };
+    let Some(markup) = text.strip_prefix('$') else { return (member, value) };
+    if !(markup.contains("<StringAliasMap:") || markup.contains("<Strings:")) {
+        return (member, value);
+    }
+    let resolved = vm
+        .service::<Movies>()
+        .and_then(|m| m.try_borrow().ok().map(|m| ow_ui::gfx::resolve_markup(markup, &m.aliases, &m.table)));
+    match resolved {
+        Some(r) if !r.contains("<StringAliasMap:") && !r.contains("<Strings:") && r.contains('<') => {
+            ("htmlText".to_string(), Ext::String(r))
+        }
+        _ => (member, value),
+    }
+}
+
 fn set_variable(c: &mut NativeCall<'_>, value: Ext) -> Result<Value, VmError> {
     let me = this(c)?;
     let (target, member) = split_path(&str_arg(c, 0));
+    let raw = match c.arg(1) {
+        Ok(Value::Str(s)) => Ext::String(s.to_string()),
+        _ => value.clone(),
+    };
+    let (member, value) = match html_markup(c.vm, member.clone(), raw) {
+        (m, v) if m != member => (m, v),
+        _ => (member, value),
+    };
     if target_of(c.vm, me).is_some() {
         ow(c.vm, me, vec![Ext::String(target), Ext::String("set".into()), Ext::String(member), value])?;
     }
@@ -1673,6 +1704,13 @@ fn object_set(c: &mut NativeCall<'_>, member: String, at: usize) -> Result<Value
     let e = match &v {
         Value::Struct(_) => as_value_to_ext(c.vm, &v),
         other => to_ext(c.vm, &wrappers, other),
+    };
+    let (member, e) = match (&v, html_markup(c.vm, member.clone(), match &v {
+        Value::Str(s) => Ext::String(s.to_string()),
+        _ => Ext::Undefined,
+    })) {
+        (Value::Str(_), (m, x)) if m != member => (m, x),
+        _ => (member, e),
     };
     ow(c.vm, owner, vec![Ext::String(path), Ext::String("set".into()), Ext::String(member), e])?;
     Ok(Value::None)
