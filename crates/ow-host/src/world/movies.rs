@@ -196,6 +196,10 @@ struct Slot {
     bridge: bool,
     /// BL2_MMO fork: where the two-panel library fix-up stands for this movie ([`two_panel_fixup`]).
     two_panel: u8,
+    /// BL2_MMO fork (decision 2026-12-14-22): whether the movie has had its first `Advance` or frame tick. Until then
+    /// its `ext*` calls wait: in the game the first frame's actions (and the calls they make) run at that first
+    /// `Advance`, after the script's `Start` has finished its own set-up.
+    advanced: bool,
 }
 
 /// The controllers whose initial storage device selection is done (`SetDoneInitialDeviceSelection`).
@@ -757,7 +761,15 @@ pub(crate) fn call_movie(vm: &mut Vm, owner: ObjRef, args: Vec<Ext>) -> Result<O
 fn dispatch(vm: &mut Vm) -> Result<(), VmError> {
     for _ in 0..64 {
         let svc = service(vm)?;
-        let pending: Vec<_> = svc.borrow().calls.borrow_mut().drain(..).collect();
+        let pending: Vec<_> = {
+            let s = svc.borrow();
+            let mut calls = s.calls.borrow_mut();
+            let all: Vec<_> = calls.drain(..).collect();
+            let (ready, wait): (Vec<_>, Vec<_>) =
+                all.into_iter().partition(|(slot, _, _)| s.slots.iter().find(|x| x.id == *slot).is_none_or(|x| x.advanced));
+            calls.extend(wait);
+            ready
+        };
         if pending.is_empty() {
             return Ok(());
         }
@@ -821,6 +833,8 @@ fn dispatch(vm: &mut Vm) -> Result<(), VmError> {
                 };
                 let detail: String = detail.chars().take(200).collect();
                 eprintln!("ext {name} {} {detail}", stored.as_deref().unwrap_or(""));
+                let shown: String = format!("{values:?}").chars().take(300).collect();
+                eprintln!("ext {name} values {shown}");
             }
             svc.borrow_mut().handling.push(name.clone());
             let r = vm.call(f, Some(target), values);
@@ -1227,7 +1241,7 @@ fn make_player(svc: &Rc<RefCell<Movies>>, gpu: &MovieGpu, owner: ObjRef, url: &s
     if !ready {
         s.count(format!("{url} not in _level1 after 60 frames"));
     }
-    s.slots.push(Slot { id, owner, player, paused, url: url.to_string(), bridge: false, two_panel: 0 });
+    s.slots.push(Slot { id, owner, player, paused, url: url.to_string(), bridge: false, two_panel: 0, advanced: false });
     Ok(())
 }
 
@@ -1336,6 +1350,9 @@ fn advance(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
     };
     let svc = service(c.vm)?;
     let player = slot_of(&svc.borrow(), me).map(|s| s.player.clone());
+    if let Some(slot) = svc.borrow_mut().slots.iter_mut().find(|s| s.owner == me) {
+        slot.advanced = true;
+    }
     if let Some(p) = player {
         if t > 0.0
             && let Ok(mut p) = p.lock()
@@ -2328,6 +2345,9 @@ pub fn tick(vm: &mut Vm, dt: f64) -> Result<(), VmError> {
             push_window_mouse(2, *x, *y);
         }
         s.clicks.retain(|(at, _, _)| *at > t);
+        for x in s.slots.iter_mut().filter(|x| !x.paused) {
+            x.advanced = true;
+        }
         let players: Vec<_> = s.slots.iter().filter(|x| !x.paused).map(|x| x.player.clone()).collect();
         (players, keys)
     };
