@@ -296,6 +296,14 @@ impl Fx {
     }
 }
 
+/// BL2_MMO fork (decision 2026-12-15-07): the update runs and node `n` holds a found additive sequence with link-up
+/// index `index`.
+fn linked(x: &mut Fx, c: ObjRef, n: ObjRef, index: i32) {
+    x.update(c).unwrap();
+    assert!(matches!(x.get(n, "AddAnimSeq"), Value::Object(Some(_))), "the found sequence is held");
+    assert_eq!(x.get(n, "AddAnimLinkupIndex"), Value::Int(index));
+}
+
 /// A `NotPorted` with `what`, nothing moved.
 fn refused(x: &mut Fx, c: ObjRef, what: &str) {
     let before = x.marks();
@@ -499,7 +507,11 @@ fn the_lookup_and_its_refusals() {
                 x.link(n, c, &sets);
                 // Default: last to first; with the flag: first to last.
                 let match_first = match_last != reverse;
-                refused(&mut x, c, if match_first { LINKUP } else { NOT_LOADED });
+                if match_first {
+                    linked(&mut x, c, n, 0);
+                } else {
+                    refused(&mut x, c, NOT_LOADED);
+                }
                 assert!(x.vm.defs.is_unloaded(&x.vm.space, lazy), "the lazy set is never loaded");
             }
         }
@@ -600,14 +612,15 @@ fn the_additive_override_under_the_guard() {
     assert_eq!(x.text(&x.get(n, "AddAnimSeqName")), "Add_ToyIdle", "auto-name built from kept AnimSeqName");
     assert_eq!(x.get(n, "AddAnimSeq"), Value::Object(None));
     assert_eq!(x.get(n, "AddAnimLinkupIndex"), Value::Int(-1));
-    // And when AnimSets contains "Add_ToyIdle", lookup matches -> NotPorted(LINKUP).
+    // And when AnimSets contains "Add_ToyIdle", the lookup matches: the sequence and link-up index 0 (decision
+    // 2026-12-15-07; before, NotPorted(LINKUP)).
     let mut x = fx();
     let n = x.additive(true, None);
     x.set(n, "bIsIssuingNotifies", Value::Bool(true));
     let c = x.component(&[n]);
     let set = x.anim_set(&["Add_ToyIdle"]);
     x.link(n, c, &[set]);
-    refused(&mut x, c, LINKUP);
+    linked(&mut x, c, n, 0);
     // Flag clear, under the guard, no SkelComponent: the re-set, no reset of the plain step.
     let mut x = fx();
     let n = x.additive(false, Some("ToyAdd"));
@@ -620,14 +633,14 @@ fn the_additive_override_under_the_guard() {
     assert_eq!(x.text(&x.get(n, "AddAnimSeqName")), "ToyAdd");
     assert_eq!(x.get(n, "AddAnimSeq"), Value::Object(None));
     assert_eq!(x.get(n, "AddAnimLinkupIndex"), Value::Int(-1), "the re-set runs");
-    // The same with a set holding its name: the lookup runs, so the link-up refusal.
+    // The same with a set holding its name: the lookup runs and links (decision 2026-12-15-07).
     let mut x = fx();
     let n = x.additive(false, Some("ToyAdd"));
     x.set(n, "bIsIssuingNotifies", Value::Bool(true));
     let c = x.component(&[n]);
     let set = x.anim_set(&["ToyAdd"]);
     x.link(n, c, &[set]);
-    refused(&mut x, c, LINKUP);
+    linked(&mut x, c, n, 0);
 }
 
 /// §2.2: `AnimNodeSequenceBlendBase` and `AnimNodeSequenceBlendByAim` run the sequence reset plus clearing each
@@ -1326,12 +1339,10 @@ fn sol_r1_notify_guard_bypasses_decode_skipped_anim_seq_while_keeping_additive_l
     vm.space.write(comp2, PropAddr::scalar(p_mesh), Value::Object(Some(mesh))).unwrap();
     vm.space.write(comp2, PropAddr::scalar(p_sets), Value::array(vec![Value::Object(Some(set))])).unwrap();
     vm.space.write(additive, PropAddr::scalar(p_skel_comp), Value::Object(Some(comp2))).unwrap();
+    // BL2_MMO fork (decision 2026-12-15-07): the lookup still runs under the guard, and its match is planned.
     match plan(&vm, comp2) {
-        Err(VmError::NotYet(n)) => {
-            assert_eq!(n.missing, Missing::NotPorted, "additive lookup still runs under guard: {n:?}");
-            assert_eq!(&*n.what, LINKUP);
-        }
-        other => panic!("expected NotPorted(LINKUP) from additive lookup under guard, got {other:?}"),
+        Ok(Some(p)) => assert!(format!("{p:?}").contains("found: Some(Found"), "additive lookup runs under guard: {p:?}"),
+        other => panic!("expected a plan with the additive match under guard, got {other:?}"),
     }
 
     // 3. Unguarded plain node with skipped AnimSeq refuses write-free with NotRead.

@@ -272,6 +272,9 @@ struct SequenceStep {
     /// For an additive node: `Some(Some(auto_name))` when `bAutoGenerateAdditiveSeqName` is set (holding either
     /// `"Add_None"` or `"Add_" + kept_name`), or `Some(None)` when flag clear.
     additive: Option<Option<String>>,
+    /// BL2_MMO fork (decision 2026-12-15-07): for an additive node whose lookup matched, the found sequence and the
+    /// component's skeletal mesh (the link-up's key).
+    found: Option<additive_override::Found>,
     /// For `AnimNodeSequenceBlendBase` / `AnimNodeSequenceBlendByAim`: planned `Anims` array with each
     /// `Anims[i].AnimInfo` cleared while `Anims[i].AnimName` is preserved.
     blend_anims: Option<Value>,
@@ -286,7 +289,7 @@ pub struct Plan {
 
 /// The component's sequence lookup of the name `text` over its anim sets `sets`, read only:
 /// [`additive_override::find_sequence`] with this module's field checks and `NotPorted` refusal texts.
-fn lookup(vm: &Vm, sets: Vec<Value>, reverse: bool, text: &str) -> Result<Option<ObjRef>, VmError> {
+fn lookup(vm: &Vm, sets: Vec<Value>, reverse: bool, text: &str) -> Result<Option<(ObjRef, ObjRef)>, VmError> {
     let reads = Reads {
         resident: &resident,
         array: &|vm, o, name| elements(&declared(vm, o, name, Want::Array)?, name),
@@ -429,8 +432,15 @@ fn plan_blend_anims(vm: &Vm, node: ObjRef) -> Result<Value, VmError> {
 
 /// The additive override's preflight (§2.1 & §2.4):
 /// - `bAutoGenerateAdditiveSeqName`: builds `"Add_" + kept_name` when `guard` holds, or `"Add_None"` otherwise.
-/// - Looks up the target text without interning; match -> `NotPorted(LINKUP)`.
-fn additive(vm: &Vm, node: ObjRef, kept_name: NameId, guard: bool) -> Result<Option<String>, VmError> {
+/// - Looks up the target text without interning; a match is returned with the mesh, for the commit's link-up
+///   (BL2_MMO fork, decision 2026-12-15-07; before, `NotPorted(LINKUP)`).
+#[allow(clippy::type_complexity)]
+fn additive(
+    vm: &Vm,
+    node: ObjRef,
+    kept_name: NameId,
+    guard: bool,
+) -> Result<(Option<String>, Option<additive_override::Found>), VmError> {
     let auto = matches!(declared(vm, node, "bAutoGenerateAdditiveSeqName", Want::Bool)?, Value::Bool(true));
     let own_val = declared(vm, node, "AddAnimSeqName", Want::Name)?;
     let own = name_of(&own_val);
@@ -451,27 +461,28 @@ fn additive(vm: &Vm, node: ObjRef, kept_name: NameId, guard: bool) -> Result<Opt
             AUTO_NAME.to_string()
         }
     } else if own == NameId::NONE {
-        return Ok(None);
+        return Ok((None, None));
     } else {
         name_text(vm, own, "AddAnimSeqName")?
     };
     let result = auto.then(|| text.clone());
     // The gate, read without a load.
     let Some(component) = object(&declared(vm, node, "SkelComponent", Want::Object)?) else {
-        return Ok(result);
+        return Ok((result, None));
     };
     require(vm, component, "the node's SkelComponent")?;
-    if object(&declared(vm, component, "SkeletalMesh", Want::Object)?).is_none() {
-        return Ok(result);
-    }
+    let Some(mesh) = object(&declared(vm, component, "SkeletalMesh", Want::Object)?) else {
+        return Ok((result, None));
+    };
     let sets = elements(&declared(vm, component, "AnimSets", Want::Array)?, "AnimSets")?;
     if sets.is_empty() {
-        return Ok(result);
+        return Ok((result, None));
     }
-    if lookup(vm, sets, reverse, &text)?.is_some() {
-        return Err(not_ported(LINKUP));
+    if let Some((set, seq)) = lookup(vm, sets, reverse, &text)? {
+        check_writable(vm, node, "AddAnimSeq", Want::Object, &Value::Object(Some(seq)))?;
+        return Ok((result, Some(additive_override::Found { set, seq, mesh })));
     }
-    Ok(result)
+    Ok((result, None))
 }
 
 /// The preflight (`NATIVE_TREE_TICKS_AND_AIM_OFFSET_GAPS.md` §2): `Ok(None)` with no tree. Reads only.
@@ -518,9 +529,14 @@ pub fn plan(vm: &Vm, component: ObjRef) -> Result<Option<Plan>, VmError> {
             }
         }
         check_writable(vm, node, "CachedNumDesiredBones", Want::Byte, &Value::Byte(0))?;
-        let additive = if is_additive { Some(additive(vm, node, kept_name, guard)?) } else { None };
+        let (additive, found) = if is_additive {
+            let (auto, found) = additive(vm, node, kept_name, guard)?;
+            (Some(auto), found)
+        } else {
+            (None, None)
+        };
         let blend_anims = if is_blend_base { Some(plan_blend_anims(vm, node)?) } else { None };
-        steps.push(SequenceStep { node, kept, reset: !guard, additive, blend_anims });
+        steps.push(SequenceStep { node, kept, reset: !guard, additive, found, blend_anims });
     }
     Ok(Some(Plan { tag, steps }))
 }
@@ -550,6 +566,9 @@ pub fn commit(vm: &mut Vm, component: ObjRef, plan: Plan) -> Result<(), VmError>
                 None => (false, ""),
             };
             additive_override::write_override(vm, node, auto, name_str, &read, &write)?;
+            if let Some(found) = step.found {
+                additive_override::write_found(vm, node, found, &write)?;
+            }
         }
         write(vm, node, "AnimSeqName", step.kept)?;
         write(vm, node, "CachedNumDesiredBones", Value::Byte(0))?;

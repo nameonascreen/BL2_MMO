@@ -1713,6 +1713,35 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     // MissionTracker.InitializeWorldMissionState(MissionList, FilteredMissions, WPC): NATIVE_SAVE_LOAD.md's record
     // (`initialize_world_mission_state` below).
     bind_fn(vm, "WillowGame.MissionTracker.InitializeWorldMissionState", initialize_world_mission_state)?;
+    // BL2_MMO fork (decision 2026-12-15-08): MissionTracker.IsMissionFiltered(Mission), read in the executable (own
+    // words): the tracker's record for the mission, found by definition; its filtered flag (`bFiltered`, the bit the
+    // load sets for a mission in the save's filtered list); no record, or no mission, false.
+    bind_fn(vm, "WillowGame.MissionTracker.IsMissionFiltered", |c| {
+        let (Some(me), Value::Object(Some(mission))) = (c.this, c.arg(0)?.clone()) else { return Ok(Value::Bool(false)) };
+        let Some(Value::Array(list)) = prop_value(c.vm, me, "MissionList") else { return Ok(Value::Bool(false)) };
+        for r in list.iter() {
+            if obj_value(struct_field(c.vm, r, "MissionDef")) == Some(mission) {
+                return Ok(Value::Bool(matches!(struct_field(c.vm, r, "bFiltered"), Some(Value::Bool(true)))));
+            }
+        }
+        Ok(Value::Bool(false))
+    })?;
+    // BL2_MMO fork (decision 2026-12-15-08): the tracker natives the status menu's mission log and the save path call,
+    // read in the executable (own words in each; `mission_log_natives`).
+    mission_log_natives(vm)?;
+    // BL2_MMO fork (decision 2026-12-15-08): MissionObjectiveDefinition.TranslateObjectiveCount(Count), the rule
+    // `ow_mission::tracker::translate_objective_count` already holds (NATIVE_MISSION_KILL_CREDIT_AND_SECOND_WIND.md
+    // section 2.5): the number of set bits with `bRememberItemsWithinObjective`, else the count.
+    bind_fn(vm, "WillowGame.MissionObjectiveDefinition.TranslateObjectiveCount", |c| {
+        let count = match c.arg(0)? {
+            Value::Int(v) => *v,
+            _ => 0,
+        };
+        let remember = c
+            .this
+            .is_some_and(|me| matches!(prop_value(c.vm, me, "bRememberItemsWithinObjective"), Some(Value::Bool(true))));
+        Ok(Value::Int(ow_mission::tracker::translate_objective_count(count, remember)))
+    })?;
     // MissionTracker.RegisterMissionObserver(Observer, Mission) (NATIVE_BEHAVIOR_POPULATION.md; UNVERIFIED): nothing for
     // a None observer or mission or a tracker that is not the authority; else the observer's level-load reaction at
     // once, then the observer stored under the mission unless that mission is Complete and not `bRepeatable`.
@@ -2024,6 +2053,23 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         }
         Ok(Value::None)
     })?;
+    // WillowPlayerController.ValidateWeaponDefinition / ValidateItemDefinition(Def) (BL2_MMO fork, decision
+    // 2026-12-15-08), read in the executable: the native checks, in order, that the definition (weapon type or item
+    // definition) and its balance are set, that the manufacturer grade is within reach, then that every part named is
+    // one the balance allows; a definition that fails is run once through the same fixup as `FixupSavedWeapons` and
+    // checked again. The host ports the first check only (definition and balance set) and answers true past it:
+    // a save the game wrote passed the game's own check. UNVERIFIED for hand-edited or corrupt saves (the part-list
+    // checks are not ported).
+    for (path, first) in [
+        ("WillowGame.WillowPlayerController.ValidateWeaponDefinition", "WeaponTypeDefinition"),
+        ("WillowGame.WillowPlayerController.ValidateItemDefinition", "ItemDefinition"),
+    ] {
+        bind_fn(vm, path, move |c| {
+            let def = c.arg(0)?.clone();
+            let set = |n: &str| matches!(crate::inventory::world_items::field(c.vm, &def, n), Some(Value::Object(Some(_))));
+            Ok(Value::Bool(set(first) && set("BalanceDefinition")))
+        })?;
+    }
     // WillowPlayerController.ApplyStatsSaveGameData(SaveGame) (NATIVE_SAVE_LOAD.md): nothing when the save's
     // `StatsData` is empty (the note's own condition); a non-empty blob (Unreal archive format) stops as NotYet.
     bind_fn(vm, "WillowGame.WillowPlayerController.ApplyStatsSaveGameData", |c| {
@@ -2374,7 +2420,7 @@ fn movie_name(c: &NativeCall<'_>, i: usize) -> String {
 /// Returns whether the record changed.
 fn fixup_saved_weapon(vm: &mut Vm, item: &mut Value) -> bool {
     use crate::inventory::world_items::{field, set_field};
-    let Some(mut data) = field(vm, item, "DefinitionData") else { return false };
+    let Some(mut data) = field(vm, item, "WeaponDefinitionData") else { return false };
     let name_of = |vm: &Vm, v: Option<Value>| -> Option<String> {
         let Some(Value::Object(Some(o))) = v else { return None };
         let path = crate::population::world::path_of(vm, o);
@@ -2415,5 +2461,152 @@ fn fixup_saved_weapon(vm: &mut Vm, item: &mut Value) -> bool {
             return false;
         }
     }
-    set_field(vm, item, "DefinitionData", data).is_ok()
+    set_field(vm, item, "WeaponDefinitionData", data).is_ok()
+}
+
+/// BL2_MMO fork (decision 2026-12-15-08): `MissionTracker`'s mission log natives, read in the executable (own words;
+/// every rule UNVERIFIED in game):
+/// - `IsMissionBlocked(M)`: true when the tracker's `GlobalMissionBlocker` is set and is not M, or when an entry of its
+///   `BlockedMissions` has `BlockedMission` M; else false.
+/// - `GetActiveMission()`: the tracker's `ActiveMission`.
+/// - `ToggleMissionFiltered(M)`: flips the record's `bFiltered`. The native then also replicates the change and tells
+///   the filter-changed listeners; neither is ported (counted).
+/// - `GetObjectiveCount(O)`: the objective's progress in its mission's record (`objective_count_in`: translated for an
+///   objective that remembers items); 0 without a record.
+/// - `GetMissionDescription(M, out Summary, out Description, bShowTurnInDescription)`: see `mission_description`.
+fn mission_log_natives(vm: &mut Vm) -> Result<(), VmError> {
+    use ow_combat::hit::bind_fn;
+    bind_fn(vm, "WillowGame.MissionTracker.IsMissionBlocked", |c| {
+        let (Some(me), Value::Object(Some(mission))) = (c.this, c.arg(0)?.clone()) else { return Ok(Value::Bool(false)) };
+        if let Some(blocker) = obj_value(prop_value(c.vm, me, "GlobalMissionBlocker"))
+            && blocker != mission
+        {
+            return Ok(Value::Bool(true));
+        }
+        let blocked = match prop_value(c.vm, me, "BlockedMissions") {
+            Some(Value::Array(list)) => {
+                list.iter().any(|e| obj_value(struct_field(c.vm, e, "BlockedMission")) == Some(mission))
+            }
+            _ => false,
+        };
+        Ok(Value::Bool(blocked))
+    })?;
+    bind_fn(vm, "WillowGame.MissionTracker.GetActiveMission", |c| {
+        let Some(me) = c.this else { return Ok(Value::Object(None)) };
+        Ok(prop_value(c.vm, me, "ActiveMission").unwrap_or(Value::Object(None)))
+    })?;
+    bind_fn(vm, "WillowGame.MissionTracker.ToggleMissionFiltered", |c| {
+        let (Some(me), Value::Object(Some(mission))) = (c.this, c.arg(0)?.clone()) else { return Ok(Value::None) };
+        let Some(Value::Array(list)) = prop_value(c.vm, me, "MissionList") else { return Ok(Value::None) };
+        let mut items: Vec<Value> = list.iter().cloned().collect();
+        let Some(r) = items.iter_mut().find(|r| obj_value(struct_field(c.vm, r, "MissionDef")) == Some(mission)) else {
+            return Ok(Value::None);
+        };
+        let now = !matches!(struct_field(c.vm, r, "bFiltered"), Some(Value::Bool(true)));
+        crate::inventory::world_items::set_field(c.vm, r, "bFiltered", Value::Bool(now))
+            .map_err(|m| VmError::Script { function: "ToggleMissionFiltered".into(), message: m })?;
+        set_prop(c.vm, me, "MissionList", Value::array(items))?;
+        c.vm.log.push("ToggleMissionFiltered: the replication and the filter-changed listeners are not ported".into());
+        Ok(Value::None)
+    })?;
+    bind_fn(vm, "WillowGame.MissionTracker.GetObjectiveCount", |c| {
+        let (Some(me), Value::Object(Some(objective))) = (c.this, c.arg(0)?.clone()) else { return Ok(Value::Int(0)) };
+        let Some(mission) = owning_mission(c.vm, objective) else { return Ok(Value::Int(0)) };
+        let Some(record) = record_of(c.vm, me, mission) else { return Ok(Value::Int(0)) };
+        Ok(Value::Int(objective_count_in(c.vm, mission, &record, objective)?.unwrap_or(0)))
+    })?;
+    bind_fn(vm, "WillowGame.MissionTracker.GetMissionDescription", |c| {
+        let (Some(me), Value::Object(Some(mission))) = (c.this, c.arg(0)?.clone()) else { return Ok(Value::None) };
+        let turn_in = matches!(c.arg(3)?, Value::Bool(true));
+        if let Some((summary, description)) = mission_description(c.vm, me, mission, turn_in)? {
+            c.set_out(1, Value::string(&summary))?;
+            c.set_out(2, Value::string(&description))?;
+        }
+        Ok(Value::None)
+    })?;
+    Ok(())
+}
+
+/// BL2_MMO fork (decision 2026-12-15-08): `GetMissionDescription`'s texts for tracker `me`'s record of `mission`, read
+/// in the executable (own words). None without a record (the outs are left as they are). Summary starts as the
+/// mission's `MissionSummary` and Description as its `MissionDescription`; then by the record's status:
+/// - RequiredObjectivesComplete or ReadyToTurnIn with `turn_in`: Description := `TurnInDescription`, then every set of
+///   the chain (from `InitialObjectiveSet` by `NextSet`) applies its `MissionSummaryOverride` (when not empty);
+/// - Active (and those two statuses without `turn_in`): when the record has an active set, the chain up to and
+///   including that set applies its `MissionSummaryOverride` and `MissionDescriptionOverride` (each when not empty);
+/// - Complete: every set of the chain applies both overrides, but the walk stops at the first set with
+///   `bCanCompleteMission` whose objectives are not all complete.
+///
+/// Which out each assignment goes to is read from the field names (the decompiled text lost the destination
+/// register for the overrides): UNVERIFIED.
+fn mission_description(vm: &mut Vm, me: ObjRef, mission: ObjRef, turn_in: bool) -> Result<Option<(String, String)>, VmError> {
+    let _ = vm.defs.ensure_loaded(&mut vm.space, mission);
+    let Some(record) = record_of(vm, me, mission) else { return Ok(None) };
+    let text = |vm: &Vm, o: ObjRef, name: &str| match prop_value(vm, o, name) {
+        Some(Value::Str(s)) => s.to_string(),
+        _ => String::new(),
+    };
+    let mut summary = text(vm, mission, "MissionSummary");
+    let mut description = text(vm, mission, "MissionDescription");
+    let status = byte_of(struct_field(vm, &record, "Status"));
+    let active_set = obj_value(struct_field(vm, &record, "ActiveObjectiveSet"));
+    let mut chain = Vec::new();
+    let mut set = obj_value(prop_value(vm, mission, "InitialObjectiveSet"));
+    while let Some(s) = set {
+        if chain.contains(&s) || chain.len() > 64 {
+            break;
+        }
+        let _ = vm.defs.ensure_loaded(&mut vm.space, s);
+        chain.push(s);
+        set = obj_value(prop_value(vm, s, "NextSet"));
+    }
+    let apply = |vm: &Vm, s: ObjRef, summary: &mut String, description: &mut String, both: bool| {
+        let so = text(vm, s, "MissionSummaryOverride");
+        if !so.is_empty() {
+            *summary = so;
+        }
+        if both {
+            let d = text(vm, s, "MissionDescriptionOverride");
+            if !d.is_empty() {
+                *description = d;
+            }
+        }
+    };
+    match status {
+        2 | 3 if turn_in => {
+            description = text(vm, mission, "TurnInDescription");
+            for s in &chain {
+                apply(vm, *s, &mut summary, &mut description, false);
+            }
+        }
+        1..=3 => {
+            if let Some(active) = active_set {
+                for s in &chain {
+                    apply(vm, *s, &mut summary, &mut description, true);
+                    if *s == active {
+                        break;
+                    }
+                }
+            }
+        }
+        4 => {
+            for s in chain.clone() {
+                if matches!(prop_value(vm, s, "bCanCompleteMission"), Some(Value::Bool(true))) {
+                    let objectives = match prop_value(vm, s, "ObjectiveDefinitions") {
+                        Some(Value::Array(a)) => a.iter().filter_map(|v| obj_value(Some(v.clone()))).collect::<Vec<_>>(),
+                        _ => Vec::new(),
+                    };
+                    for o in objectives {
+                        let done = objective_count_in(vm, mission, &record, o)?.unwrap_or(0) >= objective_target(vm, o);
+                        if !done {
+                            return Ok(Some((summary, description)));
+                        }
+                    }
+                }
+                apply(vm, s, &mut summary, &mut description, true);
+            }
+        }
+        _ => {}
+    }
+    Ok(Some((summary, description)))
 }

@@ -892,6 +892,14 @@ fn slot_field(x: &Fx, o: ObjRef, i: usize, f: &str) -> Value {
     field(&x.vm, &x.get(o, "Children").elements().unwrap()[i], f, "t").unwrap()
 }
 
+/// BL2_MMO fork (decision 2026-12-15-07): the refusal a test fixture's bare mesh meets once an additive lookup's match
+/// no longer refuses.
+fn past_the_lookup(e: VmError) {
+    let n = not_yet(e);
+    assert!(n.what.starts_with("the skeletal mesh data layer"), "{}", n.what);
+    assert_ne!(&*n.what, ADDITIVE_LINKUP);
+}
+
 fn init_refused(e: VmError, what: &str) {
     let n = not_yet(e);
     assert_eq!((&*n.what, n.missing, n.record), (what, Missing::NotRead, INIT_RECORD));
@@ -1076,7 +1084,9 @@ fn d_additive_override_refusals() {
     let set = anim_set(&mut x, &["add_idle"]);
     x.set(comp, "SkeletalMesh", Value::Object(Some(mesh)));
     x.set(comp, "AnimSets", Fx::objects(&[set]));
-    init_refused(refused_clean(&mut x, comp, t.root), ADDITIVE_LINKUP);
+    // BL2_MMO fork (decision 2026-12-15-07): a match no longer refuses (the link-up index is modelled); this
+    // fixture's bare mesh then meets the absent skeleton layer, past the lookup.
+    past_the_lookup(refused_clean(&mut x, comp, t.root));
     // The same set with no mesh: no lookup.
     let mut x = Fx::new();
     let n = x.obj(ADDITIVE_SEQUENCE);
@@ -1148,7 +1158,8 @@ fn d_additive_lookup_not_loaded_order_and_no_name() {
         x.set(comp, "AnimSets", Fx::objects(&[lazy, matching]));
         let e = not_yet(refused_clean(&mut x, comp, t.root));
         if link_up {
-            assert_eq!(&*e.what, ADDITIVE_LINKUP, "default order");
+            // BL2_MMO fork (decision 2026-12-15-07): the match passes; the bare mesh then refuses.
+            assert!(e.what.starts_with("the skeletal mesh data layer"), "default order: {}", e.what);
         } else {
             assert!(e.what.starts_with(ADDITIVE_NOT_LOADED), "reversed: {}", e.what);
         }

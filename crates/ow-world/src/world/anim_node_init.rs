@@ -375,13 +375,20 @@ pub fn not_loaded(vm: &Vm, o: ObjRef) -> String {
 /// entries skipped, each set and each of its `Sequences` resident, matched by `SequenceName` text case-insensitively.
 /// A match is [`ADDITIVE_LINKUP`]; no match answers nothing. The set's native name map is replaced by this walk
 /// (UNVERIFIED, as the tree-tick note labels it).
-fn additive_lookup(vm: &Vm, component: ObjRef, node: ObjRef, target: &str) -> Result<(), VmError> {
-    if object_of(&read(vm, component, "SkeletalMesh")?).is_none() {
-        return Ok(());
-    }
+/// BL2_MMO fork (decision 2026-12-15-07): a match is returned with the mesh, for the write's link-up (before, it was
+/// `ADDITIVE_LINKUP`).
+fn additive_lookup(
+    vm: &Vm,
+    component: ObjRef,
+    node: ObjRef,
+    target: &str,
+) -> Result<Option<additive_override::Found>, VmError> {
+    let Some(mesh) = object_of(&read(vm, component, "SkeletalMesh")?) else {
+        return Ok(None);
+    };
     let sets = elements(&read(vm, component, "AnimSets")?, "AnimSets")?;
     if sets.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let in_order = truth(&read(vm, node, "bReverseAnimSeqSearchOrder")?);
     let reads = Reads {
@@ -393,10 +400,8 @@ fn additive_lookup(vm: &Vm, component: ObjRef, node: ObjRef, target: &str) -> Re
         },
         not_loaded: &|vm, o, _role| not_read(not_loaded(vm, o)),
     };
-    if additive_override::find_sequence(vm, &reads, sets, in_order, target)?.is_some() {
-        return Err(not_read(ADDITIVE_LINKUP));
-    }
-    Ok(())
+    Ok(additive_override::find_sequence(vm, &reads, sets, in_order, target)?
+        .map(|(set, seq)| additive_override::Found { set, seq, mesh }))
 }
 
 fn declares_bool(vm: &Vm, class: ClassId, name: &str) -> bool {
@@ -697,8 +702,9 @@ pub fn write_head(vm: &mut Vm, component: ObjRef, node: ObjRef, build: Option<&B
                 write(vm, node, "AnimSeq", Value::Object(None))?;
                 write_int(vm, node, "AnimLinkupIndex", -1)?;
             }
-            // The additive override (D's corrections): the auto-name (interned only here), then the re-set. The
-            // preflight refused a lookup match, so `AddAnimSeq` is None.
+            // The additive override (D's corrections): the auto-name (interned only here), then the re-set, then
+            // (BL2_MMO fork, decision 2026-12-15-07) the lookup of the name now held and, on a match, the found
+            // sequence and its mesh link-up index.
             if class_path(vm, class_of(vm, node)?) == ADDITIVE {
                 let auto = truth(&read(vm, node, "bAutoGenerateAdditiveSeqName")?);
                 // An int goes through `write_int` (its declared kind), as this module writes every index.
@@ -707,6 +713,11 @@ pub fn write_head(vm: &mut Vm, component: ObjRef, node: ObjRef, build: Option<&B
                     v => write(vm, o, name, v),
                 };
                 additive_override::write_override(vm, node, auto, AUTO_NAME, &read, &put)?;
+                if let Some(target) = additive_name(vm, node)?
+                    && let Some(found) = additive_lookup(vm, component, node, &target)?
+                {
+                    additive_override::write_found(vm, node, found, &put)?;
+                }
             }
             write_int(vm, node, "CachedNumDesiredBones", 0)?;
             write(vm, node, "AnimSeqName", kept)?;

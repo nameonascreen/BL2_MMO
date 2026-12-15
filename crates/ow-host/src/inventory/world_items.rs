@@ -582,7 +582,22 @@ pub fn tick(vm: &mut Vm, pc: Option<ObjRef>) {
             notes.push(format!("R11 natives not bound: {e}"));
         }
         notes.extend(super::natives_r11::pickup_world_setup(vm)); // Lane R11-INVENTORY: the drop's pickup
-        give(vm, manager, &inv, &mut |n| notes.push(n));
+        // BL2_MMO fork (decision 2026-12-15-08): with the loadout built from the save, the game's own save load
+        // (`ApplyWeaponSaveGameData`) has given the manager the save's weapons by now; giving the loadout's copies
+        // too doubled every weapon. The host gives them only when the manager holds no weapon.
+        let weapon_class = vm.find_class(WEAPON_CLASS).ok();
+        let held = manager_weapons(vm, manager)
+            .iter()
+            .filter(|(o, _)| {
+                let class = vm.space.heap.get(*o).map(|x| x.class).ok();
+                matches!((class, weapon_class), (Some(c), Some(w)) if vm.space.classes.is_child_of(c, w))
+            })
+            .count();
+        if crate::loadout::built_from().is_some() && held > 0 {
+            notes.push(format!("the save load gave the manager {held} weapon(s); the loadout's copies are not given"));
+        } else {
+            give(vm, manager, &inv, &mut |n| notes.push(n));
+        }
         name_unnamed_weapons(vm, manager, &mut |n| notes.push(n)); // Lane R10-INVENTORY
         // Lane R10-INVENTORY: the loadout file's gear.
         let gear = super::gear::published();

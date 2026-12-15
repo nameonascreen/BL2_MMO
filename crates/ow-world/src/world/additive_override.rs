@@ -45,14 +45,15 @@ fn object(v: &Value) -> Option<ObjRef> {
 /// last when `in_order` (the node's `bReverseAnimSeqSearchOrder`); None entries skipped; each set resident, then its
 /// `Sequences` in order, None skipped, each resident, matched by `SequenceName` text as names compare
 /// (case-insensitively; the name None never matches). The set's native name map is replaced by this walk
-/// (**UNVERIFIED**). The first match is the answer.
+/// (**UNVERIFIED**). The first match is the answer, with the set it was found in (BL2_MMO fork, decision
+/// 2026-12-15-07: the set keys the link-up cache; in the game's packages it is the sequence's outer).
 pub(crate) fn find_sequence(
     vm: &Vm,
     reads: &Reads<'_>,
     mut sets: Vec<Value>,
     in_order: bool,
     target: &str,
-) -> Result<Option<ObjRef>, VmError> {
+) -> Result<Option<(ObjRef, ObjRef)>, VmError> {
     if !in_order {
         sets.reverse();
     }
@@ -71,7 +72,7 @@ pub(crate) fn find_sequence(
                     message: format!("SequenceName holds unknown NameId {name:?}"),
                 })?;
                 if text.eq_ignore_ascii_case(target) {
-                    return Ok(Some(sequence));
+                    return Ok(Some((set, sequence)));
                 }
             }
         }
@@ -101,4 +102,61 @@ pub(crate) fn write_override(
     write(vm, node, "AddAnimSeqName", name)?;
     write(vm, node, "AddAnimSeq", Value::Object(None))?;
     write(vm, node, "AddAnimLinkupIndex", Value::Int(-1))
+}
+
+/// BL2_MMO fork (decision 2026-12-15-07): an additive lookup's match: the anim set, the sequence found in it, and the
+/// component's skeletal mesh.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Found {
+    pub set: ObjRef,
+    pub seq: ObjRef,
+    pub mesh: ObjRef,
+}
+
+/// BL2_MMO fork (decision 2026-12-15-07): the anim sets' mesh link-up indices, by set, each a list of the skeletal
+/// meshes' full paths in the order they were first linked (NATIVE_TREE_TICKS_AND_AIM_OFFSET_GAPS.md section 2.4).
+#[derive(Default)]
+pub struct LinkupCaches {
+    sets: std::collections::HashMap<ObjRef, Vec<String>>,
+}
+
+/// BL2_MMO fork (decision 2026-12-15-07): the link-up index of `mesh` in `set`'s cache (section 2.4): the index of
+/// the entry already keyed by the mesh's full path name, else a new entry appended and its index. Only the index is
+/// modelled: the per-bone track table the entry holds natively is not built (the host's renderer maps bones to tracks
+/// itself), and neither are the set's translation-flag arrays. A process-wide cache in the VM, as the native one is
+/// transient on the set.
+pub(crate) fn linkup_index(vm: &mut Vm, set: ObjRef, mesh: ObjRef) -> Result<i32, VmError> {
+    let path = vm.defs.handle_path(mesh).unwrap_or_else(|| format!("{mesh:?}"));
+    let caches = match vm.service::<LinkupCaches>() {
+        Some(c) => c,
+        None => vm.add_service(LinkupCaches::default())?,
+    };
+    let mut caches = caches.borrow_mut();
+    let list = caches.sets.entry(set).or_default();
+    let index = match list.iter().position(|p| p.eq_ignore_ascii_case(&path)) {
+        Some(i) => i,
+        None => {
+            list.push(path);
+            list.len() - 1
+        }
+    };
+    i32::try_from(index).map_err(|_| VmError::Script {
+        function: "GetMeshLinkupIndex".to_string(),
+        message: "more link-up entries than an int holds".to_string(),
+    })
+}
+
+/// BL2_MMO fork (decision 2026-12-15-07): the "set additive animation" step for a found sequence `seq` (section 3,
+/// last bullet): `AddAnimSeq` := `seq`, then `AddAnimLinkupIndex` := the link-up index of `mesh` in `set`, the anim
+/// set the lookup found it in.
+pub(crate) fn write_found(
+    vm: &mut Vm,
+    node: ObjRef,
+    found: Found,
+    write: &dyn Fn(&mut Vm, ObjRef, &str, Value) -> Result<(), VmError>,
+) -> Result<(), VmError> {
+    let Found { set, seq, mesh } = found;
+    write(vm, node, "AddAnimSeq", Value::Object(Some(seq)))?;
+    let index = linkup_index(vm, set, mesh)?;
+    write(vm, node, "AddAnimLinkupIndex", Value::Int(index))
 }

@@ -515,7 +515,12 @@ fn load_weapons(vm: &mut Vm, save: ObjRef, m: &Message) -> Result<(usize, usize)
             }
         };
         let (Some(ty), Some(bal)) = (w.weapon_type.clone(), w.balance.clone()) else { continue };
-        let obj = |vm: &mut Vm, path: Option<String>| Value::Object(path.and_then(|p| find_object(vm, &p)));
+        // BL2_MMO fork (decision 2026-12-15-08): each definition is loaded with the objects it names directly, as the
+        // engine's load of an object loads its imports (a part's `Material` among them); the weapon natives the
+        // script then calls read those and never load themselves.
+        let obj = |vm: &mut Vm, path: Option<String>| {
+            Value::Object(path.and_then(|p| find_object(vm, &p)).inspect(|o| load_references(vm, *o)))
+        };
         let mut fields: Vec<(String, Value)> = vec![
             ("WeaponTypeDefinition".into(), obj(vm, Some(ty))),
             ("BalanceDefinition".into(), obj(vm, Some(bal))),
@@ -581,6 +586,25 @@ fn find_object(vm: &mut Vm, path: &str) -> Option<ObjRef> {
     let o = found.ok()??;
     let _ = vm.defs.ensure_loaded(&mut vm.space, o);
     Some(o)
+}
+
+/// BL2_MMO fork (decision 2026-12-15-08): loads the objects `o`'s own properties name (one level, arrays and structs
+/// not walked), as an approximation of the engine loading an object's imports with it. Failures are left to the
+/// readers, which refuse an object not loaded.
+fn load_references(vm: &mut Vm, o: ObjRef) {
+    let Ok(obj) = vm.space.heap.get(o) else { return };
+    let refs: Vec<ObjRef> = obj
+        .slots
+        .iter()
+        .filter_map(|v| match v {
+            Value::Object(Some(r)) => Some(*r),
+            _ => None,
+        })
+        .collect();
+    for r in refs {
+        let _ = vm.defs.ensure_loaded(&mut vm.space, r);
+    }
+    vm.log.extend(vm.defs.take_log());
 }
 
 fn signed(v: u64) -> i32 {
