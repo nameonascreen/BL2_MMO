@@ -139,6 +139,9 @@ pub struct InputCollector {
     /// Turn not yet sent, rotator units (yaw, pitch), with the fraction kept.
     turn: [f64; 2],
     want_grab: bool,
+    /// BL2_MMO fork (decision 2026-12-15-02): keys pressed while no movie took the keys; their release does not go to
+    /// a movie opened in between (Escape's release closed the pause menu it had just opened).
+    pressed_outside: Vec<winit::keyboard::KeyCode>,
     /// Whether mouse motion turns the view: set by the host from the grab it got.
     look: bool,
     /// Lane R2-UPSTREAM (upstream 82a2c6ab): drag-look while the right button is held with the cursor let go, and the
@@ -280,7 +283,17 @@ impl InputCollector {
         }
         let press = down && !repeat;
         // BL2_MMO fork: while a UI movie plays, keys also go to it by the engine's key names (`world::movies`).
-        if !repeat && crate::world::movies::captures_input()
+        let capturing = crate::world::movies::captures_input();
+        let pressed_outside = self.pressed_outside.contains(&code);
+        if !repeat {
+            if down && !capturing && !pressed_outside {
+                self.pressed_outside.push(code);
+            } else if !down {
+                self.pressed_outside.retain(|k| *k != code);
+            }
+        }
+        if !repeat && capturing
+            && !(!down && pressed_outside)
             && let Some(name) = engine_key_name(code)
         {
             crate::world::movies::push_window_key(name, if down { 0 } else { 1 });

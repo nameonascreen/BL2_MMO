@@ -784,7 +784,7 @@ fn local_place(vm: &mut Vm, f: &Frame, reference: i32) -> Result<Place, VmError>
     match f.code.by_export.get(&reference) {
         Some(&entry) => {
             if f.code.locals[entry].decl.array_dim > 1 {
-                return Err(aggregate::static_array());
+                return Err(aggregate::static_array_named(&vm.space.names.text(f.code.locals[entry].decl.name)));
             }
             Ok(local_place_of(f, entry))
         }
@@ -888,7 +888,7 @@ fn property_place(vm: &Vm, object: ObjRef, name: ow_object::ids::NameId) -> Resu
         None => Ok(Place::Temp(Value::None)),
         Some(prop) => {
             if vm.space.classes.decl(prop).is_some_and(|d| d.array_dim > 1) {
-                return Err(aggregate::static_array());
+                return Err(aggregate::static_array_named(&vm.space.names.text(name)));
             }
             Ok(Place::Prop(object, PropAddr::scalar(prop)))
         }
@@ -1902,8 +1902,50 @@ pub(crate) fn call_function(
     target: Ctx,
     e: &Expr,
 ) -> Result<Value, VmError> {
-    let args = bind_arguments(vm, f, function, e)?;
-    invoke(vm, function, target, args)
+    // BL2_MMO fork (decision 2026-12-15-03): a static array given whole to an out parameter is copied in, and back
+    // after the call (`aggregate::static_out`).
+    let shape = parameter_shape(vm, function);
+    let mut statics = Vec::new();
+    for (i, &(out, _)) in shape.iter().enumerate() {
+        if out && let Some(kid) = e.kids.get(i) && aggregate::names_static(vm, f, kid) {
+            statics.push(i);
+        }
+    }
+    if statics.is_empty() {
+        let args = bind_arguments(vm, f, function, e)?;
+        return invoke(vm, function, target, args);
+    }
+    let mut args = Vec::with_capacity(shape.len());
+    let mut backs = Vec::new();
+    for (i, &(out, optional)) in shape.iter().enumerate() {
+        if statics.contains(&i)
+            && let Some(kid) = e.kids.get(i)
+            && let Some((value, back)) = aggregate::static_out(vm, f, kid, f.this)?
+        {
+            args.push(Arg::new(value, true, true));
+            backs.push((i, back));
+            continue;
+        }
+        let mut arg = bind_argument(vm, f, e.kids.get(i), out, optional)?;
+        if arg.supplied
+            && !arg.out
+            && matches!(arg.value, Value::None)
+            && let Some(zero) = native_struct_zero(vm, function, i)
+        {
+            arg.value = zero;
+        }
+        args.push(arg);
+    }
+    for kid in e.kids.iter().skip(shape.len()) {
+        eval(vm, f, kid, f.this)?;
+    }
+    let result = invoke_full(vm, function, target, args)?;
+    for (i, back) in &backs {
+        if let Some(v) = result.outs.get(*i) {
+            aggregate::write_static_out(vm, back, v)?;
+        }
+    }
+    Ok(result.ret)
 }
 
 pub(crate) fn bind_arguments(
@@ -1996,6 +2038,11 @@ fn out_argument(vm: &Vm, place: Place) -> Result<Arg, VmError> {
 
 /// The call itself, once the arguments are bound.
 fn invoke(vm: &mut Vm, function: FuncId, target: Ctx, args: Vec<Arg>) -> Result<Value, VmError> {
+    Ok(invoke_full(vm, function, target, args)?.ret)
+}
+
+/// [`invoke`] with the callee's out values (BL2_MMO fork, decision 2026-12-15-03).
+fn invoke_full(vm: &mut Vm, function: FuncId, target: Ctx, args: Vec<Arg>) -> Result<CallResult, VmError> {
     if let Some(code) = code_of(vm, function)
         && let Some(why) = &code.failure
         && vm.function(function).is_some_and(|d| d.is_native())
@@ -2022,7 +2069,7 @@ fn invoke(vm: &mut Vm, function: FuncId, target: Ctx, args: Vec<Arg>) -> Result<
             Ok(_) => eprintln!("vm done {path}"),
             Err(e) => eprintln!("vm error {path}: {}", e.to_string().lines().next().unwrap_or_default()),
         }
-        return Ok(r?.ret);
+        return r;
     }
-    Ok(vm.call_bound(function, target, args)?.ret)
+    vm.call_bound(function, target, args)
 }

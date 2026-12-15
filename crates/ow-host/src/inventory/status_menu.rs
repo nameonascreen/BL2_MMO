@@ -33,6 +33,8 @@ static OPEN_REQUESTS: AtomicU32 = AtomicU32::new(0);
 /// inventory).
 static OPEN_SCREEN: AtomicU32 = AtomicU32::new(0);
 static PAUSE_REQUESTS: AtomicU32 = AtomicU32::new(0);
+/// BL2_MMO fork (decision 2026-12-15-02): the flag `SetGFxPauseMenuOpenState` sets.
+pub static PAUSE_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// The pause menu's script entry (the `PauseMenu` action).
 pub const PAUSE_FUNCTION: &str = "WillowGame.WillowPlayerController.ShowPauseMenu";
 
@@ -237,6 +239,14 @@ pub fn register(vm: &mut Vm) -> Result<(), ow_vm::error::VmError> {
     if vm.service::<StatusMenu>().is_none() {
         vm.add_service(StatusMenu::default())?;
     }
+    // BL2_MMO fork (decision 2026-12-15-02): `WillowPlayerController.SetGFxPauseMenuOpenState(bool)`, read in the
+    // executable (own-words note in the decision): it keeps the bool as a single flag bit on an engine-wide object,
+    // not on the controller, and does nothing else. The host keeps it in [`PAUSE_MENU_OPEN`]; nothing reads it yet.
+    ow_combat::hit::bind_fn(vm, "WillowGame.WillowPlayerController.SetGFxPauseMenuOpenState", |c| {
+        let open = matches!(c.arg(0), Ok(Value::Bool(true)));
+        PAUSE_MENU_OPEN.store(open, Ordering::Relaxed);
+        Ok(Value::None)
+    })?;
     // `WillowGFxUIManager.ModalGameMenuCount()` (not read): a stand-in from its name and its script callers
     // (`PlayMovie` lets a modal definition spawn only while it answers 0; `ScreenMovie_OnClosed` reacts when it falls
     // to 0): the manager's `ScreenMovies` whose definition (`MyDefinition`) has `bIsModalGameMenu` set. UNVERIFIED.

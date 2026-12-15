@@ -63,11 +63,17 @@ pub const MAX_VALUE_DEPTH: usize = 256;
 
 /// A static array used as a whole: `NotYet` (module documentation, "Static arrays").
 pub(crate) fn static_array() -> VmError {
-    NotYet::not_ported(
-        "a static-array variable used as a whole (only its elements are read and written)",
-        "decision 2026-11-15-20 (static arrays are consecutive slots)",
-    )
-    .into()
+    static_array_named("")
+}
+
+/// [`static_array`] naming the variable (BL2_MMO fork: the error said which variable only by its caller).
+pub(crate) fn static_array_named(name: &str) -> VmError {
+    let what = if name.is_empty() {
+        "a static-array variable used as a whole (only its elements are read and written)".to_string()
+    } else {
+        format!("the static-array variable {name} used as a whole (only its elements are read and written)")
+    };
+    NotYet::not_ported(what, "decision 2026-11-15-20 (static arrays are consecutive slots)").into()
 }
 
 /// Operand `i` of `e`, or a script error naming the opcode (the decoder's layout gives every operand read here; a
@@ -544,7 +550,7 @@ pub(crate) fn member_place(
     let member = decl_at(vm, f.code.package, e.refs[0], f.path())?;
     match field_of(vm, &base, member.name)? {
         None => Ok(Place::Temp(Value::None)),
-        Some((_, dim)) if dim > 1 => Err(static_array()),
+        Some((_, dim)) if dim > 1 => Err(static_array_named(&vm.space.names.text(member.name))),
         Some((first, _)) => Ok(inside(base, Step::Field(first))),
     }
 }
@@ -722,6 +728,49 @@ pub(crate) fn whole_static(
         }
         ArrayBase::Place(p) => read(vm, &p),
     }
+}
+
+/// BL2_MMO fork (decision 2026-12-15-03): a static array given whole to an `out` parameter, copied in and back out.
+/// The C++ passes the caller's one array value by reference; here the elements are consecutive slots, which one alias
+/// cannot name, so the call gets an array of the elements (as an `in` argument does, [`whole_static`]) and
+/// [`write_static_out`] puts the callee's final array back, element by element, after the call. The difference from
+/// a live alias: a write the callee makes is seen by the caller only when the call returns.
+pub(crate) struct StaticOut(StaticArray);
+
+/// For an `out` argument expression `e`: when it names a static array, its elements as one array value and where to
+/// write them back; `None` otherwise (an ordinary out argument, taken by `lval`).
+pub(crate) fn static_out(
+    vm: &mut Vm,
+    f: &mut Frame,
+    e: &Expr,
+    ctx: Ctx,
+) -> Result<Option<(Value, StaticOut)>, VmError> {
+    if !names_static(vm, f, e) {
+        return Ok(None);
+    }
+    match static_base(vm, f, e, ctx)? {
+        ArrayBase::Static(s) => {
+            let mut items = Vec::new();
+            items
+                .try_reserve_exact(s.dim() as usize)
+                .map_err(|_| script_error(f.path(), "cannot allocate a static array's elements"))?;
+            for i in 0..s.dim() {
+                items.push(read(vm, &s.element(i))?);
+            }
+            Ok(Some((Value::array(items), StaticOut(s))))
+        }
+        ArrayBase::Place(_) => Ok(None),
+    }
+}
+
+/// The callee's final value of a [`static_out`] argument written back into the caller's elements (as many as both
+/// have; a value that is not an array writes nothing).
+pub(crate) fn write_static_out(vm: &mut Vm, out: &StaticOut, value: &Value) -> Result<(), VmError> {
+    let Some(items) = value.elements() else { return Ok(()) };
+    for (i, v) in items.iter().enumerate().take(out.0.dim() as usize) {
+        store(vm, &out.0.element(i as u32), v.clone())?;
+    }
+    Ok(())
 }
 
 /// The index, then the array's place (the C++ order).
@@ -2616,9 +2665,34 @@ pub(super) mod tests {
             fill.get("F"),
             property_payload(&none, 3, 0x80 | CPF_OUT, &[]),
         );
+        // BL2_MMO fork (decision 2026-12-15-03): CallFill() passes the instance's Grid to FillGrid's out parameter
+        // and returns Grid[2] + Grid[1]: the callee's write comes back into the caller's elements.
+        toy.script("CallFill", &[], Some(("Int", 0)), |_, a| {
+            a.final_function(fill.function, |a| {
+                a.instance(grid);
+            });
+            returns(a, |a| {
+                a.native(146, |a| {
+                    for i in [2, 1] {
+                        element(
+                            a,
+                            0x1A,
+                            |a| {
+                                a.int_const(i);
+                            },
+                            |a| {
+                                a.instance(grid);
+                            },
+                        );
+                    }
+                });
+            });
+        });
         let mut r = toy.run(ParityMode::Off);
         let o = r.object("Core.Foo");
         assert_eq!(r.on(o, "Core.Foo.PassGrid", vec![]), int(12));
+        // PassGrid left Grid as {0, 7, 5}; FillGrid sets element 2 to 9 through the copy-back.
+        assert_eq!(r.on(o, "Core.Foo.CallFill", vec![]), int(16));
         assert_eq!(
             r.on(o, "Core.Foo.PassLocal", vec![ints_of(&[1, 2, 3])]),
             int(5)

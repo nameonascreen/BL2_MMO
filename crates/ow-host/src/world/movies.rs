@@ -2586,6 +2586,62 @@ fn shots(svc: &Rc<RefCell<Movies>>, p: &mut Player) {
 
 /// The movie key an engine key name stands for: the arrows, Enter, Escape, Tab, space and backspace, and the
 /// gamepad's d-pad and A / B as the arrows, Enter and Escape (UNVERIFIED: Scaleform's own key map is not read).
+/// BL2_MMO fork (decision 2026-12-15-02): Up or Down in a `WillowGFxDialogBox` (UNVERIFIED stand-in for Scaleform's
+/// directional focus). The dialog's buttons move focus through CLIK's focus handler, which asks Scaleform's own
+/// `Selection.findFocus` for the next button in the key's direction; Ruffle has no `findFocus`, so the arrow keys did
+/// nothing. Here the button whose movie clip (`button<widget>` on the root) lies nearest above (Up) or below (Down)
+/// the selected one becomes the dialog's `CurrentSelection`, and the dialog's own `ApplySelection` shows it (it sets
+/// that button's `focused`, as a click on it would). At the first or last button nothing moves (no wrap). Returns
+/// whether the key moved the selection.
+fn dialog_step(vm: &mut Vm, owner: ObjRef, name: &str) -> bool {
+    let up = match name {
+        "Up" | "XboxTypeS_DPad_Up" | "Gamepad_LeftStick_Up" => true,
+        "Down" | "XboxTypeS_DPad_Down" | "Gamepad_LeftStick_Down" => false,
+        _ => return false,
+    };
+    let Ok(dialog) = vm.find_class("WillowGame.WillowGFxDialogBox") else { return false };
+    let Ok(class) = vm.space.heap.get(owner).map(|o| o.class) else { return false };
+    if !vm.space.classes.is_child_of(class, dialog) {
+        return false;
+    }
+    let count = match read(vm, owner, "Buttons") {
+        Some(Value::Array(a)) => a.len(),
+        _ => 0,
+    };
+    let current = match read(vm, owner, "CurrentSelection") {
+        Some(Value::Int(i)) => i,
+        _ => return false,
+    };
+    let mut ys = Vec::new();
+    for i in 0..count {
+        let Ok(logical) = i32::try_from(i) else { break };
+        let widget = match crate::inventory::natives::call_method(vm, owner, "GetWidgetIndex", vec![Value::Int(logical)]) {
+            Some(Value::Int(w)) => w,
+            _ => continue,
+        };
+        let args = vec![Ext::String(format!("_level1.button{widget}")), Ext::String("get".into()), Ext::String("_y".into())];
+        if let Ok(Some(Ext::Number(y))) = call_movie(vm, owner, args) {
+            ys.push((logical, y));
+        }
+    }
+    let Some(&(_, here)) = ys.iter().find(|(i, _)| *i == current) else { return false };
+    let next = ys
+        .iter()
+        .filter(|(i, y)| *i != current && if up { *y < here } else { *y > here })
+        .min_by(|a, b| (a.1 - here).abs().total_cmp(&(b.1 - here).abs()))
+        .map(|(i, _)| *i);
+    let Some(next) = next else { return false };
+    let Some(p) = vm.space.prop(class, "CurrentSelection") else { return false };
+    if vm.space.write(owner, PropAddr::scalar(p), Value::Int(next)).is_err() {
+        return false;
+    }
+    crate::inventory::natives::call_method(vm, owner, "ApplySelection", Vec::new());
+    if let Some(svc) = vm.service::<Movies>() {
+        svc.borrow_mut().count("dialog selection moved by an arrow key (findFocus stand-in)");
+    }
+    true
+}
+
 fn movie_key(name: &str) -> Option<ruffle_core::events::KeyDescriptor> {
     use ruffle_core::events::{KeyDescriptor, KeyLocation, LogicalKey, NamedKey, PhysicalKey};
     let (physical, logical) = match name {
@@ -2652,6 +2708,10 @@ pub fn key(vm: &mut Vm, name: &str, event: u8) -> Result<(), VmError> {
                 }
             }
         }
+    }
+    // BL2_MMO fork (decision 2026-12-15-02): a dialog box's Up and Down move its selection (below).
+    if !handled && event == 0 && dialog_step(vm, owner, name) {
+        handled = true;
     }
     // The handler may have closed or replaced the movie: the key goes to the one that is on top now.
     let still_top = input_target(vm, &svc).is_some_and(|(o, _)| o == owner); // Lane R3-MENUBG
