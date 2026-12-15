@@ -631,14 +631,17 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
             count(vm, format!("Engine.GetEngine not bound: {e}"));
         }
     }
-    // `SetupBadassInfo` (run by the save) asks the tokens a rank count is worth: native, not read. The host's
-    // profile holds no badass points (rank 0), so it answers 0 (stand-in, UNVERIFIED; the badass rank lane owns it).
-    bind_noop_if_unbound(
-        vm,
-        "WillowGame.WillowPlayerController.BadassRanksPerToken",
-        "badass ranks per token asked (answers 0: the host's profile holds no badass points)",
-        Value::Int(0),
-    );
+    // BL2_MMO fork (decision 2026-12-14-21): `BadassRanksPerToken(Tokens)`, the badass rank `Tokens` tokens need, in
+    // our words from the executable: 0 for no tokens; otherwise the token count goes into global attribute slot 1
+    // (`GlobalAttributeValueResolver`) and the globals definition's `BadassRanksForToken` is evaluated against the
+    // first local player, truncated. The stand-in that answered 0 made `SetupBadassInfo`'s search for the next token
+    // loop until the step limit (the rank needed never grew).
+    let _ = bind(vm, "WillowGame.WillowPlayerController.BadassRanksPerToken", badass_ranks_per_token);
+    // BL2_MMO fork (decision 2026-12-14-21): `TryUpdateProfileCounts()`, reached when the options screen closes. In our
+    // words from the executable: it compares counts kept in the player's profile with ones kept per save slot and
+    // copies the newer over, returning true; without the profile's data it returns false and changes nothing. The
+    // host keeps no such profile data, so false (UNVERIFIED stand-in: the profile path is not modelled).
+    let _ = bind(vm, "WillowGame.WillowPlayerController.TryUpdateProfileCounts", |_c| Ok(Value::Bool(false)));
     // Lane R2-OPTIONS: the keyboard bindings by the game's action names (crate::settings::bindings): the defaults from
     // the globals' input device collection, the stored rebinding applied, and the two `WillowPlayerInput` natives the
     // keyboard page asks (stand-ins; the natives are not read).
@@ -881,3 +884,38 @@ pub fn console_command(text: &str) -> String {
 
 #[cfg(test)]
 mod tests;
+
+/// `WillowPlayerController.BadassRanksPerToken(Tokens)` (decision 2026-12-14-21; the binding's note). Missing data (no
+/// globals, no `BadassRanksForToken`) answers 0, as the executable does without the globals.
+fn badass_ranks_per_token(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
+    let tokens = match c.arg(0)? {
+        Value::Int(n) => *n,
+        _ => 0,
+    };
+    if tokens <= 0 {
+        return Ok(Value::Int(0));
+    }
+    let globals = {
+        let Ok(path) = ow_core::ObjectPath::parse(GLOBALS) else { return Ok(Value::Int(0)) };
+        let found = c.vm.defs.find(&mut c.vm.space, &path);
+        c.vm.log.extend(c.vm.defs.take_log());
+        let Ok(Some(o)) = found else { return Ok(Value::Int(0)) };
+        let _ = c.vm.defs.ensure_loaded(&mut c.vm.space, o);
+        c.vm.log.extend(c.vm.defs.take_log());
+        o
+    };
+    let player = c.this;
+    let sys = c.vm.attrs.clone();
+    let mut cx = ow_attr::api::EvalCx::new(c.vm);
+    let Ok(v) = ow_attr::eval::required(&mut cx, globals, "BadassRanksForToken") else { return Ok(Value::Int(0)) };
+    let Ok(data) = ow_attr::eval::init_data(cx.world.parts().space, &v) else { return Ok(Value::Int(0)) };
+    cx.world.global_slots().set(1, tokens as f32).map_err(|e| VmError::Script {
+        function: "WillowPlayerController.BadassRanksPerToken".into(),
+        message: e.to_string(),
+    })?;
+    let f = sys.evaluate_init(&data, player, None, &mut cx).map_err(|e| VmError::Script {
+        function: "WillowPlayerController.BadassRanksPerToken".into(),
+        message: e.to_string(),
+    })?;
+    Ok(Value::Int(f.trunc() as i32))
+}
