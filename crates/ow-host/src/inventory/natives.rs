@@ -379,14 +379,15 @@ fn menu(vm: &mut Vm) -> Result<(), VmError> {
     // `WillowGFxMovie3D.AddSlidingObject(Object, Info)`: registers a clip for the 3D menu's sliding tween. The fork
     // draws the menu flat (the movie path counts `Set3DMatrices` as not modelled), so a counted no-op.
     void_noop(vm, "WillowGame.WillowGFxMovie3D.AddSlidingObject", "WillowGFxMovie3D.AddSlidingObject (3D sliding not modelled; counted no-op)")?;
-    // `WillowGlobals.ResolveCustomMarkupString(Text)` (not read): resolves the game's own markup in a card text. The
-    // fork's movie path resolves `$<...>` markup itself when a text reaches a movie; here the text is answered
-    // unchanged. UNVERIFIED.
-    bind(vm, "WillowGame.WillowGlobals.ResolveCustomMarkupString", "WillowGlobals.ResolveCustomMarkupString (stand-in: the text unchanged)", |c| {
-        Ok(match c.arg(0)? {
-            Value::Str(s) => Value::Str(s.clone()),
-            _ => Value::string(""),
-        })
+    // `WillowGlobals.ResolveCustomMarkupString(Text)`: the game's `[tag]...[-tag]` markup through the globals' text
+    // markup dictionary (BL2_MMO fork, decision 2026-12-16-01; `world::movies::resolve_custom_markup`). Was a stand-in
+    // answering the text unchanged.
+    bind(vm, "WillowGame.WillowGlobals.ResolveCustomMarkupString", "WillowGlobals.ResolveCustomMarkupString", |c| {
+        let text = match c.arg(0)? {
+            Value::Str(s) => s.to_string(),
+            _ => String::new(),
+        };
+        Ok(Value::string(&crate::world::movies::resolve_custom_markup(c.vm, &text)))
     })?;
     // `Object.GetLanguage()`: the language the game runs in; the fork's movies are converted with the English
     // localization (`INT`), so `INT`. UNVERIFIED for other installs.

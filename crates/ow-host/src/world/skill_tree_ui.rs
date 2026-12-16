@@ -612,13 +612,6 @@ fn flag_of(vm: &Vm, o: ObjRef, name: &str) -> bool {
     matches!(read(vm, o, name), Some(Value::Bool(true)))
 }
 
-fn globals_definition(vm: &mut Vm) -> Option<ObjRef> {
-    let f = vm.find_function("WillowGame.WillowGlobals.GetWillowGlobals").ok()?;
-    let Value::Object(Some(globals)) = vm.call(f, None, Vec::new()).ok()?.ret else { return None };
-    let g = vm.find_function("WillowGame.WillowGlobals.GetGlobalsDefinition").ok()?;
-    let Value::Object(Some(def)) = vm.call(g, Some(globals), Vec::new()).ok()?.ret else { return None };
-    Some(def)
-}
 
 /// `RemapValue`: the value unchanged without `bValueRemappingEnabled`; else the four remap values evaluated with
 /// `ctx` (`bUseContextOverride`) or the world's `GRI` as the context, and the card's remap.
@@ -795,7 +788,7 @@ fn skill_description(vm: &mut Vm, skill: ObjRef, grade: i32, grade_mod: i32, own
     } else {
         None
     };
-    let template = globals_definition(vm).map(|g| string(vm, g, "AttributePresentationTranslation")).unwrap_or_default();
+    let template = super::movies::globals_definition(vm).map(|g| string(vm, g, "AttributePresentationTranslation")).unwrap_or_default();
     let template = if template.is_empty() { "$NUMBER$ $CONSTRAINT$ $DESCRIPTION$".to_string() } else { template };
     let effects = objects(read(vm, skill, "SkillEffectDefinitions"));
     let mut lines: Vec<(ObjRef, f32)> = Vec::new();
@@ -827,6 +820,12 @@ fn skill_description(vm: &mut Vm, skill: ObjRef, grade: i32, grade_mod: i32, own
 }
 
 pub fn register(vm: &mut Vm) -> Result<(), VmError> {
+    // `Object.GetHTMLColor(Color)` (decision 2026-12-16-01): the colour as six lower-case hex digits, red, green,
+    // blue (the executable's `%02x%02x%02x`, the same helper the skill text's number colour uses).
+    bind_fn(vm, "Core.Object.GetHTMLColor", |c| {
+        let color = c.arg(0)?.clone();
+        Ok(Value::string(&hex(&color, c.vm)))
+    })?;
     bind_fn(vm, &format!("{G}GetSkillDescriptionForGrade"), |c| {
         let Some(skill) = arg_obj(c, 0) else { return Ok(Value::string("")) };
         let (grade, grade_mod, owner) = (arg_int(c, 1), arg_int(c, 2), arg_obj(c, 3));

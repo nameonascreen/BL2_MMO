@@ -764,6 +764,107 @@ pub(crate) fn invoke(vm: &mut Vm, owner: ObjRef, path: &str, args: Vec<Ext>) -> 
     ow(vm, owner, vec![Ext::String(target), Ext::String("apply".into()), Ext::String(method), Ext::List(args)])
 }
 
+/// BL2_MMO fork (decision 2026-12-16-01): the globals' `GlobalsDefinition` (`WillowGlobals.GetWillowGlobals()` then
+/// `GetGlobalsDefinition()`).
+pub(crate) fn globals_definition(vm: &mut Vm) -> Option<ObjRef> {
+    let f = vm.find_function("WillowGame.WillowGlobals.GetWillowGlobals").ok()?;
+    let Value::Object(Some(globals)) = vm.call(f, None, Vec::new()).ok()?.ret else { return None };
+    let g = vm.find_function("WillowGame.WillowGlobals.GetGlobalsDefinition").ok()?;
+    let Value::Object(Some(def)) = vm.call(g, Some(globals), Vec::new()).ok()?.ret else { return None };
+    Some(def)
+}
+
+/// BL2_MMO fork (decision 2026-12-16-01; own words from the executable's `TextMarkupDictionary` native). The game's
+/// own text markup, `[tag]text[-tag]` (`[skill]`, `[flavor]` and the rest): when the text has a `[` with a `]` after
+/// it, each `Dictionary` entry of the globals' `TheTextMarkupDictionary` replaces `[MarkupTag]` with its
+/// `HTMLMarkupBeginText` and `[-MarkupTag]` with its `HTMLMarkupEndText`, entry by entry in order, case ignored (the
+/// engine's replace; UNVERIFIED that it ignores case). A text without the brackets, or with no dictionary, is
+/// unchanged.
+pub(crate) fn resolve_custom_markup(vm: &mut Vm, text: &str) -> String {
+    let Some(open) = text.find('[') else { return text.to_string() };
+    if !text[open..].contains(']') {
+        return text.to_string();
+    }
+    let Some(dict) = globals_definition(vm).and_then(|g| match read(vm, g, "TheTextMarkupDictionary") {
+        Some(Value::Object(o)) => o,
+        _ => None,
+    }) else {
+        return text.to_string();
+    };
+    let _ = vm.defs.ensure_loaded(&mut vm.space, dict);
+    let entries = match read(vm, dict, "Dictionary") {
+        Some(Value::Array(a)) => a.iter().cloned().collect::<Vec<_>>(),
+        _ => return text.to_string(),
+    };
+    let field = |vm: &Vm, e: &Value, name: &str| match super::saves::struct_get(vm, e, name) {
+        Some(Value::Str(s)) => s.to_string(),
+        _ => String::new(),
+    };
+    let mut out = text.to_string();
+    for e in &entries {
+        let tag = field(vm, e, "MarkupTag");
+        if tag.is_empty() {
+            continue;
+        }
+        out = replace_ignoring_case(&out, &format!("[{tag}]"), &field(vm, e, "HTMLMarkupBeginText"));
+        out = replace_ignoring_case(&out, &format!("[-{tag}]"), &field(vm, e, "HTMLMarkupEndText"));
+    }
+    out
+}
+
+/// BL2_MMO fork (decision 2026-12-16-01; own words from the executable's `WillowUIDataStore_StringAliasMap`): a
+/// `<StringAliasMap:Action.Name>` names the key bound to input action `Name` now. It becomes
+/// `<Strings:WillowGame.GameMappedStrings.GMS_<Key>>` (the key's display text, `F` for `F`, `Mouse-1` for
+/// `LeftMouseButton`), or `<StringAliasMap:<Key>>` for a gamepad key (`XboxTypeS...`, case ignored), for the
+/// data-store pass to resolve. The key is the action's first keyboard or mouse key, else its first key: the host
+/// plays with keyboard and mouse (the executable asks the player input for the current device's key; UNVERIFIED that
+/// it gives the keyboard key on PC). An action with no key read is left as it is.
+fn action_aliases(text: &str) -> String {
+    const OPEN: &str = "<StringAliasMap:Action.";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find(OPEN) {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i..];
+        let Some(end) = tail.find('>') else {
+            out.push_str(tail);
+            return out;
+        };
+        let action = &tail[OPEN.len()..end];
+        let keys = crate::settings::bindings::keys_for_action(action);
+        let pad = |k: &String| {
+            let l = k.to_ascii_lowercase();
+            l.contains("xboxtypes") || l.starts_with("gamepad")
+        };
+        match keys.iter().find(|k| !pad(k)).or_else(|| keys.first()).cloned() {
+            Some(key) if pad(&key) => out.push_str(&format!("<StringAliasMap:{key}>")),
+            Some(key) => out.push_str(&format!("<Strings:WillowGame.GameMappedStrings.GMS_{key}>")),
+            None => out.push_str(&tail[..=end]),
+        }
+        rest = &tail[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `text` with every ASCII-case-insensitive occurrence of `from` replaced by `to`.
+fn replace_ignoring_case(text: &str, from: &str, to: &str) -> String {
+    if from.is_empty() {
+        return text.to_string();
+    }
+    let lower = text.to_ascii_lowercase();
+    let needle = from.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    while let Some(i) = lower[at..].find(&needle) {
+        out.push_str(&text[at..at + i]);
+        out.push_str(to);
+        at += i + needle.len();
+    }
+    out.push_str(&text[at..]);
+    out
+}
+
 /// BL2_MMO fork (decision 2026-12-15-14): `GFxObject.Invoke(member, args)` from the host on the movie object `me`
 /// (a clip wrapper or a movie); None when `me` names no movie object.
 pub(crate) fn object_invoke(vm: &mut Vm, me: ObjRef, member: &str, args: Vec<Ext>) -> Result<Option<Ext>, VmError> {
@@ -2057,11 +2158,17 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     // ResolveDataStoreMarkup(Markup): not read; the markup kinds the front end passes resolved
     // (`ow_ui::gfx::resolve_markup`: key aliases from the install's default game settings, `<Strings:...>` from its
     // localization); any other markup is left as it is (UNVERIFIED).
+    // BL2_MMO fork (decision 2026-12-16-01): then the game's own `[tag]...[-tag]` markup (`resolve_custom_markup`), as
+    // the executable's native does after the data-store pass.
     bind_fn(vm, "GFxUI.GFxMoviePlayer.ResolveDataStoreMarkup", |c| {
         let text = str_arg(c, 0);
-        let svc = service(c.vm)?;
-        let s = svc.borrow();
-        Ok(Value::string(&ow_ui::gfx::resolve_markup(&text, &s.aliases, &s.table)))
+        let text = action_aliases(&text);
+        let resolved = {
+            let svc = service(c.vm)?;
+            let s = svc.borrow();
+            ow_ui::gfx::resolve_markup(&text, &s.aliases, &s.table)
+        };
+        Ok(Value::string(&resolve_custom_markup(c.vm, &resolved)))
     })?;
     bind_fn(vm, "GFxUI.GFxMoviePlayer.Invoke", |c| {
         let me = this(c)?;
@@ -2837,6 +2944,15 @@ mod tests {
         assert_eq!(absolute("_global.gfx"), "_global.gfx");
         assert_eq!(split_path("_level1.lobby.SetQuadrant"), ("_level1.lobby".to_string(), "SetQuadrant".to_string()));
         assert_eq!(split_path("Name"), ("_level1".to_string(), "Name".to_string()));
+    }
+
+    #[test]
+    fn custom_markup_tags_are_replaced_whatever_their_case() {
+        assert_eq!(
+            super::replace_ignoring_case("[skill]A[-skill] and [SKILL]b[-Skill]", "[skill]", "<i>"),
+            "<i>A[-skill] and <i>b[-Skill]"
+        );
+        assert_eq!(super::replace_ignoring_case("no tags", "[x]", "y"), "no tags");
     }
 
     #[test]

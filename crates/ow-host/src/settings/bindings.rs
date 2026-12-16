@@ -76,6 +76,16 @@ impl Bindings {
         Some(if default { d.key.as_str() } else { self.current_key(&d.key) })
     }
 
+    /// BL2_MMO fork (decision 2026-12-16-01): every key an action has now (its defaults in order, each moved by the
+    /// rebinding), gamepad keys included.
+    pub fn keys_for_action(&self, action: &str) -> Vec<&str> {
+        self.defaults
+            .iter()
+            .filter(|d| d.action.eq_ignore_ascii_case(action))
+            .map(|d| self.current_key(&d.key))
+            .collect()
+    }
+
     /// The actions a key (engine name) is bound to now, in the defaults' order.
     pub fn actions_for_key(&self, key: &str) -> Vec<&str> {
         self.defaults
@@ -189,6 +199,11 @@ pub fn apply_rebinding(text: &str) {
 /// `GetKeyForAction`: the action's default or current key.
 pub fn key_for_action(action: &str, default: bool) -> Option<String> {
     with(|b| b.as_ref().and_then(|b| b.key_for_action(action, default).map(str::to_string)))
+}
+
+/// BL2_MMO fork (decision 2026-12-16-01): the keys an action has now (empty when the defaults were not read).
+pub fn keys_for_action(action: &str) -> Vec<String> {
+    with(|b| b.as_ref().map(|b| b.keys_for_action(action).into_iter().map(str::to_string).collect()).unwrap_or_default())
 }
 
 /// The actions bound to a key now (empty when the defaults were not read).
