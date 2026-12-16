@@ -351,6 +351,35 @@ fn zero_like(v: &Value) -> Value {
     }
 }
 
+/// BL2_MMO fork (decision 2026-12-15-14): the fill of a dynamic array held in a declared local or parameter, from
+/// its declaration (as for a property), so an array local grown by length gets zeroed elements of its element kind
+/// (a struct array's new entries are structs whose fields script can then set). Untyped in `ParityMode::Reference`
+/// (the C++ reference VM makes the new elements from the last one, or None for an empty array) and for undeclared
+/// or temporary storage.
+fn frame_fill(vm: &Vm, place: &Place, path: &[Step]) -> Fill {
+    if vm.parity == ow_core::ParityMode::Reference {
+        return Fill::Untyped;
+    }
+    let Place::Slot(at, slot) = place else { return Fill::Untyped };
+    let Some(decl) = super::eval::slot_decl(vm, *at, *slot) else { return Fill::Untyped };
+    let classes = &vm.space.classes;
+    let mut kind = decl.kind.clone();
+    for &s in path {
+        kind = match (kind, s) {
+            (PropKind::Array(inner), Step::Element(_)) => *inner,
+            (PropKind::Struct(ty), Step::Field(e)) => match classes.struct_layout(ty).and_then(|l| l.entry_field(e)) {
+                Some((_, d)) => d.kind.clone(),
+                None => return Fill::Untyped,
+            },
+            _ => return Fill::Untyped,
+        };
+    }
+    match kind {
+        PropKind::Array(inner) => Fill::Typed { zero: classes.zero_value(&inner), inner: *inner },
+        _ => Fill::Untyped,
+    }
+}
+
 /// Runs `change` on the array at `place` (the C++ `Value*` into it), with what it may gain; `None` when the place
 /// does not hold an array. A temporary's array is changed on a copy that is dropped, as the C++ `scratch`; a
 /// temporary that does not hold an array is the empty array the C++ makes of the scratch first (`ensure_array`
@@ -406,10 +435,11 @@ fn with_array<R>(
             "a nested aggregate place (an interpreter bug)",
         )),
         frame => {
+            let fill = frame_fill(vm, frame, path);
             let root = frame_value_mut(vm, frame)?
                 .ok_or_else(|| script_error("", "not a frame place (an interpreter bug)"))?;
             match walk_mut(root, path)?.array_mut() {
-                Some(items) => change(items, &Fill::Untyped).map(Some),
+                Some(items) => change(items, &fill).map(Some),
                 None => Ok(None),
             }
         }
@@ -1674,7 +1704,7 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_local_array_set_longer_while_empty_gains_none_elements() {
+    fn a_local_array_set_longer_while_empty_gains_its_declared_zero_elements_outside_reference() {
         let mut toy = Toy::new();
         let (items, inner) = int_array(&mut toy, "Items");
         let result = toy.inner("Int", 0);
@@ -1697,9 +1727,44 @@ pub(super) mod tests {
         });
         toy.adopt(inner, ids.get("Items"));
         toy.adopt(result, ids.get("ReturnValue"));
+        // BL2_MMO fork (decision 2026-12-15-14): outside Reference a declared local array grows with its element
+        // kind's zero, as a property does; Reference keeps the C++ `Value()` (None) for an empty array.
         let mut r = toy.run(ParityMode::Off);
         let o = r.object("Core.Foo");
-        // The C++ resizes an empty array with `Value()` (None); a local is untyped, as there.
+        assert_eq!(
+            r.on(o, "Core.Foo.Grow", vec![]),
+            Value::array(vec![Value::Int(0), Value::Int(0)])
+        );
+    }
+
+    #[test]
+    fn a_local_array_set_longer_while_empty_gains_its_declared_zero_elements__none_in_reference() {
+        let mut toy = Toy::new();
+        let (items, inner) = int_array(&mut toy, "Items");
+        let result = toy.inner("Int", 0);
+        let ids = toy.script("Grow", &[items], Some(("Array", result)), |ids, a| {
+            let items = ids.get("Items");
+            let_(
+                a,
+                |a| {
+                    length(a, |a| {
+                        a.local(items);
+                    })
+                },
+                |a| {
+                    a.int_const(2);
+                },
+            );
+            returns(a, |a| {
+                a.local(items);
+            });
+        });
+        toy.adopt(inner, ids.get("Items"));
+        toy.adopt(result, ids.get("ReturnValue"));
+        // BL2_MMO fork (decision 2026-12-15-14): outside Reference a declared local array grows with its element
+        // kind's zero, as a property does; Reference keeps the C++ `Value()` (None) for an empty array.
+        let mut r = toy.run(ParityMode::Reference);
+        let o = r.object("Core.Foo");
         assert_eq!(
             r.on(o, "Core.Foo.Grow", vec![]),
             Value::array(vec![Value::None, Value::None])

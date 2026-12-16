@@ -304,13 +304,6 @@ pub const NOOPS: &[(&str, Guard, &str)] = &[
         "tells the vehicle lifetime manager about cinematic mode (by name); no vehicle exists in this world yet",
     ),
     (
-        "WillowGame.SkillTreeGFxObject.ClearCellMap",
-        Guard::Always,
-        "BL2_MMO fork (decision 2026-12-15-05): the exec, read in the executable, only calls one virtual of the skill \
-         tree object (not followed); by its name it empties the object's native map of skill cells, which the host \
-         never fills. Unbound, the status menu's close stopped on it with the skills page open",
-    ),
-    (
         "WillowGame.WillowPlayerController.CreateSaveGameReplicationChannel",
         Guard::Standalone,
         "the co-op save transport (NATIVE_SAVE_LOAD.md: no channel in standalone or on the host; not read)",

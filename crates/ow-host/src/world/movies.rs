@@ -487,8 +487,13 @@ impl ow_ui::gfx::Sources for Sources<'_> {
         let name = if image.export.is_empty() { image.stem().to_string() } else { image.export.clone() };
         let want = format!("{}.{name}", self.owner);
         let pkg = self.vm.defs.packages().get(self.package);
+        // BL2_MMO fork (decision 2026-12-15-14): a texture export only. A skill icon's package holds a `SwfMovie` and
+        // its image `Texture2D` under the same path, and the movie came first, so the image read nothing.
+        let is_texture = |i: i32| {
+            pkg.object(i).ok().and_then(|o| pkg.path_of(o.class).ok()).is_some_and(|c| c.eq_ignore_ascii_case("Engine.Texture2D"))
+        };
         let index = (1..=pkg.exports.len() as i32).find(|&i| {
-            ow_assets::scene::full_path(pkg, i).is_ok_and(|p| p.eq_ignore_ascii_case(&want))
+            ow_assets::scene::full_path(pkg, i).is_ok_and(|p| p.eq_ignore_ascii_case(&want)) && is_texture(i)
         })?;
         let t = ow_assets::texture::read_texture(
             pkg,
@@ -757,6 +762,13 @@ fn ow(vm: &mut Vm, owner: ObjRef, args: Vec<Ext>) -> Result<Option<Ext>, VmError
 pub(crate) fn invoke(vm: &mut Vm, owner: ObjRef, path: &str, args: Vec<Ext>) -> Result<Option<Ext>, VmError> {
     let (target, method) = split_path(path);
     ow(vm, owner, vec![Ext::String(target), Ext::String("apply".into()), Ext::String(method), Ext::List(args)])
+}
+
+/// BL2_MMO fork (decision 2026-12-15-14): `GFxObject.Invoke(member, args)` from the host on the movie object `me`
+/// (a clip wrapper or a movie); None when `me` names no movie object.
+pub(crate) fn object_invoke(vm: &mut Vm, me: ObjRef, member: &str, args: Vec<Ext>) -> Result<Option<Ext>, VmError> {
+    let Some((owner, _, path)) = object_target(vm, me) else { return Ok(None) };
+    ow(vm, owner, vec![Ext::String(path), Ext::String("apply".into()), Ext::String(member.into()), Ext::List(args)])
 }
 
 /// Lane V7-HUD: one wrapper call on the movie of `owner` (`crate::hud` writes the HUD movie's clips through it).
@@ -1414,6 +1426,7 @@ fn get_variable_object(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         _ => c.vm.find_class("GFxUI.GFxObject")?,
     };
     let w = ow_vm::interp::instantiate_from_defaults(c.vm, class)?;
+    localize_object(c.vm, w)?;
     c.vm.space.heap.get_mut(w)?.outer = Some(me);
     svc.borrow_mut().wrappers.insert(w, (slot, absolute(&path)));
     Ok(Value::Object(Some(w)))
@@ -1427,9 +1440,48 @@ fn wrap(vm: &mut Vm, owner: ObjRef, slot: usize, class: Option<ow_object::ids::C
         None => vm.find_class("GFxUI.GFxObject")?,
     };
     let w = ow_vm::interp::instantiate_from_defaults(vm, class)?;
+    localize_object(vm, w)?;
     vm.space.heap.get_mut(w)?.outer = Some(owner);
     service(vm)?.borrow_mut().wrappers.insert(w, (slot, path));
     Ok(w)
+}
+
+/// BL2_MMO fork (decision 2026-12-15-14): a new movie object's `localized` string properties (property flag 0x8000)
+/// from the install's localization, as the game's class defaults carry them (the cooked class defaults hold none):
+/// for each class from the root down, the key named after the property in `[<Class>]` of `<Package>.int` overwrites
+/// the value when the file has it. Scalar strings only; `\n` becomes a line break. UNVERIFIED in the running game
+/// (the order of the classes follows how a class's defaults inherit its parent's).
+fn localize_object(vm: &mut Vm, o: ObjRef) -> Result<(), VmError> {
+    let Some(loc) = vm.service::<ow_world::world::localize::Localization>() else { return Ok(()) };
+    let mut chain = Vec::new();
+    let mut c = Some(vm.space.heap.get(o)?.class);
+    while let Some(k) = c {
+        chain.push(k);
+        c = vm.space.classes.get_layout(k).and_then(|l| l.super_class());
+    }
+    chain.reverse();
+    let mut writes = Vec::new();
+    for k in chain {
+        let Some(l) = vm.space.classes.get_layout(k) else { continue };
+        let path = l.path().as_str().to_string();
+        let Some((pkg, class_name)) = path.split_once('.') else { continue };
+        for (_, d) in l.own_decls() {
+            if d.flags & 0x8000 == 0 || d.array_dim > 1 || !matches!(d.kind, PropKind::Str) {
+                continue;
+            }
+            let name = vm.space.names.text(d.name).to_string();
+            if let Some(v) = loc.borrow().raw(class_name, &name, pkg) {
+                writes.push((name, v.replace("\\n", "\n")));
+            }
+        }
+    }
+    if std::env::var_os("OW_MENU_TRACE").is_some() {
+        eprintln!("ow localized {} properties of {}", writes.len(), ow_vm::path_name::path_name(vm, o).unwrap_or_default());
+    }
+    for (name, v) in writes {
+        write(vm, o, &name, Value::string(&v))?;
+    }
+    Ok(())
 }
 
 /// Makes `_level0.__ow` (the objects `CreateObject` makes) and `_level0.__owargs` (the relayed arguments) once per

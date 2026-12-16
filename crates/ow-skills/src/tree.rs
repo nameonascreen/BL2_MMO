@@ -74,6 +74,10 @@ pub struct TierDef {
     pub cumulative: i32,
     /// How many of `skills` count toward the tier's points: the layout row's occupied cells, else 3.
     pub cells: usize,
+    /// BL2_MMO fork (decision 2026-12-15-14): the layout row's `bCellIsOccupied` flags in cell order (None when the
+    /// branch has no layout object or the layout has no row for the tier), which the skill tree screen lays the
+    /// tier's skills on.
+    pub occupied: Option<Vec<bool>>,
 }
 
 /// One `SkillTreeBranchDefinition`.
@@ -141,19 +145,17 @@ fn read_branch(
             for row in elements("Tiers", &rows)? {
                 // A static array of bools, one entry per cell: a struct value holds its entries consecutively, and a
                 // decoded package struct holds them as one array value (both forms are read).
-                let mut n = 0usize;
+                let mut flags = Vec::new();
                 for v in static_field(space, row, "bCellIsOccupied")? {
                     let cells: &[Value] = match v {
                         Value::Array(a) => a,
                         one => std::slice::from_ref(one),
                     };
                     for c in cells {
-                        if flag("bCellIsOccupied", c)? {
-                            n += 1;
-                        }
+                        flags.push(flag("bCellIsOccupied", c)?);
                     }
                 }
-                cells.push(n);
+                cells.push(flags);
             }
             Some(cells)
         }
@@ -176,17 +178,21 @@ fn read_branch(
                 "PointsToUnlockNextTier",
                 field(space, t, "PointsToUnlockNextTier")?,
             )?;
-            let cells = match &layout_rows {
-                Some(rows) => *rows.get(i).ok_or_else(|| {
-                    SkillError::bad(format!("the branch layout has no row for tier {i}"))
-                })?,
-                None => DEFAULT_CELLS,
+            let (cells, occupied) = match &layout_rows {
+                Some(rows) => {
+                    let row = rows.get(i).ok_or_else(|| {
+                        SkillError::bad(format!("the branch layout has no row for tier {i}"))
+                    })?;
+                    (row.iter().filter(|f| **f).count(), Some(row.clone()))
+                }
+                None => (DEFAULT_CELLS, None),
             };
             tiers.push(TierDef {
                 skills,
                 points_to_unlock_next: points,
                 cumulative,
                 cells,
+                occupied,
             });
             cumulative = checked_add(cumulative, points)?;
         }

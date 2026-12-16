@@ -184,7 +184,7 @@ pub(crate) fn alias_value<'a>(vm: &'a Vm, alias: &'a Alias) -> Result<&'a Value,
 
 /// The declared `PropertyDecl` of frame slot `(at, slot)`, if the frame is still live and `slot` belongs to a
 /// declared local or parameter. Read only.
-fn slot_decl(vm: &Vm, at: FrameRef, slot: usize) -> Option<&ow_object::layout::PropertyDecl> {
+pub(crate) fn slot_decl(vm: &Vm, at: FrameRef, slot: usize) -> Option<&ow_object::layout::PropertyDecl> {
     let code = frame_store(vm, at).ok()?.code.as_ref()?;
     let idx = code.locals.partition_point(|l| l.slot <= slot).checked_sub(1)?;
     let local = &code.locals[idx];
