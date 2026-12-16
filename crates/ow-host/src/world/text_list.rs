@@ -593,7 +593,7 @@ fn tracker(vm: &Vm) -> Option<ObjRef> {
 }
 
 /// The level dependency list's `PersistentMap` -> `LevelName`.
-fn level_names(vm: &mut Vm) -> Vec<(String, String)> {
+pub(crate) fn level_names(vm: &mut Vm) -> Vec<(String, String)> {
     let Ok(f) = vm.find_function("WillowGame.WillowGlobals.GetWillowGlobals") else { return Vec::new() };
     let Ok(r) = vm.call(f, None, Vec::new()) else { return Vec::new() };
     let Value::Object(Some(globals)) = r.ret else { return Vec::new() };

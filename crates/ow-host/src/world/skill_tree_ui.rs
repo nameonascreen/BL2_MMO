@@ -213,7 +213,7 @@ fn arg_obj(c: &NativeCall<'_>, i: usize) -> Option<ObjRef> {
 }
 
 /// Calls `name` on `on` by its class and state; an error when it has no such function.
-fn call(vm: &mut Vm, on: ObjRef, name: &str, args: Vec<Value>) -> Result<Value, VmError> {
+pub(crate) fn call(vm: &mut Vm, on: ObjRef, name: &str, args: Vec<Value>) -> Result<Value, VmError> {
     let (class, state) = {
         let o = vm.space.heap.get(on)?;
         (o.class, o.state)
@@ -223,7 +223,7 @@ fn call(vm: &mut Vm, on: ObjRef, name: &str, args: Vec<Value>) -> Result<Value, 
 }
 
 /// `GFxObject.GetObject(member)`.
-fn child(vm: &mut Vm, on: ObjRef, member: &str) -> Result<Option<ObjRef>, VmError> {
+pub(crate) fn child(vm: &mut Vm, on: ObjRef, member: &str) -> Result<Option<ObjRef>, VmError> {
     Ok(match call(vm, on, "GetObject", vec![Value::string(member)])? {
         Value::Object(o) => o,
         _ => None,
