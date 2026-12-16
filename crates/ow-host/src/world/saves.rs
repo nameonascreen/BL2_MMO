@@ -462,6 +462,21 @@ fn make_save_game(vm: &mut Vm, path: PathBuf, m: Message, id: i32) -> Result<Obj
         let items: Vec<Value> = visited.iter().filter_map(|t| text_value(vm, &inner, t)).collect();
         write(vm, save, "VisitedTeleporters", Value::Array(std::rc::Rc::new(items)))?;
     }
+    // BL2_MMO fork (decision 2026-12-16-04): the discovered world areas (`ApplyDiscoveredWorldAreaData` copies them to
+    // the controller, and the map pages read them for their fog of war).
+    if let Some(kind) = prop_kind(vm, save, "WorldDiscoveryList") {
+        let mut items = Vec::new();
+        for w in m.all(ow_save::model::WORLD_DISCOVERY_LIST) {
+            let Wire::Bytes(b) = w else { continue };
+            let Ok(entry) = Message::parse(b) else { continue };
+            let name = Value::Name(vm.space.names.intern(&entry.text(1).unwrap_or_default()));
+            let uncovered = Value::Bool(entry.varint(2).unwrap_or(0) != 0);
+            if let Some(v) = build_struct(vm, &kind, &[("DiscoveryName", name), ("HasBeenUncovered", uncovered)]) {
+                items.push(v);
+            }
+        }
+        write(vm, save, "WorldDiscoveryList", Value::array(items))?;
+    }
     if let Some(Value::Struct(_)) = read(vm, save, "UIPreferences")
         && let Some(kind) = prop_kind(vm, save, "UIPreferences")
         && let Some(v) = build_struct(vm, &kind, &[("CharacterName", Value::string(&s.name))])

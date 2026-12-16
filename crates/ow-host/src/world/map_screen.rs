@@ -1,5 +1,5 @@
-//! BL2_MMO fork (decision 2026-12-16-03; AI-assisted, Claude Code). The Status menu's map page
-//! (`StatusMenuMapGFxObject`): `InitMapFrameVars`, `SetMapHeader` and `GetUnrealMapScale`.
+//! BL2_MMO fork (decisions 2026-12-16-03 and -04; AI-assisted, Claude Code). The Status menu's map page
+//! (`StatusMenuMapGFxObject`): its frame, header, transform, markers, centre and quick-access zoom.
 //!
 //! **Read in the executable** (`Borderlands2.exe`, own words; the listings stay under ignored `local/analysis/`). Each
 //! exec calls a direct function; the fields it touches were matched to the class's declaration order (`ViewSize`
@@ -17,6 +17,39 @@
 //!   executable also strips a play-in-editor prefix, which the host never has).
 //! - **GetUnrealMapScale()**: `CurrScaleVal` times 0.01.
 //!
+//! - **The map transform** (each `UpdateObjects` first): with a `TacticalMapVolume`, `Transform` is the inverse of
+//!   the rotation by `MapYawOffset` (yaw only) and translation to the centre of the volume's brush bounds; without one,
+//!   the identity. A world point goes to map coordinates as: `p'` = `p` through `Transform`; `s` = `CurrScaleVal` *
+//!   0.01; map X = (`p'.Y` + 0.5) * `CoordScale.X` * `s`, map Y = (0.5 - `p'.X`) * `CoordScale.Y` * `s`. Angles are
+//!   in degrees: (yaw - `MapYawOffset`) * 360 / 65536.
+//! - **UpdateObjects(bForce)**: when `bDesiredCenterDirty` and the owner has a pawn, `DesiredCenter` is the pawn's map
+//!   position, and `bDesiredCenterDirty` gives way to `bCenterDirty`. Each `MapObjects` entry loses `bIsDirty`; then,
+//!   the first that applies: a remote player's replication info (not kept by the host: the host adds none); a
+//!   `Player`'s pawn (its position and its angle); a `Vehicle` (angle + 90); a waypoint or area waypoint (the
+//!   tracker's waypoint table, not kept by the host yet); and only with `bForce`, a `Landmark` (with its angle), a
+//!   `ClientInteractiveObject`, or a non-zero `CustomObjectLoc`. One that applied gets `TransformedLocation` (its map
+//!   position minus `DesiredCenter`), `Angle`, `Scale` 1 and `bIsDirty`.
+//! - **FindPlayers()**: one entry per other player (none in the host's single player), then one for the owner:
+//!   `Player`, `AS_IconClipPath` `players`, `AS_IconClipFrame` `player`, `bShowInfoBox`, `InfoBoxTitle` =
+//!   `Title_Player`, `InfoBoxDesc` = the replication info's `GetHumanReadableName()`; then `bPlayersDirty`.
+//! - **Fog of war** (script: `extStatusMenuMapPostMapMovieLoad` toggles each discovered area's blob): the save's discovered
+//!   areas reach `PlayerSaveGame.WorldDiscoveryList` in `saves.rs`.
+//! - **FindObjects()**: its sources are the HUD's compass targets, the tracker's waypoint and area-waypoint tables,
+//!   its vehicles and its mission givers; the host keeps none of them yet, so it adds nothing (counted in the saves
+//!   report as `map: FindObjects sources not kept`).
+//! - **ApplyFlash()**: each entry that is dirty (or all, when `bPlayersDirty`) goes to the movie: without an
+//!   `AS_IconPath`, `addLandmark(AS_IconClipPath, x, y, angle, scale, AS_IconClipFrame, AS_IconClipInnerFrame,
+//!   bOptional)`, whose result becomes `AS_IconPath`; with one, `updateLandmark(AS_IconPath, ...)` with the same
+//!   arguments; `bIsDirty` stays only while `AS_IconPath` is empty. With `bPlayersDirty`, the player slots after the
+//!   players are hidden (`HidePlayerInfo(i)`, i up to 3) and the flag clears (the shown slots' `SetPlayerInfo` text is
+//!   not ported). With `bCenterDirty`, `MapPlaceholderClip` moves to minus `DesiredCenter` and, with a volume, turns
+//!   by `MapYawOffset` * -360 / 65536 degrees; the flag clears and `UpdateInfoBox()` runs (not ported yet).
+//! - **QuickAccessInit()** (the map opened by its own key): the transform as above; the points are the owner's pawn
+//!   and the tracker's waypoints (not kept by the host, so with one point nothing more happens). With two or more,
+//!   at `CurrScaleVal` 100 their map box gives the centre; `CurrScaleVal` becomes the larger scale that fits the box
+//!   in `ViewSize` (times 100 times 0.5), held to `MinScale`..`MaxScale`; `DesiredCenter` is that centre at the new
+//!   scale, and `bDesiredCenterDirty` gives way to `bCenterDirty`.
+//!
 //! All UNVERIFIED in the running game.
 
 use ow_combat::hit::bind_fn;
@@ -25,7 +58,9 @@ use ow_object::value::Value;
 use ow_vm::api::Vm;
 use ow_vm::error::VmError;
 
-use super::saves::{build_struct, prop_kind, read, write};
+use ruffle_core::external::Value as Ext;
+
+use super::saves::{build_struct, prop_kind, read, struct_get, struct_set, write};
 use super::skill_tree_ui::{call, child};
 
 const C: &str = "WillowGame.StatusMenuMapGFxObject.";
@@ -102,7 +137,419 @@ fn set_map_header(vm: &mut Vm, me: ObjRef) -> Result<(), VmError> {
     Ok(())
 }
 
+fn f32_of(v: Option<Value>) -> f32 {
+    match v {
+        Some(Value::Float(f)) => f,
+        Some(Value::Int(i)) => i as f32,
+        _ => 0.0,
+    }
+}
+
+fn int_of(v: Option<Value>) -> i32 {
+    match v {
+        Some(Value::Int(i)) => i,
+        Some(Value::Byte(b)) => i32::from(b),
+        _ => 0,
+    }
+}
+
+fn obj_of(v: Option<Value>) -> Option<ObjRef> {
+    match v {
+        Some(Value::Object(o)) => o,
+        _ => None,
+    }
+}
+
+fn bool_of(v: Option<Value>) -> bool {
+    matches!(v, Some(Value::Bool(true)))
+}
+
+fn str_of(v: Option<Value>) -> String {
+    match v {
+        Some(Value::Str(s)) => s.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// The three named float fields of a struct value (a vector's X, Y, Z).
+fn vec3_of(vm: &Vm, v: &Value, names: [&str; 3]) -> Option<[f32; 3]> {
+    let mut out = [0.0; 3];
+    for (k, n) in names.iter().enumerate() {
+        out[k] = match struct_get(vm, v, n)? {
+            Value::Float(f) => f,
+            Value::Int(i) => i as f32,
+            _ => return None,
+        };
+    }
+    Some(out)
+}
+
+fn location(vm: &Vm, actor: ObjRef) -> Option<[f32; 3]> {
+    vec3_of(vm, &read(vm, actor, "Location")?, ["X", "Y", "Z"])
+}
+
+fn yaw(vm: &Vm, actor: ObjRef) -> i32 {
+    read(vm, actor, "Rotation").and_then(|r| struct_get(vm, &r, "Yaw")).map_or(0, |v| int_of(Some(v)))
+}
+
+/// The engine's table sine and cosine of a rotator angle (16384 steps a turn).
+fn sin_cos(angle: i32) -> (f32, f32) {
+    let step = |a: i32| ((a >> 2) & 0x3fff) as f64 * std::f64::consts::TAU / 16384.0;
+    (step(angle).sin() as f32, step(angle.wrapping_add(0x4000)).sin() as f32)
+}
+
+/// The world-space centre of a volume's brush bounds: its brush hulls' points placed by the actor's pre-pivot, scale,
+/// rotation and location, boxed. None when the brush does not read.
+fn brush_center(vm: &Vm, volume: ObjRef) -> Option<[f32; 3]> {
+    let brush = obj_of(read(vm, volume, "BrushComponent"))?;
+    let (package, index) = match vm.space.heap.get(brush).ok()?.origin {
+        ow_object::heap::Origin::Export { package, index } | ow_object::heap::Origin::Resource { package, index } => {
+            (package, index)
+        }
+        _ => return None,
+    };
+    let body = ow_assets::collision::read_brush_aggregate(vm.defs.packages().get(package), index).ok()?;
+    let at = location(vm, volume)?;
+    let scale = match read(vm, volume, "DrawScale") {
+        Some(Value::Float(f)) => f,
+        _ => 1.0,
+    };
+    let s3 = read(vm, volume, "DrawScale3D").and_then(|v| vec3_of(vm, &v, ["X", "Y", "Z"])).unwrap_or([1.0; 3]);
+    let pivot = read(vm, volume, "PrePivot").and_then(|v| vec3_of(vm, &v, ["X", "Y", "Z"])).unwrap_or([0.0; 3]);
+    let r = read(vm, volume, "Rotation").and_then(|v| vec3_of(vm, &v, ["Pitch", "Yaw", "Roll"])).unwrap_or([0.0; 3]);
+    let axes = ow_assets::placement::rotator_axes(ow_core::units::Rotator::new(r[0] as i32, r[1] as i32, r[2] as i32));
+    let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+    for h in &body.hulls {
+        for v in &h.vertices {
+            // UE3's brush transform: minus the pre-pivot, scaled, rotated, then moved.
+            let l = [
+                (v[0] - f64::from(pivot[0])) * f64::from(s3[0] * scale),
+                (v[1] - f64::from(pivot[1])) * f64::from(s3[1] * scale),
+                (v[2] - f64::from(pivot[2])) * f64::from(s3[2] * scale),
+            ];
+            for k in 0..3 {
+                let w = at[k] + (l[0] * axes[0][k] + l[1] * axes[1][k] + l[2] * axes[2][k]) as f32;
+                lo[k] = lo[k].min(w);
+                hi[k] = hi[k].max(w);
+            }
+        }
+    }
+    (lo[0] <= hi[0]).then(|| [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5])
+}
+
+fn write_matrix(vm: &mut Vm, me: ObjRef, m: [[f32; 4]; 4]) -> Result<(), VmError> {
+    let Some(kind) = prop_kind(vm, me, "Transform") else { return Ok(()) };
+    let Some(zero) = build_struct(vm, &kind, &[]) else { return Ok(()) };
+    let mut out = zero;
+    for (row, name) in m.iter().zip(["XPlane", "YPlane", "ZPlane", "WPlane"]) {
+        let Some(plane) = struct_get(vm, &out, name) else { continue };
+        let mut p = plane;
+        for (x, f) in row.iter().zip(["X", "Y", "Z", "W"]) {
+            p = struct_set(vm, &p, f, Value::Float(*x));
+        }
+        out = struct_set(vm, &out, name, p);
+    }
+    write(vm, me, "Transform", out)
+}
+
+fn read_matrix(vm: &Vm, me: ObjRef) -> [[f32; 4]; 4] {
+    let mut m = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let Some(t) = read(vm, me, "Transform") else { return m };
+    for (row, name) in m.iter_mut().zip(["XPlane", "YPlane", "ZPlane", "WPlane"]) {
+        let Some(p) = struct_get(vm, &t, name) else { continue };
+        for (x, f) in row.iter_mut().zip(["X", "Y", "Z", "W"]) {
+            if let Some(Value::Float(v)) = struct_get(vm, &p, f) {
+                *x = v;
+            }
+        }
+    }
+    m
+}
+
+/// The inverse of the rotation by `yaw` (rows X = (c, s, 0), Y = (-s, c, 0), Z = (0, 0, 1)) then the move to `o`: the
+/// transposed rotation, and the origin taken back through it.
+fn inverse_yaw_at(yaw: i32, o: [f32; 3]) -> [[f32; 4]; 4] {
+    let (s, c) = sin_cos(yaw);
+    [[c, -s, 0.0, 0.0], [s, c, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [-(o[0] * c + o[1] * s), -(-o[0] * s + o[1] * c), -o[2], 1.0]]
+}
+
+/// The map transform (module notes).
+fn update_transform(vm: &mut Vm, me: ObjRef) -> Result<(), VmError> {
+    let mut m = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    if let Some(volume) = obj_of(read(vm, me, "TacticalMapVolume")) {
+        match brush_center(vm, volume) {
+            Some(o) => {
+                m = inverse_yaw_at(int_of(read(vm, me, "MapYawOffset")), o);
+            }
+            None => super::saves::note(vm, "map: the tactical map volume's brush bounds do not read"),
+        }
+    }
+    write_matrix(vm, me, m)
+}
+
+/// A world point in map coordinates (module notes).
+fn to_map(vm: &Vm, me: ObjRef, p: [f32; 3]) -> (f32, f32) {
+    let m = read_matrix(vm, me);
+    let x = m[0][0] * p[0] + m[3][0] + m[1][0] * p[1] + m[2][0] * p[2];
+    let y = m[0][1] * p[0] + m[3][1] + m[1][1] * p[1] + m[2][1] * p[2];
+    let s = f32_of(read(vm, me, "CurrScaleVal")) * 0.01;
+    let (sx, sy) = vec2(vm, me, "CoordScale");
+    ((y + 0.5) * sx * s, (0.5 - x) * sy * s)
+}
+
+fn degrees(yaw: i32, offset: i32) -> f32 {
+    (yaw - offset) as f32 * 0.005_493_164
+}
+
+fn entries(vm: &Vm, me: ObjRef) -> Vec<Value> {
+    match read(vm, me, "MapObjects") {
+        Some(Value::Array(a)) => a.as_ref().clone(),
+        _ => Vec::new(),
+    }
+}
+
+fn set_entries(vm: &mut Vm, me: ObjRef, list: Vec<Value>) -> Result<(), VmError> {
+    write(vm, me, "MapObjects", Value::array(list))
+}
+
+fn new_entry(vm: &Vm, me: ObjRef, fields: &[(&str, Value)]) -> Option<Value> {
+    build_struct(vm, &prop_kind(vm, me, "MapObjects")?, fields)
+}
+
+fn flag(vm: &Vm, me: ObjRef, name: &str) -> bool {
+    bool_of(read(vm, me, name))
+}
+
+fn update_objects(vm: &mut Vm, me: ObjRef, force: bool) -> Result<(), VmError> {
+    update_transform(vm, me)?;
+    let pawn = obj_of(read(vm, me, "PlayerOwner")).and_then(|pc| obj_of(read(vm, pc, "Pawn")));
+    if flag(vm, me, "bDesiredCenterDirty")
+        && let Some(at) = pawn.and_then(|p| location(vm, p))
+    {
+        let (x, y) = to_map(vm, me, at);
+        set_vec2(vm, me, "DesiredCenter", x, y)?;
+        write(vm, me, "bDesiredCenterDirty", Value::Bool(false))?;
+        write(vm, me, "bCenterDirty", Value::Bool(true))?;
+    }
+    let offset = int_of(read(vm, me, "MapYawOffset"));
+    let (cx, cy) = vec2(vm, me, "DesiredCenter");
+    let mut list = entries(vm, me);
+    for e in &mut list {
+        *e = struct_set(vm, e, "bIsDirty", Value::Bool(false));
+        let get = |n: &str| struct_get(vm, e, n);
+        let mut placed: Option<((f32, f32), f32)> = None;
+        if obj_of(get("WPRI")).is_some() {
+            // A remote player's replicated position: the host adds no such entry (module notes).
+        } else if let Some(player) = obj_of(get("Player")) {
+            if let Some(p) = obj_of(read(vm, player, "Pawn"))
+                && let Some(at) = location(vm, p)
+            {
+                placed = Some((to_map(vm, me, at), degrees(yaw(vm, p), offset)));
+            }
+        } else if let Some(v) = obj_of(get("Vehicle")) {
+            if let Some(at) = location(vm, v) {
+                placed = Some((to_map(vm, me, at), degrees(yaw(vm, v), offset) + 90.0));
+            }
+        } else if bool_of(get("bWaypoint")) || bool_of(get("bAreaWaypoint")) {
+            // The tracker's waypoint tables: not kept by the host yet (module notes).
+        } else if force {
+            if let Some(l) = obj_of(get("Landmark")) {
+                if let Some(at) = location(vm, l) {
+                    placed = Some((to_map(vm, me, at), degrees(yaw(vm, l), offset)));
+                }
+            } else if let Some(o) = obj_of(get("ClientInteractiveObject")) {
+                if let Some(at) = location(vm, o) {
+                    placed = Some((to_map(vm, me, at), 0.0));
+                }
+            } else if let Some(at) = get("CustomObjectLoc").and_then(|v| vec3_of(vm, &v, ["X", "Y", "Z"]))
+                && at != [0.0; 3]
+            {
+                placed = Some((to_map(vm, me, at), 0.0));
+            }
+        }
+        if let Some(((x, y), angle)) = placed {
+            let mut v = struct_set(vm, e, "bIsDirty", Value::Bool(true));
+            if let Some(t) = struct_get(vm, &v, "TransformedLocation") {
+                let t = struct_set(vm, &t, "X", Value::Float(x - cx));
+                let t = struct_set(vm, &t, "Y", Value::Float(y - cy));
+                v = struct_set(vm, &v, "TransformedLocation", t);
+            }
+            v = struct_set(vm, &v, "Angle", Value::Float(angle));
+            v = struct_set(vm, &v, "Scale", Value::Float(1.0));
+            *e = v;
+        }
+    }
+    set_entries(vm, me, list)
+}
+
+fn find_players(vm: &mut Vm, me: ObjRef) -> Result<(), VmError> {
+    let Some(pc) = obj_of(read(vm, me, "PlayerOwner")) else {
+        write(vm, me, "bPlayersDirty", Value::Bool(true))?;
+        return Ok(());
+    };
+    let name = match obj_of(read(vm, pc, "PlayerReplicationInfo")) {
+        Some(pri) => match call(vm, pri, "GetHumanReadableName", Vec::new())? {
+            Value::Str(s) => s.to_string(),
+            _ => String::new(),
+        },
+        None => String::new(),
+    };
+    let title = read(vm, me, "Title_Player").unwrap_or(Value::string(""));
+    if let Some(e) = new_entry(
+        vm,
+        me,
+        &[
+            ("Player", Value::Object(Some(pc))),
+            ("AS_IconClipPath", Value::string("players")),
+            ("AS_IconClipFrame", Value::string("player")),
+            ("bShowInfoBox", Value::Bool(true)),
+            ("InfoBoxTitle", title),
+            ("InfoBoxDesc", Value::string(&name)),
+        ],
+    ) {
+        let mut list = entries(vm, me);
+        list.push(e);
+        set_entries(vm, me, list)?;
+    }
+    write(vm, me, "bPlayersDirty", Value::Bool(true))
+}
+
+fn apply_flash(vm: &mut Vm, me: ObjRef) -> Result<(), VmError> {
+    let players_dirty = flag(vm, me, "bPlayersDirty");
+    let mut list = entries(vm, me);
+    let mut shown = 1;
+    for e in &mut list {
+        if !players_dirty && !bool_of(struct_get(vm, e, "bIsDirty")) {
+            continue;
+        }
+        let get = |n: &str| struct_get(vm, e, n);
+        let (x, y) = get("TransformedLocation").map_or((0.0, 0.0), |t| {
+            (f32_of(struct_get(vm, &t, "X")), f32_of(struct_get(vm, &t, "Y")))
+        });
+        let path = str_of(get("AS_IconPath"));
+        let add = path.is_empty();
+        let args = vec![
+            Ext::String(if add { str_of(get("AS_IconClipPath")) } else { path.clone() }),
+            Ext::Number(f64::from(x)),
+            Ext::Number(f64::from(y)),
+            Ext::Number(f64::from(f32_of(get("Angle")))),
+            Ext::Number(f64::from(f32_of(get("Scale")))),
+            Ext::String(str_of(get("AS_IconClipFrame"))),
+            Ext::String(str_of(get("AS_IconClipInnerFrame"))),
+            Ext::Bool(bool_of(get("bOptional"))),
+        ];
+        let is_remote = obj_of(get("WPRI")).is_some();
+        let path = if add {
+            match super::movies::object_invoke(vm, me, "addLandmark", args)? {
+                Some(Ext::String(p)) => p,
+                _ => String::new(),
+            }
+        } else {
+            super::movies::object_invoke(vm, me, "updateLandmark", args)?;
+            path
+        };
+        let mut v = struct_set(vm, e, "AS_IconPath", Value::string(&path));
+        v = struct_set(vm, &v, "bIsDirty", Value::Bool(path.is_empty()));
+        *e = v;
+        if is_remote {
+            shown += 1;
+        }
+    }
+    set_entries(vm, me, list)?;
+    if players_dirty {
+        for i in shown..4 {
+            call(vm, me, "HidePlayerInfo", vec![Value::Int(i)])?;
+        }
+        write(vm, me, "bPlayersDirty", Value::Bool(false))?;
+    }
+    if flag(vm, me, "bCenterDirty") {
+        if let Some(clip) = obj_of(read(vm, me, "MapPlaceholderClip")) {
+            let (cx, cy) = vec2(vm, me, "DesiredCenter");
+            call(vm, clip, "SetFloat", vec![Value::string("_x"), Value::Float(-cx)])?;
+            call(vm, clip, "SetFloat", vec![Value::string("_y"), Value::Float(-cy)])?;
+            if obj_of(read(vm, me, "TacticalMapVolume")).is_some() {
+                let r = int_of(read(vm, me, "MapYawOffset")) as f32 * -0.005_493_164;
+                call(vm, clip, "SetFloat", vec![Value::string("_rotation"), Value::Float(r)])?;
+            }
+        }
+        write(vm, me, "bCenterDirty", Value::Bool(false))?;
+        super::saves::note(vm, "map: UpdateInfoBox not ported");
+    }
+    Ok(())
+}
+
+fn quick_access_init(vm: &mut Vm, me: ObjRef) -> Result<(), VmError> {
+    update_transform(vm, me)?;
+    let mut points = Vec::new();
+    if let Some(at) = obj_of(read(vm, me, "PlayerOwner"))
+        .and_then(|pc| obj_of(read(vm, pc, "Pawn")))
+        .and_then(|p| location(vm, p))
+    {
+        points.push(at);
+    }
+    // The tracker's waypoints and area waypoints would follow here (module notes).
+    if points.len() < 2 {
+        return Ok(());
+    }
+    write(vm, me, "CurrScaleVal", Value::Float(100.0))?;
+    let (mut lo, mut hi) = ([1.0e7f32; 2], [-1.0e7f32; 2]);
+    for p in &points {
+        let (x, y) = to_map(vm, me, *p);
+        lo = [lo[0].min(x), lo[1].min(y)];
+        hi = [hi[0].max(x), hi[1].max(y)];
+    }
+    let (cx, cy) = ((lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5);
+    let (sx, sy) = vec2(vm, me, "CoordScale");
+    // The centre back in the transformed space at scale 100 (k = 1).
+    let (ty, tx) = (cx / sx - 0.5, 0.5 - cy / sy);
+    let (vw, vh) = vec2(vm, me, "ViewSize");
+    let fit = (vw / (hi[0] - lo[0])).min(vh / (hi[1] - lo[1])) * 100.0 * 0.5;
+    let min = f32_of(read(vm, me, "MinScale"));
+    let max = f32_of(read(vm, me, "MaxScale"));
+    let scale = if fit < min {
+        min
+    } else if fit >= max {
+        max
+    } else {
+        fit
+    };
+    write(vm, me, "CurrScaleVal", Value::Float(scale))?;
+    let k = scale * 0.01;
+    set_vec2(vm, me, "DesiredCenter", (ty + 0.5) * sx * k, (0.5 - tx) * sy * k)?;
+    write(vm, me, "bDesiredCenterDirty", Value::Bool(false))?;
+    write(vm, me, "bCenterDirty", Value::Bool(true))
+}
+
 pub fn register(vm: &mut Vm) -> Result<(), VmError> {
+    bind_fn(vm, &format!("{C}QuickAccessInit"), |c| {
+        if let Some(me) = c.this {
+            quick_access_init(c.vm, me)?;
+        }
+        Ok(Value::None)
+    })?;
+    bind_fn(vm, &format!("{C}UpdateObjects"), |c| {
+        let force = matches!(c.arg(0), Ok(Value::Bool(true)));
+        if let Some(me) = c.this {
+            update_objects(c.vm, me, force)?;
+        }
+        Ok(Value::None)
+    })?;
+    bind_fn(vm, &format!("{C}FindPlayers"), |c| {
+        if let Some(me) = c.this {
+            find_players(c.vm, me)?;
+        }
+        Ok(Value::None)
+    })?;
+    bind_fn(vm, &format!("{C}FindObjects"), |c| {
+        super::saves::note(c.vm, "map: FindObjects sources not kept");
+        Ok(Value::None)
+    })?;
+    bind_fn(vm, &format!("{C}ApplyFlash"), |c| {
+        if let Some(me) = c.this {
+            apply_flash(c.vm, me)?;
+        }
+        Ok(Value::None)
+    })?;
     bind_fn(vm, &format!("{C}InitMapFrameVars"), |c| {
         if let Some(me) = c.this {
             init_map_frame_vars(c.vm, me)?;
@@ -124,4 +571,36 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         Ok(Value::Float(s * 0.01))
     })?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{degrees, inverse_yaw_at, sin_cos};
+
+    fn apply(m: &[[f32; 4]; 4], p: [f32; 3]) -> [f32; 3] {
+        let mut out = [0.0; 3];
+        for (k, o) in out.iter_mut().enumerate() {
+            *o = m[0][k] * p[0] + m[1][k] * p[1] + m[2][k] * p[2] + m[3][k];
+        }
+        out
+    }
+
+    #[test]
+    fn the_inverse_takes_the_origin_to_zero_and_undoes_the_yaw() {
+        let o = [100.0, -50.0, 7.0];
+        let m = inverse_yaw_at(0x4000, o);
+        let at = apply(&m, o);
+        assert!(at.iter().all(|x| x.abs() < 1e-3), "{at:?}");
+        // A quarter turn: the rotated X axis is world +Y, so a point one unit along +Y from the origin is local +X.
+        let p = apply(&m, [o[0], o[1] + 1.0, o[2]]);
+        assert!((p[0] - 1.0).abs() < 1e-4 && p[1].abs() < 1e-4, "{p:?}");
+    }
+
+    #[test]
+    fn table_angles_and_degrees() {
+        let (s, c) = sin_cos(0);
+        assert!(s.abs() < 1e-6 && (c - 1.0).abs() < 1e-6);
+        assert!((degrees(0x4000, 0) - 90.0).abs() < 1e-3);
+        assert!((degrees(0, 0x4000) + 90.0).abs() < 1e-3);
+    }
 }

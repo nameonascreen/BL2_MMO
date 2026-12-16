@@ -44,6 +44,9 @@ pub const PLAYTHROUGHS_COMPLETED: u32 = 7;
 /// a list of station names, the last-visited one among them).
 pub const VISITED_TELEPORTERS: u32 = 16;
 pub const LAST_VISITED_TELEPORTER: u32 = 17;
+/// The world discovery areas the character has been in, one message per field (repeated: 1 the area's name, 2 a flag
+/// the game names `HasBeenUncovered`; read in the maintainer's save: names like `SANCTUARY_PWDA_0`, the flag 0 in all).
+pub const WORLD_DISCOVERY_LIST: u32 = 30;
 pub const UI_PREFERENCES: u32 = 19;
 pub const UI_CHARACTER_NAME: u32 = 1;
 pub const SAVE_GAME_ID: u32 = 20;
