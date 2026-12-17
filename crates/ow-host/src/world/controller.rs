@@ -1927,11 +1927,13 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         Ok(Value::Bool((raw as u32) & (1u32 << bit) != 0))
     })?;
     // MissionObjectiveSetDefinition.ContainsObjective(Objective): the base set's rule, read as "the objective is in the
-    // set's `ObjectiveDefs`" (the branching and collection subclasses override it and are not bound here; UNVERIFIED).
+    // set's `ObjectiveDefinitions`" (the branching and collection subclasses override it and are not bound here;
+    // UNVERIFIED). BL2_MMO fork (decision 2026-12-17-02): the set's property is `ObjectiveDefinitions`; this read
+    // `ObjectiveDefs` (the mission's name for its list), which the set does not declare, so it answered false always.
     bind_fn(vm, "WillowGame.MissionObjectiveSetDefinition.ContainsObjective", |c| {
         let (Some(me), Value::Object(Some(o))) = (c.this, c.arg(0)?.clone()) else { return Ok(Value::Bool(false)) };
         let _ = c.vm.defs.ensure_loaded(&mut c.vm.space, me);
-        Ok(Value::Bool(matches!(prop_value(c.vm, me, "ObjectiveDefs"),
+        Ok(Value::Bool(matches!(prop_value(c.vm, me, "ObjectiveDefinitions"),
             Some(Value::Array(a)) if a.iter().any(|v| matches!(v, Value::Object(Some(x)) if *x == o)))))
     })?;
     // MissionTracker.RegisterWaypoint(Waypoint, Mission) / UnregisterWaypoint (NATIVE_OBJECTIVE_TRIGGERS.md; UNVERIFIED):
@@ -2604,6 +2606,59 @@ fn mission_log_natives(vm: &mut Vm) -> Result<(), VmError> {
         let Some(mission) = owning_mission(c.vm, objective) else { return Ok(Value::Int(0)) };
         let Some(record) = record_of(c.vm, me, mission) else { return Ok(Value::Int(0)) };
         Ok(Value::Int(objective_count_in(c.vm, mission, &record, objective)?.unwrap_or(0)))
+    })?;
+    // BL2_MMO fork (decision 2026-12-17-02): MissionTracker.GetCurrentObjectives(Mission, out Objectives, out
+    // SubObjectives), read in the executable. With the mission's record, its `ActiveObjectiveSet` and a status other
+    // than Complete: the set's `ObjectiveDefinitions` are appended to `Objectives`; then, when the set is a
+    // `MissionObjectiveSetCollectionDefinition`, the `ObjectiveDefinitions` of each of the record's `SubObjectiveSets`,
+    // and when it is a `MissionObjectiveSetBranchingDefinition`, its `BranchedObjectiveDefinitions`, are added to
+    // `SubObjectives` without repeats. UNVERIFIED in the running game.
+    bind_fn(vm, "WillowGame.MissionTracker.GetCurrentObjectives", |c| {
+        let (Some(me), Value::Object(Some(mission))) = (c.this, c.arg(0)?.clone()) else { return Ok(Value::None) };
+        let mut objectives = match c.arg(1)? {
+            Value::Array(a) => a.as_ref().clone(),
+            _ => Vec::new(),
+        };
+        let mut subs = match c.arg(2)? {
+            Value::Array(a) => a.as_ref().clone(),
+            _ => Vec::new(),
+        };
+        let record = record_of(c.vm, me, mission);
+        let set = record.as_ref().and_then(|r| obj_value(struct_field(c.vm, r, "ActiveObjectiveSet")));
+        if let (Some(record), Some(set)) = (record, set)
+            && record_status(c.vm, me, mission) != 4
+        {
+            let _ = c.vm.defs.ensure_loaded(&mut c.vm.space, set);
+            if let Some(Value::Array(defs)) = prop_value(c.vm, set, "ObjectiveDefinitions") {
+                objectives.extend(defs.iter().cloned());
+            }
+            let class_of = |vm: &mut Vm, o: ObjRef, path: &str| {
+                vm.find_class(path).ok().is_some_and(|k| vm.space.heap.get(o).is_ok_and(|x| vm.space.classes.is_child_of(x.class, k)))
+            };
+            let mut add = |v: &Value| {
+                if !subs.contains(v) {
+                    subs.push(v.clone());
+                }
+            };
+            if class_of(c.vm, set, "WillowGame.MissionObjectiveSetCollectionDefinition") {
+                if let Some(Value::Array(sets)) = struct_field(c.vm, &record, "SubObjectiveSets") {
+                    for s in sets.iter() {
+                        let Value::Object(Some(s)) = s else { continue };
+                        let _ = c.vm.defs.ensure_loaded(&mut c.vm.space, *s);
+                        if let Some(Value::Array(defs)) = prop_value(c.vm, *s, "ObjectiveDefinitions") {
+                            defs.iter().for_each(&mut add);
+                        }
+                    }
+                }
+            } else if class_of(c.vm, set, "WillowGame.MissionObjectiveSetBranchingDefinition")
+                && let Some(Value::Array(defs)) = prop_value(c.vm, set, "BranchedObjectiveDefinitions")
+            {
+                defs.iter().for_each(&mut add);
+            }
+        }
+        c.set_out(1, Value::array(objectives))?;
+        c.set_out(2, Value::array(subs))?;
+        Ok(Value::None)
     })?;
     bind_fn(vm, "WillowGame.MissionTracker.GetMissionDescription", |c| {
         let (Some(me), Value::Object(Some(mission))) = (c.this, c.arg(0)?.clone()) else { return Ok(Value::None) };

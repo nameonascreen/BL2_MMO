@@ -2437,6 +2437,46 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         })?;
     }
     bind_fn(vm, "GFxUI.GFxObject.SetVisible", |c| object_set(c, "_visible".into(), 0))?;
+    // BL2_MMO fork (decision 2026-12-17-02): `GFxObject.SetColorTransform(ASColorTransform)`: the clip's
+    // `transform.colorTransform` becomes a `flash.geom.ColorTransform` whose multipliers are `Multiply`'s R, G, B, A
+    // and whose offsets are `Add`'s times 255 (Scaleform's documented meaning of the struct; UNVERIFIED stand-in, the
+    // engine side was not read). Made through the movie bridge's `new` / `set` ops.
+    bind_fn(vm, "GFxUI.GFxObject.SetColorTransform", |c| {
+        let me = this(c)?;
+        let Some((owner, _slot, path)) = object_target(c.vm, me) else { return Ok(Value::None) };
+        let Value::Struct(sv) = c.arg(0)?.clone() else { return Ok(Value::None) };
+        let fields = struct_fields(c.vm, sv.ty);
+        let color = |vm: &Vm, name: &str| -> [f64; 4] {
+            let Some(i) = fields.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, i)| *i) else {
+                return [0.0; 4];
+            };
+            let Some(Value::Struct(lc)) = sv.fields.get(i) else { return [0.0; 4] };
+            let f = struct_fields(vm, lc.ty);
+            let get = |n: &str| match f.iter().find(|(x, _)| x == n).and_then(|(_, j)| lc.fields.get(*j)) {
+                Some(Value::Float(x)) => f64::from(*x),
+                _ => 0.0,
+            };
+            [get("R"), get("G"), get("B"), get("A")]
+        };
+        let (mul, add) = (color(c.vm, "Multiply"), color(c.vm, "Add"));
+        let ct = "_level0.__ow.owct".to_string();
+        ow(c.vm, owner, vec![Ext::String("_level0.__ow".into()), Ext::String("new".into()), Ext::String("owct".into()), Ext::String("flash.geom.ColorTransform".into())])?;
+        for (k, v) in [
+            ("redMultiplier", mul[0]),
+            ("greenMultiplier", mul[1]),
+            ("blueMultiplier", mul[2]),
+            ("alphaMultiplier", mul[3]),
+            ("redOffset", add[0] * 255.0),
+            ("greenOffset", add[1] * 255.0),
+            ("blueOffset", add[2] * 255.0),
+            ("alphaOffset", add[3] * 255.0),
+        ] {
+            ow(c.vm, owner, vec![Ext::String(ct.clone()), Ext::String("set".into()), Ext::String(k.into()), Ext::Number(v)])?;
+        }
+        let reference = format!("\u{1}{ct}");
+        ow(c.vm, owner, vec![Ext::String(format!("{path}.transform")), Ext::String("set".into()), Ext::String("colorTransform".into()), Ext::String(reference)])?;
+        Ok(Value::None)
+    })?;
     bind_fn(vm, "GFxUI.GFxObject.GetText", |c| {
         let me = this(c)?;
         let Some((owner, slot, path)) = object_target(c.vm, me) else { return Ok(Value::string("")) };

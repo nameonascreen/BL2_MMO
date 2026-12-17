@@ -5,7 +5,8 @@
 //!
 //! The routine's inputs, as read here from the live world (each UNVERIFIED where the record is silent):
 //! - the region: the call's `self`;
-//! - the playthrough: the local player's replication info's `CurrentPlaythrough` (the mission bridge's reading);
+//! - the playthrough: the local controller's `GetCurrentPlaythrough()` (the world replication info's
+//!   `CurrentPlaythrough`; decision 2026-12-17-02, was the player replication info's copy, which nothing sets);
 //! - the player level: the replication info's `ExpLevel` when the local controller has a `Pawn`, else none (the
 //!   record: "with no local player pawn it is `min`"); that the replication info's level is the pawn's is the offline
 //!   world's same UNVERIFIED stand-in;
@@ -97,7 +98,13 @@ fn get_region_game_stage(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
         Some(Value::Object(Some(p))) => Some(p),
         _ => None,
     });
-    let pt_index = pri.and_then(|p| int(read(c.vm, p, "CurrentPlaythrough"))).unwrap_or(0);
+    // BL2_MMO fork (decision 2026-12-17-02): the playthrough as the controller's `GetCurrentPlaythrough()` answers it
+    // (the world's replication info's `CurrentPlaythrough`); the player replication info's own copy is never set by
+    // the script, and its native update was not read (UNVERIFIED).
+    let pt_index = match controller {
+        Some(pc) => ow_world::world::mission_numbers::current_playthrough(c.vm, pc)?,
+        None => 0,
+    };
     let playthrough = Playthrough::from_index(pt_index).map_err(balance_error)?;
     let has_pawn = controller.is_some_and(|pc| matches!(read(c.vm, pc, "Pawn"), Some(Value::Object(Some(_)))));
     let player_level = if has_pawn { pri.and_then(|p| int(read(c.vm, p, "ExpLevel"))).map(ExpLevel::new) } else { None };

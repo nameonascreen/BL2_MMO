@@ -532,7 +532,11 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
 // Sort types (`GetSortString`): 0 region (rank, region, status order; categories: completed, filtered, blocked, else
 // the region's name), 1 status (rank, status order; categories: completed, filtered, blocked, else accepted for
 // Active and RequiredObjectivesComplete, ready, undiscovered for NotStarted, failed), 3 all (plot; categories story or
-// optional missions). 2 (difficulty) and 4 (expansion) are not ported: they refuse.
+// optional missions). Decision 2026-12-17-02: 2 difficulty (rank, the mission's game stage, status order;
+// categories: the shared three, else by the stage minus the player's level against the globals' `LevelDifference_*`
+// floors, from Impossible down to Trivial) and 4 expansion (rank, the expansion's `ContentDisplayName` compared
+// without case, "" for the base game, status order; categories: the shared three, else that name, else
+// `[Lobby] NewGameArea` of WillowMenu for the base game).
 //
 // A mission's place: its `TravelStation` must be set. By its tracker record's status: NotStarted, Failed: the
 // travel station; ReadyToTurnIn and Complete: the turn-in station, else as Active; Active and
@@ -662,6 +666,46 @@ fn region(vm: &mut Vm, mission: ObjRef, levels: &[(String, String)]) -> String {
     levels.iter().find(|(m, _)| m.eq_ignore_ascii_case(&level)).map(|(_, n)| n.clone()).unwrap_or_default()
 }
 
+/// The mission's expansion name (`DlcExpansion.ContentDisplayName`), "" for the base game.
+fn dlc_name(vm: &mut Vm, mission: ObjRef) -> String {
+    let Some(dlc) = obj(vm, mission, "DlcExpansion") else { return String::new() };
+    let _ = vm.defs.ensure_loaded(&mut vm.space, dlc);
+    field_str_of(vm, dlc, "ContentDisplayName")
+}
+
+fn field_str_of(vm: &Vm, o: ObjRef, name: &str) -> String {
+    match read(vm, o, name) {
+        Some(Value::Str(s)) => s.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// The difficulty label key for a mission `diff` levels above the player (the globals' `LevelDifference_*` floors).
+fn difficulty_key(vm: &mut Vm, diff: i32) -> &'static str {
+    let globals = vm
+        .service::<ow_world::query::WorldQuery>()
+        .and_then(|q| q.try_borrow().ok().and_then(|q| q.globals()))
+        .and_then(|g| obj(vm, g, "TheGlobalsDefinition"));
+    let floor = |vm: &Vm, name: &str| -> i32 {
+        globals.and_then(|g| match read(vm, g, name) {
+            Some(Value::Int(n)) => Some(n),
+            _ => None,
+        })
+        .unwrap_or(i32::MAX)
+    };
+    if diff >= floor(vm, "LevelDifference_Impossible") {
+        "mlogdifficultyimpossible"
+    } else if diff >= floor(vm, "LevelDifference_Hard") {
+        "mlogdifficultyhard"
+    } else if diff >= floor(vm, "LevelDifference_Tough") {
+        "mlogdifficultytough"
+    } else if diff >= floor(vm, "LevelDifference_Normal") {
+        "mlogdifficultynormal"
+    } else {
+        "mlogdifficultytrivial"
+    }
+}
+
 fn label(vm: &mut Vm, key: &str) -> String {
     vm.service::<ow_world::world::localize::Localization>()
         .and_then(|l| l.borrow().raw("CategoryLabels", key, "WillowGame"))
@@ -699,10 +743,10 @@ pub(crate) fn update_mission_text_list(vm: &mut Vm, movie: ObjRef) -> Result<(),
         Some(Value::Byte(b)) => b,
         _ => 0,
     };
-    if !matches!(sort, 0 | 1 | 3) {
+    if sort > 4 {
         return Err(ow_core::NotYet::not_read(
-            format!("StatusMenuExGFxMovie.UpdateMissionTextList sort type {sort} ({})", if sort == 2 { "difficulty" } else { "expansion" }),
-            "docs/decisions/2026-12/2026-12-15-12",
+            format!("StatusMenuExGFxMovie.UpdateMissionTextList sort type {sort}"),
+            "docs/decisions/2026-12/2026-12-17-02",
         )
         .into());
     }
@@ -725,6 +769,12 @@ pub(crate) fn update_mission_text_list(vm: &mut Vm, movie: ObjRef) -> Result<(),
         m
     };
     let levels = if sort == 0 { level_names(vm) } else { Vec::new() };
+    let player_level = obj(vm, movie, "WPCOwner")
+        .and_then(|pc| obj(vm, pc, "PlayerReplicationInfo"))
+        .map_or(0, |pri| match read(vm, pri, "ExpLevel") {
+            Some(Value::Int(n)) => n,
+            _ => 0,
+        });
     // The keys of each entry, computed once (the comparisons read the same data each time).
     let mut keyed: Vec<(Value, Option<ObjRef>, [i32; 3], String)> = Vec::new();
     for e in entries.drain(..) {
@@ -733,6 +783,11 @@ pub(crate) fn update_mission_text_list(vm: &mut Vm, movie: ObjRef) -> Result<(),
             Some(m) => match sort {
                 0 => ([rank(vm, movie, m), 0, status_order(vm, movie, m)], region(vm, m, &levels)),
                 1 => ([rank(vm, movie, m), status_order(vm, movie, m), 0], String::new()),
+                2 => {
+                    let stage = super::mission_rewards::game_stage(vm, m)?;
+                    ([rank(vm, movie, m), stage, status_order(vm, movie, m)], String::new())
+                }
+                4 => ([rank(vm, movie, m), 0, status_order(vm, movie, m)], dlc_name(vm, m)),
                 _ => {
                     let number = match read(vm, m, "MissionNumber") {
                         Some(Value::Int(n)) => n,
@@ -782,6 +837,26 @@ pub(crate) fn update_mission_text_list(vm: &mut Vm, movie: ObjRef) -> Result<(),
                             }
                             None => -1,
                         }
+                    }
+                },
+                2 => match shared_category(vm, movie, m, &mut names) {
+                    Some(c) => c,
+                    None => {
+                        let diff = super::mission_rewards::game_stage(vm, m)? - player_level;
+                        let key = difficulty_key(vm, diff);
+                        let l = label(vm, key);
+                        category(&mut names, l)
+                    }
+                },
+                4 => match shared_category(vm, movie, m, &mut names) {
+                    Some(c) => c,
+                    None if !place.is_empty() => category(&mut names, place),
+                    None => {
+                        let l = vm
+                            .service::<ow_world::world::localize::Localization>()
+                            .and_then(|l| l.borrow().raw("Lobby", "NewGameArea", "WillowMenu"))
+                            .unwrap_or_default();
+                        category(&mut names, l)
                     }
                 },
                 _ => {
