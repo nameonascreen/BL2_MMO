@@ -462,6 +462,11 @@ fn make_save_game(vm: &mut Vm, path: PathBuf, m: Message, id: i32) -> Result<Obj
         let items: Vec<Value> = visited.iter().filter_map(|t| text_value(vm, &inner, t)).collect();
         write(vm, save, "VisitedTeleporters", Value::Array(std::rc::Rc::new(items)))?;
     }
+    // BL2_MMO fork (decision 2026-12-17-01): the playthrough last played (`ClientPublishCachedSaveGameToPRI` makes it
+    // the world's current playthrough).
+    if let Some(n) = m.varint(ow_save::model::LAST_PLAYTHROUGH_NUMBER) {
+        write(vm, save, "LastPlaythroughNumber", Value::Int(n as i32))?;
+    }
     // BL2_MMO fork (decision 2026-12-16-04): the discovered world areas (`ApplyDiscoveredWorldAreaData` copies them to
     // the controller, and the map pages read them for their fog of war).
     if let Some(kind) = prop_kind(vm, save, "WorldDiscoveryList") {
@@ -485,6 +490,7 @@ fn make_save_game(vm: &mut Vm, path: PathBuf, m: Message, id: i32) -> Result<Obj
         write(vm, save, "UIPreferences", v)?;
     }
     load_progress(vm, save, &m)?;
+    continue_playthrough(vm, &m)?;
     let weapons = load_weapons(vm, save, &m)?;
     svc.borrow_mut().count(format!("save weapons into WeaponData: {} of {}", weapons.0, weapons.1));
     svc.borrow_mut().loaded.insert(save, (path, m));
@@ -493,6 +499,31 @@ fn make_save_game(vm: &mut Vm, path: PathBuf, m: Message, id: i32) -> Result<Obj
     svc.borrow_mut().cached.insert(id, save);
     svc.borrow_mut().count("made a PlayerSaveGame from a save (level, class, name, skills, missions, ammo, slots, money, weapons; not items)");
     Ok(save)
+}
+
+/// BL2_MMO fork, HOST STAND-IN (decision 2026-12-17-01): the playthrough the front end would launch. In the game the
+/// main menu publishes the save to the menu level's replication info (`ClientPublishCachedSaveGameToPRI`:
+/// `SetCurrentPlaythrough(LastPlaythroughNumber)` on a menu level), the player confirms it (`LaunchSaveGame`, which sets
+/// it again), and the gameplay level's `WillowGameInfo.PreBeginPlay` copies `CurrentPlaythrough` from the old
+/// replication info. The host starts in the level without the menu, so the gameplay replication info takes the save's
+/// last playthrough directly, held to the playthroughs the save has unlocked (`PlaythroughsCompleted`; UNVERIFIED
+/// clamp). Only while it is still 0, so a choice made in the session stands.
+fn continue_playthrough(vm: &mut Vm, m: &Message) -> Result<(), VmError> {
+    let Some(last) = m.varint(ow_save::model::LAST_PLAYTHROUGH_NUMBER) else { return Ok(()) };
+    let unlocked = m.varint(ow_save::model::PLAYTHROUGHS_COMPLETED).unwrap_or(0);
+    let pt = last.min(unlocked) as i32;
+    let Some(wi) = vm.service::<ow_world::actors::Actors>().and_then(|a| a.try_borrow().ok().and_then(|a| a.world_info()))
+    else {
+        return Ok(());
+    };
+    let Some(Value::Object(Some(gri))) = read(vm, wi, "GRI") else { return Ok(()) };
+    if pt > 0 && matches!(read(vm, gri, "CurrentPlaythrough"), Some(Value::Int(0))) {
+        write(vm, gri, "CurrentPlaythrough", Value::Int(pt))?;
+        if std::env::var_os("OW_PLAYTHROUGH_TRACE").is_some() {
+            eprintln!("playthrough trace: the save's last playthrough {last} (unlocked {unlocked}) -> {pt}");
+        }
+    }
+    Ok(())
 }
 
 // ------------------------------------------------------------------------------------------------- progress
@@ -573,7 +604,7 @@ fn load_weapons(vm: &mut Vm, save: ObjRef, m: &Message) -> Result<(usize, usize)
 
 /// The elements of the static array property `name` (`int CurrencyOnHand[13]` and the like); a dynamic array's elements
 /// when the property is one.
-fn read_elements(vm: &Vm, o: ObjRef, name: &str) -> Vec<Value> {
+pub(crate) fn read_elements(vm: &Vm, o: ObjRef, name: &str) -> Vec<Value> {
     let Ok(obj) = vm.space.heap.get(o) else { return Vec::new() };
     let Some(p) = vm.space.prop(obj.class, name) else { return Vec::new() };
     let dim = vm.space.classes.decl(p).map_or(1, |d| d.array_dim.max(1)) as u32;
@@ -584,7 +615,7 @@ fn read_elements(vm: &Vm, o: ObjRef, name: &str) -> Vec<Value> {
 }
 
 /// Writes `values` into the static array property `name`, element by element (the extra values dropped).
-fn write_elements(vm: &mut Vm, o: ObjRef, name: &str, values: &[Value]) -> Result<(), VmError> {
+pub(crate) fn write_elements(vm: &mut Vm, o: ObjRef, name: &str, values: &[Value]) -> Result<(), VmError> {
     let class = vm.space.heap.get(o)?.class;
     let Some(p) = vm.space.prop(class, name) else { return Ok(()) };
     let dim = vm.space.classes.decl(p).map_or(1, |d| d.array_dim.max(1)) as u32;

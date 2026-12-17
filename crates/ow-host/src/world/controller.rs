@@ -754,7 +754,7 @@ fn mission_observers(vm: &mut Vm) -> Result<std::rc::Rc<std::cell::RefCell<Missi
 }
 
 /// The status byte of tracker `me`'s record for `mission` (NotStarted, 0, when there is none).
-fn record_status(vm: &Vm, me: ObjRef, mission: ObjRef) -> u8 {
+pub(crate) fn record_status(vm: &Vm, me: ObjRef, mission: ObjRef) -> u8 {
     let Some(Value::Array(list)) = prop_value(vm, me, "MissionList") else { return 0 };
     for r in list.iter() {
         if obj_value(struct_field(vm, r, "MissionDef")) == Some(mission) {

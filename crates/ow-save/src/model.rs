@@ -47,6 +47,10 @@ pub const LAST_VISITED_TELEPORTER: u32 = 17;
 /// The world discovery areas the character has been in, one message per field (repeated: 1 the area's name, 2 a flag
 /// the game names `HasBeenUncovered`; read in the maintainer's save: names like `SANCTUARY_PWDA_0`, the flag 0 in all).
 pub const WORLD_DISCOVERY_LIST: u32 = 30;
+/// The playthrough the character last played (0 normal, 1 True Vault Hunter Mode, 2 Ultimate; a varint; read in the
+/// maintainer's save as 1, the playthrough whose mission record holds the tracked mission). Its neighbours there agree
+/// with this numbering: 46 holds map names (`FullyExploredAreas`), 56 a bank size, 53/54 the packed items.
+pub const LAST_PLAYTHROUGH_NUMBER: u32 = 49;
 pub const UI_PREFERENCES: u32 = 19;
 pub const UI_CHARACTER_NAME: u32 = 1;
 pub const SAVE_GAME_ID: u32 = 20;

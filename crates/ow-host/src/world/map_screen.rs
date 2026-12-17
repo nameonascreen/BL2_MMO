@@ -338,6 +338,7 @@ fn update_objects(vm: &mut Vm, me: ObjRef, force: bool) -> Result<(), VmError> {
         *e = struct_set(vm, e, "bIsDirty", Value::Bool(false));
         let get = |n: &str| struct_get(vm, e, n);
         let mut placed: Option<((f32, f32), f32)> = None;
+        let mut area: Option<(f32, &str)> = None;
         if obj_of(get("WPRI")).is_some() {
             // A remote player's replicated position: the host adds no such entry (module notes).
         } else if let Some(player) = obj_of(get("Player")) {
@@ -350,8 +351,34 @@ fn update_objects(vm: &mut Vm, me: ObjRef, force: bool) -> Result<(), VmError> {
             if let Some(at) = location(vm, v) {
                 placed = Some((to_map(vm, me, at), degrees(yaw(vm, v), offset) + 90.0));
             }
-        } else if bool_of(get("bWaypoint")) || bool_of(get("bAreaWaypoint")) {
-            // The tracker's waypoint tables: not kept by the host yet (module notes).
+        } else if bool_of(get("bWaypoint")) {
+            let i = int_of(get("WaypointIndex"));
+            if (0..6).contains(&i)
+                && let Some((at, _, _)) = super::waypoint_slots::slot(vm, "ActiveWaypoints", i as usize)
+                && at != [0.0; 3]
+            {
+                placed = Some((to_map(vm, me, at), 0.0));
+            }
+        } else if bool_of(get("bAreaWaypoint")) {
+            let i = int_of(get("WaypointIndex"));
+            if (0..4).contains(&i)
+                && let Some((at, _, radius)) = super::waypoint_slots::slot(vm, "ActiveAreaWaypoints", i as usize)
+                && at != [0.0; 3]
+            {
+                let (sx, _) = vec2(vm, me, "CoordScale");
+                let size = radius as f32 * sx * f32_of(read(vm, me, "CurrScaleVal")) * 0.01 * 2.0;
+                let inner = if size <= 100.0 {
+                    "1x"
+                } else if size <= 200.0 {
+                    "2x"
+                } else if size <= 300.0 {
+                    "3x"
+                } else {
+                    "4x"
+                };
+                area = Some((size, inner));
+                placed = Some((to_map(vm, me, at), 0.0));
+            }
         } else if force {
             if let Some(l) = obj_of(get("Landmark")) {
                 if let Some(at) = location(vm, l) {
@@ -375,7 +402,10 @@ fn update_objects(vm: &mut Vm, me: ObjRef, force: bool) -> Result<(), VmError> {
                 v = struct_set(vm, &v, "TransformedLocation", t);
             }
             v = struct_set(vm, &v, "Angle", Value::Float(angle));
-            v = struct_set(vm, &v, "Scale", Value::Float(1.0));
+            v = struct_set(vm, &v, "Scale", Value::Float(area.map_or(1.0, |a| a.0)));
+            if let Some((_, inner)) = area {
+                v = struct_set(vm, &v, "AS_IconClipInnerFrame", Value::string(inner));
+            }
             *e = v;
         }
     }
@@ -478,6 +508,255 @@ fn apply_flash(vm: &mut Vm, me: ObjRef) -> Result<(), VmError> {
     Ok(())
 }
 
+fn push_entry(vm: &mut Vm, me: ObjRef, fields: &[(&str, Value)]) -> Result<(), VmError> {
+    if let Some(e) = new_entry(vm, me, fields) {
+        let mut list = entries(vm, me);
+        list.push(e);
+        set_entries(vm, me, list)?;
+    }
+    Ok(())
+}
+
+fn vector_value(vm: &Vm, me: ObjRef, at: [f32; 3]) -> Option<Value> {
+    let e = new_entry(vm, me, &[])?;
+    let v = struct_get(vm, &e, "CustomObjectLoc")?;
+    let v = struct_set(vm, &v, "X", Value::Float(at[0]));
+    let v = struct_set(vm, &v, "Y", Value::Float(at[1]));
+    Some(struct_set(vm, &v, "Z", Value::Float(at[2])))
+}
+
+fn str_prop(vm: &Vm, o: ObjRef, name: &str) -> Value {
+    Value::string(&str_of(read(vm, o, name)))
+}
+
+fn find_objects(vm: &mut Vm, me: ObjRef) -> Result<(), VmError> {
+    // 1. The HUD's compass targets (actors with a compass icon): the host keeps no such list yet (counted).
+    super::saves::note(vm, "map: FindObjects compass targets not kept");
+    let Some(gri) = super::waypoint_slots::game_replication_info(vm) else { return Ok(()) };
+    super::waypoint_slots::refresh(vm)?;
+    // 2. The point waypoint slots.
+    for i in 0..super::waypoint_slots::POINT_SLOTS {
+        let Some((at, objective, _)) = super::waypoint_slots::slot(vm, "ActiveWaypoints", i) else { continue };
+        if at == [0.0; 3] {
+            continue;
+        }
+        let Some(loc) = vector_value(vm, me, at) else { continue };
+        let mut fields = vec![
+            ("bWaypoint", Value::Bool(true)),
+            ("WaypointIndex", Value::Int(i as i32)),
+            ("CustomObjectLoc", loc),
+            ("AS_IconClipPath", Value::string("landmarks")),
+            ("AS_IconClipFrame", Value::string("objective")),
+        ];
+        match objective {
+            Some(o) => {
+                let title = str_prop(vm, me, "Title_Objective");
+                let desc = Value::string(&super::waypoint_slots::objective_name(vm, o));
+                let optional = matches!(read(vm, o, "bObjectiveIsOptional"), Some(Value::Bool(true)));
+                fields.extend([
+                    ("bShowInfoBox", Value::Bool(true)),
+                    ("InfoBoxTitle", title),
+                    ("InfoBoxDesc", desc),
+                    ("bOptional", Value::Bool(optional)),
+                ]);
+            }
+            // A slot with no objective is a mission director's turn-in marker. The game checks the tracked mission's
+            // turn-in data against this level before it gives the box (not ported: read as true here, UNVERIFIED):
+            // the title is the mission's name and the text `MissionTurnIn`.
+            None => {
+                let mission = obj_of(read(vm, gri, "MissionTracker")).and_then(|t| obj_of(read(vm, t, "ActiveMission")));
+                if let Some(mission) = mission {
+                    let _ = vm.defs.ensure_loaded(&mut vm.space, mission);
+                    let title = str_prop(vm, mission, "MissionName");
+                    let desc = str_prop(vm, me, "MissionTurnIn");
+                    fields.extend([("bShowInfoBox", Value::Bool(true)), ("InfoBoxTitle", title), ("InfoBoxDesc", desc)]);
+                }
+            }
+        }
+        push_entry(vm, me, &fields)?;
+    }
+    // 3. The area waypoint slots.
+    for i in 0..super::waypoint_slots::AREA_SLOTS {
+        let Some((at, objective, _)) = super::waypoint_slots::slot(vm, "ActiveAreaWaypoints", i) else { continue };
+        if at == [0.0; 3] {
+            continue;
+        }
+        let Some(loc) = vector_value(vm, me, at) else { continue };
+        let mut fields = vec![
+            ("bAreaWaypoint", Value::Bool(true)),
+            ("WaypointIndex", Value::Int(i as i32)),
+            ("CustomObjectLoc", loc),
+            ("AS_IconClipPath", Value::string("landmarks")),
+            ("AS_IconClipFrame", Value::string("areaWaypoint")),
+            ("AS_IconClipInnerFrame", Value::string("1x")),
+        ];
+        if let Some(o) = objective {
+            let title = str_prop(vm, me, "Title_AreaObjective");
+            let desc = Value::string(&super::waypoint_slots::objective_name(vm, o));
+            fields.extend([("bShowInfoBox", Value::Bool(true)), ("InfoBoxTitle", title), ("InfoBoxDesc", desc)]);
+        }
+        push_entry(vm, me, &fields)?;
+    }
+    // 4. The players' spawned vehicles (their info box text comes from an interface not ported; counted).
+    let vehicles: Vec<ObjRef> = super::saves::read_elements(vm, gri, "PlayerSpawnedVehicles")
+        .into_iter()
+        .filter_map(|v| obj_of(Some(v)))
+        .collect();
+    for v in vehicles {
+        super::saves::note(vm, "map: a vehicle's info box text is not ported");
+        push_entry(
+            vm,
+            me,
+            &[
+                ("Vehicle", Value::Object(Some(v))),
+                ("AS_IconClipPath", Value::string("landmarks")),
+                ("AS_IconClipFrame", Value::string("Vehicle")),
+            ],
+        )?;
+    }
+    // 5. The tracker's mission director icons (`IconHelper_Directors`).
+    if let Some(tracker) = obj_of(read(vm, gri, "MissionTracker")) {
+        let directors = super::saves::read_elements(vm, tracker, "IconHelper_Directors");
+        for d in directors {
+            let ends = bool_of(struct_get(vm, &d, "bEnds"));
+            let begins = bool_of(struct_get(vm, &d, "bBegins"));
+            if !ends && !begins {
+                continue;
+            }
+            // Read as: an icon without its mission ends the whole search here (UNVERIFIED reading of the jump).
+            let Some(mission) = obj_of(struct_get(vm, &d, "ActionableMissionDefinition")) else { return Ok(()) };
+            let at = struct_get(vm, &d, "Location").and_then(|v| vec3_of(vm, &v, ["X", "Y", "Z"])).unwrap_or([0.0; 3]);
+            let Some(loc) = vector_value(vm, me, at) else { continue };
+            let _ = vm.defs.ensure_loaded(&mut vm.space, mission);
+            let mut desc = str_of(read(vm, mission, "MissionName"));
+            if bool_of(struct_get(vm, &d, "bHasMoreActionableMissions")) {
+                desc = format!("{desc}\n{}", str_of(read(vm, me, "AndMore")));
+            }
+            let (frame, title) =
+                if ends { ("missionComplete", "Title_MissionComplete") } else { ("missionNew", "Title_MissionAvailable") };
+            let title = str_prop(vm, me, title);
+            push_entry(
+                vm,
+                me,
+                &[
+                    ("AS_IconClipPath", Value::string("landmarks")),
+                    ("AS_IconClipFrame", Value::string(frame)),
+                    ("CustomObjectLoc", loc),
+                    ("bShowInfoBox", Value::Bool(true)),
+                    ("InfoBoxTitle", title),
+                    ("InfoBoxDesc", Value::string(&desc)),
+                ],
+            )?;
+        }
+    }
+    // 6. The owner's custom waypoint.
+    if custom_location(vm, me).is_some_and(|at| at != [0.0; 3]) {
+        add_custom_objective(vm, me)?;
+        write(vm, me, "bCenterDirty", Value::Bool(true))?;
+        update_objects(vm, me, true)?;
+        apply_flash(vm, me)?;
+    }
+    Ok(())
+}
+
+fn custom_location(vm: &Vm, me: ObjRef) -> Option<[f32; 3]> {
+    let pc = obj_of(read(vm, me, "PlayerOwner"))?;
+    vec3_of(vm, &read(vm, pc, "CustomWaypointLocation")?, ["X", "Y", "Z"])
+}
+
+/// The first entry whose `AS_IconClipFrame` is `CustomObjective` (case ignored), or -1.
+fn custom_index(vm: &Vm, me: ObjRef) -> i32 {
+    entries(vm, me)
+        .iter()
+        .position(|e| str_of(struct_get(vm, e, "AS_IconClipFrame")).eq_ignore_ascii_case("CustomObjective"))
+        .map_or(-1, |i| i as i32)
+}
+
+fn add_custom_objective(vm: &mut Vm, me: ObjRef) -> Result<(), VmError> {
+    let at = custom_location(vm, me);
+    let i = custom_index(vm, me);
+    if i == -1 {
+        let title = str_prop(vm, me, "Title_CustomObjective");
+        let desc = str_prop(vm, me, "CustomObjectiveToggle");
+        let mut fields = vec![
+            ("AS_IconClipPath", Value::string("landmarks")),
+            ("AS_IconClipFrame", Value::string("CustomObjective")),
+            ("bShowInfoBox", Value::Bool(true)),
+            ("InfoBoxTitle", title),
+            ("InfoBoxDesc", desc),
+        ];
+        if let Some(at) = at
+            && let Some(loc) = vector_value(vm, me, at)
+        {
+            fields.extend([("CustomObjectLoc", loc), ("bIsDirty", Value::Bool(true))]);
+        }
+        return push_entry(vm, me, &fields);
+    }
+    let (Some(at), mut list) = (at, entries(vm, me)) else { return Ok(()) };
+    let Some(loc) = vector_value(vm, me, at) else { return Ok(()) };
+    if let Some(e) = list.get_mut(i as usize) {
+        let v = struct_set(vm, e, "CustomObjectLoc", loc);
+        *e = struct_set(vm, &v, "bIsDirty", Value::Bool(true));
+    }
+    set_entries(vm, me, list)
+}
+
+fn remove_custom_objective(vm: &mut Vm, me: ObjRef) -> Result<(), VmError> {
+    let i = custom_index(vm, me);
+    if i < 0 {
+        return Ok(());
+    }
+    let mut list = entries(vm, me);
+    let Some(e) = list.get(i as usize) else { return Ok(()) };
+    let path = str_of(struct_get(vm, e, "AS_IconPath"));
+    super::movies::object_invoke(vm, me, "removeLandmark", vec![Ext::String(path)])?;
+    list.remove(i as usize);
+    set_entries(vm, me, list)
+}
+
+/// A map point back in the world (the inverse of `to_map`, at the transform's height).
+fn from_map(vm: &Vm, me: ObjRef, p: (f32, f32)) -> [f32; 3] {
+    let m = read_matrix(vm, me);
+    let k = 1.0 / (f32_of(read(vm, me, "CurrScaleVal")) * 0.01);
+    let (sx, sy) = vec2(vm, me, "CoordScale");
+    let a = -((k * p.1) / sy - 0.5) - m[3][0];
+    let b = ((k * p.0) / sx - 0.5) - m[3][1];
+    let c = -m[3][2];
+    [
+        m[0][0] * a + m[0][1] * b + m[0][2] * c,
+        m[1][0] * a + m[1][1] * b + m[1][2] * c,
+        m[2][0] * a + m[2][1] * b + m[2][2] * c,
+    ]
+}
+
+fn place_custom_objective(vm: &mut Vm, me: ObjRef) -> Result<(), VmError> {
+    let i = custom_index(vm, me);
+    let pc = obj_of(read(vm, me, "PlayerOwner"));
+    let selected = int_of(read(vm, me, "InfoBoxIconIndex"));
+    if i != -1 && selected != -1 && selected == i {
+        // Choosing the custom waypoint's own marker removes it.
+        if let Some(pc) = pc
+            && let Some(zero) = vector_value(vm, me, [0.0; 3])
+        {
+            write(vm, pc, "CustomWaypointLocation", zero)?;
+        }
+        remove_custom_objective(vm, me)?;
+    } else {
+        let (cx, cy) = vec2(vm, me, "DesiredCenter");
+        let (ux, uy) = vec2(vm, me, "CursorPos");
+        let at = from_map(vm, me, (cx + ux, cy + uy));
+        if let Some(pc) = pc
+            && let Some(v) = vector_value(vm, me, at)
+        {
+            write(vm, pc, "CustomWaypointLocation", v)?;
+        }
+        add_custom_objective(vm, me)?;
+    }
+    write(vm, me, "bCenterDirty", Value::Bool(true))?;
+    update_objects(vm, me, true)?;
+    apply_flash(vm, me)
+}
+
 fn quick_access_init(vm: &mut Vm, me: ObjRef) -> Result<(), VmError> {
     update_transform(vm, me)?;
     let mut points = Vec::new();
@@ -487,7 +766,16 @@ fn quick_access_init(vm: &mut Vm, me: ObjRef) -> Result<(), VmError> {
     {
         points.push(at);
     }
-    // The tracker's waypoints and area waypoints would follow here (module notes).
+    super::waypoint_slots::refresh(vm)?;
+    for (name, n) in [("ActiveWaypoints", 6), ("ActiveAreaWaypoints", 4)] {
+        for i in 0..n {
+            if let Some((at, _, _)) = super::waypoint_slots::slot(vm, name, i)
+                && at != [0.0; 3]
+            {
+                points.push(at);
+            }
+        }
+    }
     if points.len() < 2 {
         return Ok(());
     }
@@ -541,7 +829,33 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         Ok(Value::None)
     })?;
     bind_fn(vm, &format!("{C}FindObjects"), |c| {
-        super::saves::note(c.vm, "map: FindObjects sources not kept");
+        if let Some(me) = c.this {
+            find_objects(c.vm, me)?;
+        }
+        Ok(Value::None)
+    })?;
+    bind_fn(vm, &format!("{C}GetCustomObjectiveIndex"), |c| {
+        Ok(Value::Int(c.this.map_or(-1, |me| custom_index(c.vm, me))))
+    })?;
+    bind_fn(vm, &format!("{C}HasCustomObjective"), |c| {
+        Ok(Value::Bool(c.this.is_some_and(|me| custom_index(c.vm, me) != -1)))
+    })?;
+    bind_fn(vm, &format!("{C}AddCustomObjective"), |c| {
+        if let Some(me) = c.this {
+            add_custom_objective(c.vm, me)?;
+        }
+        Ok(Value::None)
+    })?;
+    bind_fn(vm, &format!("{C}RemoveCustomObjective"), |c| {
+        if let Some(me) = c.this {
+            remove_custom_objective(c.vm, me)?;
+        }
+        Ok(Value::None)
+    })?;
+    bind_fn(vm, &format!("{C}PlaceCustomObjective"), |c| {
+        if let Some(me) = c.this {
+            place_custom_objective(c.vm, me)?;
+        }
         Ok(Value::None)
     })?;
     bind_fn(vm, &format!("{C}ApplyFlash"), |c| {

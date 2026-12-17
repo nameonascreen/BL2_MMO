@@ -1709,6 +1709,7 @@ pub fn build_installed(cooked: PathBuf, map: String, mode: ParityMode) -> Result
         skill_tree_ui::register(&mut world.vm).map_err(|e| e.to_string())?;
         mission_rewards::register(&mut world.vm).map_err(|e| e.to_string())?;
         map_screen::register(&mut world.vm).map_err(|e| e.to_string())?;
+        waypoint_slots::register(&mut world.vm).map_err(|e| e.to_string())?;
         skill_effects::register(&mut world.vm).map_err(|e| e.to_string())?;
         player_stats::register(&mut world.vm).map_err(|e| e.to_string())?;
         phases.push(("natives", started.elapsed()));
@@ -1792,6 +1793,7 @@ pub mod deferred; // BL2_MMO fork: completions delivered on the next frame (deci
 pub mod challenges;
 pub mod text_list; // BL2_MMO fork: GFxTextListContainer and the mission log's list (decision 2026-12-15-12)
 pub mod map_screen; // BL2_MMO fork (decision 2026-12-16-03): the map page's natives
+pub mod waypoint_slots; // BL2_MMO fork (decision 2026-12-17-01): the tracked mission's waypoint slots
 pub mod mission_rewards; // BL2_MMO fork (decision 2026-12-16-02): mission reward natives for the mission log
 pub mod skill_tree_ui; // BL2_MMO fork (decision 2026-12-15-14): the skills page natives
 pub mod skill_effects;
