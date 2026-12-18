@@ -401,22 +401,16 @@ fn test_credits(vm: &mut Vm, pc: ObjRef) {
     }
 }
 
-/// The use stand-in (module documentation): the nearest touched actor that implements `WillowGame.IUsable` becomes
-/// the controller's `CurrentUsableObject`, then the game's `WillowPlayerController.Use` runs on it.
-fn perform_use(vm: &mut Vm, pawn: ObjRef, at: [f32; 3]) {
-    let Some(pc) = vm.service::<ow_world::actors::Actors>().and_then(|a| a.try_borrow().ok()?.local_players().first().copied())
-    else {
-        return;
-    };
-    test_credits(vm, pc);
+/// The usable object the player has (BL2_MMO fork; a host stand-in for the engine's native pick, not read,
+/// UNVERIFIED): the nearest touched actor that implements `WillowGame.IUsable`, else the one looked at (`seen`).
+/// The inner value is `(squared distance from at, actor)`, `None` when nothing is usable; the outer `None` when the
+/// interface is not loaded. `report` counts the looked-at case.
+fn usable_target(vm: &mut Vm, pc: ObjRef, pawn: ObjRef, at: [f32; 3], report: bool) -> Option<Option<(f32, ObjRef)>> {
     let touching: Vec<ObjRef> = vm.service::<Touches>().map(|t| t.borrow().touching.iter().copied().collect()).unwrap_or_default();
-    let Ok(usable) = vm.find_class("WillowGame.IUsable") else {
-        count(vm, "use: no IUsable interface".into());
-        return;
-    };
+    let usable = vm.find_class("WillowGame.IUsable").ok()?;
     let mut best: Option<(f32, ObjRef)> = None;
     for a in touching {
-        if a == pawn {
+        if a == pawn || ow_world::actors::is_destroyed(&vm.space, a).unwrap_or(true) {
             continue;
         }
         let Ok(class) = vm.space.heap.get(a).map(|x| x.class) else { continue };
@@ -435,12 +429,29 @@ fn perform_use(vm: &mut Vm, pawn: ObjRef, at: [f32; 3]) {
     if best.is_none()
         && let Ok(target) = seen(vm, pc, pawn, usable)
     {
-        count(vm, format!("use: looked-at {} (stand-in)", ow_attr::eval::class_path(&vm.space, target)));
+        if report {
+            count(vm, format!("use: looked-at {} (stand-in)", ow_attr::eval::class_path(&vm.space, target)));
+        }
         let d = read(vm, target, "Location")
             .and_then(|v| vector(vm, &v))
             .map_or(0.0, |p| (p[0] - at[0]).powi(2) + (p[1] - at[1]).powi(2) + (p[2] - at[2]).powi(2));
         best = Some((d, target));
     }
+    Some(best)
+}
+
+/// The use stand-in (module documentation): the nearest touched actor that implements `WillowGame.IUsable` becomes
+/// the controller's `CurrentUsableObject`, then the game's `WillowPlayerController.Use` runs on it.
+fn perform_use(vm: &mut Vm, pawn: ObjRef, at: [f32; 3]) {
+    let Some(pc) = vm.service::<ow_world::actors::Actors>().and_then(|a| a.try_borrow().ok()?.local_players().first().copied())
+    else {
+        return;
+    };
+    test_credits(vm, pc);
+    let Some(best) = usable_target(vm, pc, pawn, at, true) else {
+        count(vm, "use: no IUsable interface".into());
+        return;
+    };
     // BL2_MMO fork: a pickup the player looks at (`seen`'s stand-in) no farther than the usable chosen above is
     // picked up instead, so the loot lying in an opened chest is taken rather than the chest used again (the game
     // decides this from its native look-at trace, not read: UNVERIFIED). Distances are from the pawn's location.
@@ -624,6 +635,8 @@ pub fn step(vm: &mut Vm, pawn: Option<ObjRef>) -> Result<(), VmError> {
         t.pawn = None;
         t.touching = DetSet::new();
         USABLE_NEARBY.store(false, std::sync::atomic::Ordering::Relaxed);
+        drop(t);
+        super::interaction_icon::update(vm, None, None);
         return Ok(());
     };
     let Some(me) = cylinder(vm, pawn, true) else { return Ok(()) };
@@ -707,6 +720,10 @@ pub fn step(vm: &mut Vm, pawn: Option<ObjRef>) -> Result<(), VmError> {
         Err(_) => false,
     };
     USABLE_NEARBY.store(nearby, std::sync::atomic::Ordering::Relaxed);
+    // BL2_MMO fork (decision 2026-12-18-01): the HUD's use prompt for the object a use would reach now.
+    let pc = vm.service::<ow_world::actors::Actors>().and_then(|a| a.try_borrow().ok()?.local_players().first().copied());
+    let target = pc.and_then(|pc| usable_target(vm, pc, pawn, me.0, false)).flatten().map(|(_, a)| a);
+    super::interaction_icon::update(vm, pc, target);
     if USE_REQUESTS.swap(0, std::sync::atomic::Ordering::Relaxed) > 0 {
         perform_use(vm, pawn, me.0);
     }

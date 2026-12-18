@@ -130,6 +130,9 @@ pub struct HudInputs {
     /// through the level (0 to 1); `None` writes nothing.
     pub level: Option<i32>,
     pub xp: Option<f64>,
+    /// BL2_MMO fork (decision 2026-12-18-01): the use prompts (primary, secondary; `crate::world::interaction_icon`);
+    /// `None` shows the `none` frame.
+    pub interaction: [Option<crate::world::interaction_icon::Prompt>; 2],
 }
 
 /// The held weapon's ammunition.
@@ -157,10 +160,15 @@ impl Call {
     fn goto(target: &str, frame: Ext) -> Call {
         Call { target: target.into(), op: "gotoAndStop", a: frame, b: None }
     }
+    fn play(target: &str, frame: Ext) -> Call {
+        Call { target: target.into(), op: "gotoAndPlay", a: frame, b: None }
+    }
     /// What the call writes, for the change check: the same key twice is the same clip property.
     fn key(&self) -> String {
         match self.op {
             "set" => format!("{}.{}", self.target, ext_text(&self.a)),
+            // Both frame calls set the same thing, the clip's frame (so a stop after a play is sent again).
+            "gotoAndStop" | "gotoAndPlay" => format!("{} frame", self.target),
             op => format!("{} {op}", self.target),
         }
     }
@@ -168,7 +176,7 @@ impl Call {
     fn value(&self) -> String {
         match (self.op, &self.b) {
             ("set", Some(b)) => ext_text(b),
-            _ => ext_text(&self.a),
+            (op, _) => format!("{op} {}", ext_text(&self.a)),
         }
     }
     /// The wrapper call's arguments.
@@ -353,8 +361,24 @@ pub fn plan(i: &HudInputs) -> Vec<Call> {
         out.push(Call::set(&format!("{MINIMAP}.north"), "_x", Ext::Number(x)));
         out.push(Call::set(&format!("{MINIMAP}.north"), "_y", Ext::Number(y)));
     }
+    // BL2_MMO fork (decision 2026-12-18-01): the use prompts, as the HUD movie's `UpdateInteractionIcon` writes them.
+    for (clip, prompt) in [TOOLS, TOOLS_SECONDARY].iter().zip(i.interaction.iter()) {
+        match prompt {
+            Some(p) => {
+                let frame = Ext::String(p.frame.into());
+                out.push(if p.play { Call::play(clip, frame) } else { Call::goto(clip, frame) });
+                out.push(Call::set(&format!("{clip}.desc"), "htmlText", Ext::String(p.desc.clone())));
+                out.push(Call::set(&format!("{clip}.desc"), "_width", Ext::Number(600.0)));
+            }
+            None => out.push(Call::goto(clip, Ext::String("none".into()))),
+        }
+    }
     out
 }
+
+/// BL2_MMO fork (decision 2026-12-18-01): the primary and secondary use prompts' clips.
+pub const TOOLS: &str = "_level1.p1.tools";
+pub const TOOLS_SECONDARY: &str = "_level1.p1.toolsSecondary";
 
 /// Sends [`plan`]'s writes that changed since the last ones sent, and counts what it did for the report.
 #[derive(Debug, Default)]
@@ -421,6 +445,15 @@ impl HudDriver {
     }
 }
 
+/// BL2_MMO fork (decision 2026-12-18-01): set once the HUD movie has streamed in and takes writes; the window then
+/// leaves the use prompt to the movie (`crate::world::interaction_icon`) instead of drawing its placeholder.
+static MOVIE_SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the HUD movie is up and driven (see [`MOVIE_SHOWN`]).
+pub fn movie_shown() -> bool {
+    MOVIE_SHOWN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// The local controller's `myHUD.HUDMovie`: the HUD movie the game's script opened, if any.
 pub fn hud_movie(vm: &Vm, controller: ObjRef) -> Option<ObjRef> {
     let hud = object(vm, controller, "myHUD")?;
@@ -485,6 +518,7 @@ pub fn inputs(vm: &Vm, controller: ObjRef, pawn: Option<ObjRef>, vitals: Option<
             object(vm, p, "PlayerReplicationInfo").and_then(int).or_else(|| int(p))
         }),
         xp: xp_fraction(vm, controller),
+        interaction: crate::world::interaction_icon::current(),
     }
 }
 
@@ -567,6 +601,7 @@ pub fn tick(vm: &mut Vm, controller: Option<ObjRef>, pawn: Option<ObjRef>, vital
             }
         }
     }
+    MOVIE_SHOWN.store(true, std::sync::atomic::Ordering::Relaxed);
     let calls = driver.borrow_mut().changes(key, &i);
     if calls.is_empty() {
         return;

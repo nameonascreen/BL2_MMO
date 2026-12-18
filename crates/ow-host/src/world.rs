@@ -1803,6 +1803,7 @@ pub mod actor_natives;
 pub mod ammo_mirror; // BL2_MMO fork: play's ammo into the game's pools (decision 2026-12-12-08)
 pub mod intrinsic_props;
 pub mod touch;
+pub mod interaction_icon; // BL2_MMO fork (decision 2026-12-18-01): the HUD use prompt
 
 #[cfg(test)]
 mod tests;

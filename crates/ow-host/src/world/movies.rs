@@ -847,6 +847,19 @@ fn action_aliases(text: &str) -> String {
     out
 }
 
+/// `ResolveDataStoreMarkup`'s pass on `text` (its binding below): key aliases, the data-store markup the front end
+/// passes, then the game's own `[tag]...[-tag]` markup. Also what a native that sets a prompt's text through the
+/// markup-resolving setter uses (the interaction prompt, `world::interaction_icon`).
+pub(crate) fn resolve_text(vm: &mut Vm, text: &str) -> Result<String, VmError> {
+    let text = action_aliases(text);
+    let resolved = {
+        let svc = service(vm)?;
+        let s = svc.borrow();
+        ow_ui::gfx::resolve_markup(&text, &s.aliases, &s.table)
+    };
+    Ok(resolve_custom_markup(vm, &resolved))
+}
+
 /// `text` with every ASCII-case-insensitive occurrence of `from` replaced by `to`.
 fn replace_ignoring_case(text: &str, from: &str, to: &str) -> String {
     if from.is_empty() {
@@ -2162,13 +2175,7 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     // the executable's native does after the data-store pass.
     bind_fn(vm, "GFxUI.GFxMoviePlayer.ResolveDataStoreMarkup", |c| {
         let text = str_arg(c, 0);
-        let text = action_aliases(&text);
-        let resolved = {
-            let svc = service(c.vm)?;
-            let s = svc.borrow();
-            ow_ui::gfx::resolve_markup(&text, &s.aliases, &s.table)
-        };
-        Ok(Value::string(&resolve_custom_markup(c.vm, &resolved)))
+        Ok(Value::string(&resolve_text(c.vm, &text)?))
     })?;
     bind_fn(vm, "GFxUI.GFxMoviePlayer.Invoke", |c| {
         let me = this(c)?;

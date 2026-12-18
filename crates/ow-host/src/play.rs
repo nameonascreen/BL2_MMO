@@ -2506,7 +2506,7 @@ impl PlayDrawer {
         }
         if !cine_on {
             let mut rects = if crate::menu::scene::current_view().is_some() { Vec::new() } else { crate::overlay::rects(size.0, size.1, self.shot.as_ref(), &vp, weapon_drawn) };
-            rects.extend(crate::overlay::use_prompt(size.0, size.1, crate::world::touch::usable_nearby()));
+            rects.extend(crate::overlay::use_prompt(size.0, size.1, crate::world::touch::usable_nearby() && !crate::hud::movie_shown()));
             crate::overlay::paint(&mut rgba, size.0, size.1, &rects);
         }
         if !cinematic.is_some_and(|c| c.on && c.hide_hud) {
@@ -2869,7 +2869,7 @@ impl Drawer for PlayDrawer {
         {
             // Lane R4-MENUFIX: no first-person placeholder (crosshair, weapon block) while the menu camera is the view.
             let mut rects = if crate::menu::scene::current_view().is_some() { Vec::new() } else { crate::overlay::rects(size.0, size.1, self.shot.as_ref(), &vp, weapon_drawn) };
-            rects.extend(crate::overlay::use_prompt(size.0, size.1, crate::world::touch::usable_nearby()));
+            rects.extend(crate::overlay::use_prompt(size.0, size.1, crate::world::touch::usable_nearby() && !crate::hud::movie_shown()));
             overlay.encode(queue, encoder, target, size, &rects);
         }
         Ok(())
