@@ -30,8 +30,18 @@
 //!   alpha 100, rotation 0. Clips not taken are hidden. After the pools, `MaskedClip` and then `DirArrow` (the player
 //!   arrow) go to the next free depths, so the arrow draws over the icons.
 //!
-//! **Not ported:** the other icons (objectives, area objectives, threats, allies, vehicles, the custom waypoint), the
-//! merging of icons at one place, the radius lerp in vehicles (`UpdateTargetRadius`) and the absolute mode's
+//! - **Objective icons** (decision 2026-12-18-06): 6 `objective clip` (`objective0`...; `Init` hides each one's
+//!   `edgeArrow`), one per non-empty point slot of the replication info's `ActiveWaypoints`, pulled in to the box's
+//!   edge like the mission icons. Its `objective.optional` child shows when the slot's objective is
+//!   `bObjectiveIsOptional`. Its scale is 200 * (max + (min - max) t) percent, with the HUD definition's
+//!   `CompassIconScaleMax`/`Min` and t the ground distance over the radius placed between `CompassIconScaleMinRange`
+//!   (0) and `...MaxRange` (1), clamped. `above` or `below` shows when the height difference is over 300 and its
+//!   angle over the ground distance is wider than half the view's field of view (the controller's `FOVAngle` here;
+//!   UNVERIFIED which value the game reads). The objective alpha (`AlphaForInWorldObjectives` under a condition not
+//!   read) stays 100.
+//!
+//! **Not ported:** the other icons (area objectives, threats, allies, vehicles, the custom waypoint), the merging of
+//! icons at one place, the radius lerp in vehicles (`UpdateTargetRadius`) and the absolute mode's
 //! direction arrow. UNVERIFIED as a whole: compared with no frame of the running game.
 
 use ow_object::ids::{ObjRef, PropAddr};
@@ -92,6 +102,7 @@ pub const POOLS: &[(&str, &str, usize)] = &[
     ("icon_customize", "cstation", 4),
     ("icon_new mission", "eligible", 14),
     ("icon_mission turnin", "redeemable", 14),
+    ("objective clip", "objective", 6),
 ];
 
 /// The pool (instance prefix) for an interactive object's `ERadarIconType`, for the station icons.
@@ -114,6 +125,25 @@ pub struct IconPlace {
     pub visible: bool,
     pub x: f64,
     pub y: f64,
+    /// Both scales in percent, when the icon sets them (objectives).
+    pub scale: Option<f64>,
+    /// Child clips shown or hidden with it (an objective's `objective.optional`, `above`, `below`).
+    pub children: Vec<(&'static str, bool)>,
+}
+
+/// The objective icons' look (module notes): (scale percent, above, below) for an objective `at` seen from `player`.
+/// `scales` are the HUD definition's `CompassIconScaleMax`, `CompassIconScaleMin`, `CompassIconScaleMaxRange` and
+/// `CompassIconScaleMinRange`; `fov` the view's field of view in degrees.
+pub fn objective_look(radius: f64, scales: [f64; 4], fov: f64, player: [f32; 3], at: [f32; 3]) -> (f64, bool, bool) {
+    let (dx, dy) = (f64::from(at[0] - player[0]), f64::from(at[1] - player[1]));
+    let flat = dx.hypot(dy);
+    let [max, min, max_range, min_range] = scales;
+    let span = max_range - min_range;
+    let t = if span.abs() > 1e-9 { ((flat / radius - min_range) / span).clamp(0.0, 1.0) } else { 0.0 };
+    let scale = ((min - max) * t + max) * 200.0;
+    let dz = f64::from(at[2] - player[2]);
+    let steep = dz.abs() > 300.0 && dz.abs().atan2(flat) > fov.to_radians() * 0.5;
+    (scale, steep && dz > 0.0, steep && dz < 0.0)
 }
 
 /// An icon's place for something at `at` (module notes): `None` when it is hidden (outside the box and not pulled in).
@@ -202,6 +232,12 @@ pub fn make_pools(vm: &mut Vm, movie: ObjRef) -> Result<(), String> {
             let path = format!("{minimap}.{name}");
             crate::world::movies::call_movie(vm, movie, vec![s(&path), s("set"), s("_visible"), Ext::Bool(false)])
                 .map_err(|e| e.to_string())?;
+            if *prefix == "objective" {
+                // `Init` hides the objective clip's edge arrow.
+                let arrow = format!("{path}.edgeArrow");
+                crate::world::movies::call_movie(vm, movie, vec![s(&arrow), s("set"), s("_visible"), Ext::Bool(false)])
+                    .map_err(|e| e.to_string())?;
+            }
         }
     }
     // As `Init` does after its pools: the minimap's `MaskedClip`, then its `DirArrow` (the player arrow), each to the
@@ -230,7 +266,25 @@ fn byte(vm: &Vm, o: ObjRef, name: &str) -> u8 {
 }
 
 /// This tick's station and mission icons, one entry per pool clip (module notes).
-pub fn icons(vm: &Vm, s: &Setup, player: [f32; 3], yaw: i32) -> Vec<IconPlace> {
+/// What the objective icons' look reads: the HUD definition's four compass icon scales and the view's field of view.
+#[derive(Debug, Clone, Copy)]
+pub struct Look {
+    pub scales: [f64; 4],
+    pub fov: f64,
+}
+
+/// The [`Look`] for `controller`: its HUD definition's `CompassIconScaleMax`, `...Min`, `...MaxRange`, `...MinRange`
+/// (1 when unread) and its `FOVAngle` (90 when unread; UNVERIFIED which field of view the game compares with).
+pub fn look(vm: &Vm, controller: ObjRef) -> Look {
+    let def = object(vm, controller, "myHUD").and_then(|h| object(vm, h, "HUDDef"));
+    let f = |n: &str| def.and_then(|d| float(vm, d, n)).map_or(1.0, f64::from);
+    Look {
+        scales: [f("CompassIconScaleMax"), f("CompassIconScaleMin"), f("CompassIconScaleMaxRange"), f("CompassIconScaleMinRange")],
+        fov: float(vm, controller, "FOVAngle").map_or(90.0, f64::from),
+    }
+}
+
+pub fn icons(vm: &Vm, s: &Setup, look: Look, player: [f32; 3], yaw: i32) -> Vec<IconPlace> {
     let mut taken: std::collections::BTreeMap<&str, Vec<(f64, f64)>> = std::collections::BTreeMap::new();
     let r = f64::from(s.world_radius);
     let outer = ((r * 1.2083333730697632).powi(2) + r * r).sqrt();
@@ -285,14 +339,42 @@ pub fn icons(vm: &Vm, s: &Setup, player: [f32; 3], yaw: i32) -> Vec<IconPlace> {
             }
         }
     }
+    let mut objectives: Vec<IconPlace> = Vec::new();
+    for i in 0..crate::world::waypoint_slots::POINT_SLOTS {
+        let Some((at, objective, _)) = crate::world::waypoint_slots::slot(vm, "ActiveWaypoints", i) else { continue };
+        if at == [0.0; 3] {
+            continue;
+        }
+        let Some((x, y)) = icon_place(s, player, yaw, at, true) else { continue };
+        let optional = objective.is_some_and(|o| matches!(read(vm, o, "bObjectiveIsOptional"), Some(Value::Bool(true))));
+        let (scale, above, below) = objective_look(r, look.scales, look.fov, player, at);
+        objectives.push(IconPlace {
+            name: String::new(),
+            visible: true,
+            x,
+            y,
+            scale: Some(scale),
+            children: vec![("objective.optional", optional), ("above", above), ("below", below)],
+        });
+    }
     let mut out = Vec::new();
     for (_, prefix, count) in POOLS {
+        if *prefix == "objective" {
+            for i in 0..*count {
+                let name = format!("{prefix}{i}");
+                out.push(match objectives.get(i) {
+                    Some(o) => IconPlace { name, ..o.clone() },
+                    None => IconPlace { name, visible: false, x: 0.0, y: 0.0, scale: None, children: Vec::new() },
+                });
+            }
+            continue;
+        }
         let list = taken.get(prefix).cloned().unwrap_or_default();
         for i in 0..*count {
             let name = format!("{prefix}{i}");
             out.push(match list.get(i) {
-                Some(&(x, y)) => IconPlace { name, visible: true, x, y },
-                None => IconPlace { name, visible: false, x: 0.0, y: 0.0 },
+                Some(&(x, y)) => IconPlace { name, visible: true, x, y, scale: None, children: Vec::new() },
+                None => IconPlace { name, visible: false, x: 0.0, y: 0.0, scale: None, children: Vec::new() },
             });
         }
     }
@@ -376,6 +458,21 @@ mod tests {
         let p = place(&s(false, 0), [100.0, 300.0, 0.0], 16384);
         assert_eq!(p.rotation, 0.0);
         assert_eq!(place(&s(true, 8192), [0.0; 3], 16384).north_yaw, 8192);
+    }
+
+    #[test]
+    fn objectives_shrink_with_distance_and_mark_above_and_below() {
+        // Max 0.5 at <= 0.25 radius, min 0.25 at >= 1 radius (invented values).
+        let sc = [0.5, 0.25, 1.0, 0.25];
+        let near = objective_look(1000.0, sc, 90.0, [0.0; 3], [100.0, 0.0, 0.0]);
+        assert_eq!(near, (100.0, false, false));
+        let far = objective_look(1000.0, sc, 90.0, [0.0; 3], [5000.0, 0.0, 0.0]);
+        assert_eq!(far.0, 50.0);
+        // 400 up over 100 across: steeper than half a 90-degree view.
+        assert_eq!(objective_look(1000.0, sc, 90.0, [0.0; 3], [100.0, 0.0, 400.0]).1, true);
+        assert_eq!(objective_look(1000.0, sc, 90.0, [0.0; 3], [100.0, 0.0, -400.0]).2, true);
+        // 200 up is under the 300 floor.
+        assert_eq!(objective_look(1000.0, sc, 90.0, [0.0; 3], [10.0, 0.0, 200.0]).1, false);
     }
 
     #[test]

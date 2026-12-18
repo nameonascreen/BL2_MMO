@@ -383,6 +383,13 @@ pub fn plan(i: &HudInputs) -> Vec<Call> {
             if icon.visible {
                 out.push(Call::set(&path, "_x", Ext::Number(twip(icon.x))));
                 out.push(Call::set(&path, "_y", Ext::Number(twip(icon.y))));
+                if let Some(scale) = icon.scale {
+                    out.push(Call::set(&path, "_xscale", Ext::Number(scale)));
+                    out.push(Call::set(&path, "_yscale", Ext::Number(scale)));
+                }
+                for (child, shown) in &icon.children {
+                    out.push(Call::set(&format!("{path}.{child}"), "_visible", Ext::Bool(*shown)));
+                }
             }
         }
     } else if let Some(yaw) = i.view_yaw {
@@ -649,11 +656,16 @@ pub fn tick(vm: &mut Vm, controller: Option<ObjRef>, pawn: Option<ObjRef>, vital
         && let Some(at) = read(vm, p, "Location").and_then(|v| ow_world::fork_pose::vector(&v))
         && let Some(yaw) = i.view_yaw
     {
-        // The tracker's director icons, rebuilt for the reader (decision 2026-12-18-04), then the icons.
+        // The waypoint slots and the tracker's director icons, rebuilt for the reader (decisions 2026-12-17-01 and
+        // 2026-12-18-04), then the icons.
+        if let Err(e) = crate::world::waypoint_slots::refresh(vm) {
+            driver.borrow_mut().count(format!("waypoint slots not refreshed: {e}"));
+        }
         if let Err(e) = crate::world::director_icons::refresh(vm) {
             driver.borrow_mut().count(format!("director icons not refreshed: {e}"));
         }
-        i.minimap_icons = minimap::icons(vm, &setup, [at[0] as f32, at[1] as f32, at[2] as f32], yaw);
+        let look = minimap::look(vm, controller);
+        i.minimap_icons = minimap::icons(vm, &setup, look, [at[0] as f32, at[1] as f32, at[2] as f32], yaw);
     }
     let calls = driver.borrow_mut().changes(key, &i);
     if calls.is_empty() {
