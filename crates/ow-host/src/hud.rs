@@ -642,12 +642,17 @@ pub fn tick(vm: &mut Vm, controller: Option<ObjRef>, pawn: Option<ObjRef>, vital
     MOVIE_SHOWN.store(true, std::sync::atomic::Ordering::Relaxed);
     // The minimap's set-up runs once the movie is up (its definition is read through the HUD).
     i.minimap = minimap_input(vm, &driver, controller, pawn, i.view_yaw);
+    let setup = driver.borrow().minimap.as_ref().and_then(|(_, s)| s.clone());
     if i.minimap.is_some()
-        && let Some(setup) = driver.borrow().minimap.as_ref().and_then(|(_, s)| s.clone())
+        && let Some(setup) = setup
         && let Some(p) = pawn
         && let Some(at) = read(vm, p, "Location").and_then(|v| ow_world::fork_pose::vector(&v))
         && let Some(yaw) = i.view_yaw
     {
+        // The tracker's director icons, rebuilt for the reader (decision 2026-12-18-04), then the icons.
+        if let Err(e) = crate::world::director_icons::refresh(vm) {
+            driver.borrow_mut().count(format!("director icons not refreshed: {e}"));
+        }
         i.minimap_icons = minimap::icons(vm, &setup, [at[0] as f32, at[1] as f32, at[2] as f32], yaw);
     }
     let calls = driver.borrow_mut().changes(key, &i);
@@ -679,8 +684,11 @@ pub fn tick(vm: &mut Vm, controller: Option<ObjRef>, pawn: Option<ObjRef>, vital
             eprintln!("minimap: icon pools not made: {e}");
             driver.borrow_mut().count(format!("minimap icon pools not made: {e}"));
         }
-        // Writes planned before the pools existed went nowhere: send everything again next tick.
-        driver.borrow_mut().sent.clear();
+        // Icon writes planned before the pools existed went nowhere: send those again next tick (not the rest: a
+        // second `setMapMovie` would load the map again).
+        driver.borrow_mut().sent.retain(|k, _| {
+            !minimap::POOLS.iter().any(|(_, prefix, _)| k.starts_with(&format!("{MINIMAP}.{prefix}")))
+        });
     }
     let _ = sent;
     // Read back what the movie shows after the writes: the root's frame and whether `p1` is there (a check that the

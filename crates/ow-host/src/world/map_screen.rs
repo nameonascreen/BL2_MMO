@@ -534,6 +534,7 @@ fn find_objects(vm: &mut Vm, me: ObjRef) -> Result<(), VmError> {
     super::saves::note(vm, "map: FindObjects compass targets not kept");
     let Some(gri) = super::waypoint_slots::game_replication_info(vm) else { return Ok(()) };
     super::waypoint_slots::refresh(vm)?;
+    super::director_icons::refresh(vm)?;
     // 2. The point waypoint slots.
     for i in 0..super::waypoint_slots::POINT_SLOTS {
         let Some((at, objective, _)) = super::waypoint_slots::slot(vm, "ActiveWaypoints", i) else { continue };

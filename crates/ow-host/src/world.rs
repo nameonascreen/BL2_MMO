@@ -1710,6 +1710,7 @@ pub fn build_installed(cooked: PathBuf, map: String, mode: ParityMode) -> Result
         mission_rewards::register(&mut world.vm).map_err(|e| e.to_string())?;
         map_screen::register(&mut world.vm).map_err(|e| e.to_string())?;
         waypoint_slots::register(&mut world.vm).map_err(|e| e.to_string())?;
+        director_icons::register(&mut world.vm).map_err(|e| e.to_string())?;
         skill_effects::register(&mut world.vm).map_err(|e| e.to_string())?;
         player_stats::register(&mut world.vm).map_err(|e| e.to_string())?;
         phases.push(("natives", started.elapsed()));
@@ -1804,6 +1805,7 @@ pub mod ammo_mirror; // BL2_MMO fork: play's ammo into the game's pools (decisio
 pub mod intrinsic_props;
 pub mod touch;
 pub mod interaction_icon; // BL2_MMO fork (decision 2026-12-18-01): the HUD use prompt
+pub mod director_icons; // BL2_MMO fork (decision 2026-12-18-04): the tracker's mission director icons
 
 #[cfg(test)]
 mod tests;
