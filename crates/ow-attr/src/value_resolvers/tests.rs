@@ -1159,12 +1159,16 @@ fn resolvers_without_their_layer_or_rule_say_what_is_missing() {
         let v = system().value_of(attr, None, None, &mut EvalCx::new(&mut fx.w)).unwrap();
         assert_eq!(v.map_or(0.0, |a| a.value), 0.0);
     }
-    let cases: [(&str, Vec<(&str, Value)>, Missing); 2] = [
-        (
-            "WillowGame.ResourcePoolStateAttributeValueResolver",
-            vec![("PoolState", Value::Byte(1))],
-            Missing::NotRead,
-        ),
+    // `ResourcePoolStateAttributeValueResolver` is implemented in Off (NATIVE_ATTR_RESOLVER_GAPS.md section 4.1,
+    // decision 2026-12-18-12): without a pool it answers 0.0, and a byte outside the enum is 0.0 too (ruling R1).
+    for state in [1u8, 3] {
+        let c = fx.by_path("WillowGame.ResourcePoolStateAttributeValueResolver");
+        let r = fx.obj(c, "R", vec![("PoolState", Value::Byte(state))]);
+        let attr = fx.attr("A", vec![ctx], vec![r]);
+        let v = system().value_of(attr, None, None, &mut EvalCx::new(&mut fx.w)).unwrap();
+        assert_eq!(v.map_or(0.0, |a| a.value), 0.0, "PoolState {state}");
+    }
+    let cases: [(&str, Vec<(&str, Value)>, Missing); 1] = [
         (
             "WillowGame.BadassAttributeValueResolver",
             vec![],
@@ -1181,15 +1185,6 @@ fn resolvers_without_their_layer_or_rule_say_what_is_missing() {
             .unwrap_err();
         assert_eq!(missing(e), expected, "{path}");
     }
-    // Out-of-enum bytes are bad data.
-    let c = fx.by_path("WillowGame.ResourcePoolStateAttributeValueResolver");
-    let r = fx.obj(c, "R", vec![("PoolState", Value::Byte(3))]);
-    let attr = fx.attr("A", vec![ctx], vec![r]);
-    assert!(is_bad_data(
-        &sys.value_of(attr, None, None, &mut EvalCx::new(&mut fx.w))
-            .unwrap_err(),
-        "PoolState 3"
-    ));
     // A class nobody registered is not read.
     let r = fx.obj(fx.c.unread, "R", vec![]);
     let attr = fx.attr("A", vec![ctx], vec![r]);
