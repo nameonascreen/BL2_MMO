@@ -503,3 +503,24 @@ requirement as met).
 headless Edge against the converted movies with an invented state: weapons stock, the sell tab at the ammo machine, a
 scroll. Those frames are host frames, not a comparison with the game. `tools/test_vendors.ps1` has not run this page yet.
 
+
+## 11. The Rust host's shop (2026-12-18)
+
+AI-assisted (Claude Code). Host runs only (Sanctuary under xvfb), no real-game frame compared.
+
+- **Stock.** Every machine's shelf fills: 8, 9, 12 and 7 items in one run, and a featured item for each of the 8
+  machines with a featured configuration (decision 2026-12-18-13). Before, both weapon machines stocked 0 items and no
+  featured item rolled. The rolls had stopped on handles the host had not loaded.
+- **The list.** `GetStoragePanelItems` completes, so the shop list shows the stock (decision 2026-12-18-12; the pool
+  state resolver).
+- **The card.** Name, manufacturer, price and level requirement show. Stat rows show for weapons, shields and grenade
+  mods. Other items (ammo, the plain grenade) keep the movie's template rows: `WillowItem.CacheItemCard` and the item
+  side of `GetInventoryStatNumberData` are not ported.
+- **Item of the Day.** The featured item is drawn over the panel's cell as a host thumbnail (decision 2026-12-18-14).
+  The restock countdown keeps the movie's text: `UpdateTimeRemaining` and `SetTimeRemaining` are native and not read.
+- **Buying.** Enter on a grenade mod took its price ($254) from the player's money, added it to the backpack (7/18 to
+  8/18) and played the PURCHASED feedback.
+- **Open.** A second panel and tooltip row show at the right edge of the screen (probably the inactive backpack
+  panel's resting place). Where the game puts it is not checked against a frame.
+
+**UNVERIFIED:** all of it against the running game.
