@@ -1233,14 +1233,17 @@ pub fn definition_event(c: &mut NativeCall<'_>, event: &str) -> Result<Value, Vm
     // the sequence's variable linked to the event's first output holds the user. UNVERIFIED for these events.
     let mut payload = Vec::new();
     if INSTIGATED_EVENTS.iter().any(|e| e.eq_ignore_ascii_case(event)) && !matches!(handle, Value::None) {
-        for i in 1..3 {
-            if !c.has(i) {
+        // BL2_MMO fork (decision 2026-12-18-11): an AI class's `OnUsed(Handle, UseType, User, Instigator)` has its use
+        // type (a byte) before the objects; non-object arguments are skipped, so the payload is still the user first.
+        for i in 1..4 {
+            if !c.has(i) || payload.len() == 2 {
                 break;
             }
-            payload.push(match c.arg(i)? {
-                Value::Object(o) => *o,
-                _ => None,
-            });
+            match c.arg(i)? {
+                Value::Object(o) => payload.push(*o),
+                Value::Byte(_) | Value::Int(_) => {}
+                _ => payload.push(None),
+            }
         }
     }
     fire_definition_event_with(c.vm, definition, &handle, event, &payload)?;
@@ -1248,7 +1251,8 @@ pub fn definition_event(c: &mut NativeCall<'_>, event: &str) -> Result<Value, Vm
 }
 
 /// The definition events whose user or toucher is passed on as the event's payload ([`definition_event`]).
-const INSTIGATED_EVENTS: [&str; 5] = ["OnUsedBy", "OnSecondaryUsedBy", "OnTouch", "OnUnTouch", "OnDispense"];
+const INSTIGATED_EVENTS: [&str; 7] =
+    ["OnUsedBy", "OnSecondaryUsedBy", "OnTouch", "OnUnTouch", "OnDispense", "OnUsed", "OnSecondaryUsed"];
 
 /// [`definition_event`]'s body on `definition` with the consumer `handle` (BL2_MMO fork): the event `event` fired on
 /// the provider of `definition`'s `BehaviorProviderDefinition` in the handle's kernel process, every slot holding it.
@@ -1328,7 +1332,15 @@ impl DefinitionEventCall<'_> {
 }
 
 /// The other definition events [`definition_event`] answers, with their event names (BL2_MMO fork).
-const DEFINITION_EVENTS: [(&str, &str); 18] = [
+const DEFINITION_EVENTS: [(&str, &str); 22] = [
+    // BL2_MMO fork (decision 2026-12-18-11): using an NPC (`WillowAIPawn.FireOnUsedBehaviors`) raises its AI class's
+    // `OnUsed(Handle, UseType, User, Instigator)` / `OnSecondaryUsed`; read from the executable: the behavior event of
+    // that name, with the two objects as its payload.
+    ("WillowGame.AIClassDefinition.OnUsed", "OnUsed"),
+    ("WillowGame.AIClassDefinition.OnSecondaryUsed", "OnSecondaryUsed"),
+    // ... and then the pawn's AI definition's (`AIDefinition.OnUsed`, the same signature and event).
+    ("GearboxFramework.AIDefinition.OnUsed", "OnUsed"),
+    ("GearboxFramework.AIDefinition.OnSecondaryUsed", "OnSecondaryUsed"),
     // BL2_MMO fork (decision 2026-12-11-08): a shop's purchase raises it (`OnDispense(Handle, Buyer)`).
     ("WillowGame.InteractiveObjectDefinition.OnDispense", "OnDispense"),
     ("WillowGame.ItemDefinition.OnCreate", "OnCreate"),

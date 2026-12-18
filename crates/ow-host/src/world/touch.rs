@@ -118,11 +118,18 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     // WillowInteractiveObject.IsComponentUsable(Component, UsabilityType) (no record): the object's instance-data entry
     // that holds the component, its `ComponentData.bIsUsable` (primary) or `bIsSecondaryUsable` (secondary); false for
     // no component or none held (the object-level `bCanBeUsed` covers that use). UNVERIFIED.
-    ow_combat::hit::bind_fn(vm, "WillowGame.WillowInteractiveObject.IsComponentUsable", |c| {
+    // BL2_MMO fork (decision 2026-12-18-11): `WillowAIPawn.IsComponentUsable` is the same rule over the pawn's own
+    // instance data (read in the executable: the same search and flag bits), bound by the same body. It was unbound,
+    // so talking to an NPC stopped in `UseObject`.
+    for class in ["WillowGame.WillowInteractiveObject", "WillowGame.WillowAIPawn"] {
+    ow_combat::hit::bind_fn(vm, &format!("{class}.IsComponentUsable"), |c| {
         let Some(me) = c.this else { return Ok(Value::Bool(false)) };
         let Some(component) = object_arg(c.arg(0)?) else { return Ok(Value::Bool(false)) };
         let flag_name = if byte_arg(c.arg(1)?) == 1 { "bIsSecondaryUsable" } else { "bIsUsable" };
-        let Some(state) = read(c.vm, me, "InstanceState") else { return Ok(Value::Bool(false)) };
+        // The object's instance data (`InstanceState` on an interactive object, `InstanceDataState` on a pawn).
+        let Some(state) = read(c.vm, me, "InstanceState").or_else(|| read(c.vm, me, "InstanceDataState")) else {
+            return Ok(Value::Bool(false));
+        };
         let field = |v: &Value, n: &str| -> Option<Value> {
             let Value::Struct(sv) = v else { return None };
             let layout = c.vm.space.classes.struct_layout(sv.ty)?;
@@ -138,6 +145,7 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
         }
         Ok(Value::Bool(false))
     })?;
+    }
     // WillowInteractiveObject.SetUsabilityForComponent(bUsable, Component, UsabilityType) (no record): the writing side
     // of IsComponentUsable above: the instance-data entry that holds the component gets `ComponentData.bIsUsable`
     // (primary) or `bIsSecondaryUsable` (secondary) := bUsable. No entry holding it: nothing. UNVERIFIED.
