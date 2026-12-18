@@ -612,6 +612,18 @@ pub fn tick(vm: &mut Vm, pc: Option<ObjRef>) {
             Ok(_) => notes.push("UpdateBackpackInventoryCount ran (the save-load path's last step)".into()),
             Err(e) => notes.push(format!("UpdateBackpackInventoryCount stopped: {e}")),
         }
+        // BL2_MMO fork (decision 2026-12-18-09): the game's item save load (`ApplyItemSaveGameData`, script) ends with
+        // the controller's `ServerItemSaveGameDataCompleted`, which recalculates the shield and health pools and sets
+        // each to its maximum, so a loaded character starts with both full. The host gives the saved gear here, after
+        // the script's own call ran with no shield equipped yet (its maximum 0); it runs again now that the gear is in.
+        if crate::loadout::built_from().is_some()
+            && let Some(Value::Object(Some(pc))) = read(vm, pawn, "Controller")
+        {
+            match call(vm, "WillowGame.WillowPlayerController.ServerItemSaveGameDataCompleted", pc, Vec::new()) {
+                Ok(_) => notes.push("ServerItemSaveGameDataCompleted ran (the item save load's last step)".into()),
+                Err(e) => notes.push(format!("ServerItemSaveGameDataCompleted stopped: {e}")),
+            }
+        }
         let after = manager_lines(vm, manager);
         let mut s = svc.borrow_mut();
         notes.into_iter().for_each(|n| s.count(n));
