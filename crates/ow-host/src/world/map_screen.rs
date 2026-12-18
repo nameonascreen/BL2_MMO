@@ -200,7 +200,7 @@ fn sin_cos(angle: i32) -> (f32, f32) {
 
 /// The world-space centre of a volume's brush bounds: its brush hulls' points placed by the actor's pre-pivot, scale,
 /// rotation and location, boxed. None when the brush does not read.
-fn brush_center(vm: &Vm, volume: ObjRef) -> Option<[f32; 3]> {
+pub(crate) fn brush_center(vm: &Vm, volume: ObjRef) -> Option<[f32; 3]> {
     let brush = obj_of(read(vm, volume, "BrushComponent"))?;
     let (package, index) = match vm.space.heap.get(brush).ok()?.origin {
         ow_object::heap::Origin::Export { package, index } | ow_object::heap::Origin::Resource { package, index } => {

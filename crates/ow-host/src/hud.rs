@@ -31,8 +31,8 @@
 //!   read, and hidden otherwise rather than left showing the movie's placeholder digits. The weapon type key (the
 //!   crosshair and ammo icon frames) is not read: the crosshair keeps the movie's own frames. The reload and empty
 //!   prompts (`reload`) are native (`UpdateAmmo`, not read): not driven.
-//! - The minimap's map movie (`WillowMapInfo.TacticalMapMovie`, loaded by the clip's own `setMapMovie`) and its
-//!   icons: not loaded here; only the compass part (rotation and "N") is driven.
+//! - The minimap's icons (BL2_MMO fork, decision 2026-12-18-02: its map movie is loaded and placed under the player
+//!   by [`minimap`], and the fog of war over it cleared by the game's own script).
 //! - The damage direction indicators (`dmg_u`, `dmg_d`, `dmg_l`, `dmg_r`; the HUD definition's 3 indicators of 0.5 s,
 //!   lane V5-SCREENFX): play has no hit-direction input (nothing in play damages the player with a known source), so
 //!   they are not driven.
@@ -133,6 +133,9 @@ pub struct HudInputs {
     /// BL2_MMO fork (decision 2026-12-18-01): the use prompts (primary, secondary; `crate::world::interaction_icon`);
     /// `None` shows the `none` frame.
     pub interaction: [Option<crate::world::interaction_icon::Prompt>; 2],
+    /// BL2_MMO fork (decision 2026-12-18-02): the minimap's map movie URL and the map clip's placement
+    /// ([`minimap`]); `None` keeps the compass-only rule (the map clip turned by the view).
+    pub minimap: Option<(String, minimap::Placement)>,
 }
 
 /// The held weapon's ammunition.
@@ -176,7 +179,8 @@ impl Call {
     fn value(&self) -> String {
         match (self.op, &self.b) {
             ("set", Some(b)) => ext_text(b),
-            (op, _) => format!("{op} {}", ext_text(&self.a)),
+            (op, Some(b)) => format!("{op} {} {}", ext_text(&self.a), ext_text(b)),
+            (op, None) => format!("{op} {}", ext_text(&self.a)),
         }
     }
     /// The wrapper call's arguments.
@@ -353,7 +357,25 @@ pub fn plan(i: &HudInputs) -> Vec<Call> {
     for clip in HIDDEN_WITHOUT_INPUT {
         out.push(Call::set(&format!("{P1}.{clip}"), "_visible", Ext::Bool(false)));
     }
-    if let Some(yaw) = i.view_yaw {
+    if let Some((url, p)) = &i.minimap {
+        // BL2_MMO fork (decision 2026-12-18-02): the map movie, then the map clip under the player.
+        let place = format!("{MINIMAP}.mapPlaceholder");
+        out.push(Call {
+            target: MINIMAP.into(),
+            op: "apply",
+            a: Ext::String("setMapMovie".into()),
+            b: Some(Ext::List(vec![Ext::String(url.clone())])),
+        });
+        out.push(Call::set(&place, "_x", Ext::Number(twip(p.x))));
+        out.push(Call::set(&place, "_y", Ext::Number(twip(p.y))));
+        out.push(Call::set(&place, "_xscale", Ext::Number(p.scale)));
+        out.push(Call::set(&place, "_yscale", Ext::Number(p.scale)));
+        out.push(Call::set(&place, "_rotation", Ext::Number(wrap180(p.rotation))));
+        out.push(Call::set(&format!("{MINIMAP}.DirArrow"), "_rotation", Ext::Number(0.0)));
+        let (x, y) = north_marker(yaw_degrees(p.north_yaw));
+        out.push(Call::set(&format!("{MINIMAP}.north"), "_x", Ext::Number(x)));
+        out.push(Call::set(&format!("{MINIMAP}.north"), "_y", Ext::Number(y)));
+    } else if let Some(yaw) = i.view_yaw {
         let deg = yaw_degrees(yaw);
         out.push(Call::set(&format!("{MINIMAP}.mapPlaceholder"), "_rotation", Ext::Number(wrap180(-deg))));
         out.push(Call::set(&format!("{MINIMAP}.DirArrow"), "_rotation", Ext::Number(0.0)));
@@ -392,6 +414,10 @@ pub struct HudDriver {
     pub last: HudInputs,
     /// The movie found streamed in whole (`tick`).
     complete: Option<(u32, u32)>,
+    /// BL2_MMO fork (decision 2026-12-18-02): the minimap set-up of the world (its world info), if it found one.
+    minimap: Option<(ObjRef, Option<minimap::Setup>)>,
+    /// The movie whose `MyMinimapWidget` was made.
+    minimap_widget: Option<(u32, u32)>,
 }
 
 impl HudDriver {
@@ -519,6 +545,7 @@ pub fn inputs(vm: &Vm, controller: ObjRef, pawn: Option<ObjRef>, vitals: Option<
         }),
         xp: xp_fraction(vm, controller),
         interaction: crate::world::interaction_icon::current(),
+        minimap: None, // set by `tick` (it needs the VM mutably)
     }
 }
 
@@ -568,7 +595,7 @@ pub fn tick(vm: &mut Vm, controller: Option<ObjRef>, pawn: Option<ObjRef>, vital
         driver.borrow_mut().count("ticks without a local controller");
         return;
     };
-    let i = inputs(vm, controller, pawn, vitals);
+    let mut i = inputs(vm, controller, pawn, vitals);
     driver.borrow_mut().last = i.clone();
     let Some(movie) = hud_movie(vm, controller) else {
         let why = why_no_movie(vm, controller);
@@ -602,6 +629,14 @@ pub fn tick(vm: &mut Vm, controller: Option<ObjRef>, pawn: Option<ObjRef>, vital
         }
     }
     MOVIE_SHOWN.store(true, std::sync::atomic::Ordering::Relaxed);
+    // The minimap's set-up runs once the movie is up (its definition is read through the HUD).
+    i.minimap = minimap_input(vm, &driver, controller, pawn, i.view_yaw);
+    if i.minimap.is_some() && driver.borrow().minimap_widget != Some(key) {
+        driver.borrow_mut().minimap_widget = Some(key);
+        if let Err(e) = minimap::make_widget(vm, movie) {
+            driver.borrow_mut().count(format!("minimap widget not made: {e}"));
+        }
+    }
     let calls = driver.borrow_mut().changes(key, &i);
     if calls.is_empty() {
         return;
@@ -912,6 +947,44 @@ pub fn composite(dst: &mut [u8], w: u32, h: u32, src: &[u8], sw: u32, sh: u32) {
             dp[3] = (a + u32::from(dp[3]) * (255 - a) / 255).min(255) as u8;
         }
     }
+}
+
+pub mod minimap;
+
+/// BL2_MMO fork (decision 2026-12-18-02): the minimap's set-up, worked out once per world (the world info keys it),
+/// and this tick's placement for the pawn's location and the view yaw.
+fn minimap_input(
+    vm: &mut Vm,
+    driver: &std::rc::Rc<std::cell::RefCell<HudDriver>>,
+    controller: ObjRef,
+    pawn: Option<ObjRef>,
+    yaw: Option<i32>,
+) -> Option<(String, minimap::Placement)> {
+    let world = vm.service::<ow_world::actors::Actors>().and_then(|a| a.try_borrow().ok()?.world_info());
+    let world = world?;
+    // A world whose set-up failed is tried again each tick (the map info's volume can be set after the HUD is up);
+    // each distinct outcome is logged once.
+    let known = driver.borrow().minimap.as_ref().is_some_and(|(w, s)| *w == world && s.is_some());
+    if !known {
+        let setup = minimap::setup(vm, controller);
+        let mut d = driver.borrow_mut();
+        let line = match &setup {
+            Ok(s) => format!(
+                "minimap: map movie {}, {} uu per pixel, radius {}, origin {:?}, yaw offset {}",
+                s.url, s.units_per_pixel, s.world_radius, s.origin, s.map_yaw_offset
+            ),
+            Err(e) => format!("minimap: no map ({e})"),
+        };
+        if !d.counts.contains_key(&line) {
+            eprintln!("{line}");
+        }
+        d.count(line);
+        d.minimap = Some((world, setup.ok()));
+    }
+    let setup = driver.borrow().minimap.as_ref().and_then(|(_, s)| s.clone())?;
+    let at = pawn.and_then(|p| read(vm, p, "Location")).and_then(|v| ow_world::fork_pose::vector(&v))?;
+    let at = [at[0] as f32, at[1] as f32, at[2] as f32];
+    Some((setup.url.clone(), minimap::place(&setup, at, yaw?)))
 }
 
 #[cfg(test)]

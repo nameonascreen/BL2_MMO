@@ -1560,6 +1560,14 @@ fn wrap(vm: &mut Vm, owner: ObjRef, slot: usize, class: Option<ow_object::ids::C
     Ok(w)
 }
 
+/// BL2_MMO fork (decision 2026-12-18-02): a `GFxObject` of class `class` standing for the clip at `path` of the
+/// movie `owner` is playing (as `GetObject` makes them); `None` when that movie is not playing.
+pub(crate) fn wrap_path(vm: &mut Vm, owner: ObjRef, class: &str, path: &str) -> Result<Option<ObjRef>, VmError> {
+    let Some(slot) = slot_of(&service(vm)?.borrow(), owner).map(|s| s.id) else { return Ok(None) };
+    let class = vm.find_class(class)?;
+    wrap(vm, owner, slot, Some(class), path.to_string()).map(Some)
+}
+
 /// BL2_MMO fork (decision 2026-12-15-14): a new movie object's `localized` string properties (property flag 0x8000)
 /// from the install's localization, as the game's class defaults carry them (the cooked class defaults hold none):
 /// for each class from the root down, the key named after the property in `[<Class>]` of `<Package>.int` overwrites
