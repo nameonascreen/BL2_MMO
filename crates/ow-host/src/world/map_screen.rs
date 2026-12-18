@@ -34,9 +34,9 @@
 //!   `Title_Player`, `InfoBoxDesc` = the replication info's `GetHumanReadableName()`; then `bPlayersDirty`.
 //! - **Fog of war** (script: `extStatusMenuMapPostMapMovieLoad` toggles each discovered area's blob): the save's discovered
 //!   areas reach `PlayerSaveGame.WorldDiscoveryList` in `saves.rs`.
-//! - **FindObjects()**: its sources are the HUD's compass targets, the tracker's waypoint and area-waypoint tables,
-//!   its vehicles and its mission givers; the host keeps none of them yet, so it adds nothing (counted in the saves
-//!   report as `map: FindObjects sources not kept`).
+//! - **FindObjects()**: its sources are the compass targets (interactive objects with a compass icon; decision
+//!   2026-12-18-05), the tracker's waypoint and area-waypoint tables, its vehicles and its mission givers (each in
+//!   `find_objects`).
 //! - **ApplyFlash()**: each entry that is dirty (or all, when `bPlayersDirty`) goes to the movie: without an
 //!   `AS_IconPath`, `addLandmark(AS_IconClipPath, x, y, angle, scale, AS_IconClipFrame, AS_IconClipInnerFrame,
 //!   bOptional)`, whose result becomes `AS_IconPath`; with one, `updateLandmark(AS_IconPath, ...)` with the same
@@ -530,8 +530,12 @@ fn str_prop(vm: &Vm, o: ObjRef, name: &str) -> Value {
 }
 
 fn find_objects(vm: &mut Vm, me: ObjRef) -> Result<(), VmError> {
-    // 1. The HUD's compass targets (actors with a compass icon): the host keeps no such list yet (counted).
-    super::saves::note(vm, "map: FindObjects compass targets not kept");
+    // 1. The compass targets (decision 2026-12-18-05): every interactive object on the compass (the globals' list; here
+    // every live `WillowInteractiveObject`, UNVERIFIED stand-in), not hidden, whose `CompassIcon` is below 17 and whose
+    // `CompassIconFrames` entry is not empty. A travel station whose `AssociatedStationDefinitionName` is not in the
+    // owner's `ActivatedTeleportersList` shows `questionmark` instead. Its info box: `GetMapDisplayHeader` as the
+    // title and `GetMapDisplayName` as the text (the object's `IMapDisplayInfo`).
+    add_compass_targets(vm, me)?;
     let Some(gri) = super::waypoint_slots::game_replication_info(vm) else { return Ok(()) };
     super::waypoint_slots::refresh(vm)?;
     super::director_icons::refresh(vm)?;
@@ -658,6 +662,68 @@ fn find_objects(vm: &mut Vm, me: ObjRef) -> Result<(), VmError> {
         apply_flash(vm, me)?;
     }
     Ok(())
+}
+
+fn add_compass_targets(vm: &mut Vm, me: ObjRef) -> Result<(), VmError> {
+    let frames = super::saves::read_elements(vm, me, "CompassIconFrames");
+    let Some(class) = vm.space.classes.by_path("WillowGame.WillowInteractiveObject") else { return Ok(()) };
+    let actors: Vec<ObjRef> = match vm.service::<ow_world::actors::Actors>() {
+        Some(a) => a.try_borrow().map(|a| a.list().to_vec()).unwrap_or_default(),
+        None => return Ok(()),
+    };
+    let visited: Vec<String> = obj_of(read(vm, me, "PlayerOwner"))
+        .and_then(|pc| match read(vm, pc, "ActivatedTeleportersList") {
+            Some(Value::Array(a)) => Some(a.iter().map(|v| name_text(vm, v)).collect()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    for a in actors {
+        let Ok(x) = vm.space.heap.get(a) else { continue };
+        if !vm.space.classes.is_child_of(x.class, class) || ow_world::actors::is_destroyed(&vm.space, a).unwrap_or(true) {
+            continue;
+        }
+        if matches!(read(vm, a, "bHidden"), Some(Value::Bool(true))) {
+            continue;
+        }
+        let icon = match read(vm, a, "CompassIcon") {
+            Some(Value::Byte(b)) => b as usize,
+            _ => continue,
+        };
+        if icon >= 17 {
+            continue;
+        }
+        let mut frame = str_of(frames.get(icon).cloned());
+        if frame.is_empty() {
+            continue;
+        }
+        let station = read(vm, a, "AssociatedStationDefinitionName").map(|v| name_text(vm, &v)).unwrap_or_default();
+        if !station.is_empty() && !station.eq_ignore_ascii_case("None") && !visited.iter().any(|v| v.eq_ignore_ascii_case(&station)) {
+            frame = "questionmark".into();
+        }
+        let title = call(vm, a, "GetMapDisplayHeader", Vec::new()).unwrap_or(Value::string(""));
+        let desc = call(vm, a, "GetMapDisplayName", Vec::new()).unwrap_or(Value::string(""));
+        push_entry(
+            vm,
+            me,
+            &[
+                ("ClientInteractiveObject", Value::Object(Some(a))),
+                ("AS_IconClipPath", Value::string("landmarks")),
+                ("AS_IconClipFrame", Value::string(&frame)),
+                ("bShowInfoBox", Value::Bool(true)),
+                ("InfoBoxTitle", title),
+                ("InfoBoxDesc", desc),
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+fn name_text(vm: &Vm, v: &Value) -> String {
+    match v {
+        Value::Name(n) => vm.space.names.text(*n).to_string(),
+        Value::Str(s) => s.to_string(),
+        _ => String::new(),
+    }
 }
 
 fn custom_location(vm: &Vm, me: ObjRef) -> Option<[f32; 3]> {
