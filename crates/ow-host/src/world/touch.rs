@@ -401,6 +401,20 @@ fn test_credits(vm: &mut Vm, pc: ObjRef) {
     }
 }
 
+/// BL2_MMO fork (decision 2026-12-18-10): an interaction proxy that rides on the player's own pawn (its `Base` or
+/// `Owner`: the pawn's trade and revive proxies), or one whose `AllowUseEvent(primary)` is false. The player's touch
+/// cylinder always overlaps its own proxies; the game does not offer them to their own pawn (the engine's pick is not
+/// read; UNVERIFIED stand-in), and an unusable proxy is not a use target.
+fn own_proxy(vm: &Vm, a: ObjRef, pawn: ObjRef) -> bool {
+    let Some(proxy) = vm.space.classes.by_path("WillowGame.InteractionProxy") else { return false };
+    let Ok(class) = vm.space.heap.get(a).map(|x| x.class) else { return false };
+    if !vm.space.classes.is_child_of(class, proxy) {
+        return false;
+    }
+    let rides = ["Base", "Owner"].iter().any(|n| matches!(read(vm, a, n), Some(Value::Object(Some(o))) if o == pawn));
+    rides || !super::interaction_icon::proxy_allows_use(vm, a, 0)
+}
+
 /// The usable object the player has (BL2_MMO fork; a host stand-in for the engine's native pick, not read,
 /// UNVERIFIED): the nearest touched actor that implements `WillowGame.IUsable`, else the one looked at (`seen`).
 /// The inner value is `(squared distance from at, actor)`, `None` when nothing is usable; the outer `None` when the
@@ -414,7 +428,7 @@ fn usable_target(vm: &mut Vm, pc: ObjRef, pawn: ObjRef, at: [f32; 3], report: bo
             continue;
         }
         let Ok(class) = vm.space.heap.get(a).map(|x| x.class) else { continue };
-        if !vm.implements(class, usable) {
+        if !vm.implements(class, usable) || own_proxy(vm, a, pawn) {
             continue;
         }
         let Some(p) = read(vm, a, "Location").and_then(|v| vector(vm, &v)) else { continue };
@@ -428,6 +442,7 @@ fn usable_target(vm: &mut Vm, pc: ObjRef, pawn: ObjRef, at: [f32; 3], report: bo
     // native and not read, UNVERIFIED). A spawned loot container has no trigger cylinder to touch: its mesh is used.
     if best.is_none()
         && let Ok(target) = seen(vm, pc, pawn, usable)
+        && !own_proxy(vm, target, pawn)
     {
         if report {
             count(vm, format!("use: looked-at {} (stand-in)", ow_attr::eval::class_path(&vm.space, target)));

@@ -11,6 +11,7 @@
 //!   - an AI pawn: its `InteractionIconOverride[type]`, else its mind's AI class's `UsableIconDef` /
 //!     `UsableIconDefSecondary`;
 //!   - a trigger: its `HUDIconDef`, primary only;
+//!   - an interaction proxy: its definition's `HUDIconDef` / `HUDIconDefSecondary` (decision 2026-12-18-10);
 //! - with no definition but the object usable that way, the globals' `InteractionIcon_Default_Use`;
 //! - the cost: the object's `bCostsToUse`, `CostsToUseType` and `CostsToUseAmount` for the type.
 //!
@@ -157,18 +158,61 @@ fn own_icon(vm: &Vm, o: ObjRef, t: usize) -> Option<ObjRef> {
     if is_a(vm, o, "WillowGame.WillowTrigger") {
         return if t == 0 { object(vm, o, "HUDIconDef") } else { None };
     }
+    if is_a(vm, o, "WillowGame.InteractionProxy") {
+        // The proxy's definition (a `WillowPawnInteractionDefinition` carries the icons).
+        return object(vm, o, "Definition").and_then(|d| pick(d, "HUDIconDef", "HUDIconDefSecondary"));
+    }
     None
 }
 
 /// Whether the object can be used that way: `bCanBeUsed[t]` (interactive objects), `bUsable[t]` (AI pawns), else
 /// (other classes, UNVERIFIED) the primary use only.
 fn usable(vm: &Vm, o: ObjRef, t: usize) -> bool {
+    if is_a(vm, o, "WillowGame.InteractionProxy") {
+        return proxy_allows_use(vm, o, t);
+    }
     for name in ["bCanBeUsed", "bUsable"] {
         if has(vm, o, name) {
             return int_of(element(vm, o, name, t)) != 0;
         }
     }
     t == 0
+}
+
+fn flag(vm: &Vm, o: ObjRef, name: &str) -> bool {
+    matches!(read(vm, o, name), Some(Value::Bool(true)))
+}
+
+/// An interaction proxy's `AllowUseEvent(UseType)` (decision 2026-12-18-10; own words from the executable). A plain
+/// proxy: its definition's `bSupportsUseEvents`, and its `Owner` none or not hidden. A pawn's proxy: a `Base` and its
+/// definition's `bSupportsUseEvents`, and the base pawn alive (health above 0; the pawn's own check is a virtual not
+/// read, UNVERIFIED) or the definition's `bSupportsUseEventsWhenDead`. Secondary use needs that and the proxy's
+/// `bSecondaryUsable`.
+pub fn proxy_allows_use(vm: &Vm, o: ObjRef, t: usize) -> bool {
+    let Some(def) = object(vm, o, "Definition") else { return false };
+    if !flag(vm, def, "bSupportsUseEvents") {
+        return false;
+    }
+    let primary = if is_a(vm, o, "WillowGame.PawnInteractionProxy") {
+        match object(vm, o, "Base") {
+            Some(base) => {
+                let alive = match read(vm, base, "Health") {
+                    Some(Value::Int(h)) => h > 0,
+                    Some(Value::Float(h)) => h > 0.0,
+                    _ => true,
+                };
+                alive || flag(vm, def, "bSupportsUseEventsWhenDead")
+            }
+            None => false,
+        }
+    } else {
+        object(vm, o, "Owner").is_none_or(|w| !flag(vm, w, "bHidden"))
+    };
+    match t {
+        0 => primary,
+        1 => primary && flag(vm, o, "bSecondaryUsable"),
+        _ => false,
+    }
 }
 
 /// The cost of use type `t`: (costs, currency type, amount).
@@ -202,6 +246,12 @@ pub fn update(vm: &mut Vm, pc: Option<ObjRef>, target: Option<ObjRef>) {
 }
 
 fn prompt(vm: &mut Vm, pc: Option<ObjRef>, o: ObjRef, t: usize, icon: ObjRef) -> Option<Prompt> {
+    // The icon definition is a definition handle until something loads it.
+    if vm.defs.is_unloaded(&vm.space, icon) {
+        let _ = vm.defs.ensure_loaded(&mut vm.space, icon);
+        let log = vm.defs.take_log();
+        vm.log.extend(log);
+    }
     let kind = int_of(read(vm, icon, "Icon")) as u8;
     let (frame, play) = frame_for(kind)?;
     let text = |name: &str| match read(vm, icon, name) {
