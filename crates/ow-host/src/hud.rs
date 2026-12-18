@@ -665,7 +665,7 @@ pub fn tick(vm: &mut Vm, controller: Option<ObjRef>, pawn: Option<ObjRef>, vital
             driver.borrow_mut().count(format!("director icons not refreshed: {e}"));
         }
         let look = minimap::look(vm, controller);
-        i.minimap_icons = minimap::icons(vm, &setup, look, [at[0] as f32, at[1] as f32, at[2] as f32], yaw);
+        i.minimap_icons = minimap::icons(vm, &setup, look, Some(controller), [at[0] as f32, at[1] as f32, at[2] as f32], yaw);
     }
     let calls = driver.borrow_mut().changes(key, &i);
     if calls.is_empty() {

@@ -40,8 +40,10 @@
 //!   UNVERIFIED which value the game reads). The objective alpha (`AlphaForInWorldObjectives` under a condition not
 //!   read) stays 100.
 //!
-//! **Not ported:** the other icons (area objectives, threats, allies, vehicles, the custom waypoint), the merging of
-//! icons at one place, the radius lerp in vehicles (`UpdateTargetRadius`) and the absolute mode's
+//! - **The custom waypoint** (decision 2026-12-18-07): one `CustomObjective` icon (`customobjective0`) at the
+//!   controller's `CustomWaypointLocation` when it is not zero, pulled in to the edge, scaled 100 * the same blend.
+//!
+//! **Not ported:** the other icons (area objectives, threats, allies, vehicles), the merging of icons at one place, the radius lerp in vehicles (`UpdateTargetRadius`) and the absolute mode's
 //! direction arrow. UNVERIFIED as a whole: compared with no frame of the running game.
 
 use ow_object::ids::{ObjRef, PropAddr};
@@ -103,6 +105,7 @@ pub const POOLS: &[(&str, &str, usize)] = &[
     ("icon_new mission", "eligible", 14),
     ("icon_mission turnin", "redeemable", 14),
     ("objective clip", "objective", 6),
+    ("CustomObjective", "customobjective", 1),
 ];
 
 /// The pool (instance prefix) for an interactive object's `ERadarIconType`, for the station icons.
@@ -284,7 +287,7 @@ pub fn look(vm: &Vm, controller: ObjRef) -> Look {
     }
 }
 
-pub fn icons(vm: &Vm, s: &Setup, look: Look, player: [f32; 3], yaw: i32) -> Vec<IconPlace> {
+pub fn icons(vm: &Vm, s: &Setup, look: Look, controller: Option<ObjRef>, player: [f32; 3], yaw: i32) -> Vec<IconPlace> {
     let mut taken: std::collections::BTreeMap<&str, Vec<(f64, f64)>> = std::collections::BTreeMap::new();
     let r = f64::from(s.world_radius);
     let outer = ((r * 1.2083333730697632).powi(2) + r * r).sqrt();
@@ -357,12 +360,29 @@ pub fn icons(vm: &Vm, s: &Setup, look: Look, player: [f32; 3], yaw: i32) -> Vec<
             children: vec![("objective.optional", optional), ("above", above), ("below", below)],
         });
     }
+    // The owner's custom waypoint (decision 2026-12-18-07): one icon, pulled in to the edge, scaled 100 * the blend.
+    let mut custom: Vec<IconPlace> = Vec::new();
+    if let Some(pc) = controller
+        && let Some(at) = read(vm, pc, "CustomWaypointLocation").and_then(|v| ow_world::fork_pose::vector(&v))
+        && at != [0.0; 3]
+    {
+        let at = [at[0] as f32, at[1] as f32, at[2] as f32];
+        if let Some((x, y)) = icon_place(s, player, yaw, at, true) {
+            let (scale, _, _) = objective_look(r, look.scales, look.fov, player, at);
+            custom.push(IconPlace { name: String::new(), visible: true, x, y, scale: Some(scale / 2.0), children: Vec::new() });
+        }
+    }
     let mut out = Vec::new();
     for (_, prefix, count) in POOLS {
-        if *prefix == "objective" {
+        let pooled = match *prefix {
+            "objective" => Some(&objectives),
+            "customobjective" => Some(&custom),
+            _ => None,
+        };
+        if let Some(list) = pooled {
             for i in 0..*count {
                 let name = format!("{prefix}{i}");
-                out.push(match objectives.get(i) {
+                out.push(match list.get(i) {
                     Some(o) => IconPlace { name, ..o.clone() },
                     None => IconPlace { name, visible: false, x: 0.0, y: 0.0, scale: None, children: Vec::new() },
                 });
