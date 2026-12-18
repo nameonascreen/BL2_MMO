@@ -43,7 +43,7 @@
 //!   arguments; `bIsDirty` stays only while `AS_IconPath` is empty. With `bPlayersDirty`, the player slots after the
 //!   players are hidden (`HidePlayerInfo(i)`, i up to 3) and the flag clears (the shown slots' `SetPlayerInfo` text is
 //!   not ported). With `bCenterDirty`, `MapPlaceholderClip` moves to minus `DesiredCenter` and, with a volume, turns
-//!   by `MapYawOffset` * -360 / 65536 degrees; the flag clears and `UpdateInfoBox()` runs (not ported yet).
+//!   by `MapYawOffset` * -360 / 65536 degrees; the flag clears and `UpdateInfoBox()` runs (`update_info_box`).
 //! - **QuickAccessInit()** (the map opened by its own key): the transform as above; the points are the owner's pawn
 //!   and the tracker's waypoints (not kept by the host, so with one point nothing more happens). With two or more,
 //!   at `CurrScaleVal` 100 their map box gives the centre; `CurrScaleVal` becomes the larger scale that fits the box
@@ -503,8 +503,120 @@ fn apply_flash(vm: &mut Vm, me: ObjRef) -> Result<(), VmError> {
             }
         }
         write(vm, me, "bCenterDirty", Value::Bool(false))?;
-        super::saves::note(vm, "map: UpdateInfoBox not ported");
+        update_info_box(vm, me)?;
     }
+    Ok(())
+}
+
+/// `UpdateInfoBox()` (decision 2026-12-18-08; own words from the executable). With an `InfoBoxClip` and the cursor
+/// (`CursorPos`, relative to the view's centre) inside the view (|x| * 2 <= `ViewSize.X`, the same for y), the entry
+/// nearest the cursor that has `bShowInfoBox` and lies within `InfoBoxDistance` (an area waypoint: within its slot's
+/// radius scaled as its icon, when that is larger) is picked; an entry with a custom location, or one after an area pick,
+/// replaces the pick even when farther. No pick: the box plays `out` (when one was shown) and `InfoBoxIconIndex` becomes
+/// -1. A pick: the box plays `in` when none was shown; for a new pick, `inner.MapInfoTitle.text` := `InfoBoxTitle`,
+/// `inner.MapInfoDesc.htmlText` := `InfoBoxDesc` (markup resolved), `inner.MapInfoBkgd._height` := the description's
+/// `textHeight` + 58, and the box goes beside the icon: `_x` = icon x + `_width` * -0.55 (0.55 when the icon is in the
+/// view's left eighth, x < `ViewSize.X` * 0.125), `_y` = icon y + 50 + `_height` * 0.55 (-0.55 when y >
+/// `ViewSize.Y` * -0.175). Not ported: the movie flag that stops the search, the `InfoboxPopup` sound, and the gamepad
+/// case that keeps the box in place. UNVERIFIED.
+fn update_info_box(vm: &mut Vm, me: ObjRef) -> Result<(), VmError> {
+    let Some(info) = obj_of(read(vm, me, "InfoBoxClip")) else { return Ok(()) };
+    let (cx, cy) = vec2(vm, me, "CursorPos");
+    let (vw, vh) = vec2(vm, me, "ViewSize");
+    let list = entries(vm, me);
+    let mut best: i32 = -1;
+    if cx.abs() * 2.0 <= vw && cy.abs() * 2.0 <= vh {
+        let gri = super::waypoint_slots::game_replication_info(vm);
+        let near = {
+            let d = match read(vm, me, "InfoBoxDistance") {
+                Some(Value::Float(f)) => f,
+                _ => 0.0,
+            };
+            d * d
+        };
+        let (sx, _) = vec2(vm, me, "CoordScale");
+        let scale = match read(vm, me, "CurrScaleVal") {
+            Some(Value::Float(f)) => f,
+            _ => 0.0,
+        };
+        let (mut best_d, mut best_area) = (100_000_000.0f32, false);
+        for (i, e) in list.iter().enumerate() {
+            let at = struct_get(vm, e, "TransformedLocation").map(|v| {
+                let f = |n: &str| match struct_get(vm, &v, n) {
+                    Some(Value::Float(f)) => f,
+                    _ => 0.0,
+                };
+                (f("X"), f("Y"))
+            });
+            let Some((x, y)) = at else { continue };
+            let d2 = (x - cx) * (x - cx) + (y - cy) * (y - cy);
+            let custom = struct_get(vm, e, "CustomObjectLoc").and_then(|v| vec3_of(vm, &v, ["X", "Y", "Z"])).is_some_and(|l| l != [0.0; 3]);
+            let mut area = bool_of(struct_get(vm, e, "bAreaWaypoint"));
+            let mut reach = near;
+            if area && gri.is_some() {
+                let index = int_of(struct_get(vm, e, "WaypointIndex"));
+                let radius = super::waypoint_slots::slot(vm, "ActiveAreaWaypoints", index.max(0) as usize).map_or(0, |s| s.2);
+                let r = radius as f32 * sx * scale * 0.01;
+                reach = r * r;
+                if reach < near {
+                    reach = near;
+                    area = false;
+                }
+            }
+            if bool_of(struct_get(vm, e, "bShowInfoBox")) && d2 < reach && (d2 < best_d || custom || best_area) {
+                best_area = area;
+                best_d = d2;
+                best = i as i32;
+            }
+        }
+    }
+    let shown = int_of(read(vm, me, "InfoBoxIconIndex"));
+    if best == -1 {
+        if shown != -1 {
+            call(vm, info, "GotoAndPlay", vec![Value::string("out")])?;
+        }
+        write(vm, me, "InfoBoxIconIndex", Value::Int(-1))?;
+        return Ok(());
+    }
+    if shown == -1 {
+        call(vm, info, "GotoAndPlay", vec![Value::string("in")])?;
+    }
+    if shown == best {
+        return Ok(());
+    }
+    let Some(inner) = child(vm, info, "inner")? else { return Ok(()) };
+    let (Some(title), Some(desc), Some(bkgd)) =
+        (child(vm, inner, "MapInfoTitle")?, child(vm, inner, "MapInfoDesc")?, child(vm, inner, "MapInfoBkgd")?)
+    else {
+        return Ok(());
+    };
+    write(vm, me, "InfoBoxIconIndex", Value::Int(best))?;
+    let e = &list[best as usize];
+    let text = |n: &str| match struct_get(vm, e, n) {
+        Some(Value::Str(s)) => s.to_string(),
+        _ => String::new(),
+    };
+    let (t, d) = (text("InfoBoxTitle"), text("InfoBoxDesc"));
+    let d = super::movies::resolve_text(vm, &d).unwrap_or(d);
+    call(vm, title, "SetString", vec![Value::string("text"), Value::string(&t)])?;
+    call(vm, desc, "SetString", vec![Value::string("htmlText"), Value::string(&d)])?;
+    let h = float(vm, desc, "textHeight")?;
+    call(vm, bkgd, "SetFloat", vec![Value::string("_height"), Value::Float(h + 58.0)])?;
+    let (x, y) = struct_get(vm, e, "TransformedLocation")
+        .map(|v| {
+            let f = |n: &str| match struct_get(vm, &v, n) {
+                Some(Value::Float(f)) => f,
+                _ => 0.0,
+            };
+            (f("X"), f("Y"))
+        })
+        .unwrap_or((0.0, 0.0));
+    let kx = if x < vw * 0.125 { 0.55 } else { -0.55 };
+    let w = float(vm, info, "_width")?;
+    call(vm, info, "SetFloat", vec![Value::string("_x"), Value::Float(x + w * kx)])?;
+    let ky = if vh * -0.175 < y { -0.55 } else { 0.55 };
+    let hh = float(vm, info, "_height")?;
+    call(vm, info, "SetFloat", vec![Value::string("_y"), Value::Float(y + 50.0 + hh * ky)])?;
     Ok(())
 }
 
@@ -928,6 +1040,12 @@ pub fn register(vm: &mut Vm) -> Result<(), VmError> {
     bind_fn(vm, &format!("{C}ApplyFlash"), |c| {
         if let Some(me) = c.this {
             apply_flash(c.vm, me)?;
+        }
+        Ok(Value::None)
+    })?;
+    bind_fn(vm, &format!("{C}UpdateInfoBox"), |c| {
+        if let Some(me) = c.this {
+            update_info_box(c.vm, me)?;
         }
         Ok(Value::None)
     })?;
