@@ -16,9 +16,23 @@
 //!   Its rotation is minus that yaw in degrees, and both scales are 100 * units per pixel * 48 / world radius percent.
 //!   The north marker's place uses the yaw minus the map's yaw offset (`crate::hud::north_marker`).
 //!
-//! **Not ported:** the minimap's icons (objectives, enemies, allies, vehicles, stations: the rest of `Update`), the
-//! radius lerp in vehicles (`UpdateTargetRadius`), the fog of war over the minimap, and the absolute mode's direction
-//! arrow. UNVERIFIED as a whole: compared with no frame of the running game.
+//! - **Station and mission icons** (decision 2026-12-18-03; `Init`'s icon pools and the matching parts of `Update`
+//!   and its per-icon placement). The set-up attaches pools of icon clips to the minimap clip, hidden: 8 `icon_shop`
+//!   (`shop0`...), 4 each of `icon_healthstation`, `icon_vss`, `icon_travel station`, `icon_level transition` and
+//!   `icon_customize`, and 14 each of `icon_new mission` and `icon_mission turnin`. Each update, every interactive
+//!   object on the compass (not hidden; the globals' list, here every live `WillowInteractiveObject`) whose
+//!   `CompassIcon` is a shop (4), health (5), catch-a-ride (7), travel station (14), customization station (15) or
+//!   level transition (16), within the minimap's outer radius (sqrt((1.2083 r)^2 + r^2), in the ground plane), takes
+//!   the next clip of its pool; the tracker's 14 `IconHelper_Directors` give a turn-in icon when `bEnds` is set, else a
+//!   new-mission icon when `bBegins` is. An icon's place: the offset from the player turned by minus the player's yaw
+//!   (or by the map's yaw offset), divided by the radius, gives (u, v); on screen x = 48 v, y = -48 u. A station icon
+//!   outside the box (|v| > 1.2083 or |u| > 1) is hidden; a mission icon is pulled in to the box's edge. Scale and
+//!   alpha 100, rotation 0. Clips not taken are hidden. After the pools, `MaskedClip` and then `DirArrow` (the player
+//!   arrow) go to the next free depths, so the arrow draws over the icons.
+//!
+//! **Not ported:** the other icons (objectives, area objectives, threats, allies, vehicles, the custom waypoint), the
+//! merging of icons at one place, the radius lerp in vehicles (`UpdateTargetRadius`) and the absolute mode's
+//! direction arrow. UNVERIFIED as a whole: compared with no frame of the running game.
 
 use ow_object::ids::{ObjRef, PropAddr};
 use ow_object::value::Value;
@@ -68,6 +82,61 @@ pub fn place(s: &Setup, at: [f32; 3], yaw: i32) -> Placement {
     }
 }
 
+/// The icon pools the set-up attaches (symbol, instance name prefix, count), in `Init`'s order for these.
+pub const POOLS: &[(&str, &str, usize)] = &[
+    ("icon_healthstation", "hstation", 4),
+    ("icon_shop", "shop", 8),
+    ("icon_vss", "vss", 4),
+    ("icon_travel station", "ftstation", 4),
+    ("icon_level transition", "ltstation", 4),
+    ("icon_customize", "cstation", 4),
+    ("icon_new mission", "eligible", 14),
+    ("icon_mission turnin", "redeemable", 14),
+];
+
+/// The pool (instance prefix) for an interactive object's `ERadarIconType`, for the station icons.
+pub fn station_pool(icon: u8) -> Option<&'static str> {
+    Some(match icon {
+        4 => "shop",
+        5 => "hstation",
+        7 => "vss",
+        14 => "ftstation",
+        15 => "cstation",
+        16 => "ltstation",
+        _ => return None,
+    })
+}
+
+/// One icon clip's state this tick: its instance name, shown or not, and its place.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IconPlace {
+    pub name: String,
+    pub visible: bool,
+    pub x: f64,
+    pub y: f64,
+}
+
+/// An icon's place for something at `at` (module notes): `None` when it is hidden (outside the box and not pulled in).
+pub fn icon_place(s: &Setup, player: [f32; 3], yaw: i32, at: [f32; 3], clamp: bool) -> Option<(f64, f64)> {
+    let dx = f64::from(at[0] - player[0]);
+    let dy = f64::from(at[1] - player[1]);
+    let turn = (if s.relative { yaw & 0xffff } else { s.map_yaw_offset }).wrapping_neg();
+    let (sn, cs) = sin_cos(turn);
+    let r = f64::from(s.world_radius);
+    let (mut u, mut v) = ((cs * dx - sn * dy) / r, (sn * dx + cs * dy) / r);
+    const RATIO: f64 = 1.2083333730697632;
+    if v.abs() > RATIO || u.abs() > 1.0 {
+        if !clamp {
+            return None;
+        }
+        let a = 1.0 / (v.abs() * 0.8275862336158752);
+        let b = 1.0 / u.abs();
+        let (ua, va, ub, vb) = (u * a, v * a, u * b, v * b);
+        (u, v) = if ua * ua + va * va <= ub * ub + vb * vb { (ua, va) } else { (ub, vb) };
+    }
+    Some((v * 48.0, -(u * 48.0)))
+}
+
 fn read(vm: &Vm, o: ObjRef, name: &str) -> Option<Value> {
     let class = vm.space.heap.get(o).ok()?.class;
     let p = vm.space.prop(class, name)?;
@@ -102,6 +171,132 @@ pub fn make_widget(vm: &mut Vm, movie: ObjRef) -> Result<(), String> {
     };
     set(vm, w, "MyHUDMovie", Value::Object(Some(movie)))?;
     set(vm, movie, "MyMinimapWidget", Value::Object(Some(w)))
+}
+
+/// Attaches the icon pools to the minimap clip of `movie`, hidden (module notes). The game's native calls go to the
+/// display object directly; the minimap's script class hides the movie clip methods (`attachMovie` reads undefined on
+/// the clip), so they are called as `MovieClip.prototype.<method>.call(clip, ...)`: the wrapper's "apply" of `call`
+/// on the function, the clip passed by reference (U+0001 and its path). The game's depth is -1 (the next free one);
+/// here the icons take depths from 1000 up in pool order (seen: with `getNextHighestDepth` depths the map and the
+/// player arrow stopped drawing in the host; not understood, UNVERIFIED). Must run with the root on its HUD frame (the
+/// minimap does not exist before).
+pub fn make_pools(vm: &mut Vm, movie: ObjRef) -> Result<(), String> {
+    use ruffle_core::external::Value as Ext;
+    let s = |x: &str| Ext::String(x.to_string());
+    let minimap = crate::hud::MINIMAP;
+    let clip = format!("\u{1}{minimap}");
+    let on_clip = |vm: &mut Vm, method: &str, mut args: Vec<Ext>| -> Result<Option<Ext>, String> {
+        args.insert(0, s(&clip));
+        let f = format!("_global.MovieClip.prototype.{method}");
+        crate::world::movies::call_movie(vm, movie, vec![s(&f), s("apply"), s("call"), Ext::List(args)]).map_err(|e| e.to_string())
+    };
+    let mut depth = 999.0;
+    for (symbol, prefix, count) in POOLS {
+        for i in 0..*count {
+            let name = format!("{prefix}{i}");
+            depth += 1.0;
+            match on_clip(vm, "attachMovie", vec![s(symbol), s(&name), Ext::Number(depth)])? {
+                Some(Ext::Undefined) | None => return Err(format!("{symbol} not attached")),
+                _ => {}
+            }
+            let path = format!("{minimap}.{name}");
+            crate::world::movies::call_movie(vm, movie, vec![s(&path), s("set"), s("_visible"), Ext::Bool(false)])
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    // As `Init` does after its pools: the minimap's `MaskedClip`, then its `DirArrow` (the player arrow), each to the
+    // next free depth, so the arrow draws over the icons.
+    for child in ["MaskedClip", "DirArrow"] {
+        depth += 1.0;
+        let f = "_global.MovieClip.prototype.swapDepths";
+        let args = Ext::List(vec![s(&format!("\u{1}{minimap}.{child}")), Ext::Number(depth)]);
+        crate::world::movies::call_movie(vm, movie, vec![s(f), s("apply"), s("call"), args]).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+fn location(vm: &Vm, o: ObjRef) -> Option<[f32; 3]> {
+    let v = read(vm, o, "Location")?;
+    let l = ow_world::fork_pose::vector(&v)?;
+    Some([l[0] as f32, l[1] as f32, l[2] as f32])
+}
+
+fn byte(vm: &Vm, o: ObjRef, name: &str) -> u8 {
+    match read(vm, o, name) {
+        Some(Value::Byte(b)) => b,
+        Some(Value::Int(n)) => n as u8,
+        _ => 0,
+    }
+}
+
+/// This tick's station and mission icons, one entry per pool clip (module notes).
+pub fn icons(vm: &Vm, s: &Setup, player: [f32; 3], yaw: i32) -> Vec<IconPlace> {
+    let mut taken: std::collections::BTreeMap<&str, Vec<(f64, f64)>> = std::collections::BTreeMap::new();
+    let r = f64::from(s.world_radius);
+    let outer = ((r * 1.2083333730697632).powi(2) + r * r).sqrt();
+    if let Some(class) = vm.space.classes.by_path("WillowGame.WillowInteractiveObject")
+        && let Some(actors) = vm.service::<ow_world::actors::Actors>().and_then(|a| a.try_borrow().ok().map(|a| a.list().to_vec()))
+    {
+        for a in actors {
+            let Ok(x) = vm.space.heap.get(a) else { continue };
+            if !vm.space.classes.is_child_of(x.class, class) || ow_world::actors::is_destroyed(&vm.space, a).unwrap_or(true) {
+                continue;
+            }
+            let Some(pool) = station_pool(byte(vm, a, "CompassIcon")) else { continue };
+            if matches!(read(vm, a, "bHidden"), Some(Value::Bool(true))) {
+                continue;
+            }
+            let Some(at) = location(vm, a) else { continue };
+            let d = (f64::from(at[0] - player[0])).hypot(f64::from(at[1] - player[1]));
+            if d > outer {
+                continue;
+            }
+            let cap = POOLS.iter().find(|p| p.1 == pool).map_or(0, |p| p.2);
+            let list = taken.entry(pool).or_default();
+            if list.len() < cap
+                && let Some(p) = icon_place(s, player, yaw, at, false)
+            {
+                list.push(p);
+            }
+        }
+    }
+    if let Some(gri) = crate::world::waypoint_slots::game_replication_info(vm)
+        && let Some(Value::Object(Some(tracker))) = read(vm, gri, "MissionTracker")
+    {
+        for d in crate::world::saves::read_elements(vm, tracker, "IconHelper_Directors") {
+            let flag = |n: &str| matches!(crate::world::saves::struct_get(vm, &d, n), Some(Value::Bool(true)));
+            let pool = if flag("bEnds") {
+                "redeemable"
+            } else if flag("bBegins") {
+                "eligible"
+            } else {
+                continue;
+            };
+            let Some(at) = crate::world::saves::struct_get(vm, &d, "Location").and_then(|v| ow_world::fork_pose::vector(&v))
+            else {
+                continue;
+            };
+            let at = [at[0] as f32, at[1] as f32, at[2] as f32];
+            let list = taken.entry(pool).or_default();
+            if list.len() < 14
+                && let Some(p) = icon_place(s, player, yaw, at, true)
+            {
+                list.push(p);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (_, prefix, count) in POOLS {
+        let list = taken.get(prefix).cloned().unwrap_or_default();
+        for i in 0..*count {
+            let name = format!("{prefix}{i}");
+            out.push(match list.get(i) {
+                Some(&(x, y)) => IconPlace { name, visible: true, x, y },
+                None => IconPlace { name, visible: false, x: 0.0, y: 0.0 },
+            });
+        }
+    }
+    out
 }
 
 /// The set-up for the current world (module notes), or why there is none.
@@ -181,5 +376,20 @@ mod tests {
         let p = place(&s(false, 0), [100.0, 300.0, 0.0], 16384);
         assert_eq!(p.rotation, 0.0);
         assert_eq!(place(&s(true, 8192), [0.0; 3], 16384).north_yaw, 8192);
+    }
+
+    #[test]
+    fn icons_sit_where_the_map_puts_them_and_missions_stay_on_the_edge() {
+        let st = s(true, 0);
+        // 1000 units north while facing north: straight up, 48 * 1000 / 4800 = 10.
+        let (x, y) = icon_place(&st, [0.0; 3], 0, [1000.0, 0.0, 0.0], false).unwrap();
+        assert!(x.abs() < 1e-9 && (y + 10.0).abs() < 1e-9);
+        // The same point while facing east: on the left.
+        let (x, y) = icon_place(&st, [0.0; 3], 16384, [1000.0, 0.0, 0.0], false).unwrap();
+        assert!((x + 10.0).abs() < 1e-9 && y.abs() < 1e-9);
+        // Far north: a station is hidden, a mission is pulled to the top edge (u = 1).
+        assert_eq!(icon_place(&st, [0.0; 3], 0, [20000.0, 0.0, 0.0], false), None);
+        let (x, y) = icon_place(&st, [0.0; 3], 0, [20000.0, 0.0, 0.0], true).unwrap();
+        assert!(x.abs() < 1e-9 && (y + 48.0).abs() < 1e-9);
     }
 }

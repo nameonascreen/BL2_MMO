@@ -136,6 +136,8 @@ pub struct HudInputs {
     /// BL2_MMO fork (decision 2026-12-18-02): the minimap's map movie URL and the map clip's placement
     /// ([`minimap`]); `None` keeps the compass-only rule (the map clip turned by the view).
     pub minimap: Option<(String, minimap::Placement)>,
+    /// BL2_MMO fork (decision 2026-12-18-03): the minimap's station and mission icon clips this tick.
+    pub minimap_icons: Vec<minimap::IconPlace>,
 }
 
 /// The held weapon's ammunition.
@@ -375,6 +377,14 @@ pub fn plan(i: &HudInputs) -> Vec<Call> {
         let (x, y) = north_marker(yaw_degrees(p.north_yaw));
         out.push(Call::set(&format!("{MINIMAP}.north"), "_x", Ext::Number(x)));
         out.push(Call::set(&format!("{MINIMAP}.north"), "_y", Ext::Number(y)));
+        for icon in &i.minimap_icons {
+            let path = format!("{MINIMAP}.{}", icon.name);
+            out.push(Call::set(&path, "_visible", Ext::Bool(icon.visible)));
+            if icon.visible {
+                out.push(Call::set(&path, "_x", Ext::Number(twip(icon.x))));
+                out.push(Call::set(&path, "_y", Ext::Number(twip(icon.y))));
+            }
+        }
     } else if let Some(yaw) = i.view_yaw {
         let deg = yaw_degrees(yaw);
         out.push(Call::set(&format!("{MINIMAP}.mapPlaceholder"), "_rotation", Ext::Number(wrap180(-deg))));
@@ -546,6 +556,7 @@ pub fn inputs(vm: &Vm, controller: ObjRef, pawn: Option<ObjRef>, vitals: Option<
         xp: xp_fraction(vm, controller),
         interaction: crate::world::interaction_icon::current(),
         minimap: None, // set by `tick` (it needs the VM mutably)
+        minimap_icons: Vec::new(),
     }
 }
 
@@ -631,11 +642,13 @@ pub fn tick(vm: &mut Vm, controller: Option<ObjRef>, pawn: Option<ObjRef>, vital
     MOVIE_SHOWN.store(true, std::sync::atomic::Ordering::Relaxed);
     // The minimap's set-up runs once the movie is up (its definition is read through the HUD).
     i.minimap = minimap_input(vm, &driver, controller, pawn, i.view_yaw);
-    if i.minimap.is_some() && driver.borrow().minimap_widget != Some(key) {
-        driver.borrow_mut().minimap_widget = Some(key);
-        if let Err(e) = minimap::make_widget(vm, movie) {
-            driver.borrow_mut().count(format!("minimap widget not made: {e}"));
-        }
+    if i.minimap.is_some()
+        && let Some(setup) = driver.borrow().minimap.as_ref().and_then(|(_, s)| s.clone())
+        && let Some(p) = pawn
+        && let Some(at) = read(vm, p, "Location").and_then(|v| ow_world::fork_pose::vector(&v))
+        && let Some(yaw) = i.view_yaw
+    {
+        i.minimap_icons = minimap::icons(vm, &setup, [at[0] as f32, at[1] as f32, at[2] as f32], yaw);
     }
     let calls = driver.borrow_mut().changes(key, &i);
     if calls.is_empty() {
@@ -655,6 +668,20 @@ pub fn tick(vm: &mut Vm, controller: Option<ObjRef>, pawn: Option<ObjRef>, vital
         }
     }
     driver.borrow_mut().count(format!("writes sent (of {} planned per change)", plan(&i).len()));
+    // The minimap's widget and icon pools, once per movie, after the writes: the root's HUD frame (`16_9`), which
+    // holds the minimap, is only reached by them.
+    if i.minimap.is_some() && driver.borrow().minimap_widget != Some(key) {
+        driver.borrow_mut().minimap_widget = Some(key);
+        if let Err(e) = minimap::make_widget(vm, movie) {
+            driver.borrow_mut().count(format!("minimap widget not made: {e}"));
+        }
+        if let Err(e) = minimap::make_pools(vm, movie) {
+            eprintln!("minimap: icon pools not made: {e}");
+            driver.borrow_mut().count(format!("minimap icon pools not made: {e}"));
+        }
+        // Writes planned before the pools existed went nowhere: send everything again next tick.
+        driver.borrow_mut().sent.clear();
+    }
     let _ = sent;
     // Read back what the movie shows after the writes: the root's frame and whether `p1` is there (a check that the
     // writes reached clips that exist, not a comparison with the game).
