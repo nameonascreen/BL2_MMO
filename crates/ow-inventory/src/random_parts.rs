@@ -403,6 +403,10 @@ pub fn choose_random_parts(vm: &mut Vm, me: ObjRef, kind: Kind) -> Result<PartsR
     if n > 0 {
         report.stand_ins.push(format!("ChooseRandomParts: host preparation loaded {n} attribute handles the slot data names"));
     }
+    let n = preload_resources(vm, &holders);
+    if n > 0 {
+        report.stand_ins.push(format!("ChooseRandomParts: host preparation loaded {n} mesh and effect handles the parts name"));
+    }
     Ok(report)
 }
 
@@ -435,6 +439,12 @@ pub fn preload_slot_data(vm: &mut Vm, holders: &[ObjRef]) -> usize {
             }
         }
     }
+    walk_attributes(vm, queue)
+}
+
+/// [`preload_slot_data`]'s walk from `queue`: the attribute-related handles reached (at most 256 objects) are loaded;
+/// answers how many.
+fn walk_attributes(vm: &mut Vm, mut queue: Vec<ObjRef>) -> usize {
     let mut seen: Vec<ObjRef> = Vec::new();
     let mut n = 0;
     while let Some(o) = queue.pop() {
@@ -457,6 +467,135 @@ pub fn preload_slot_data(vm: &mut Vm, holders: &[ObjRef]) -> usize {
                 let v = v.clone();
                 objects_in(&v, &mut queue);
             }
+        }
+    }
+    n
+}
+
+/// The classes whose handles [`preload_resources`] loads (by short name).
+const RESOURCE_CLASSES: [&str; 3] = ["SkeletalMesh", "StaticMesh", "EffectCollectionDefinition"];
+
+/// A material or material instance class (by short name), loaded as the meshes are: `BuildWeaponMaterial` refuses an
+/// unloaded parent material.
+fn is_material_class(class: &str) -> bool {
+    class == "Material" || class.starts_with("MaterialInstance")
+}
+
+/// **Host preparation, not a game rule** (BL2_MMO fork, decision 2026-12-18-13), as [`preload_slot_data`]: the
+/// item's or weapon's later initialization sets its meshes (`SetSkeletalMesh`) and asks its effect collections
+/// (`EffectCollectionDefinition.GetParticleEffect`), and both natives refuse an unloaded handle (a lazy load is a
+/// write there), as does `BuildCompositeMesh` for an unloaded gestalt definition. In the game every object a cooked
+/// part names is resident. So after the pick, a definition's `GestaltMesh` and its `GestaltSkeletalMesh`, materials (with
+/// their `Parent` chains and the base material's `Expressions`, and a named skeletal mesh's own `Materials`), the skeletal meshes,
+/// static meshes and effect collections that the definition and each chosen part name directly (their own properties,
+/// struct fields and array elements included; one level, not followed further) are loaded, and so are the objects
+/// a named effect collection's `ParticleEffects` entries hold, with the attribute handles their expressions reach
+/// (walked as [`preload_slot_data`] walks). Answers how many were loaded.
+pub fn preload_resources(vm: &mut Vm, holders: &[ObjRef]) -> usize {
+    let mut found: Vec<ObjRef> = Vec::new();
+    let mut n = 0;
+    for h in holders {
+        // The type's gestalt definition and its shared mesh (`BuildCompositeMesh` refuses either unloaded).
+        if let Some(g) = obj(read(vm, *h, "GestaltMesh").as_ref()) {
+            if vm.defs.is_unloaded(&vm.space, g) {
+                loaded(vm, g);
+                n += 1;
+            }
+            if let Some(m) = obj(read(vm, g, "GestaltSkeletalMesh").as_ref())
+                && vm.defs.is_unloaded(&vm.space, m)
+            {
+                loaded(vm, m);
+                n += 1;
+            }
+        }
+        let Ok(c) = vm.space.heap.get(*h).map(|x| x.class) else { continue };
+        let props: Vec<ow_object::ids::PropId> = vm.space.classes.props(c).map(|v| v.into_iter().map(|(p, _)| p).collect()).unwrap_or_default();
+        for p in props {
+            let dim = vm.space.classes.decl(p).map_or(1, |d| d.array_dim.max(1));
+            for i in 0..u32::try_from(dim).unwrap_or(1) {
+                let addr = if dim > 1 { ow_object::ids::PropAddr::element(p, i) } else { ow_object::ids::PropAddr::scalar(p) };
+                if let Ok(v) = vm.space.read(*h, addr) {
+                    let v = v.clone();
+                    objects_in(&v, &mut found);
+                }
+            }
+        }
+    }
+    let mut seen: Vec<ObjRef> = Vec::new();
+    for o in found {
+        if seen.contains(&o) {
+            continue;
+        }
+        seen.push(o);
+        let class = class_short(vm, o);
+        if !RESOURCE_CLASSES.contains(&class.as_str()) && !is_material_class(&class) {
+            continue;
+        }
+        if vm.defs.is_unloaded(&vm.space, o) {
+            loaded(vm, o);
+            n += 1;
+        }
+        // A material instance's parents (`GetScalarParameterValue` walks the chain), at most 8 deep.
+        if is_material_class(&class) {
+            let mut at = o;
+            for _ in 0..8 {
+                let Some(parent) = obj(read(vm, at, "Parent").as_ref()) else { break };
+                if vm.defs.is_unloaded(&vm.space, parent) {
+                    loaded(vm, parent);
+                    n += 1;
+                }
+                at = parent;
+            }
+            // The base material at the end of the chain: `GetScalarParameterValue` reads its `Expressions` entries.
+            if class_short(vm, at) == "Material"
+                && let Some(v) = read(vm, at, "Expressions")
+            {
+                let mut exprs = Vec::new();
+                objects_in(&v, &mut exprs);
+                for e in exprs.into_iter().take(1024) {
+                    if vm.defs.is_unloaded(&vm.space, e) {
+                        loaded(vm, e);
+                        n += 1;
+                    }
+                }
+            }
+        }
+        // A skeletal mesh's own materials (`BuildWeaponMaterial`'s fallback parent reads the first).
+        if class == "SkeletalMesh"
+            && let Some(v) = read(vm, o, "Materials")
+        {
+            let mut mats = Vec::new();
+            objects_in(&v, &mut mats);
+            for m in mats {
+                if vm.defs.is_unloaded(&vm.space, m) {
+                    loaded(vm, m);
+                    n += 1;
+                }
+            }
+        }
+        // An effect collection's entries: `GetParticleEffect` also refuses an unloaded `Expression` (its evaluator).
+        if class == "EffectCollectionDefinition"
+            && let Some(v) = read(vm, o, "ParticleEffects")
+        {
+            let mut inner = Vec::new();
+            objects_in(&v, &mut inner);
+            let mut reached = Vec::new();
+            for e in inner {
+                if vm.defs.is_unloaded(&vm.space, e) {
+                    loaded(vm, e);
+                    n += 1;
+                }
+                // The attributes an entry's expression reads (its own properties, walked as the slot data's).
+                let Ok(c) = vm.space.heap.get(e).map(|x| x.class) else { continue };
+                let props: Vec<ow_object::ids::PropId> = vm.space.classes.props(c).map(|v| v.into_iter().map(|(p, _)| p).collect()).unwrap_or_default();
+                for p in props {
+                    if let Ok(v) = vm.space.read(e, ow_object::ids::PropAddr::scalar(p)) {
+                        let v = v.clone();
+                        objects_in(&v, &mut reached);
+                    }
+                }
+            }
+            n += walk_attributes(vm, reached);
         }
     }
     n

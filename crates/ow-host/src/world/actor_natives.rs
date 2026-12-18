@@ -905,7 +905,17 @@ fn item_composite_mesh(c: &mut NativeCall<'_>) -> Result<Value, VmError> {
                 }
             }
             let component = ow_combat::hit::arg_object(c, 0)?;
-            Ok(Value::Object(ow_inventory::gestalt::build_item_composite_mesh(c.vm, component, &data)?))
+            let mesh = ow_inventory::gestalt::build_item_composite_mesh(c.vm, component, &data)?;
+            // BL2_MMO fork (decision 2026-12-18-13): the answer is loaded too, as the definition above, since its
+            // caller hands it to `SetSkeletalMesh`, which refuses an unloaded handle (a host set-up step).
+            if let Some(m) = mesh
+                && c.vm.defs.is_unloaded(&c.vm.space, m)
+            {
+                let _ = c.vm.defs.ensure_loaded(&mut c.vm.space, m);
+                let log = c.vm.defs.take_log();
+                c.vm.log.extend(log);
+            }
+            Ok(Value::Object(mesh))
         }
         _ => Err(NotYet::not_read("WillowItem.BuildCompositeMesh: an item definition that does not read", RECORD).into()),
     }
