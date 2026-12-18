@@ -205,10 +205,70 @@ fn backpack_cells_with(vm: &mut Vm, extra: Vec<(Rect, String)>, counts: &mut dyn
             }
         }
     }
+    item_of_the_day(vm, &mut out, counts);
     if !out.is_empty() {
         counts(format!("backpack weapon cells laid out: {}", out.len()));
     }
     publish_backpack(out);
+}
+
+/// BL2_MMO fork (decision 2026-12-18-14): the vending machine's Item of the Day. `ItemOfTheDayPanelGFxObject.
+/// SetItemOfTheDayItem` points the render texture manager's thumbnail at the featured item (`SetThumbnailMesh`,
+/// native, not read) and the panel's `cell.thumbnail` clip shows that texture. As for the list cells, the host lays its
+/// own thumbnail over that clip instead: the movie's `ItemOfTheDayData.Item` drawn as a gun (a weapon), from its
+/// gestalt mesh (a composite item) or from its static mesh. UNVERIFIED: framing and lighting are the host's.
+fn item_of_the_day(vm: &mut Vm, out: &mut Vec<(Rect, String)>, counts: &mut dyn FnMut(String)) {
+    let Some(vending) = vm.space.classes.by_path("WillowGame.VendingMachineExGFxMovie") else { return };
+    let weapon = vm.space.classes.by_path("WillowGame.WillowWeapon");
+    let mut movies: Vec<ObjRef> = super::list::listed(vm).into_iter().filter_map(|(panel, _)| crate::world::movies::wrapper_target(vm, panel).map(|(m, _)| m)).collect();
+    movies.dedup();
+    for provider in movies {
+        let Ok(class) = vm.space.heap.get(provider).map(|x| x.class) else { continue };
+        if !vm.space.classes.is_child_of(class, vending) {
+            continue;
+        }
+        let Some(Value::Object(Some(panel))) = super::world_items::read(vm, provider, "ItemOfTheDayPanel") else { continue };
+        let item = super::world_items::read(vm, provider, "ItemOfTheDayData")
+            .and_then(|d| super::world_items::field(vm, &d, "Item"))
+            .and_then(|v| match v {
+                Value::Object(o) => o,
+                _ => None,
+            });
+        let Some(thing) = item else { continue };
+        let Some((owner, path)) = crate::world::movies::wrapper_target(vm, panel) else { continue };
+        if !drawn(vm, owner, &path) {
+            continue;
+        }
+        let clip = format!("{path}.cell.thumbnail");
+        let Some(rect) = bounds(vm, owner, &clip).or_else(|| bounds(vm, owner, &format!("{path}.cell"))) else {
+            counts("item of the day bounds not read".into());
+            continue;
+        };
+        let is_weapon = weapon.zip(vm.space.heap.get(thing).ok().map(|x| x.class)).is_some_and(|(w, c)| vm.space.classes.is_child_of(c, w));
+        let key = if is_weapon {
+            let key = super::world_items::key_of_weapon(vm, thing);
+            if let (Some(k), Some(spec)) = (&key, super::world_items::spec_of_weapon(vm, thing)) {
+                remember_spec(k, spec);
+            }
+            key
+        } else if let Some(mesh) = item_static_mesh(vm, thing) {
+            Some(format!("mesh:{mesh}"))
+        } else if let Some(spec) = super::world_items::spec_of_item(vm, thing) {
+            let key = format!("item|{}|{}", spec.weapon_type, spec.parts.iter().map(|(_, p)| p.as_str()).collect::<Vec<_>>().join("|"));
+            remember_spec(&key, spec);
+            Some(key)
+        } else {
+            None
+        };
+        let Some(key) = key else {
+            counts("item of the day with no thumbnail".into());
+            continue;
+        };
+        let args = vec![Ext::String(clip), Ext::String("set".into()), Ext::String("_visible".into()), Ext::Bool(false)];
+        let _ = crate::world::movies::call_movie(vm, owner, args);
+        out.push((rect, key));
+        counts("item of the day thumbnail laid out".into());
+    }
 }
 
 /// BL2_MMO fork: the static mesh of item `thing`'s `Mesh` component, as an object path.
